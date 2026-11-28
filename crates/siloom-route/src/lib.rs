@@ -3,7 +3,10 @@
 //! per-net bounding boxes, persistent [`RouterCtx`], and atomic publication).
 
 use siloom_ir::{CellId, NetId};
-use siloom_physdb::{Arch, DeviceView, PackedDesign, PipId, PlacedRouted, TileCoord, WireId};
+use siloom_physdb::{
+    Arch, DeviceView, FastEdge, FastRouterGraph, PackedDesign, PipId, PlacedRouted, TileCoord,
+    WireId,
+};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use thiserror::Error;
@@ -52,22 +55,14 @@ pub struct RouteStats {
     pub nets_routed: usize,
 }
 
-/// Compact downhill edge in [`PreparedGraph`] (avoids `&dyn DeviceView` calls in A*).
-#[derive(Debug, Clone, Copy)]
-struct RouterEdge {
-    dst: WireId,
-    pip: PipId,
-    delay_max: i32,
-}
-
-/// Flat CSR routing graph extracted once from a [`DeviceView`], plus precomputed
-/// fabric and global A* lower bounds.
+/// Flat CSR routing graph extracted once from a [`DeviceView`] when the device
+/// does not already expose a zero-copy [`FastRouterGraph`].
 pub struct PreparedGraph {
     width: u16,
     height: u16,
     wire_coords: Vec<TileCoord>,
     downhill_offsets: Vec<u32>,
-    downhill_edges: Vec<RouterEdge>,
+    downhill_edges: Vec<FastEdge>,
     pip_src: Vec<WireId>,
     pip_dst: Vec<WireId>,
     pip_delay_max: Vec<i32>,
@@ -128,7 +123,7 @@ impl PreparedGraph {
                 for &pid in pips {
                     let idx = pid.0 as usize;
                     if idx < num_pips {
-                        downhill_edges.push(RouterEdge {
+                        downhill_edges.push(FastEdge {
                             dst: pip_dst[idx],
                             pip: pid,
                             delay_max: pip_delay_max[idx],
@@ -161,17 +156,28 @@ impl PreparedGraph {
     }
 
     #[inline]
-    fn num_wires(&self) -> usize {
-        self.wire_coords.len()
+    fn as_fast(&self) -> FastRouterGraph<'_> {
+        FastRouterGraph {
+            width: self.width,
+            height: self.height,
+            wire_coords: &self.wire_coords,
+            downhill_offsets: &self.downhill_offsets,
+            downhill_edges: &self.downhill_edges,
+            pip_src: &self.pip_src,
+            pip_dst: &self.pip_dst,
+            pip_delay_max: &self.pip_delay_max,
+            fabric_h_per_tile: self.fabric_h_per_tile,
+            global_h_per_tile: self.global_h_per_tile,
+        }
     }
+}
 
-    #[inline]
-    fn downhill(&self, w: WireId) -> &[RouterEdge] {
-        let idx = w.0 as usize;
-        let start = self.downhill_offsets[idx] as usize;
-        let end = self.downhill_offsets[idx + 1] as usize;
-        &self.downhill_edges[start..end]
-    }
+#[inline]
+fn graph_downhill<'a>(graph: &FastRouterGraph<'a>, w: WireId) -> &'a [FastEdge] {
+    let idx = w.0 as usize;
+    let start = graph.downhill_offsets[idx] as usize;
+    let end = graph.downhill_offsets[idx + 1] as usize;
+    &graph.downhill_edges[start..end]
 }
 
 /// One routable net: driver wire, sink wires, criticalities, and clock flag.
@@ -202,7 +208,7 @@ fn route_order(a: &NetSpec) -> (Reverse<bool>, Reverse<i64>, NetId) {
 fn collect_nets(
     db: &dyn DeviceView,
     arch: &dyn Arch,
-    graph: &PreparedGraph,
+    graph: &FastRouterGraph<'_>,
     packed: &PackedDesign,
     pr: &PlacedRouted,
     net_criticality: &BTreeMap<NetId, u32>,
@@ -347,7 +353,6 @@ struct CostModel<'a> {
     history_fp: &'a [i64],
     pres_fac_fp: i64,
     fabric_h_per_tile: i64,
-    global_h_per_tile: i64,
 }
 
 impl CostModel<'_> {
@@ -379,11 +384,12 @@ impl CostModel<'_> {
     }
 }
 
-/// Delay-aware seed cost for tapping tree wire `tw` at accumulated driver
-/// delay `delay_ps`: `sink_crit * delay * COST_SCALE / CRITICALITY_SCALE`.
+/// Delay-aware seed cost for tapping tree wire `tw` at accumulated driver delay
+/// `delay_ps`: `sink_crit * delay * COST_SCALE / CRITICALITY_SCALE`.
+/// Zero-criticality and clock sinks seed at `0` so high-fanout trees tap freely.
 #[inline]
-fn tree_seed_cost(sink_crit: i64, delay_ps: i64) -> i64 {
-    if sink_crit <= 0 || delay_ps <= 0 {
+fn tree_seed_cost(is_clock: bool, sink_crit: i64, delay_ps: i64) -> i64 {
+    if is_clock || sink_crit <= 0 || delay_ps <= 0 {
         return 0;
     }
     let g = i128::from(sink_crit) * i128::from(delay_ps) * i128::from(COST_SCALE)
@@ -399,7 +405,7 @@ fn tree_seed_cost(sink_crit: i64, delay_ps: i64) -> i64 {
 /// wire in `tree` is seeded so no tap can be missed on fallback.
 #[allow(clippy::too_many_arguments)]
 fn astar_to_target(
-    graph: &PreparedGraph,
+    graph: &FastRouterGraph<'_>,
     spec: &NetSpec,
     cost: &CostModel<'_>,
     s: &mut Scratch,
@@ -418,7 +424,7 @@ fn astar_to_target(
 
     if seed_all_tree || tree.len() <= MAX_ZERO_CRIT_SEEDS * 2 || sink_crit > 0 {
         for &tw in tree {
-            let g = tree_seed_cost(sink_crit, s.delay_from_drv[tw.0 as usize]);
+            let g = tree_seed_cost(spec.is_clock, sink_crit, s.delay_from_drv[tw.0 as usize]);
             if s.relax(tw, g) {
                 let f = g.saturating_add(CostModel::heuristic(
                     h_per_tile,
@@ -443,9 +449,15 @@ fn astar_to_target(
         let k = MAX_ZERO_CRIT_SEEDS.min(ranked.len());
         ranked.select_nth_unstable(k - 1);
         for &(_, tw) in &ranked[..k] {
-            if s.relax(tw, 0) {
-                let f = CostModel::heuristic(h_per_tile, graph.wire_coords[tw.0 as usize], tx, ty);
-                s.heap.push((Reverse(f), Reverse(tw), 0));
+            let g = tree_seed_cost(spec.is_clock, sink_crit, s.delay_from_drv[tw.0 as usize]);
+            if s.relax(tw, g) {
+                let f = g.saturating_add(CostModel::heuristic(
+                    h_per_tile,
+                    graph.wire_coords[tw.0 as usize],
+                    tx,
+                    ty,
+                ));
+                s.heap.push((Reverse(f), Reverse(tw), g));
             }
         }
         if s.relax(spec.drv, 0) {
@@ -463,7 +475,7 @@ fn astar_to_target(
             return true;
         }
         let uc = graph.wire_coords[u.0 as usize];
-        for &edge in graph.downhill(u) {
+        for &edge in graph_downhill(graph, u) {
             let v = edge.dst;
             if s.tree_stamp[v.0 as usize] == stamp {
                 continue;
@@ -498,7 +510,7 @@ fn astar_to_target(
 /// deterministically). Non-clock nets prune to an expanding bounding box first
 /// and fall back to unbounded search if needed so routability is never lost.
 fn route_net(
-    graph: &PreparedGraph,
+    graph: &FastRouterGraph<'_>,
     spec: &NetSpec,
     cost: &CostModel<'_>,
     s: &mut Scratch,
@@ -528,12 +540,6 @@ fn route_net(
             )
         })
     };
-    let h_per_tile = if bbox.is_some() {
-        cost.fabric_h_per_tile
-    } else {
-        cost.global_h_per_tile
-    };
-
     for idx in 0..spec.sinks.len() {
         let target = spec.sinks[idx];
         let sink_crit = spec.sink_crit[idx];
@@ -541,6 +547,17 @@ fn route_net(
         if s.tree_stamp[target.0 as usize] == stamp {
             continue;
         }
+        // Weighted A*: `fabric_h_per_tile` is a conservative lower bound set by
+        // span-8 wires (~40 ps/tile vs ~250 ps/tile actual), so mild inflation
+        // keeps paths near-optimal while cutting search pops dramatically.
+        let h_per_tile = if spec.is_clock {
+            cost.fabric_h_per_tile.saturating_mul(2)
+        } else if sink_crit == 0 {
+            cost.fabric_h_per_tile.saturating_mul(3)
+        } else {
+            cost.fabric_h_per_tile.saturating_mul(3) / 2
+        };
+        let fallback_h = cost.fabric_h_per_tile.saturating_mul(2);
         let restricted = bbox.is_some() || (tree.len() > MAX_ZERO_CRIT_SEEDS * 2 && sink_crit == 0);
         let found = astar_to_target(
             graph, spec, cost, s, &tree, stamp, target, sink_crit, edge_crit, h_per_tile, bbox,
@@ -556,7 +573,7 @@ fn route_net(
                 target,
                 sink_crit,
                 edge_crit,
-                cost.global_h_per_tile,
+                fallback_h,
                 None,
                 true,
             ));
@@ -591,7 +608,7 @@ fn route_net(
 }
 
 /// Wires occupied by a routed net (driver + every PIP endpoint), sorted.
-fn net_used_wires(graph: &PreparedGraph, drv: WireId, pips: &[PipId]) -> Vec<WireId> {
+fn net_used_wires(graph: &FastRouterGraph<'_>, drv: WireId, pips: &[PipId]) -> Vec<WireId> {
     let mut used = Vec::with_capacity(2 * pips.len() + 1);
     used.push(drv);
     for &pid in pips {
@@ -652,7 +669,7 @@ impl RouteState {
         }
     }
 
-    fn commit(&mut self, graph: &PreparedGraph, spec: &NetSpec, pips: Vec<PipId>) {
+    fn commit(&mut self, graph: &FastRouterGraph<'_>, spec: &NetSpec, pips: Vec<PipId>) {
         let used = net_used_wires(graph, spec.drv, &pips);
         for &w in &used {
             let slot = &mut self.present_use[w.0 as usize];
@@ -665,20 +682,19 @@ impl RouteState {
         self.staged_pips.insert(spec.id, pips);
     }
 
-    fn cost(&self, graph: &PreparedGraph, pres_fac_fp: i64) -> CostModel<'_> {
+    fn cost(&self, graph: &FastRouterGraph<'_>, pres_fac_fp: i64) -> CostModel<'_> {
         CostModel {
             present_use: &self.present_use,
             history_fp: &self.history_fp,
             pres_fac_fp,
             fabric_h_per_tile: graph.fabric_h_per_tile,
-            global_h_per_tile: graph.global_h_per_tile,
         }
     }
 
     /// Serially rip up and reroute `spec` against the live state.
     fn reroute(
         &mut self,
-        graph: &PreparedGraph,
+        graph: &FastRouterGraph<'_>,
         spec: &NetSpec,
         pres_fac_fp: i64,
         scratch: &mut Scratch,
@@ -688,6 +704,8 @@ impl RouteState {
         let bb_margin = match iter {
             0 => Some(4),
             1 => Some(8),
+            2 => Some(12),
+            3 => Some(16),
             _ => None,
         };
         let pips = route_net(graph, spec, &self.cost(graph, pres_fac_fp), scratch, bb_margin)
@@ -721,10 +739,13 @@ impl RouteState {
     }
 }
 
-/// Persistent router session owning the prepared CSR device graph, reusable
-/// PathFinder buffers, A* scratch arrays, and optional Rayon thread pool.
+/// Persistent router session owning reusable PathFinder buffers, A* scratch
+/// arrays, an optional Rayon thread pool, and a fallback [`PreparedGraph`] when
+/// `db` does not expose a zero-copy [`FastRouterGraph`].
 pub struct RouterCtx {
-    graph: PreparedGraph,
+    owned_graph: Option<PreparedGraph>,
+    fabric_h_per_tile: i64,
+    global_h_per_tile: i64,
     state: RouteState,
     scratch: Scratch,
     quad_scratches: [Option<Scratch>; 4],
@@ -737,8 +758,21 @@ pub struct RouterCtx {
 impl RouterCtx {
     /// Prepare a reusable routing context for `db` with `num_threads` worker threads.
     pub fn new(db: &dyn DeviceView, num_threads: usize) -> Self {
-        let graph = PreparedGraph::new(db);
-        let num_wires = graph.num_wires();
+        let (owned_graph, num_wires, fabric_h_per_tile, global_h_per_tile) =
+            if let Some(fg) = db.fast_router_graph() {
+                (
+                    None,
+                    fg.wire_coords.len(),
+                    fg.fabric_h_per_tile,
+                    fg.global_h_per_tile,
+                )
+            } else {
+                let g = PreparedGraph::new(db);
+                let nw = g.wire_coords.len();
+                let fh = g.fabric_h_per_tile;
+                let gh = g.global_h_per_tile;
+                (Some(g), nw, fh, gh)
+            };
         let threads = num_threads.max(1);
         let pool = if threads > 1 {
             rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()
@@ -746,7 +780,9 @@ impl RouterCtx {
             None
         };
         Self {
-            graph,
+            owned_graph,
+            fabric_h_per_tile,
+            global_h_per_tile,
             state: RouteState::new(num_wires),
             scratch: Scratch::new(num_wires),
             quad_scratches: [None, None, None, None],
@@ -762,11 +798,11 @@ impl RouterCtx {
     }
 
     pub fn fabric_heuristic_per_tile(&self) -> i64 {
-        self.graph.fabric_h_per_tile
+        self.fabric_h_per_tile
     }
 
     pub fn global_heuristic_per_tile(&self) -> i64 {
-        self.graph.global_h_per_tile
+        self.global_h_per_tile
     }
 
     /// Full timing-driven PathFinder route (serial when `num_threads == 1`,
@@ -783,33 +819,48 @@ impl RouterCtx {
         max_iters: usize,
         parallel: bool,
     ) -> Result<(), RouteError> {
-        let mut nets = collect_nets(
-            db,
-            arch,
-            &self.graph,
-            packed,
-            pr,
-            net_criticality,
-            sink_criticality,
-        )?;
-        self.state.clear();
-        self.scratch.heap_pops = 0;
-        self.scratch.edges_relaxed = 0;
-        for qs in self.quad_scratches.iter_mut().flatten() {
-            qs.heap_pops = 0;
-            qs.edges_relaxed = 0;
-        }
-
-        if parallel {
-            self.run_parallel(nets, pr, max_iters)
+        let owned = self.owned_graph.take();
+        let fallback;
+        let graph = if let Some(fg) = db.fast_router_graph() {
+            fg
+        } else if let Some(ref og) = owned {
+            og.as_fast()
         } else {
-            nets.sort_by_key(route_order);
-            self.run_serial(&nets, pr, max_iters)
-        }
+            fallback = PreparedGraph::new(db);
+            fallback.as_fast()
+        };
+        let res = (|| {
+            let mut nets = collect_nets(
+                db,
+                arch,
+                &graph,
+                packed,
+                pr,
+                net_criticality,
+                sink_criticality,
+            )?;
+            self.state.clear();
+            self.scratch.heap_pops = 0;
+            self.scratch.edges_relaxed = 0;
+            for qs in self.quad_scratches.iter_mut().flatten() {
+                qs.heap_pops = 0;
+                qs.edges_relaxed = 0;
+            }
+
+            if parallel {
+                self.run_parallel(&graph, nets, pr, max_iters)
+            } else {
+                nets.sort_by_key(route_order);
+                self.run_serial(&graph, &nets, pr, max_iters)
+            }
+        })();
+        self.owned_graph = owned;
+        res
     }
 
     fn run_serial(
         &mut self,
+        graph: &FastRouterGraph<'_>,
         nets: &[NetSpec],
         pr: &mut PlacedRouted,
         max_iters: usize,
@@ -820,7 +871,7 @@ impl RouterCtx {
             for spec in nets {
                 if self.state.needs_reroute(spec.id) {
                     self.state
-                        .reroute(&self.graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
+                        .reroute(graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
                     routed_count += 1;
                 }
             }
@@ -846,6 +897,7 @@ impl RouterCtx {
 
     fn run_parallel(
         &mut self,
+        graph: &FastRouterGraph<'_>,
         nets: Vec<NetSpec>,
         pr: &mut PlacedRouted,
         max_iters: usize,
@@ -853,11 +905,11 @@ impl RouterCtx {
         use rayon::prelude::*;
 
         let first_net = nets.first().map(|s| s.id);
-        let num_wires = self.graph.num_wires();
-        let mid_x = self.graph.width / 2;
-        let mid_y = self.graph.height / 2;
+        let num_wires = graph.wire_coords.len();
+        let mid_x = graph.width / 2;
+        let mid_y = graph.height / 2;
         let classify = |w: WireId| -> u8 {
-            let c = self.graph.wire_coords[w.0 as usize];
+            let c = graph.wire_coords[w.0 as usize];
             let qx = u8::from(c.x >= mid_x);
             let qy = u8::from(c.y >= mid_y);
             1u8 << (qy * 2 + qx)
@@ -894,9 +946,6 @@ impl RouterCtx {
                 1 => Some(8),
                 _ => None,
             };
-            // Route clocks / crossing nets first on iter 0 so clocks claim spines cleanly,
-            // or after quadrant nets on subsequent iterations? Keeping the exact deterministic
-            // order: quadrants -> conflict breaker -> crossing nets preserves bit-exactness!
             let selected: Vec<Vec<bool>> = quad_bins
                 .iter()
                 .map(|bin| bin.iter().map(|s| self.state.needs_reroute(s.id)).collect())
@@ -908,7 +957,6 @@ impl RouterCtx {
                 }
             }
 
-            let graph = &self.graph;
             let pres_snap = &self.state.present_use;
             let hist_snap = &self.state.history_fp;
             let quad_scratches = &mut self.quad_scratches;
@@ -938,7 +986,6 @@ impl RouterCtx {
                                 history_fp: hist_snap,
                                 pres_fac_fp,
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
-                                global_h_per_tile: graph.global_h_per_tile,
                             };
                             let pips = route_net(graph, spec, &cost, local_scratch, bb_margin)
                                 .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
@@ -955,7 +1002,6 @@ impl RouterCtx {
             let quad_results = if let Some(ref pool) = self.pool {
                 pool.install(run_quads)
             } else {
-                // Single-threaded deterministic execution without pool overhead.
                 quad_bins
                     .iter()
                     .zip(selected.iter())
@@ -979,7 +1025,6 @@ impl RouterCtx {
                                 history_fp: hist_snap,
                                 pres_fac_fp,
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
-                                global_h_per_tile: graph.global_h_per_tile,
                             };
                             let pips = route_net(graph, spec, &cost, local_scratch, bb_margin)
                                 .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
@@ -996,11 +1041,10 @@ impl RouterCtx {
             for ((bin, sel), res) in quad_bins.iter().zip(&selected).zip(quad_results) {
                 let routed = bin.iter().zip(sel).filter(|(_, s)| **s);
                 for ((spec, _), pips) in routed.zip(res?) {
-                    self.state.commit(&self.graph, spec, pips);
+                    self.state.commit(graph, spec, pips);
                 }
             }
 
-            // Deterministic cross-bin symmetry breaker.
             let mut conflicted: Vec<&NetSpec> = quad_bins
                 .iter()
                 .flatten()
@@ -1014,14 +1058,14 @@ impl RouterCtx {
             conflicted.sort_by_key(|s| route_order(s));
             for spec in conflicted {
                 self.state
-                    .reroute(&self.graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
+                    .reroute(graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
                 routed_count += 1;
             }
 
             for spec in &crossing {
                 if self.state.needs_reroute(spec.id) {
                     self.state
-                        .reroute(&self.graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
+                        .reroute(graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
                     routed_count += 1;
                 }
             }
@@ -1079,10 +1123,19 @@ impl RouterCtx {
         if dirty_nets.is_empty() {
             return Ok(());
         }
+        let fallback;
+        let graph = if let Some(fg) = db.fast_router_graph() {
+            fg
+        } else if let Some(ref og) = self.owned_graph {
+            og.as_fast()
+        } else {
+            fallback = PreparedGraph::new(db);
+            fallback.as_fast()
+        };
         let mut nets = collect_nets(
             db,
             arch,
-            &self.graph,
+            &graph,
             packed,
             pr,
             net_criticality,
@@ -1093,16 +1146,12 @@ impl RouterCtx {
         self.state.clear();
         self.scratch.heap_pops = 0;
         self.scratch.edges_relaxed = 0;
-        for qs in self.quad_scratches.iter_mut().flatten() {
-            qs.heap_pops = 0;
-            qs.edges_relaxed = 0;
-        }
 
         for spec in &nets {
             if !dirty_set.contains(&spec.id)
                 && let Some(existing_pips) = pr.net_pips.get(&spec.id)
             {
-                self.state.commit(&self.graph, spec, existing_pips.clone());
+                self.state.commit(&graph, spec, existing_pips.clone());
             }
         }
 
@@ -1112,7 +1161,7 @@ impl RouterCtx {
             for spec in &nets {
                 if self.state.needs_reroute(spec.id) {
                     self.state
-                        .reroute(&self.graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
+                        .reroute(&graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
                     routed_count += 1;
                 }
             }

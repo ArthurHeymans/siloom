@@ -32,6 +32,7 @@ lzma-rs = "0.3"
 rmpv = "1"
 svlang = "0.6.2"
 clap = { version = "4", features = ["derive"] }
+memmap2 = "0.9"
 
 siloom-ir = { path = "crates/siloom-ir" }
 siloom-physdb = { path = "crates/siloom-physdb" }

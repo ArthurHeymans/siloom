@@ -327,7 +327,7 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         let nets = SteeringNets::new(&MockArch, &packed.netlist, &BTreeMap::new());
         // No post-anneal refinement: only an SA swap can improve this fixture.
         RelocCtx::new(&ctx, &nets)
-            .run(&mut state, 64, 0, 3)
+            .run(&mut state, 64, 0, 3, None)
             .unwrap();
         assert_eq!(state.hpwl(&db, &packed.netlist), 2);
         assert_eq!(state.cell_to_bel[a.0 as usize], Some(bel(1, 0)));

@@ -57,6 +57,31 @@ pub struct DeviceMeta {
     pub height: u16,
 }
 
+/// Pre-baked downhill edge for zero-copy router CSR access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct FastEdge {
+    pub dst: WireId,
+    pub pip: PipId,
+    pub delay_max: i32,
+}
+
+/// Borrowed zero-copy routing graph slices exposed by binary chip archives so
+/// the router can bypass `PreparedGraph` reconstruction on startup.
+#[derive(Clone, Copy)]
+pub struct FastRouterGraph<'a> {
+    pub width: u16,
+    pub height: u16,
+    pub wire_coords: &'a [TileCoord],
+    pub downhill_offsets: &'a [u32],
+    pub downhill_edges: &'a [FastEdge],
+    pub pip_src: &'a [WireId],
+    pub pip_dst: &'a [WireId],
+    pub pip_delay_max: &'a [i32],
+    pub fabric_h_per_tile: i64,
+    pub global_h_per_tile: i64,
+}
+
 /// Storage-neutral device query API.
 ///
 /// Both the flat Gate-0 [`ChipDb`] and future tile-deduplicated `rkyv` archives
@@ -80,6 +105,11 @@ pub trait DeviceView: Send + Sync {
     fn pip_src(&self, pip: PipId) -> Option<WireId>;
     fn pip_dst(&self, pip: PipId) -> Option<WireId>;
     fn pip_delay(&self, pip: PipId) -> Option<DelayPair>;
+
+    /// Optional pre-baked zero-copy CSR routing graph.
+    fn fast_router_graph(&self) -> Option<FastRouterGraph<'_>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

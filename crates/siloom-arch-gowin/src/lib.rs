@@ -586,50 +586,127 @@ impl GowinNamesArchive {
     }
 }
 
+enum NamesBacking {
+    Owned(rkyv::util::AlignedVec<16>),
+    Mmap(memmap2::Mmap),
+}
+
+impl NamesBacking {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Mmap(m) => m.as_ref(),
+        }
+    }
+}
+
+/// Zero-copy validated view over a serialized [`GowinNamesArchive`].
+///
+/// [`LoadedGowinNames::from_file`] memory-maps the `.gwnames` file with O(1)
+/// startup cost instead of allocating and deserializing millions of PIP symbols.
+pub struct LoadedGowinNames {
+    backing: NamesBacking,
+    timing: GowinTiming,
+}
+
+impl LoadedGowinNames {
+    /// Validate (`bytecheck`) and wrap raw `.gwnames` bytes without heap-deserializing
+    /// the symbol tables.
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, GowinError> {
+        let mut bytes = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
+        bytes.extend_from_slice(raw);
+        let root = rkyv::access::<ArchivedGowinNamesArchive, rkyv::rancor::Error>(&bytes)
+            .map_err(|e| GowinError::Archive(e.to_string()))?;
+        let ver = root.schema_version.to_native();
+        if ver != GOWIN_NAMES_SCHEMA_VERSION {
+            return Err(GowinError::Archive(format!(
+                "unsupported names schema version {ver} (expected {GOWIN_NAMES_SCHEMA_VERSION})"
+            )));
+        }
+        let timing: GowinTiming =
+            rkyv::deserialize::<GowinTiming, rkyv::rancor::Error>(&root.timing)
+                .map_err(|e| GowinError::Archive(e.to_string()))?;
+        Ok(Self {
+            backing: NamesBacking::Owned(bytes),
+            timing,
+        })
+    }
+
+    /// Memory-map a trusted `.gwnames` cache file with O(1) startup cost.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, GowinError> {
+        let file = std::fs::File::open(path.as_ref())
+            .map_err(|e| GowinError::Archive(format!("cannot open names archive: {e}")))?;
+        let mmap = unsafe {
+            memmap2::Mmap::map(&file)
+                .map_err(|e| GowinError::Archive(format!("cannot mmap names archive: {e}")))?
+        };
+        let bytes = mmap.as_ref();
+        if bytes.len() < core::mem::size_of::<ArchivedGowinNamesArchive>()
+            || !(bytes.as_ptr() as usize)
+                .is_multiple_of(core::mem::align_of::<ArchivedGowinNamesArchive>())
+        {
+            return Self::from_bytes(bytes);
+        }
+        let root = unsafe { rkyv::access_unchecked::<ArchivedGowinNamesArchive>(bytes) };
+        let ver = root.schema_version.to_native();
+        if ver != GOWIN_NAMES_SCHEMA_VERSION {
+            return Err(GowinError::Archive(format!(
+                "unsupported names schema version {ver} (expected {GOWIN_NAMES_SCHEMA_VERSION})"
+            )));
+        }
+        let timing: GowinTiming =
+            rkyv::deserialize::<GowinTiming, rkyv::rancor::Error>(&root.timing)
+                .map_err(|e| GowinError::Archive(e.to_string()))?;
+        Ok(Self {
+            backing: NamesBacking::Mmap(mmap),
+            timing,
+        })
+    }
+
+    #[inline]
+    fn root(&self) -> &ArchivedGowinNamesArchive {
+        unsafe { rkyv::access_unchecked::<ArchivedGowinNamesArchive>(self.backing.as_bytes()) }
+    }
+}
+
 /// Zero-copy Gowin device: `rkyv` [`LoadedArchive`] for the routing graph plus
-/// a validated [`GowinNamesArchive`] for vendor naming.
+/// a zero-copy [`LoadedGowinNames`] for vendor naming.
 pub struct GowinArchivedDevice {
     pub view: LoadedArchive,
-    pub names: GowinNamesArchive,
+    pub names: LoadedGowinNames,
     pin_to_bel: HashMap<String, BelId>,
 }
 
 impl GowinArchivedDevice {
-    pub fn new(view: LoadedArchive, names: GowinNamesArchive) -> Result<Self, GowinError> {
+    pub fn new(view: LoadedArchive, names: LoadedGowinNames) -> Result<Self, GowinError> {
         let bad = |m: String| Err(GowinError::Archive(m));
-        if view.upstream_digest() != names.upstream_digest {
+        let root = names.root();
+        let names_digest = root.upstream_digest.to_native();
+        if view.upstream_digest() != names_digest {
             return bad(format!(
                 "names digest {:016x} != archive digest {:016x}",
-                names.upstream_digest,
+                names_digest,
                 view.upstream_digest()
             ));
         }
         let (nb, nw, np) = (view.num_bels(), view.num_wires(), view.num_pips());
-        if names.bel_name_sym.len() != nb
-            || names.wire_local_sym.len() != nw
-            || names.pip_x.len() != np
-            || names.pip_y.len() != np
-            || names.pip_dst_sym.len() != np
-            || names.pip_src_sym.len() != np
-            || names.pin_names.len() != names.pin_bels.len()
+        if root.bel_name_sym.len() != nb
+            || root.wire_local_sym.len() != nw
+            || root.pip_x.len() != np
+            || root.pip_y.len() != np
+            || root.pip_dst_sym.len() != np
+            || root.pip_src_sym.len() != np
+            || root.pin_names.len() != root.pin_bels.len()
         {
             return bad("names archive sizes do not match the chip archive".into());
         }
-        let ns = names.strings.len() as u32;
-        if names
-            .bel_name_sym
-            .iter()
-            .chain(&names.wire_local_sym)
-            .chain(&names.pip_dst_sym)
-            .chain(&names.pip_src_sym)
-            .any(|&s| s >= ns)
-        {
-            return bad("names archive string symbol out of bounds".into());
-        }
-        let mut pin_to_bel = HashMap::with_capacity(names.pin_names.len());
-        for (p, &b) in names.pin_names.iter().zip(&names.pin_bels) {
-            if b as usize >= nb || pin_to_bel.insert(p.clone(), BelId(b)).is_some() {
-                return bad(format!("bad or duplicate package pin `{p}`"));
+        let mut pin_to_bel = HashMap::with_capacity(root.pin_names.len());
+        for (p, b) in root.pin_names.iter().zip(root.pin_bels.iter()) {
+            let bid = b.to_native();
+            if bid as usize >= nb || pin_to_bel.insert(p.as_str().to_owned(), BelId(bid)).is_some()
+            {
+                return bad(format!("bad or duplicate package pin `{}`", p.as_str()));
             }
         }
         Ok(Self {
@@ -683,11 +760,14 @@ impl DeviceView for GowinArchivedDevice {
     fn pip_delay(&self, pip: PipId) -> Option<DelayPair> {
         self.view.pip_delay(pip)
     }
+    fn fast_router_graph(&self) -> Option<siloom_physdb::FastRouterGraph<'_>> {
+        self.view.fast_router_graph()
+    }
 }
 
 impl GowinDb for GowinArchivedDevice {
     fn family_code(&self) -> &str {
-        &self.names.family_code
+        self.names.root().family_code.as_str()
     }
     fn pin_bel(&self, pin: &str) -> Result<BelId, GowinError> {
         self.pin_to_bel
@@ -699,32 +779,43 @@ impl GowinDb for GowinArchivedDevice {
             })
     }
     fn bel_name(&self, bel: BelId) -> &str {
-        self.names
-            .bel_name_sym
+        let root = self.names.root();
+        root.bel_name_sym
             .get(bel.0 as usize)
-            .map_or("", |&s| self.names.strings[s as usize].as_str())
+            .and_then(|s| root.strings.get(s.to_native() as usize))
+            .map_or("", |s| s.as_str())
     }
     fn wire_name(&self, wire: WireId) -> String {
+        let root = self.names.root();
         match (
             self.view.wire_coord(wire),
-            self.names.wire_local_sym.get(wire.0 as usize),
+            root.wire_local_sym
+                .get(wire.0 as usize)
+                .and_then(|s| root.strings.get(s.to_native() as usize)),
         ) {
-            (Some(c), Some(&s)) => format!("X{}Y{}/{}", c.x, c.y, self.names.strings[s as usize]),
+            (Some(c), Some(local)) => format!("X{}Y{}/{}", c.x, c.y, local.as_str()),
             _ => String::new(),
         }
     }
     fn pip_name(&self, pip: PipId) -> String {
+        let root = self.names.root();
         let i = pip.0 as usize;
-        if i >= self.names.pip_x.len() {
+        let (Some(dst), Some(src)) = (
+            root.pip_dst_sym
+                .get(i)
+                .and_then(|s| root.strings.get(s.to_native() as usize)),
+            root.pip_src_sym
+                .get(i)
+                .and_then(|s| root.strings.get(s.to_native() as usize)),
+        ) else {
             return String::new();
-        }
-        let n = &self.names;
+        };
         format!(
             "X{}Y{}/{}/{}",
-            n.pip_x[i],
-            n.pip_y[i],
-            n.strings[n.pip_dst_sym[i] as usize],
-            n.strings[n.pip_src_sym[i] as usize]
+            root.pip_x[i].to_native(),
+            root.pip_y[i].to_native(),
+            dst.as_str(),
+            src.as_str()
         )
     }
     fn timing(&self) -> &GowinTiming {
@@ -2561,6 +2652,9 @@ impl Packer for GowinPacker<'_> {
             }
         }
 
+        // Auto-BUFG promotion stays opt-in (`--auto-bufg` / `promote_global_clocks`)
+        // because Gowin clock-capable IOBs already drive global clock spines directly
+        // and forcing a quadrant BUFG can detour clock routing.
         let mut pd = PackedDesign::from_netlist(packed_nl);
         pd.fixed_bels = fixed_bels;
         pd.clusters = clusters;
@@ -3394,7 +3488,7 @@ mod tests {
             .unwrap();
         let arch_dev = GowinArchivedDevice::new(
             LoadedArchive::from_bytes(&chip).unwrap(),
-            GowinNamesArchive::from_bytes(&names).unwrap(),
+            LoadedGowinNames::from_bytes(&names).unwrap(),
         )
         .unwrap();
         for w in 0..db.num_wires() {
@@ -3413,10 +3507,14 @@ mod tests {
         assert!(arch_dev.pin_bel("99").is_err());
 
         // Mismatched digest between chip and names archives is rejected.
-        let other = GowinNamesArchive::from_device(&db, digest ^ 1).unwrap();
+        let other_bytes = GowinNamesArchive::from_device(&db, digest ^ 1)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let other = LoadedGowinNames::from_bytes(&other_bytes).unwrap();
         assert!(GowinArchivedDevice::new(LoadedArchive::from_bytes(&chip).unwrap(), other).is_err());
         // Truncated names archive fails bytecheck.
-        assert!(GowinNamesArchive::from_bytes(&names[..names.len() / 2]).is_err());
+        assert!(LoadedGowinNames::from_bytes(&names[..names.len() / 2]).is_err());
 
         // Pack + hand-place + emit through both devices: byte-identical JSON.
         let cst = GowinCst::default();

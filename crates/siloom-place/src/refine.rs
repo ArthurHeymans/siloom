@@ -3,6 +3,7 @@ use crate::{
     global::SteeringNets,
     legalize::{Assignment, PlacementCtx},
     rng::{XorShift64, exp_neg_q8},
+    timing::PlacementTiming,
 };
 use siloom_ir::CellId;
 use siloom_physdb::{BelId, TileCoord};
@@ -65,15 +66,17 @@ impl RelocCtx<'_, '_> {
         moves_per_unit: usize,
         passes: usize,
         seed: u64,
+        timing: Option<&PlacementTiming>,
     ) -> Result<(), PlaceError> {
+        let mut weights: Vec<u64> = self.nets.nets.iter().map(|n| n.weight).collect();
         let mut costs: Vec<_> = (0..self.nets.nets.len())
-            .map(|n| self.net_cost(state, n))
+            .map(|n| self.net_cost(state, n, weights[n]))
             .collect();
         let mut trial = Trial::default();
-        self.anneal(state, &mut costs, &mut trial, moves_per_unit, seed)?;
+        self.anneal(state, &mut weights, &mut costs, &mut trial, moves_per_unit, seed, timing)?;
         for _ in 0..passes {
-            let relocated = self.relocate(state, &mut costs, &mut trial)?;
-            let swapped = self.greedy_swaps(state, &mut costs, &mut trial)?;
+            let relocated = self.relocate(state, &weights, &mut costs, &mut trial)?;
+            let swapped = self.greedy_swaps(state, &weights, &mut costs, &mut trial)?;
             if !relocated && !swapped {
                 break;
             }
@@ -81,7 +84,7 @@ impl RelocCtx<'_, '_> {
         Ok(())
     }
 
-    fn net_cost(&self, state: &PhysState, ni: usize) -> u64 {
+    fn net_cost(&self, state: &PhysState, ni: usize, weight: u64) -> u64 {
         let net = &self.nets.nets[ni];
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (u16::MAX, u16::MAX, 0, 0);
         for c in net.pins.iter().filter_map(|&c| self.coord(state, c)) {
@@ -90,8 +93,7 @@ impl RelocCtx<'_, '_> {
             max_x = max_x.max(c.x);
             max_y = max_y.max(c.y);
         }
-        net.weight
-            * (u64::from(max_x.saturating_sub(min_x)) + u64::from(max_y.saturating_sub(min_y)))
+        weight * (u64::from(max_x.saturating_sub(min_x)) + u64::from(max_y.saturating_sub(min_y)))
     }
 
     fn coord(&self, state: &PhysState, cell: CellId) -> Option<TileCoord> {
@@ -202,11 +204,17 @@ impl RelocCtx<'_, '_> {
         self.ctx.is_legal(state, &trial.moved)
     }
 
-    fn score_trial(&self, state: &PhysState, trial: &mut Trial, costs: &[u64]) -> i64 {
+    fn score_trial(
+        &self,
+        state: &PhysState,
+        trial: &mut Trial,
+        weights: &[u64],
+        costs: &[u64],
+    ) -> i64 {
         trial.costs.clear();
         let mut delta = 0;
         for &n in &trial.touched {
-            let cost = self.net_cost(state, n);
+            let cost = self.net_cost(state, n, weights[n]);
             delta += cost as i64 - costs[n] as i64;
             trial.costs.push(cost);
         }
@@ -252,13 +260,16 @@ impl RelocCtx<'_, '_> {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn anneal(
         &self,
         state: &mut PhysState,
+        weights: &mut [u64],
         costs: &mut [u64],
         trial: &mut Trial,
         moves_per_unit: usize,
         seed: u64,
+        timing: Option<&PlacementTiming>,
     ) -> Result<(), PlaceError> {
         const STAGES: usize = 24;
         const MAX_MOVES: usize = 180_000;
@@ -280,7 +291,7 @@ impl RelocCtx<'_, '_> {
         for _ in 0..(per_stage / 2).clamp(96, 1024) {
             if self.random_trial(state, trial, &mut rng, radius)? {
                 if self.legal_trial(state, trial) {
-                    let magnitude = self.score_trial(state, trial, costs).unsigned_abs();
+                    let magnitude = self.score_trial(state, trial, weights, costs).unsigned_abs();
                     if magnitude != 0 {
                         sum = sum.saturating_add(magnitude);
                         samples += 1;
@@ -294,6 +305,39 @@ impl RelocCtx<'_, '_> {
         let mut best_cost = total_cost;
         let mut best_state = state.clone();
         for stage in 0..STAGES {
+            // Once the first half of annealing has compacted the design, apply
+            // moderate timing weights to the top critical paths (crit >= 500)
+            // without destabilizing the temperature schedule for non-critical nets.
+            if let Some(pt) = timing
+                && (stage == STAGES / 2 || stage == (STAGES * 3) / 4)
+            {
+                if total_cost > best_cost {
+                    state.cell_to_bel.copy_from_slice(&best_state.cell_to_bel);
+                    state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);
+                }
+                let crits = pt.placement_criticality(state, &self.ctx.coords);
+                if !crits.is_empty() {
+                    for (ni, net) in self.nets.nets.iter().enumerate() {
+                        let c = u64::from(crits.get(&net.id).copied().unwrap_or(0));
+                        let base = if c >= 500 {
+                            1000 + (c * c) / 250
+                        } else {
+                            1000
+                        };
+                        let fanout_div = if net.pins.len() > 8 {
+                            ((net.pins.len() as u64 - 1).isqrt()).max(1)
+                        } else {
+                            1
+                        };
+                        weights[ni] = (base / fanout_div).max(100);
+                        costs[ni] = self.net_cost(state, ni, weights[ni]);
+                    }
+                    total_cost = costs.iter().map(|&c| c as i64).sum();
+                    best_cost = total_cost;
+                    best_state.cell_to_bel.copy_from_slice(&state.cell_to_bel);
+                    best_state.bel_to_cell.copy_from_slice(&state.bel_to_cell);
+                }
+            }
             let greedy = stage + 1 == STAGES;
             let (mut proposed, mut accepted) = (0, 0);
             for _ in 0..per_stage {
@@ -301,7 +345,7 @@ impl RelocCtx<'_, '_> {
                     continue;
                 }
                 proposed += 1;
-                let delta = self.score_trial(state, trial, costs);
+                let delta = self.score_trial(state, trial, weights, costs);
                 let accept = delta < 0
                     || (!greedy
                         && (delta == 0 || {
@@ -332,7 +376,7 @@ impl RelocCtx<'_, '_> {
             state.bel_to_cell = best_state.bel_to_cell;
             state.revision += 1;
             for (n, cost) in costs.iter_mut().enumerate() {
-                *cost = self.net_cost(state, n);
+                *cost = self.net_cost(state, n, weights[n]);
             }
         }
         Ok(())
@@ -342,6 +386,7 @@ impl RelocCtx<'_, '_> {
     fn relocate(
         &self,
         state: &mut PhysState,
+        weights: &[u64],
         costs: &mut [u64],
         trial: &mut Trial,
     ) -> Result<bool, PlaceError> {
@@ -354,12 +399,13 @@ impl RelocCtx<'_, '_> {
             py.clear();
             for &n in &self.unit_nets[i] {
                 let net = &self.nets.nets[n];
+                let w = weights[n];
                 for &pin in &net.pins {
                     if !unit.cells().any(|c| c == pin)
                         && let Some(p) = self.coord(state, pin)
                     {
-                        px.push((p.x, net.weight));
-                        py.push((p.y, net.weight));
+                        px.push((p.x, w));
+                        py.push((p.y, w));
                     }
                 }
             }
@@ -377,7 +423,7 @@ impl RelocCtx<'_, '_> {
                     continue;
                 }
                 scanned += 1;
-                let delta = self.score_trial(state, trial, costs);
+                let delta = self.score_trial(state, trial, weights, costs);
                 if delta < 0
                     && best.is_none_or(|(d, _)| delta < d)
                     && self.legal_trial(state, trial)
@@ -392,7 +438,7 @@ impl RelocCtx<'_, '_> {
             if let Some((_, bel)) = best {
                 let applied = self.try_move(state, trial, i, bel)?;
                 debug_assert!(applied);
-                self.score_trial(state, trial, costs);
+                self.score_trial(state, trial, weights, costs);
                 self.accept_trial(trial, costs);
                 improved = true;
             }
@@ -403,6 +449,7 @@ impl RelocCtx<'_, '_> {
     fn greedy_swaps(
         &self,
         state: &mut PhysState,
+        weights: &[u64],
         costs: &mut [u64],
         trial: &mut Trial,
     ) -> Result<bool, PlaceError> {
@@ -421,7 +468,9 @@ impl RelocCtx<'_, '_> {
                     continue;
                 }
                 scanned += 1;
-                if self.score_trial(state, trial, costs) < 0 && self.legal_trial(state, trial) {
+                if self.score_trial(state, trial, weights, costs) < 0
+                    && self.legal_trial(state, trial)
+                {
                     self.accept_trial(trial, costs);
                     improved = true;
                     break;

@@ -7,6 +7,7 @@ pub(crate) const SCALE: i64 = 1024; // sub-tile precision
 const MAX_NET_PINS: usize = 64;
 
 pub(crate) struct SteeringNet {
+    pub id: NetId,
     pub pins: Vec<CellId>,
     pub weight: u64, // thousandths of unit weight
 }
@@ -17,6 +18,17 @@ pub(crate) struct SteeringNets {
 }
 
 impl SteeringNets {
+    pub fn weight_for(crit: u32, pin_count: usize) -> u64 {
+        let c = u64::from(crit);
+        let base_weight = 1000 + c + (c * c) / 100;
+        let fanout_div = if pin_count > 8 {
+            ((pin_count as u64 - 1).isqrt()).max(1)
+        } else {
+            1
+        };
+        (base_weight / fanout_div).max(100)
+    }
+
     pub fn new(arch: &dyn Arch, nl: &Netlist, weights: &BTreeMap<NetId, u32>) -> Self {
         let mut nets = Vec::new();
         let mut by_cell = vec![Vec::new(); nl.cells.len()];
@@ -45,18 +57,15 @@ impl SteeringNets {
             if pins.len() < 2 {
                 continue;
             }
-            let c = u64::from(weights.get(&n.id).copied().unwrap_or(0));
-            let base_weight = 1000 + c + (c * c) / 100;
-            let fanout_div = if pins.len() > 8 {
-                ((pins.len() as u64 - 1).isqrt()).max(1)
-            } else {
-                1
-            };
-            let weight = (base_weight / fanout_div).max(100);
+            let weight = Self::weight_for(weights.get(&n.id).copied().unwrap_or(0), pins.len());
             for &p in &pins {
                 by_cell[p.0 as usize].push(nets.len());
             }
-            nets.push(SteeringNet { pins, weight });
+            nets.push(SteeringNet {
+                id: n.id,
+                pins,
+                weight,
+            });
         }
         Self { nets, by_cell }
     }

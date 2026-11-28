@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use flow::{Effort, FlowResult, OptFlags, maybe_phys_remap, place_route_and_refine, total_pips};
 use siloom_arch_gowin::{
     GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
-    GowinNamesArchive, GowinPacker, gowin_tech_library,
+    GowinNamesArchive, GowinPacker, LoadedGowinNames, gowin_tech_library,
 };
 use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
@@ -365,8 +365,7 @@ fn gowin_names_path(archive: &str) -> String {
 fn load_gowin_archive(path: &str, digest: u64) -> Result<GowinArchivedDevice, String> {
     let view = load_chip_archive(path, digest)?;
     let names_path = gowin_names_path(path);
-    let raw = fs::read(&names_path).map_err(|e| format!("cannot read `{names_path}`: {e}"))?;
-    let names = GowinNamesArchive::from_bytes(&raw).map_err(|e| e.to_string())?;
+    let names = LoadedGowinNames::from_file(&names_path).map_err(|e| e.to_string())?;
     GowinArchivedDevice::new(view, names).map_err(|e| e.to_string())
 }
 
@@ -459,7 +458,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
                     let view = write_chip_archive(&dev, digest, ap)?;
                     let names_bytes = GowinNamesArchive::from_device(&dev, digest)?.to_bytes()?;
                     fs::write(gowin_names_path(ap), &names_bytes)?;
-                    let names = GowinNamesArchive::from_bytes(&names_bytes)?;
+                    let names = LoadedGowinNames::from_bytes(&names_bytes)?;
                     archived_device = GowinArchivedDevice::new(view, names)?;
                     (&archived_device, ArchiveUse::Rebuilt)
                 }

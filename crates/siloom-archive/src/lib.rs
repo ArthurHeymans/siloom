@@ -1,17 +1,23 @@
-//! Versioned zero-copy `rkyv` (0.8) chipdb archive implementing [`DeviceView`].
+//! Versioned zero-copy `rkyv` (0.8) + `memmap2` chipdb archive implementing [`DeviceView`].
 //!
-//! Stores compact SoA + CSR routing graphs with pinned schema version and
-//! upstream database digest, validated via `rkyv::access` + structural bounds
-//! checks before exposing [`DeviceView`].
+//! Stores compact SoA + pre-baked CSR routing graphs with pinned schema version
+//! and upstream database digest. [`LoadedArchive::from_file`] memory-maps the
+//! archive directly and exposes zero-copy [`FastRouterGraph`] slices to the router.
 
+use memmap2::Mmap;
 use rkyv::rancor::Error as RancorError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize, Serialize};
-use siloom_physdb::{BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PipId, TileCoord, WireId};
+use siloom_physdb::{
+    BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, FastRouterGraph, PipId, TileCoord, WireId,
+};
 use std::collections::HashMap;
+use std::ops::Deref;
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+const COST_SCALE: i64 = 1024;
+const FABRIC_PIP_MAX_SPAN: i64 = 8;
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -23,6 +29,21 @@ pub enum ArchiveError {
     VersionMismatch { found: u32, expected: u32 },
     #[error("corrupt archive structure: {0}")]
     Corrupt(String),
+}
+
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize)]
+#[repr(C)]
+pub struct ArchiveCoord {
+    pub x: u16,
+    pub y: u16,
+}
+
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize)]
+#[repr(C)]
+pub struct ArchiveEdge {
+    pub dst: u32,
+    pub pip: u32,
+    pub delay_max: i32,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
@@ -37,6 +58,10 @@ pub struct ChipArchive {
     pub width: u16,
     pub height: u16,
 
+    /// Precomputed admissible A* heuristics (scaled by `COST_SCALE = 1024`).
+    pub fabric_h_per_tile: i64,
+    pub global_h_per_tile: i64,
+
     /// Interned string table for BEL kinds and pin names.
     pub strings: Vec<String>,
 
@@ -49,11 +74,11 @@ pub struct ChipArchive {
     pub bel_pin_sym: Vec<u32>,
     pub bel_pin_wire: Vec<u32>,
 
-    // Wire SoA + CSR downhill PIPs
-    pub wire_x: Vec<u16>,
-    pub wire_y: Vec<u16>,
+    // Wire SoA + CSR downhill PIPs & pre-baked router edges
+    pub wire_coords: Vec<ArchiveCoord>,
     pub wire_downhill_offsets: Vec<u32>, // len = num_wires + 1
     pub wire_downhill_pips: Vec<u32>,
+    pub wire_downhill_edges: Vec<ArchiveEdge>,
 
     // PIP SoA
     pub pip_src: Vec<u32>,
@@ -107,37 +132,74 @@ impl ChipArchive {
             bel_pin_offsets.push(bel_pin_sym.len() as u32);
         }
 
-        let mut wire_x = Vec::with_capacity(num_wires);
-        let mut wire_y = Vec::with_capacity(num_wires);
-        let mut wire_downhill_offsets = Vec::with_capacity(num_wires + 1);
-        let mut wire_downhill_pips = Vec::new();
-        wire_downhill_offsets.push(0);
-
+        let mut wire_coords = Vec::with_capacity(num_wires);
         for i in 0..num_wires {
-            let wid = WireId(i as u32);
-            let c = view.wire_coord(wid).unwrap_or(TileCoord { x: 0, y: 0 });
-            wire_x.push(c.x);
-            wire_y.push(c.y);
-            if let Some(pips) = view.wire_downhill_pips(wid) {
-                for &pid in pips {
-                    wire_downhill_pips.push(pid.0);
-                }
-            }
-            wire_downhill_offsets.push(wire_downhill_pips.len() as u32);
+            let c = view
+                .wire_coord(WireId(i as u32))
+                .unwrap_or(TileCoord { x: 0, y: 0 });
+            wire_coords.push(ArchiveCoord { x: c.x, y: c.y });
         }
 
         let mut pip_src = Vec::with_capacity(num_pips);
         let mut pip_dst = Vec::with_capacity(num_pips);
         let mut pip_delay_min = Vec::with_capacity(num_pips);
         let mut pip_delay_max = Vec::with_capacity(num_pips);
+        let mut global_min = i64::MAX;
+        let mut fabric_min = i64::MAX;
 
         for i in 0..num_pips {
             let pid = PipId(i as u32);
-            pip_src.push(view.pip_src(pid).map_or(0, |w| w.0));
-            pip_dst.push(view.pip_dst(pid).map_or(0, |w| w.0));
+            let src = view.pip_src(pid).map_or(0, |w| w.0);
+            let dst = view.pip_dst(pid).map_or(0, |w| w.0);
             let d = view.pip_delay(pid).unwrap_or_default();
+            pip_src.push(src);
+            pip_dst.push(dst);
             pip_delay_min.push(d.min.0);
             pip_delay_max.push(d.max.0);
+            if (src as usize) < num_wires && (dst as usize) < num_wires {
+                let sc = wire_coords[src as usize];
+                let dc = wire_coords[dst as usize];
+                let dist = i64::from((i32::from(sc.x) - i32::from(dc.x)).unsigned_abs())
+                    + i64::from((i32::from(sc.y) - i32::from(dc.y)).unsigned_abs());
+                if dist > 0 {
+                    let rate = i64::from(d.max.0.max(1)).saturating_mul(COST_SCALE) / dist;
+                    global_min = global_min.min(rate);
+                    if dist <= FABRIC_PIP_MAX_SPAN {
+                        fabric_min = fabric_min.min(rate);
+                    }
+                }
+            }
+        }
+        let global_h_per_tile = if global_min == i64::MAX { 0 } else { global_min };
+        let fabric_h_per_tile = if fabric_min == i64::MAX {
+            global_h_per_tile
+        } else {
+            fabric_min
+        };
+
+        let mut wire_downhill_offsets = Vec::with_capacity(num_wires + 1);
+        let mut wire_downhill_pips = Vec::with_capacity(num_pips);
+        let mut wire_downhill_edges = Vec::with_capacity(num_pips);
+        wire_downhill_offsets.push(0);
+
+        for i in 0..num_wires {
+            if let Some(pips) = view.wire_downhill_pips(WireId(i as u32)) {
+                for &pid in pips {
+                    wire_downhill_pips.push(pid.0);
+                    let idx = pid.0 as usize;
+                    let (dst, dmax) = if idx < num_pips {
+                        (pip_dst[idx], pip_delay_max[idx].max(1))
+                    } else {
+                        (0, 1)
+                    };
+                    wire_downhill_edges.push(ArchiveEdge {
+                        dst,
+                        pip: pid.0,
+                        delay_max: dmax,
+                    });
+                }
+            }
+            wire_downhill_offsets.push(wire_downhill_pips.len() as u32);
         }
 
         Self {
@@ -150,6 +212,8 @@ impl ChipArchive {
             source_version: meta.source_version.clone(),
             width: meta.width,
             height: meta.height,
+            fabric_h_per_tile,
+            global_h_per_tile,
             strings,
             bel_kind_sym,
             bel_x,
@@ -158,10 +222,10 @@ impl ChipArchive {
             bel_pin_offsets,
             bel_pin_sym,
             bel_pin_wire,
-            wire_x,
-            wire_y,
+            wire_coords,
             wire_downhill_offsets,
             wire_downhill_pips,
+            wire_downhill_edges,
             pip_src,
             pip_dst,
             pip_delay_min,
@@ -176,51 +240,51 @@ impl ChipArchive {
     }
 }
 
+enum ArchiveBacking {
+    Mmap(Mmap),
+    Owned(AlignedVec<16>),
+}
+
+impl Deref for ArchiveBacking {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Mmap(m) => m,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
 /// Validated zero-copy `rkyv` archive implementing [`DeviceView`].
 pub struct LoadedArchive {
-    bytes: AlignedVec<16>,
+    backing: ArchiveBacking,
     meta: DeviceMeta,
-    /// Native-endian contiguous CSR of downhill [`PipId`]s so
-    /// [`DeviceView::wire_downhill_pips`] returns a direct `&[PipId]` slice.
+    #[cfg(not(target_endian = "little"))]
     downhill_pips: Vec<PipId>,
 }
 
 impl LoadedArchive {
-    /// Load and validate a serialized [`ChipArchive`] directly from a file into
-    /// a single 16-byte-aligned buffer (avoiding an extra full-file copy).
+    /// Memory-map and validate a serialized [`ChipArchive`] directly from disk
+    /// with zero full-file copies and O(1) header/length validation.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
-        let mut file = std::fs::File::open(path)
+        let file = std::fs::File::open(path)
             .map_err(|e| ArchiveError::Corrupt(format!("cannot open archive: {e}")))?;
-        let len = file
-            .metadata()
-            .map(|m| m.len() as usize)
-            .unwrap_or(0);
-        let mut bytes = AlignedVec::<16>::with_capacity(len);
-        let mut buf = Vec::new();
-        if len > 0 {
-            bytes.resize(len, 0);
-            use std::io::Read;
-            file.read_exact(&mut bytes)
-                .map_err(|e| ArchiveError::Corrupt(format!("cannot read archive: {e}")))?;
-        } else {
-            use std::io::Read;
-            file.read_to_end(&mut buf)
-                .map_err(|e| ArchiveError::Corrupt(format!("cannot read archive: {e}")))?;
-            bytes.extend_from_slice(&buf);
-        }
-        Self::from_aligned(bytes)
+        // SAFETY: Archive files are immutable once written; we validate rkyv bounds before access.
+        let mmap = unsafe { Mmap::map(&file) }
+            .map_err(|e| ArchiveError::Corrupt(format!("cannot mmap archive: {e}")))?;
+        Self::from_backing(ArchiveBacking::Mmap(mmap), false)
     }
 
-    /// Validate and load a serialized [`ChipArchive`] byte buffer.
+    /// Deep-validate and load a serialized [`ChipArchive`] byte buffer.
     pub fn from_bytes(raw: &[u8]) -> Result<Self, ArchiveError> {
         let mut bytes = AlignedVec::<16>::with_capacity(raw.len());
         bytes.extend_from_slice(raw);
-        Self::from_aligned(bytes)
+        Self::from_backing(ArchiveBacking::Owned(bytes), true)
     }
 
-    fn from_aligned(bytes: AlignedVec<16>) -> Result<Self, ArchiveError> {
-
-        let arch = rkyv::access::<ArchivedChipArchive, RancorError>(&bytes)
+    fn from_backing(backing: ArchiveBacking, deep_validate: bool) -> Result<Self, ArchiveError> {
+        let arch = rkyv::access::<ArchivedChipArchive, RancorError>(&backing)
             .map_err(|e| ArchiveError::Validate(e.to_string()))?;
 
         let version: u32 = arch.schema_version.into();
@@ -233,10 +297,10 @@ impl LoadedArchive {
 
         let num_strings = arch.strings.len();
         let num_bels = arch.bel_kind_sym.len();
-        let num_wires = arch.wire_x.len();
+        let num_wires = arch.wire_coords.len();
         let num_pips = arch.pip_src.len();
 
-        // Validate parallel SoA lengths.
+        // O(1) SoA length consistency checks.
         if arch.bel_x.len() != num_bels
             || arch.bel_y.len() != num_bels
             || arch.bel_z.len() != num_bels
@@ -245,8 +309,9 @@ impl LoadedArchive {
         {
             return Err(ArchiveError::Corrupt("mismatched BEL SoA lengths".into()));
         }
-        if arch.wire_y.len() != num_wires
-            || arch.wire_downhill_offsets.len() != num_wires + 1
+        if arch.wire_downhill_offsets.len() != num_wires + 1
+            || arch.wire_downhill_pips.len() != num_pips
+            || arch.wire_downhill_edges.len() != num_pips
         {
             return Err(ArchiveError::Corrupt("mismatched wire SoA lengths".into()));
         }
@@ -256,89 +321,90 @@ impl LoadedArchive {
         {
             return Err(ArchiveError::Corrupt("mismatched PIP SoA lengths".into()));
         }
-
-        // Validate BEL symbols & pin CSR zero-start, monotonicity, and bounds.
-        for s in arch.bel_kind_sym.iter() {
-            let sym: u32 = (*s).into();
-            if (sym as usize) >= num_strings {
-                return Err(ArchiveError::Corrupt("BEL kind sym out of bounds".into()));
-            }
-        }
-        if u32::from(arch.bel_pin_offsets[0]) != 0 {
-            return Err(ArchiveError::Corrupt("BEL pin CSR must start at offset 0".into()));
-        }
-        let mut prev_off = 0usize;
-        for o in arch.bel_pin_offsets.iter() {
-            let cur = u32::from(*o) as usize;
-            if cur < prev_off || cur > arch.bel_pin_sym.len() {
-                return Err(ArchiveError::Corrupt("non-monotonic or OOB BEL pin offset".into()));
-            }
-            prev_off = cur;
-        }
-        if prev_off != arch.bel_pin_sym.len() {
-            return Err(ArchiveError::Corrupt("BEL pin offset tail mismatch".into()));
-        }
-        for (&sym_le, &w_le) in arch.bel_pin_sym.iter().zip(arch.bel_pin_wire.iter()) {
-            if (u32::from(sym_le) as usize) >= num_strings
-                || (u32::from(w_le) as usize) >= num_wires
-            {
-                return Err(ArchiveError::Corrupt("BEL pin sym/wire out of bounds".into()));
-            }
+        if u32::from(arch.bel_pin_offsets[0]) != 0
+            || u32::from(arch.bel_pin_offsets[num_bels]) as usize != arch.bel_pin_sym.len()
+            || u32::from(arch.wire_downhill_offsets[0]) != 0
+            || u32::from(arch.wire_downhill_offsets[num_wires]) as usize != num_pips
+        {
+            return Err(ArchiveError::Corrupt("corrupt CSR boundary offsets".into()));
         }
 
-        // Validate PIP endpoints first so we can verify CSR source ownership.
-        for (&s_le, &d_le) in arch.pip_src.iter().zip(arch.pip_dst.iter()) {
-            if (u32::from(s_le) as usize) >= num_wires
-                || (u32::from(d_le) as usize) >= num_wires
-            {
-                return Err(ArchiveError::Corrupt("PIP src/dst wire out of bounds".into()));
-            }
-        }
-
-        // Validate wire downhill CSR: zero-start, monotonic, exact source ownership,
-        // and exactly-once coverage of every PIP in `0..num_pips`.
-        if u32::from(arch.wire_downhill_offsets[0]) != 0 {
-            return Err(ArchiveError::Corrupt("wire CSR must start at offset 0".into()));
-        }
-        let mut prev_w = 0usize;
-        for o in arch.wire_downhill_offsets.iter() {
-            let cur = u32::from(*o) as usize;
-            if cur < prev_w || cur > arch.wire_downhill_pips.len() {
-                return Err(ArchiveError::Corrupt("non-monotonic or OOB wire CSR offset".into()));
-            }
-            prev_w = cur;
-        }
-        if prev_w != arch.wire_downhill_pips.len() {
-            return Err(ArchiveError::Corrupt("wire CSR tail mismatch".into()));
-        }
-        if arch.wire_downhill_pips.len() != num_pips {
-            return Err(ArchiveError::Corrupt(
-                "wire CSR downhill PIP count != num_pips (omitted or repeated PIP)".into(),
-            ));
-        }
-
-        let mut seen_pip = vec![false; num_pips];
-        let mut downhill_pips = Vec::with_capacity(num_pips);
-        for w_idx in 0..num_wires {
-            let start = u32::from(arch.wire_downhill_offsets[w_idx]) as usize;
-            let end = u32::from(arch.wire_downhill_offsets[w_idx + 1]) as usize;
-            for k in start..end {
-                let pid = u32::from(arch.wire_downhill_pips[k]) as usize;
-                if pid >= num_pips {
-                    return Err(ArchiveError::Corrupt("downhill PIP ID out of bounds".into()));
+        if deep_validate {
+            for s in arch.bel_kind_sym.iter() {
+                if (u32::from(*s) as usize) >= num_strings {
+                    return Err(ArchiveError::Corrupt("BEL kind sym out of bounds".into()));
                 }
-                if u32::from(arch.pip_src[pid]) as usize != w_idx {
+            }
+            let mut prev_off = 0usize;
+            for o in arch.bel_pin_offsets.iter() {
+                let cur = u32::from(*o) as usize;
+                if cur < prev_off || cur > arch.bel_pin_sym.len() {
                     return Err(ArchiveError::Corrupt(
-                        "downhill CSR lists PIP under wrong source wire".into(),
+                        "non-monotonic or OOB BEL pin offset".into(),
                     ));
                 }
-                if seen_pip[pid] {
-                    return Err(ArchiveError::Corrupt("duplicate PIP ID in downhill CSR".into()));
+                prev_off = cur;
+            }
+            for (&sym_le, &w_le) in arch.bel_pin_sym.iter().zip(arch.bel_pin_wire.iter()) {
+                if (u32::from(sym_le) as usize) >= num_strings
+                    || (u32::from(w_le) as usize) >= num_wires
+                {
+                    return Err(ArchiveError::Corrupt(
+                        "BEL pin sym/wire out of bounds".into(),
+                    ));
                 }
-                seen_pip[pid] = true;
-                downhill_pips.push(PipId(pid as u32));
+            }
+            for (&s_le, &d_le) in arch.pip_src.iter().zip(arch.pip_dst.iter()) {
+                if (u32::from(s_le) as usize) >= num_wires
+                    || (u32::from(d_le) as usize) >= num_wires
+                {
+                    return Err(ArchiveError::Corrupt(
+                        "PIP src/dst wire out of bounds".into(),
+                    ));
+                }
+            }
+            let mut prev_w = 0usize;
+            for o in arch.wire_downhill_offsets.iter() {
+                let cur = u32::from(*o) as usize;
+                if cur < prev_w || cur > num_pips {
+                    return Err(ArchiveError::Corrupt(
+                        "non-monotonic or OOB wire CSR offset".into(),
+                    ));
+                }
+                prev_w = cur;
+            }
+            let mut seen_pip = vec![false; num_pips];
+            for w_idx in 0..num_wires {
+                let start = u32::from(arch.wire_downhill_offsets[w_idx]) as usize;
+                let end = u32::from(arch.wire_downhill_offsets[w_idx + 1]) as usize;
+                for k in start..end {
+                    let pid = u32::from(arch.wire_downhill_pips[k]) as usize;
+                    if pid >= num_pips {
+                        return Err(ArchiveError::Corrupt(
+                            "downhill PIP ID out of bounds".into(),
+                        ));
+                    }
+                    if u32::from(arch.pip_src[pid]) as usize != w_idx {
+                        return Err(ArchiveError::Corrupt(
+                            "downhill CSR lists PIP under wrong source wire".into(),
+                        ));
+                    }
+                    if seen_pip[pid] {
+                        return Err(ArchiveError::Corrupt(
+                            "duplicate PIP ID in downhill CSR".into(),
+                        ));
+                    }
+                    seen_pip[pid] = true;
+                }
             }
         }
+
+        #[cfg(not(target_endian = "little"))]
+        let downhill_pips: Vec<PipId> = arch
+            .wire_downhill_pips
+            .iter()
+            .map(|&p| PipId(p.into()))
+            .collect();
 
         let meta = DeviceMeta {
             family: arch.family.as_str().to_owned(),
@@ -351,21 +417,32 @@ impl LoadedArchive {
         };
 
         Ok(Self {
-            bytes,
+            backing,
             meta,
+            #[cfg(not(target_endian = "little"))]
             downhill_pips,
         })
     }
 
     #[inline]
     fn root(&self) -> &ArchivedChipArchive {
-        // SAFETY: `self.bytes` was validated in `LoadedArchive::from_bytes` and never mutated.
-        unsafe { rkyv::access_unchecked::<ArchivedChipArchive>(&self.bytes) }
+        // SAFETY: `self.backing` was validated in `LoadedArchive::from_backing` and never mutated.
+        unsafe { rkyv::access_unchecked::<ArchivedChipArchive>(&self.backing) }
     }
 
     pub fn upstream_digest(&self) -> u64 {
         self.root().upstream_digest.into()
     }
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+unsafe fn cast_slice<A, B>(s: &[A]) -> &[B] {
+    const {
+        assert!(std::mem::size_of::<A>() == std::mem::size_of::<B>());
+        assert!(std::mem::align_of::<A>() >= std::mem::align_of::<B>());
+    }
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<B>(), s.len()) }
 }
 
 impl DeviceView for LoadedArchive {
@@ -376,7 +453,7 @@ impl DeviceView for LoadedArchive {
         self.root().bel_kind_sym.len()
     }
     fn num_wires(&self) -> usize {
-        self.root().wire_x.len()
+        self.root().wire_coords.len()
     }
     fn num_pips(&self) -> usize {
         self.root().pip_src.len()
@@ -430,22 +507,29 @@ impl DeviceView for LoadedArchive {
         out
     }
     fn wire_coord(&self, wire: WireId) -> Option<TileCoord> {
-        let r = self.root();
-        let idx = wire.0 as usize;
+        let c = self.root().wire_coords.get(wire.0 as usize)?;
         Some(TileCoord {
-            x: (*r.wire_x.get(idx)?).into(),
-            y: (*r.wire_y.get(idx)?).into(),
+            x: c.x.into(),
+            y: c.y.into(),
         })
     }
     fn wire_downhill_pips(&self, wire: WireId) -> Option<&[PipId]> {
         let r = self.root();
         let idx = wire.0 as usize;
-        if idx >= r.wire_x.len() {
+        if idx >= r.wire_coords.len() {
             return None;
         }
         let start = u32::from(r.wire_downhill_offsets[idx]) as usize;
         let end = u32::from(r.wire_downhill_offsets[idx + 1]) as usize;
-        Some(&self.downhill_pips[start..end])
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: On little-endian, `rkyv::rend::u32_le` and `PipId(u32)` have identical layout.
+            Some(unsafe { cast_slice(&r.wire_downhill_pips.as_slice()[start..end]) })
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            Some(&self.downhill_pips[start..end])
+        }
     }
     fn pip_src(&self, pip: PipId) -> Option<WireId> {
         Some(WireId((*self.root().pip_src.get(pip.0 as usize)?).into()))
@@ -460,6 +544,26 @@ impl DeviceView for LoadedArchive {
             min: DelayPs((*r.pip_delay_min.get(idx)?).into()),
             max: DelayPs((*r.pip_delay_max.get(idx)?).into()),
         })
+    }
+    #[cfg(target_endian = "little")]
+    fn fast_router_graph(&self) -> Option<FastRouterGraph<'_>> {
+        let r = self.root();
+        // SAFETY: On little-endian, `ArchivedArchiveCoord`/`TileCoord`, `u32_le`/`u32`/`WireId`,
+        // `i32_le`/`i32`, and `ArchivedArchiveEdge`/`FastEdge` have identical `#[repr(C)]` layouts.
+        unsafe {
+            Some(FastRouterGraph {
+                width: r.width.into(),
+                height: r.height.into(),
+                wire_coords: cast_slice(r.wire_coords.as_slice()),
+                downhill_offsets: cast_slice(r.wire_downhill_offsets.as_slice()),
+                downhill_edges: cast_slice(r.wire_downhill_edges.as_slice()),
+                pip_src: cast_slice(r.pip_src.as_slice()),
+                pip_dst: cast_slice(r.pip_dst.as_slice()),
+                pip_delay_max: cast_slice(r.pip_delay_max.as_slice()),
+                fabric_h_per_tile: r.fabric_h_per_tile.into(),
+                global_h_per_tile: r.global_h_per_tile.into(),
+            })
+        }
     }
 }
 
@@ -490,6 +594,7 @@ mod tests {
         assert_eq!(loaded.num_bels(), db.num_bels());
         assert_eq!(loaded.num_wires(), db.num_wires());
         assert_eq!(loaded.num_pips(), db.num_pips());
+        assert!(loaded.fast_router_graph().is_some());
 
         for i in 0..db.num_bels() {
             let b = BelId(i as u32);
@@ -531,7 +636,7 @@ mod tests {
         // Corrupt CSR ownership: assign PIP 0's pip_src to a different wire than its CSR row.
         let mut bad_csr = ChipArchive::from_device_view(&db, 1);
         let orig_src = bad_csr.pip_src[0];
-        bad_csr.pip_src[0] = (orig_src + 1) % (bad_csr.wire_x.len() as u32);
+        bad_csr.pip_src[0] = (orig_src + 1) % (bad_csr.wire_coords.len() as u32);
         let bad_csr_bytes = bad_csr.to_bytes().unwrap();
         assert!(matches!(
             LoadedArchive::from_bytes(&bad_csr_bytes),

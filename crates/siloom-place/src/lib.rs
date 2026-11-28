@@ -5,6 +5,7 @@ mod legalize;
 mod refine;
 mod rng;
 mod state;
+mod timing;
 
 #[cfg(test)]
 mod tests;
@@ -78,6 +79,7 @@ impl AnalyticalPlacer {
         net_weights: &BTreeMap<NetId, u32>,
     ) -> Result<PhysState, PlaceError> {
         let ctx = PlacementCtx::new(db, arch, packed);
+        let pt = timing::PlacementTiming::new(arch, &packed.netlist);
         let nets = global::SteeringNets::new(arch, &packed.netlist, net_weights);
         let positions = global::relax(&ctx, &nets, self.iterations);
         let mut state = ctx.legalize(Some(&positions))?;
@@ -86,6 +88,7 @@ impl AnalyticalPlacer {
             self.anneal_moves_per_unit,
             self.refine_passes,
             seed,
+            net_weights.is_empty().then_some(&pt),
         )?;
         Ok(state)
     }
