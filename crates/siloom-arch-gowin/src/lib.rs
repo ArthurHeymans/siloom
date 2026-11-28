@@ -126,11 +126,15 @@ impl GowinDevice {
                     expected_nw = Some(nw);
                     expected_nb = Some(nb);
                     expected_np = Some(np);
-                    wire_coords.reserve(nw);
-                    wire_names.reserve(nw);
-                    wire_downhill.reserve(nw);
-                    bels.reserve(nb);
-                    pips.reserve(np);
+                    // Cap preallocation to avoid capacity-overflow panics on untrusted headers.
+                    let cap_nw = nw.min(1 << 20);
+                    let cap_nb = nb.min(1 << 18);
+                    let cap_np = np.min(1 << 22);
+                    wire_coords.reserve(cap_nw);
+                    wire_names.reserve(cap_nw);
+                    wire_downhill.reserve(cap_nw);
+                    bels.reserve(cap_nb);
+                    pips.reserve(cap_np);
                 }
                 "W" => {
                     if toks.len() != 4 {
@@ -200,7 +204,12 @@ impl GowinDevice {
                                 msg: format!("bel pin `{pn}` wire id {wid} out of bounds"),
                             });
                         }
-                        pins.insert(pn.to_owned(), WireId(wid));
+                        if pins.insert(pn.to_owned(), WireId(wid)).is_some() {
+                            return Err(GowinError::DbParse {
+                                line: line_no,
+                                msg: format!("duplicate BEL pin `{pn}` on X{x}Y{y}/{name}"),
+                            });
+                        }
                     }
                     let id = BelId(bels.len() as u32);
                     if bel_by_loc_name
@@ -506,8 +515,8 @@ impl Packer for GowinPacker<'_> {
         let mut fixed_bels: BTreeMap<CellId, BelId> = BTreeMap::new();
         let mut matched_cst: HashSet<String> = HashSet::new();
 
-        // Map top-port net -> top-port name for matching IBUF/OBUF to CST IO_LOC.
-        let mut port_net_to_name: HashMap<NetId, String> = HashMap::new();
+        // Map top-port net -> (top-port name, direction) for matching IBUF/OBUF to CST IO_LOC.
+        let mut port_net_to_info: HashMap<NetId, (String, PortDir)> = HashMap::new();
         for tp in &netlist.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
                 if let Signal::Net(nid) = *sig {
@@ -516,7 +525,7 @@ impl Packer for GowinPacker<'_> {
                     } else {
                         format!("{}[{bit_idx}]", tp.name)
                     };
-                    port_net_to_name.insert(nid, pname);
+                    port_net_to_info.insert(nid, (pname, tp.dir));
                 }
             }
         }
@@ -568,12 +577,23 @@ impl Packer for GowinPacker<'_> {
                         )));
                     }
 
-                    let port_name = port_net_to_name.get(&pad_net).ok_or_else(|| {
+                    let (port_name, port_dir) = port_net_to_info.get(&pad_net).ok_or_else(|| {
                         PackError::Failed(format!(
                             "{kind} `{}` pad net {:?} is not a top-level port",
                             cell.hier_name, pad_net
                         ))
                     })?;
+                    let expected_dir = if kind == "IBUF" {
+                        PortDir::Input
+                    } else {
+                        PortDir::Output
+                    };
+                    if *port_dir != expected_dir {
+                        return Err(PackError::Failed(format!(
+                            "{kind} `{}` connected to top port `{port_name}` with direction {:?} (expected {:?})",
+                            cell.hier_name, port_dir, expected_dir
+                        )));
+                    }
                     let pin = self.cst.port_to_pin.get(port_name).ok_or_else(|| {
                         PackError::Failed(format!("missing CST IO_LOC for port `{port_name}`"))
                     })?;
@@ -776,10 +796,41 @@ mod tests {
     }
 
     #[test]
-    fn gwdb_parser_rejects_bad_counts_and_oob_wires() {
+    fn gwdb_parser_rejects_bad_counts_oob_wires_overflow_and_dup_pins() {
         let bad_count = "DEVICE GW1N-9C P QFN88P C6/I5 2 2 1 0 0\n";
         assert!(GowinDevice::from_gwdb(bad_count).is_err());
         let oob_pip = "DEVICE GW1N-9C P QFN88P C6/I5 2 2 1 0 1\nW 0 0 X0Y0/A\nP 0 99 0 0 B A\n";
         assert!(GowinDevice::from_gwdb(oob_pip).is_err());
+        let huge_header = "DEVICE GW1N-9C P QFN88P C6/I5 2 2 9223372036854775807 0 0\n";
+        assert!(GowinDevice::from_gwdb(huge_header).is_err());
+        let dup_pin = "DEVICE GW1N-9C P QFN88P C6/I5 2 2 2 1 0\nW 0 0 X0Y0/A\nW 0 0 X0Y0/B\nB 0 0 0 IOB IOBA I=0 I=1\n";
+        assert!(GowinDevice::from_gwdb(dup_pin).is_err());
+    }
+
+    #[test]
+    fn packer_rejects_mismatched_top_port_direction() {
+        let db = GowinDevice::from_gwdb(
+            "DEVICE GW1N-9C P QFN88P C6/I5 2 2 2 1 0\nW 0 0 X0Y0/I\nW 0 0 X0Y0/O\nB 0 0 0 IOB IOBA I=0 O=1\nPIN 3 0 0 IOBA\n",
+        )
+        .unwrap();
+        let cst = GowinCst::parse("IO_LOC \"a\" 3;").unwrap();
+        let packer = GowinPacker {
+            device: &db,
+            cst: &cst,
+        };
+        let mut nl = Netlist::new("bad_dir");
+        let n_pad = nl.add_net("a");
+        let n_fab = nl.add_net("a_fab");
+        // Declare `a` as Output while attaching an IBUF!
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "a".into(),
+            dir: PortDir::Output,
+            bits: vec![Signal::Net(n_pad)],
+        });
+        let ibuf = nl.add_cell("u_ibuf", "IBUF");
+        nl.connect(ibuf, "I", PortDir::Input, n_pad).unwrap();
+        nl.connect(ibuf, "O", PortDir::Output, n_fab).unwrap();
+        let err = packer.pack(&nl, &db).unwrap_err();
+        assert!(err.to_string().contains("expected Input"));
     }
 }
