@@ -642,6 +642,8 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let mut part = "GW1NR-LV9QN88PC6/I5".to_owned();
     let mut family = None;
     let mut json_path = None;
+    let mut sv_args: Vec<String> = Vec::new();
+    let mut sv_top: Option<String> = None;
     let mut cst_path = None;
     let mut sdc_path = None;
     let mut pnr_json_path = None;
@@ -656,6 +658,12 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
             "--part" => part = take_value(args, &mut i, flag)?,
             "--family" => family = Some(take_value(args, &mut i, flag)?),
             "--json" => json_path = Some(take_value(args, &mut i, flag)?),
+            "--sv" | "--verilog" => sv_args.push(take_value(args, &mut i, flag)?),
+            "-f" | "-F" => {
+                sv_args.push(flag.to_owned());
+                sv_args.push(take_value(args, &mut i, flag)?);
+            }
+            "--top" => sv_top = Some(take_value(args, &mut i, flag)?),
             "--cst" => cst_path = Some(take_value(args, &mut i, flag)?),
             "--sdc" => sdc_path = Some(take_value(args, &mut i, flag)?),
             "--pnr-json" => pnr_json_path = Some(take_value(args, &mut i, flag)?),
@@ -667,7 +675,12 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     }
 
     let db_path = db_path.ok_or("missing --db <path>")?;
-    let json_path = json_path.ok_or("missing --json <path>")?;
+    if json_path.is_some() && !sv_args.is_empty() {
+        return Err("cannot combine --json with --sv/--verilog/-f".into());
+    }
+    if json_path.is_none() && sv_args.is_empty() {
+        return Err("missing --json <path> or --sv <path>".into());
+    }
     let cst_path = cst_path.ok_or("missing --cst <path>")?;
     let pnr_json_path = pnr_json_path.ok_or("missing --pnr-json <path>")?;
 
@@ -752,10 +765,23 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let view: &dyn DeviceView = device;
     let t_db = t0.elapsed();
 
-    let netlist = opt.optimize(
-        Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?,
-        &gowin_tech_library(),
-    )?;
+    let gowin_lib = gowin_tech_library();
+    let raw_nl = if let Some(jp) = json_path {
+        Netlist::from_yosys_json(&fs::read_to_string(&jp)?, None)?
+    } else {
+        let mut fe_opts = siloom_frontend::FrontendOptions {
+            lib: gowin_lib.clone(),
+            top: sv_top,
+            io_buffers: Some(("IBUF".into(), "OBUF".into())),
+            ..siloom_frontend::FrontendOptions::default()
+        };
+        fe_opts.single_unit = true;
+        let mut nl = siloom_frontend::elaborate_sv_args(&sv_args, &fe_opts)?;
+        // Always collapse bit-blasted LUT1/2/3 gates into K=4 LUTs when coming from RTL.
+        AigLutMapper::with_library(gowin_lib.clone()).run(&mut nl)?;
+        nl
+    };
+    let netlist = opt.optimize(raw_nl, &gowin_lib)?;
     let cst = GowinCst::parse(&fs::read_to_string(&cst_path)?)?;
     let sdc = match sdc_path {
         Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,

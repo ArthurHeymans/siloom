@@ -1,10 +1,11 @@
 [package]
 name = "siloom-frontend"
-version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
-siloom-ir = { path = "../siloom-ir" }
-siloom-synth = { path = "../siloom-synth" }
-thiserror = "2"
+siloom-ir.workspace = true
+siloom-synth.workspace = true
+svlang.workspace = true
+thiserror.workspace = true
