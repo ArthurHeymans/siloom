@@ -69,6 +69,10 @@ type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 /// Maximum number of STA-driven reroute refinement passes.
 const TIMING_REFINE_PASSES: usize = 2;
 
+fn total_pips(pr: &PlacedRouted) -> usize {
+    pr.net_pips.values().map(Vec::len).sum()
+}
+
 /// Whether `new` is at least as good as `old`: compares exact picosecond
 /// reg-to-reg period (lower is better) and WNS (higher is better), avoiding
 /// integer-MHz rounding ties.
@@ -77,9 +81,35 @@ fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
         >= (std::cmp::Reverse(old.worst_reg_period_ps), old.wns_ps)
 }
 
+/// Whether a closed-loop timing-driven re-placement candidate strictly beats
+/// the current best: never regresses on exact reg-to-reg period or WNS, and
+/// strictly improves timing or (on equal timing) lowers PIP count / HPWL.
+fn td_candidate_better(
+    cand_report: &TimingReport,
+    cand_pips: usize,
+    cand_hpwl: u64,
+    best_report: &TimingReport,
+    best_pips: usize,
+    best_hpwl: u64,
+) -> bool {
+    timing_not_worse(cand_report, best_report)
+        && (
+            std::cmp::Reverse(cand_report.worst_reg_period_ps),
+            cand_report.wns_ps,
+            std::cmp::Reverse(cand_pips),
+            std::cmp::Reverse(cand_hpwl),
+        ) > (
+            std::cmp::Reverse(best_report.worst_reg_period_ps),
+            best_report.wns_ps,
+            std::cmp::Reverse(best_pips),
+            std::cmp::Reverse(best_hpwl),
+        )
+}
+
 /// Timing-driven reroute refinement: reroute with the STA's per-net and
 /// per-sink criticality, keeping each legal result only if reg-to-reg Fmax /
 /// WNS does not regress. Returns the final report and the accepted pass count.
+#[allow(clippy::too_many_arguments)]
 fn timing_driven_refine(
     view: &dyn DeviceView,
     arch: &dyn Arch,
@@ -88,10 +118,11 @@ fn timing_driven_refine(
     sta: &mut StaEngine,
     sdc: &SdcConstraints,
     mut report: TimingReport,
+    max_passes: usize,
 ) -> CliResult<(TimingReport, usize)> {
     let router = ParallelPathFinderRouter::default();
     let mut accepted = 0;
-    for _ in 0..TIMING_REFINE_PASSES {
+    for _ in 0..max_passes {
         if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
             break;
         }
@@ -120,6 +151,123 @@ fn timing_driven_refine(
         }
     }
     Ok((report, accepted))
+}
+
+struct PnrOutcome {
+    packed: PackedDesign,
+    pr: PlacedRouted,
+    hpwl: u64,
+    report: TimingReport,
+    initial_reg_fmax: u32,
+    initial_wns: i32,
+    pin_swaps: usize,
+    td_place: bool,
+    td_passes: usize,
+}
+
+/// Place, pre-route physical pin swap, route, run 1 closed-loop timing-driven
+/// re-placement pass (accepted only when strictly better), then refine routing.
+fn place_route_and_refine(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed_base: PackedDesign,
+    lib: TechLibrary,
+    sdc: &SdcConstraints,
+) -> CliResult<PnrOutcome> {
+    let placer = AnalyticalPlacer::default();
+    let router = ParallelPathFinderRouter::default();
+    let pin_swapper = PhysicalPinSwapper::with_library(lib);
+    let mut sta = StaEngine::default();
+
+    let mut best_packed = packed_base.clone();
+    let state = placer.place(view, arch, &best_packed, 1)?;
+    let mut best_pr = state.to_placed_routed();
+    let mut best_pin_swaps =
+        pin_swapper.run(view, arch, &mut best_packed, &best_pr, sdc, &mut sta)?;
+    router.route(view, arch, &best_packed, &mut best_pr)?;
+    archcheck(view, arch, &best_packed, &best_pr)?;
+
+    let initial = sta.full_analyze(view, arch, &best_packed, &best_pr, sdc)?;
+    let mut best_hpwl = state.hpwl(view, &best_packed.netlist);
+    let (initial_reg_fmax, initial_wns) = (initial.reg_to_reg_fmax_mhz, initial.wns_ps);
+
+    // Run 1 timing-driven reroute pass on the initial placement first so that
+    // closed-loop re-placement receives post-TD-route criticalities and is
+    // compared apples-to-apples against a timing-driven routed baseline.
+    let (mut best_report, mut td_passes) =
+        timing_driven_refine(view, arch, &best_packed, &mut best_pr, &mut sta, sdc, initial, 1)?;
+
+    let mut td_place = false;
+    if best_report.worst_reg_period_ps > 0
+        && !best_report.net_criticality.is_empty()
+        && let Ok(cand_state) = placer.place_with_net_weights(
+            view,
+            arch,
+            &packed_base,
+            1,
+            &best_report.net_criticality,
+        )
+    {
+        let mut cand_packed = packed_base;
+        let mut cand_pr = cand_state.to_placed_routed();
+        if let Ok(cand_pin_swaps) =
+            pin_swapper.run(view, arch, &mut cand_packed, &cand_pr, sdc, &mut sta)
+        {
+            let routed = router.route_with_sink_criticality(
+                view,
+                arch,
+                &cand_packed,
+                &mut cand_pr,
+                &best_report.net_criticality,
+                &best_report.sink_criticality,
+            );
+            if routed.is_ok() && archcheck(view, arch, &cand_packed, &cand_pr).is_ok() {
+                let cand_report = sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)?;
+                let cand_pips = total_pips(&cand_pr);
+                let best_pips = total_pips(&best_pr);
+                let cand_hpwl = cand_state.hpwl(view, &cand_packed.netlist);
+                if td_candidate_better(
+                    &cand_report,
+                    cand_pips,
+                    cand_hpwl,
+                    &best_report,
+                    best_pips,
+                    best_hpwl,
+                ) {
+                    best_packed = cand_packed;
+                    best_pr = cand_pr;
+                    best_report = cand_report;
+                    best_hpwl = cand_hpwl;
+                    best_pin_swaps = cand_pin_swaps;
+                    td_place = true;
+                }
+            }
+        }
+    }
+
+    let (report, post_passes) = timing_driven_refine(
+        view,
+        arch,
+        &best_packed,
+        &mut best_pr,
+        &mut sta,
+        sdc,
+        best_report,
+        TIMING_REFINE_PASSES.saturating_sub(1),
+    )?;
+    td_passes += post_passes;
+
+    Ok(PnrOutcome {
+        packed: best_packed,
+        pr: best_pr,
+        hpwl: best_hpwl,
+        report,
+        initial_reg_fmax,
+        initial_wns,
+        pin_swaps: best_pin_swaps,
+        td_place,
+        td_passes,
+    })
 }
 
 /// Outcome of resolving `--archive <path>` against the text DB.
@@ -316,49 +464,32 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
         device: &device,
         pcf: &pcf,
     };
-    let mut packed = packer.pack(&netlist, view)?;
-    let state = AnalyticalPlacer::default().place(view, &arch, &packed, 1)?;
-    let mut pr = state.to_placed_routed();
-    let mut sta = StaEngine::default();
-    if opt.enabled {
-        PhysicalPinSwapper::with_library(ice40_tech_library()).run(
-            view,
-            &arch,
-            &mut packed,
-            &pr,
-            &sdc,
-            &mut sta,
-        )?;
-    }
-    ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
-    archcheck(view, &arch, &packed, &pr)?;
-
-    let initial = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
-    let (initial_reg_fmax, initial_wns) = (initial.reg_to_reg_fmax_mhz, initial.wns_ps);
-    let (report, td_passes) =
-        timing_driven_refine(view, &arch, &packed, &mut pr, &mut sta, &sdc, initial)?;
+    let packed_base = packer.pack(&netlist, view)?;
+    let outcome = place_route_and_refine(view, &arch, packed_base, ice40_tech_library(), &sdc)?;
 
     let emitter = Ice40Emitter { device: &device };
-    let asc = emitter.emit_config(view, &packed, &pr)?;
+    let asc = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
     fs::write(&asc_path, asc)?;
     let t_pnr = t_pnr.elapsed();
 
     println!(
-        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} text_db_load={}ms archive_load={}ms pnr={}ms total={}ms",
+        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} text_db_load={}ms archive_load={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
-        packed.netlist.cells.len(),
-        packed.netlist.nets.len(),
-        pr.net_pips.values().map(Vec::len).sum::<usize>(),
-        state.hpwl(view, &packed.netlist),
-        report.wns_ps,
-        report.fmax_mhz,
-        report.reg_to_reg_fmax_mhz,
-        initial_reg_fmax,
-        initial_wns,
-        td_passes,
-        report.unconstrained_endpoints,
-        report.unmatched_clocks,
+        outcome.packed.netlist.cells.len(),
+        outcome.packed.netlist.nets.len(),
+        total_pips(&outcome.pr),
+        outcome.hpwl,
+        outcome.pin_swaps,
+        if outcome.td_place { "yes" } else { "no" },
+        outcome.report.wns_ps,
+        outcome.report.fmax_mhz,
+        outcome.report.reg_to_reg_fmax_mhz,
+        outcome.initial_reg_fmax,
+        outcome.initial_wns,
+        outcome.td_passes,
+        outcome.report.unconstrained_endpoints,
+        outcome.report.unmatched_clocks,
         archive_use,
         t_text.as_millis(),
         t_arch.as_millis(),
@@ -509,49 +640,32 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let t_pnr = Instant::now();
     let arch = GowinArch;
     let packer = GowinPacker { device, cst: &cst };
-    let mut packed = packer.pack(&netlist, view)?;
-    let state = AnalyticalPlacer::default().place(view, &arch, &packed, 1)?;
-    let mut pr = state.to_placed_routed();
-    let mut sta = StaEngine::default();
-    if opt.enabled {
-        PhysicalPinSwapper::with_library(gowin_tech_library()).run(
-            view,
-            &arch,
-            &mut packed,
-            &pr,
-            &sdc,
-            &mut sta,
-        )?;
-    }
-    ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
-    archcheck(view, &arch, &packed, &pr)?;
-
-    let initial = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
-    let (initial_reg_fmax, initial_wns) = (initial.reg_to_reg_fmax_mhz, initial.wns_ps);
-    let (report, td_passes) =
-        timing_driven_refine(view, &arch, &packed, &mut pr, &mut sta, &sdc, initial)?;
+    let packed_base = packer.pack(&netlist, view)?;
+    let outcome = place_route_and_refine(view, &arch, packed_base, gowin_tech_library(), &sdc)?;
 
     let emitter = GowinEmitter { device };
-    let out_json = emitter.emit_config(view, &packed, &pr)?;
+    let out_json = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
     fs::write(&pnr_json_path, out_json)?;
     let t_pnr = t_pnr.elapsed();
 
     println!(
-        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} db_load={}ms pnr={}ms total={}ms",
+        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} db_load={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
-        packed.netlist.cells.len(),
-        packed.netlist.nets.len(),
-        pr.net_pips.values().map(Vec::len).sum::<usize>(),
-        state.hpwl(view, &packed.netlist),
-        report.wns_ps,
-        report.fmax_mhz,
-        report.reg_to_reg_fmax_mhz,
-        initial_reg_fmax,
-        initial_wns,
-        td_passes,
-        report.unconstrained_endpoints,
-        report.unmatched_clocks,
+        outcome.packed.netlist.cells.len(),
+        outcome.packed.netlist.nets.len(),
+        total_pips(&outcome.pr),
+        outcome.hpwl,
+        outcome.pin_swaps,
+        if outcome.td_place { "yes" } else { "no" },
+        outcome.report.wns_ps,
+        outcome.report.fmax_mhz,
+        outcome.report.reg_to_reg_fmax_mhz,
+        outcome.initial_reg_fmax,
+        outcome.initial_wns,
+        outcome.td_passes,
+        outcome.report.unconstrained_endpoints,
+        outcome.report.unmatched_clocks,
         archive_use,
         t_db.as_millis(),
         t_pnr.as_millis(),
@@ -677,6 +791,7 @@ mod tests {
             &mut sta,
             &sdc,
             initial.clone(),
+            TIMING_REFINE_PASSES,
         )
         .unwrap();
         assert!(passes <= TIMING_REFINE_PASSES);
@@ -686,5 +801,67 @@ mod tests {
             report,
             sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap()
         );
+    }
+
+    #[test]
+    fn td_candidate_better_respects_timing_and_tiebreakers() {
+        let db = ChipDb::mock_grid(6, 6);
+        let arch = MockArch;
+        let packed = MockPacker
+            .pack(&build_demo_netlist().unwrap(), &db)
+            .unwrap();
+        let pr = BaselinePlacer
+            .place(&db, &arch, &packed, 1)
+            .unwrap()
+            .to_placed_routed();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+        let mut best = StaEngine::default()
+            .full_analyze(&db, &arch, &packed, &pr, &sdc)
+            .unwrap();
+        best.worst_reg_period_ps = 10_000;
+        best.wns_ps = -500;
+        let mut cand = best.clone();
+        // Equal on everything is not strictly better.
+        assert!(!td_candidate_better(&cand, 100, 50, &best, 100, 50));
+        // Strictly lower period wins even with more PIPs/HPWL.
+        cand.worst_reg_period_ps = 9_500;
+        assert!(td_candidate_better(&cand, 120, 80, &best, 100, 50));
+        // Worse period is always rejected even with fewer PIPs/HPWL.
+        cand.worst_reg_period_ps = 10_100;
+        cand.wns_ps = 0;
+        assert!(!td_candidate_better(&cand, 10, 5, &best, 100, 50));
+        // Equal period and better WNS wins.
+        cand.worst_reg_period_ps = 10_000;
+        cand.wns_ps = -400;
+        assert!(td_candidate_better(&cand, 120, 80, &best, 100, 50));
+        // Equal timing and lower PIPs wins.
+        cand.wns_ps = -500;
+        assert!(td_candidate_better(&cand, 99, 80, &best, 100, 50));
+        // Equal timing and PIPs, lower HPWL wins.
+        assert!(td_candidate_better(&cand, 100, 49, &best, 100, 50));
+        // Equal timing and higher PIPs loses even if HPWL is lower.
+        assert!(!td_candidate_better(&cand, 101, 10, &best, 100, 50));
+        best.wns_ps = -300;
+        assert!(!td_candidate_better(&cand, 50, 10, &best, 100, 50));
+    }
+
+    #[test]
+    fn place_route_and_refine_stays_legal() {
+        let db = ChipDb::mock_grid(6, 6);
+        let arch = MockArch;
+        let packed = MockPacker
+            .pack(&build_demo_netlist().unwrap(), &db)
+            .unwrap();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 1.0 clk").unwrap();
+        let outcome =
+            place_route_and_refine(&db, &arch, packed, TechLibrary::generic(), &sdc).unwrap();
+        archcheck(&db, &arch, &outcome.packed, &outcome.pr).unwrap();
+        let mut sta = StaEngine::default();
+        assert_eq!(
+            outcome.report,
+            sta.full_analyze(&db, &arch, &outcome.packed, &outcome.pr, &sdc)
+                .unwrap()
+        );
+        assert!(outcome.td_passes <= TIMING_REFINE_PASSES);
     }
 }
