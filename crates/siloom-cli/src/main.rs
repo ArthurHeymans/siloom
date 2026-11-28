@@ -69,10 +69,12 @@ type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 /// Maximum number of STA-driven reroute refinement passes.
 const TIMING_REFINE_PASSES: usize = 2;
 
-/// Whether `new` is at least as good as `old`: higher reg-to-reg Fmax wins,
-/// ties are broken by WNS (equal results are accepted).
+/// Whether `new` is at least as good as `old`: compares exact picosecond
+/// reg-to-reg period (lower is better) and WNS (higher is better), avoiding
+/// integer-MHz rounding ties.
 fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
-    (new.reg_to_reg_fmax_mhz, new.wns_ps) >= (old.reg_to_reg_fmax_mhz, old.wns_ps)
+    (std::cmp::Reverse(new.worst_reg_period_ps), new.wns_ps)
+        >= (std::cmp::Reverse(old.worst_reg_period_ps), old.wns_ps)
 }
 
 /// Timing-driven reroute refinement: reroute with the STA's per-net and
@@ -455,9 +457,15 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
         }
         Some(ap) => {
             let raw = fs::read(&db_path)?;
-            // Mix `family_code` and `part` into digest for `.msgpack.xz` so switching either rebuilds cleanly.
+            // Mix importer revision, `family_code`, and `part` into digest for `.msgpack.xz`
+            // so importer timing upgrades or part/family switches invalidate stale archives.
+            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v2-c6i5-timing";
             let digest = if is_apycula {
-                let mut key = Vec::with_capacity(raw.len() + family_code.len() + part.len() + 2);
+                let mut key = Vec::with_capacity(
+                    raw.len() + GOWIN_IMPORTER_REV.len() + family_code.len() + part.len() + 3,
+                );
+                key.extend_from_slice(GOWIN_IMPORTER_REV);
+                key.push(0);
                 key.extend_from_slice(&raw);
                 key.push(0);
                 key.extend_from_slice(family_code.as_bytes());

@@ -223,17 +223,32 @@ impl CostModel<'_> {
     }
 }
 
-/// `min_pip_delay * COST_SCALE / HEURISTIC_TILES_PER_HOP` (deterministic, device-derived).
+/// `min_intertile_pip_delay * COST_SCALE / HEURISTIC_TILES_PER_HOP` (deterministic, device-derived).
+/// Ignores zero-delay intra-slice PIPs (e.g. `F->XD`, `ISB`) so they never collapse the A* heuristic.
 fn heuristic_per_tile(db: &dyn DeviceView) -> i64 {
-    let mut min_base = i64::MAX;
+    let mut min_intertile = i64::MAX;
+    let mut min_nonzero = i64::MAX;
     for p in 0..db.num_pips() {
-        if let Some(d) = db.pip_delay(PipId(p as u32)) {
-            min_base = min_base.min(d.max.0.max(1) as i64);
+        let pid = PipId(p as u32);
+        let Some(d) = db.pip_delay(pid) else { continue };
+        let ms = d.max.0 as i64;
+        if ms <= 0 {
+            continue;
+        }
+        min_nonzero = min_nonzero.min(ms);
+        if let (Some(src), Some(dst)) = (db.pip_src(pid), db.pip_dst(pid)) {
+            if db.wire_coord(src) != db.wire_coord(dst) {
+                min_intertile = min_intertile.min(ms);
+            }
         }
     }
-    if min_base == i64::MAX {
+    let min_base = if min_intertile != i64::MAX {
+        min_intertile
+    } else if min_nonzero != i64::MAX {
+        min_nonzero
+    } else {
         return 0;
-    }
+    };
     min_base * COST_SCALE / HEURISTIC_TILES_PER_HOP
 }
 
@@ -305,7 +320,12 @@ fn route_net(
                 };
                 let base = delay.max.0.max(1) as i64;
                 let in_tree = s.tree_stamp[v.0 as usize] == stamp;
-                let cand = g_u.saturating_add(cost.step(v, base, in_tree, spec.crit));
+                // Never relax into an already-committed tree wire: backtracking stops at
+                // `tree_stamp == stamp` and keeps its original driver path.
+                if in_tree {
+                    continue;
+                }
+                let cand = g_u.saturating_add(cost.step(v, base, false, spec.crit));
                 if s.relax(v, cand) {
                     s.parent[v.0 as usize] = (u, pip_id);
                     let f = cand.saturating_add(cost.heuristic(db, v, tcoord));

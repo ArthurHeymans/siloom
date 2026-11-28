@@ -134,6 +134,8 @@ pub struct TimingReport {
     pub fmax_mhz: u32,
     /// Reg-to-reg Fmax in MHz excluding primary I/O endpoints (0 if no reg-to-reg paths).
     pub reg_to_reg_fmax_mhz: u32,
+    /// Worst reg-to-reg path delay in picoseconds (0 if no reg-to-reg paths).
+    pub worst_reg_period_ps: i32,
     /// Number of data capture endpoints lacking a matching clock constraint.
     pub unconstrained_endpoints: usize,
     /// SDC clock targets that matched no net in the netlist.
@@ -388,6 +390,56 @@ impl StaEngine {
             }
         }
 
+        // Compute topological net order (combinational DAG) and propagate whether
+        // each net is launched from a register (non-I/O timing endpoint).
+        let n_nets = netlist.nets.len();
+        let mut indeg = vec![0u32; n_nets];
+        let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
+        for net in &netlist.nets {
+            for u in &net.users {
+                let ucell = &netlist.cells[u.cell.0 as usize];
+                if arch.is_timing_endpoint(netlist, ucell) {
+                    continue;
+                }
+                for p in &ucell.ports {
+                    if p.dir == PortDir::Output {
+                        if let Signal::Net(on) = p.signal {
+                            net_succs[net.id.0 as usize].push(on);
+                            indeg[on.0 as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut q = VecDeque::new();
+        for i in 0..n_nets {
+            if indeg[i] == 0 {
+                q.push_back(NetId(i as u32));
+            }
+        }
+        let mut topo_nets = Vec::with_capacity(n_nets);
+        let mut reg_launched = vec![false; n_nets];
+        while let Some(nid) = q.pop_front() {
+            topo_nets.push(nid);
+            let net = &netlist.nets[nid.0 as usize];
+            if let Some(drv) = &net.driver {
+                let dcell = &netlist.cells[drv.cell.0 as usize];
+                if arch.is_timing_endpoint(netlist, dcell) && !arch.is_io_endpoint(netlist, dcell) {
+                    reg_launched[nid.0 as usize] = true;
+                }
+            }
+            let launched = reg_launched[nid.0 as usize];
+            for &succ in &net_succs[nid.0 as usize] {
+                if launched {
+                    reg_launched[succ.0 as usize] = true;
+                }
+                indeg[succ.0 as usize] -= 1;
+                if indeg[succ.0 as usize] == 0 {
+                    q.push_back(succ);
+                }
+            }
+        }
+
         let mut worst_path_max = 0i32;
         let mut worst_reg_max = 0i32;
         let mut worst_path_min = i32::MAX;
@@ -424,14 +476,14 @@ impl StaEngine {
                     if arch.is_clock_port(kind, pname) {
                         continue;
                     }
-                    if let Signal::Net(_) = p.signal {
+                    if let Signal::Net(nid) = p.signal {
                         let key = (cell.id, pname.to_owned());
                         let arr_max = self.sink_arrival_max.get(&key).map_or(0, |d| d.0);
                         let arr_min = self.sink_arrival_min.get(&key).map_or(0, |d| d.0);
                         let setup = arch.setup_time(kind, pname).0;
                         let eff_max = arr_max + setup;
                         worst_path_max = worst_path_max.max(eff_max);
-                        if !is_io {
+                        if !is_io && reg_launched[nid.0 as usize] {
                             worst_reg_max = worst_reg_max.max(eff_max);
                         }
                         worst_path_min = worst_path_min.min(arr_min);
@@ -468,8 +520,8 @@ impl StaEngine {
             0
         };
 
-        // Backward required-time pass over combinational cones to compute per-sink slack
-        // and fixed-point criticality (0..=1000).
+        // Single-pass exact reverse topological backward required-time propagation
+        // (no sweep cap; handles arbitrarily deep combinational cones in O(V+E)).
         let ref_period = if worst_reg_max > 0 {
             worst_reg_max
         } else {
@@ -485,60 +537,41 @@ impl StaEngine {
                 .or_insert(req);
         }
 
-        // Iterative reverse relaxation (converges in <= combinational depth passes; DAG is already verified acyclic).
-        let mut net_req: Vec<Option<i32>> = vec![None; netlist.nets.len()];
-        for _ in 0..=netlist.nets.len().min(256) {
-            let mut changed = false;
-            for net in &netlist.nets {
-                let drv_arr = self.driver_arrival_max.get(&net.id).map_or(0, |d| d.0);
-                let mut best_req = i32::MAX;
-                for u in &net.users {
-                    let pname = netlist.interner.resolve(u.port);
-                    let key = (u.cell, pname.to_owned());
-                    if let Some(&sreq) = sink_req.get(&key) {
-                        let sarr = self.sink_arrival_max.get(&key).map_or(drv_arr, |d| d.0);
-                        let wire_d = (sarr - drv_arr).max(0);
-                        best_req = best_req.min(sreq - wire_d);
-                    }
+        for &nid in topo_nets.iter().rev() {
+            let net = &netlist.nets[nid.0 as usize];
+            let drv_arr = self.driver_arrival_max.get(&nid).map_or(0, |d| d.0);
+            let mut best_req = i32::MAX;
+            for u in &net.users {
+                let pname = netlist.interner.resolve(u.port);
+                let key = (u.cell, pname.to_owned());
+                if let Some(&sreq) = sink_req.get(&key) {
+                    let sarr = self.sink_arrival_max.get(&key).map_or(drv_arr, |d| d.0);
+                    let wire_d = (sarr - drv_arr).max(0);
+                    best_req = best_req.min(sreq - wire_d);
                 }
-                if best_req < i32::MAX {
-                    let prev = net_req[net.id.0 as usize];
-                    if prev.map_or(true, |p| best_req < p) {
-                        net_req[net.id.0 as usize] = Some(best_req);
-                        changed = true;
-                        if let Some(drv) = &net.driver {
-                            let dcell = &netlist.cells[drv.cell.0 as usize];
-                            if !arch.is_timing_endpoint(netlist, dcell) {
-                                let dkind = netlist.interner.resolve(dcell.kind);
-                                let out_port = netlist.interner.resolve(drv.port);
-                                for p in &dcell.ports {
-                                    if p.dir == PortDir::Input {
-                                        if let Signal::Net(_) = p.signal {
-                                            let in_port = netlist.interner.resolve(p.port);
-                                            let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
-                                            let ireq = best_req - cd;
-                                            let ikey = (dcell.id, in_port.to_owned());
-                                            match sink_req.get_mut(&ikey) {
-                                                Some(r) if ireq < *r => {
-                                                    *r = ireq;
-                                                    changed = true;
-                                                }
-                                                None => {
-                                                    sink_req.insert(ikey, ireq);
-                                                    changed = true;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
+            }
+            if best_req < i32::MAX {
+                if let Some(drv) = &net.driver {
+                    let dcell = &netlist.cells[drv.cell.0 as usize];
+                    if !arch.is_timing_endpoint(netlist, dcell) {
+                        let dkind = netlist.interner.resolve(dcell.kind);
+                        let out_port = netlist.interner.resolve(drv.port);
+                        for p in &dcell.ports {
+                            if p.dir == PortDir::Input {
+                                if let Signal::Net(_) = p.signal {
+                                    let in_port = netlist.interner.resolve(p.port);
+                                    let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
+                                    let ireq = best_req - cd;
+                                    let ikey = (dcell.id, in_port.to_owned());
+                                    sink_req
+                                        .entry(ikey)
+                                        .and_modify(|r| *r = (*r).min(ireq))
+                                        .or_insert(ireq);
                                 }
                             }
                         }
                     }
                 }
-            }
-            if !changed {
-                break;
             }
         }
 
@@ -579,6 +612,7 @@ impl StaEngine {
             whs_ps,
             fmax_mhz,
             reg_to_reg_fmax_mhz,
+            worst_reg_period_ps: worst_reg_max,
             unconstrained_endpoints: unconstrained,
             unmatched_clocks,
             driver_arrival_max: self.driver_arrival_max.clone(),

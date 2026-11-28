@@ -1506,7 +1506,7 @@ impl Arch for GowinArch {
         // O(1) per-tile check: inspect only the <=28 BELs on each touched tile.
         for (x, y) in touched {
             let mut slices = [SliceOcc::default(); 8];
-            let mut cls_dffs: [Option<CellId>; 3] = [None; 3];
+            let mut cls_dffs: [Option<CellId>; 4] = [None; 4];
             for &bid in tile_bels.tile_bels(x, y) {
                 let Some(cid) = bel_to_cell[bid.0 as usize] else {
                     continue;
@@ -1527,7 +1527,7 @@ impl Arch for GowinArch {
                             slices[si].ff = Some(cid);
                         }
                         let cls_idx = ((z / 2) / 2) as usize;
-                        if cls_idx < 3 {
+                        if cls_idx < 4 {
                             if let Some(prev_cid) = cls_dffs[cls_idx] {
                                 if dff_sig(nl, &nl.cells[prev_cid.0 as usize])
                                     != dff_sig(nl, &nl.cells[cid.0 as usize])
