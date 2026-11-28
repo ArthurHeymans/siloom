@@ -1,8 +1,175 @@
 use crate::cone::{INPUTS, parse_lut};
-use crate::{SynthError, TechLibrary};
+use crate::mapper::is_keep_attr;
+use crate::{AigLutMapper, SynthError, TechLibrary};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
+use std::collections::BTreeMap;
+
+/// Placement-aware critical-path LUT remapper.
+///
+/// Selects LUTs whose output net meets `criticality_threshold` (plus their
+/// transitive combinational LUT fanin) and remaps only those cones using real
+/// physical boundary arrival times from a [`TimingReport`], leaving all
+/// non-critical LUTs untouched.
+#[derive(Clone, Debug)]
+pub struct PhysicalLutRemapper {
+    library: TechLibrary,
+    criticality_threshold: u32,
+    lut_delay_ps: i32,
+}
+
+impl Default for PhysicalLutRemapper {
+    fn default() -> Self {
+        Self {
+            library: TechLibrary::default(),
+            criticality_threshold: 700,
+            lut_delay_ps: 800,
+        }
+    }
+}
+
+impl PhysicalLutRemapper {
+    pub fn with_library(mut self, library: TechLibrary) -> Self {
+        self.library = library;
+        self
+    }
+
+    pub fn with_threshold(mut self, criticality_threshold: u32) -> Self {
+        self.criticality_threshold = criticality_threshold;
+        self
+    }
+
+    pub fn with_lut_delay_ps(mut self, lut_delay_ps: i32) -> Self {
+        self.lut_delay_ps = lut_delay_ps;
+        self
+    }
+
+    /// Remap critical LUT cones using physical arrival times from `report`.
+    ///
+    /// Returns `Ok(true)` if the netlist changed, or `Ok(false)` if no
+    /// critical LUTs needed remapping.
+    pub fn remap_critical_cones(
+        &self,
+        netlist: &mut Netlist,
+        report: &TimingReport,
+    ) -> Result<bool, SynthError> {
+        if self.lut_delay_ps < 0 {
+            return Err(SynthError::Failed("LUT delay must be nonnegative".into()));
+        }
+
+        let mut lut_by_net: Vec<Option<CellId>> = vec![None; netlist.nets.len()];
+        let mut lut_inputs: Vec<Vec<NetId>> = vec![Vec::new(); netlist.cells.len()];
+        let mut remappable = vec![false; netlist.cells.len()];
+        let mut worklist = Vec::new();
+
+        for cell in &netlist.cells {
+            if is_keep_attr(cell) {
+                continue;
+            }
+            if let Some((_, gate)) =
+                parse_lut(netlist, cell, &self.library).map_err(SynthError::Failed)?
+            {
+                let out_slot = lut_by_net
+                    .get_mut(gate.output.0 as usize)
+                    .ok_or_else(|| SynthError::Failed("invalid LUT output net".into()))?;
+                *out_slot = Some(cell.id);
+                lut_inputs[cell.id.0 as usize] = gate
+                    .inputs
+                    .iter()
+                    .filter_map(|sig| match *sig {
+                        Signal::Net(net) => Some(net),
+                        _ => None,
+                    })
+                    .collect();
+                let crit = report
+                    .net_criticality
+                    .get(&gate.output)
+                    .copied()
+                    .unwrap_or(0);
+                if crit >= self.criticality_threshold {
+                    remappable[cell.id.0 as usize] = true;
+                    worklist.push(cell.id);
+                }
+            }
+        }
+
+        if worklist.is_empty() {
+            return Ok(false);
+        }
+
+        while let Some(cid) = worklist.pop() {
+            for &in_net in &lut_inputs[cid.0 as usize] {
+                if let Some(driver) = lut_by_net.get(in_net.0 as usize).copied().flatten()
+                    && !remappable[driver.0 as usize]
+                {
+                    remappable[driver.0 as usize] = true;
+                    worklist.push(driver);
+                }
+            }
+        }
+
+        let arrivals_ps: BTreeMap<NetId, i32> = report
+            .driver_arrival_max
+            .iter()
+            .map(|(&net, delay)| (net, delay.0))
+            .collect();
+
+        let Some(mapped) = AigLutMapper::with_library(self.library.clone())
+            .map_with_arrivals_masked(netlist, &arrivals_ps, self.lut_delay_ps, Some(&remappable))?
+        else {
+            return Ok(false);
+        };
+
+        if cells_structurally_equal(netlist, &mapped) {
+            return Ok(false);
+        }
+
+        *netlist = mapped;
+        Ok(true)
+    }
+}
+
+type CellSignature = (
+    String,
+    String,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+    Vec<(String, PortDir, Signal)>,
+);
+
+fn cells_structurally_equal(before: &Netlist, after: &Netlist) -> bool {
+    before.cells.len() == after.cells.len() && cell_signatures(before) == cell_signatures(after)
+}
+
+fn cell_signatures(nl: &Netlist) -> Vec<CellSignature> {
+    let mut sigs: Vec<_> = nl
+        .cells
+        .iter()
+        .map(|cell| {
+            let kind = nl.interner.resolve(cell.kind).to_owned();
+            let params = cell
+                .params
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let attrs = cell
+                .attrs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut ports: Vec<_> = cell
+                .ports
+                .iter()
+                .map(|p| (nl.interner.resolve(p.port).to_owned(), p.dir, p.signal))
+                .collect();
+            ports.sort_by(|a, b| a.0.cmp(&b.0));
+            (cell.hier_name.clone(), kind, params, attrs, ports)
+        })
+        .collect();
+    sigs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    sigs
+}
 
 /// Timing-driven pin swapping on placed, unrouted standalone LUTs.
 #[derive(Clone, Debug, Default)]

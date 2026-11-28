@@ -13,7 +13,7 @@ pub mod tech;
 
 pub use equiv::ConeEquivOracle;
 pub use mapper::AigLutMapper;
-pub use phys::PhysicalPinSwapper;
+pub use phys::{PhysicalLutRemapper, PhysicalPinSwapper};
 pub use tech::{CombCellSpec, FlopSchema, LutSpec, TechLibrary};
 
 #[cfg(test)]

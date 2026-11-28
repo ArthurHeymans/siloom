@@ -321,6 +321,164 @@ mod physical {
         assert_eq!(original.netlist.cells, packed.netlist.cells);
         assert_eq!(original.netlist.nets, packed.netlist.nets);
     }
+
+    struct UniformLutArch;
+
+    impl Arch for UniformLutArch {
+        fn name(&self) -> &str {
+            "uniform-lut-test"
+        }
+        fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
+            MockArch.is_timing_endpoint(nl, cell)
+        }
+        fn is_clock_port(&self, kind: &str, port: &str) -> bool {
+            MockArch.is_clock_port(kind, port)
+        }
+        fn cell_delay(&self, kind: &str, input: &str, _output: &str) -> DelayPair {
+            DelayPair::uniform(match (kind, input) {
+                ("DFF", "CLK") => 1600,
+                _ => 800,
+            })
+        }
+        fn bel_accepts_cell(&self, bel_kind: &str, kind: &str) -> bool {
+            (bel_kind == "LUT4" && matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4"))
+                || bel_kind == kind
+        }
+    }
+
+    fn place_all(db: &ChipDb, nl: &Netlist) -> PlacedRouted {
+        let mut pr = PlacedRouted::default();
+        let mut lut_bels = db.bels.iter().filter(|b| b.kind == "LUT4").map(|b| b.id);
+        let mut dff_bels = db.bels.iter().filter(|b| b.kind == "DFF").map(|b| b.id);
+        for cell in &nl.cells {
+            let kind = nl.interner.resolve(cell.kind);
+            let bel = if kind == "DFF" {
+                dff_bels.next().expect("enough DFF BELs")
+            } else {
+                lut_bels.next().expect("enough LUT4 BELs")
+            };
+            pr.cell_to_bel.insert(cell.id, bel);
+        }
+        pr
+    }
+
+    #[test]
+    fn physical_lut_remapper_remaps_only_critical_cone_and_reduces_arrival() {
+        let (mut nl, x) = design(8);
+        let clk = nl.add_net("clk");
+        port(&mut nl, "clk", PortDir::Input, &[clk]);
+
+        // Launch flip-flop creates a late-arriving physical boundary signal (1600 ps).
+        let late = nl.add_net("late");
+        let launch = nl.add_cell("launch_late", "DFF");
+        nl.connect(launch, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(launch, "D", PortDir::Input, x[0]).unwrap();
+        nl.connect(launch, "Q", PortDir::Output, late).unwrap();
+
+        // Critical cone: 5-input AND with `late` buried at depth 2 (arrival = 3200 ps).
+        let (_, c_l1) = super::lut(&mut nl, "c_l1", &[late, x[1]], "1000");
+        let (_, c_l2) = super::lut(&mut nl, "c_l2", &[x[2], x[3], x[4]], "10000000");
+        let (_, c_out) = super::lut(&mut nl, "c_out", &[c_l1, c_l2], "1000");
+        let cap_crit = nl.add_cell("cap_crit", "DFF");
+        let y_crit = nl.add_net("y_crit");
+        nl.connect(cap_crit, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(cap_crit, "D", PortDir::Input, c_out).unwrap();
+        nl.connect(cap_crit, "Q", PortDir::Output, y_crit).unwrap();
+
+        // Non-critical cone: 2-LUT cascade of 3 early inputs (arrival = 1600 ps).
+        // If remapped, it would collapse into 1 LUT3, so preserving both LUTs proves
+        // the non-critical cone was left untouched.
+        let (nc_l1_id, nc_l1) = super::lut(&mut nl, "nc_l1", &[x[5], x[6]], "1000");
+        let (nc_out_id, nc_out) = super::lut(&mut nl, "nc_out", &[nc_l1, x[7]], "1000");
+        let cap_nc = nl.add_cell("cap_nc", "DFF");
+        let y_nc = nl.add_net("y_nc");
+        nl.connect(cap_nc, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(cap_nc, "D", PortDir::Input, nc_out).unwrap();
+        nl.connect(cap_nc, "Q", PortDir::Output, y_nc).unwrap();
+        port(&mut nl, "y", PortDir::Output, &[y_crit, y_nc]);
+
+        let db = ChipDb::mock_grid(4, 4);
+        let sdc = SdcConstraints::parse_subset("create_clock -period 3.0 clk").unwrap();
+        let before_packed = PackedDesign::from_netlist(nl.clone());
+        let before_pr = place_all(&db, &before_packed.netlist);
+        let before_report = StaEngine::default()
+            .full_analyze(&db, &UniformLutArch, &before_packed, &before_pr, &sdc)
+            .unwrap();
+
+        assert_eq!(before_report.driver_arrival_max[&c_out].0, 3200);
+        assert_eq!(before_report.driver_arrival_max[&nc_out].0, 1600);
+        assert!(before_report.net_criticality[&c_out] >= 700);
+        assert!(before_report.net_criticality.get(&nc_out).copied().unwrap_or(0) < 700);
+
+        let original = nl.clone();
+        let nc_l1_before = original.cells[nc_l1_id.0 as usize].clone();
+        let nc_out_before = original.cells[nc_out_id.0 as usize].clone();
+
+        let changed = PhysicalLutRemapper::default()
+            .remap_critical_cones(&mut nl, &before_report)
+            .unwrap();
+        assert!(changed);
+
+        // Non-critical cone cells must be completely untouched.
+        for expected in [&nc_l1_before, &nc_out_before] {
+            let after = nl
+                .cells
+                .iter()
+                .find(|c| c.hier_name == expected.hier_name)
+                .expect("non-critical LUT preserved");
+            let mut normalized = expected.clone();
+            normalized.id = after.id;
+            assert_eq!(after, &normalized);
+        }
+
+        // Re-run STA on the remapped netlist and verify strict arrival reduction.
+        let after_packed = PackedDesign::from_netlist(nl.clone());
+        let after_pr = place_all(&db, &after_packed.netlist);
+        let after_report = StaEngine::default()
+            .full_analyze(&db, &UniformLutArch, &after_packed, &after_pr, &sdc)
+            .unwrap();
+
+        assert_eq!(after_report.driver_arrival_max[&c_out].0, 2400);
+        assert!(
+            after_report.driver_arrival_max[&c_out].0 < before_report.driver_arrival_max[&c_out].0
+        );
+        assert_eq!(after_report.driver_arrival_max[&nc_out].0, 1600);
+        assert_eq!(compare(&original, &nl), EquivalenceResult::Verified);
+    }
+
+    #[test]
+    fn physical_lut_remapper_returns_false_when_no_net_meets_threshold() {
+        let (mut nl, x) = design(4);
+        let (_, ab) = super::lut(&mut nl, "ab", &[x[0], x[1]], "1000");
+        let (_, y) = super::lut(&mut nl, "y", &[ab, x[2], x[3]], "10000000");
+        port(&mut nl, "y", PortDir::Output, &[y]);
+
+        let db = ChipDb::mock_grid(2, 2);
+        let sdc = SdcConstraints::default();
+        let packed = PackedDesign::from_netlist(nl.clone());
+        let pr = place_all(&db, &packed.netlist);
+        let mut report = StaEngine::default()
+            .full_analyze(&db, &UniformLutArch, &packed, &pr, &sdc)
+            .unwrap();
+        report.net_criticality.insert(ab, 300);
+        report.net_criticality.insert(y, 500);
+
+        let before = nl.clone();
+        let changed = PhysicalLutRemapper::default()
+            .with_threshold(700)
+            .with_lut_delay_ps(800)
+            .remap_critical_cones(&mut nl, &report)
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(nl.cells, before.cells);
+        assert_eq!(nl.nets, before.nets);
+
+        let err = PhysicalLutRemapper::default()
+            .with_lut_delay_ps(-1)
+            .remap_critical_cones(&mut nl, &report)
+            .unwrap_err();
+        assert!(err.to_string().contains("nonnegative"));
+    }
 }
 
 #[test]

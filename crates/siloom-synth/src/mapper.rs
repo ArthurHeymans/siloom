@@ -34,19 +34,36 @@ impl AigLutMapper {
         arrivals_ps: &BTreeMap<NetId, i32>,
         lut_delay_ps: i32,
     ) -> Result<(), SynthError> {
-        if lut_delay_ps < 0 {
-            return Err(SynthError::Failed("LUT delay must be nonnegative".into()));
-        }
         if let Some(mapped) =
-            map(netlist, arrivals_ps, lut_delay_ps, &self.library).map_err(SynthError::Failed)?
+            self.map_with_arrivals_masked(netlist, arrivals_ps, lut_delay_ps, None)?
         {
             *netlist = mapped;
         }
         Ok(())
     }
+
+    pub(crate) fn map_with_arrivals_masked(
+        &self,
+        netlist: &Netlist,
+        arrivals_ps: &BTreeMap<NetId, i32>,
+        lut_delay_ps: i32,
+        remappable: Option<&[bool]>,
+    ) -> Result<Option<Netlist>, SynthError> {
+        if lut_delay_ps < 0 {
+            return Err(SynthError::Failed("LUT delay must be nonnegative".into()));
+        }
+        map(
+            netlist,
+            arrivals_ps,
+            lut_delay_ps,
+            &self.library,
+            remappable,
+        )
+        .map_err(SynthError::Failed)
+    }
 }
 
-fn is_keep_attr(cell: &siloom_ir::Cell) -> bool {
+pub(crate) fn is_keep_attr(cell: &siloom_ir::Cell) -> bool {
     cell.attrs.get("keep").is_some_and(|v| {
         let t = v.trim();
         t.eq_ignore_ascii_case("true")
@@ -62,6 +79,7 @@ fn map(
     arrivals_ps: &BTreeMap<NetId, i32>,
     lut_delay_ps: i32,
     lib: &TechLibrary,
+    remappable: Option<&[bool]>,
 ) -> Result<Option<Netlist>, String> {
     let mut gates = Vec::new();
     let mut formats = Vec::new();
@@ -69,7 +87,7 @@ fn map(
     let mut by_cell = vec![None; nl.cells.len()];
     let mut by_net = vec![None; nl.nets.len()];
     for cell in &nl.cells {
-        if is_keep_attr(cell) {
+        if is_keep_attr(cell) || remappable.is_some_and(|mask| !mask[cell.id.0 as usize]) {
             continue;
         }
         if let Some((spec_idx, gate)) = parse_lut(nl, cell, lib)? {
