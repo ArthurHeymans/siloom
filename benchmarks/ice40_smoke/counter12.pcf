@@ -1,0 +1,14 @@
+# MCH2022 iCE40UP5K-SG48 12-bit clocked counter (crosses 8-LC tile boundary!)
+set_io clk     35
+set_io cnt[0]  6
+set_io cnt[1]  9
+set_io cnt[2]  10
+set_io cnt[3]  11
+set_io cnt[4]  12
+set_io cnt[5]  13
+set_io cnt[6]  18
+set_io cnt[7]  19
+set_io cnt[8]  20
+set_io cnt[9]  21
+set_io cnt[10] 23
+set_io cnt[11] 25

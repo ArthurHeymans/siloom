@@ -69,6 +69,7 @@ pub trait DeviceView: Send + Sync {
 
     fn bel_kind(&self, bel: BelId) -> Option<&str>;
     fn bel_coord(&self, bel: BelId) -> Option<TileCoord>;
+    fn bel_z(&self, bel: BelId) -> Option<u16>;
     fn bel_pin_wire(&self, bel: BelId, pin: &str) -> Option<WireId>;
 
     fn wire_coord(&self, wire: WireId) -> Option<TileCoord>;
@@ -133,6 +134,9 @@ impl DeviceView for ChipDb {
     }
     fn bel_coord(&self, bel: BelId) -> Option<TileCoord> {
         self.bels.get(bel.0 as usize).map(|b| b.coord)
+    }
+    fn bel_z(&self, bel: BelId) -> Option<u16> {
+        self.bels.get(bel.0 as usize).map(|b| b.z)
     }
     fn bel_pin_wire(&self, bel: BelId, pin: &str) -> Option<WireId> {
         self.bels
@@ -380,10 +384,13 @@ impl Arch for MockArch {
 }
 
 /// Relative placement constraint (e.g. carry chain or DSP cascade).
+/// Each member specifies `(cell, dx, dy, dz)` relative to `root`'s `(x, y, z)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelativeCluster {
     pub root: CellId,
-    pub members: Vec<(CellId, i16, i16)>,
+    /// Optional required `z` index for `root` (e.g. `Some(0)` for iCE40 carry chains).
+    pub require_root_z: Option<u16>,
+    pub members: Vec<(CellId, i16, i16, i16)>,
 }
 
 /// Typed output of packing, carrying fixed BEL locks, relative clusters, and
@@ -450,6 +457,8 @@ pub enum ArchCheckError {
     },
     #[error("architecture placement legality violation: {0}")]
     ArchLegality(String),
+    #[error("cluster placement violation: {0}")]
+    ClusterViolation(String),
     #[error("net {0:?} has sinks but no driver")]
     UndrivenNetWithSinks(NetId),
     #[error("wire {0:?} used by multiple nets ({1:?} and {2:?})")]
@@ -528,6 +537,51 @@ pub fn archcheck(
 
     arch.check_placement_legality(db, packed, &pr.cell_to_bel)
         .map_err(ArchCheckError::ArchLegality)?;
+
+    // Enforce relative placement clusters (e.g., carry chains).
+    for cluster in &packed.clusters {
+        let root_bel = pr
+            .cell_to_bel
+            .get(&cluster.root)
+            .copied()
+            .ok_or(ArchCheckError::UnplacedCell(cluster.root))?;
+        let rc = db
+            .bel_coord(root_bel)
+            .ok_or(ArchCheckError::InvalidBel(root_bel))?;
+        let rz = db
+            .bel_z(root_bel)
+            .ok_or(ArchCheckError::InvalidBel(root_bel))?;
+        if let Some(req_z) = cluster.require_root_z {
+            if rz != req_z {
+                return Err(ArchCheckError::ClusterViolation(format!(
+                    "cluster root {:?} at z={rz}, expected z={req_z}",
+                    cluster.root
+                )));
+            }
+        }
+        for &(m_cell, dx, dy, dz) in &cluster.members {
+            let m_bel = pr
+                .cell_to_bel
+                .get(&m_cell)
+                .copied()
+                .ok_or(ArchCheckError::UnplacedCell(m_cell))?;
+            let mc = db
+                .bel_coord(m_bel)
+                .ok_or(ArchCheckError::InvalidBel(m_bel))?;
+            let mz = db
+                .bel_z(m_bel)
+                .ok_or(ArchCheckError::InvalidBel(m_bel))?;
+            let exp_x = rc.x as i32 + dx as i32;
+            let exp_y = rc.y as i32 + dy as i32;
+            let exp_z = rz as i32 + dz as i32;
+            if mc.x as i32 != exp_x || mc.y as i32 != exp_y || mz as i32 != exp_z {
+                return Err(ArchCheckError::ClusterViolation(format!(
+                    "cluster member {:?} at ({},{},{}) != expected ({exp_x},{exp_y},{exp_z})",
+                    m_cell, mc.x, mc.y, mz
+                )));
+            }
+        }
+    }
 
     // 2. Wire disjointness, PIP connectivity, and driver-to-sink reachability.
     let mut wire_owner: HashMap<WireId, NetId> = HashMap::new();

@@ -1,16 +1,16 @@
 //! Lattice iCE40 architecture support (`iCE40UP5K-SG48` / MCH2022 badge):
 //! - Strict line-numbered IceStorm `chipdb-5k.txt` parser implementing [`DeviceView`].
-//! - Strict `.pcf` constraint parser (`set_io`).
-//! - `Ice40Arch` (with shared tile `CLK`/`CEN`/`SR`/`NegClk` legality),
-//!   `Ice40Packer` (`SB_LUT4` constant folding, `SB_DFF*` lowering, constant
-//!   materialization, top-level `SB_IO`), and `Ice40Emitter` (UP5K defaults +
-//!   full `0/1` mux-bit conflict checking).
+//! - Strict `.pcf` constraint parser (`set_io`) rejecting duplicates, unknown flags, and typos.
+//! - `Ice40Arch` (shared tile `CLK`/`CEN`/`SR`/`NegClk` legality),
+//!   `Ice40Packer` (`SB_LUT4` constant folding, `SB_DFF*` lowering, `SB_CARRY`
+//!   carry-chain fusion & `RelativeCluster` emission, top-level `SB_IO`), and
+//!   `Ice40Emitter` (UP5K defaults + full `0/1` mux-bit conflict checking).
 
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, EmitError, PackError, Packer};
 use siloom_physdb::{
     Arch, BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PackedDesign, PipId, PlacedRouted,
-    TileCoord, WireId,
+    RelativeCluster, TileCoord, WireId,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -92,7 +92,6 @@ pub struct Ice40Pip {
     pub tile: TileCoord,
     pub switch_id: u32,
     pub cbits: Vec<CBit>,
-    /// Full bit pattern (`bit k` = required `0`/`1` value of `cbits[k]`).
     pub pattern: u32,
 }
 
@@ -111,19 +110,12 @@ pub struct Ice40Device {
     pub tiles: Vec<TileKind>, // [y * width + x]
     pub tile_bits: HashMap<TileKind, TileBitsDesc>,
     pub bels: Vec<Ice40Bel>,
-    /// `(x, y, z)` -> `SB_IO` BEL ID.
     pub io_bel_at: HashMap<(u16, u16, u8), BelId>,
-    /// Package name -> pin name -> `(x, y, z)`.
     pub packages: HashMap<String, HashMap<String, (u16, u16, u8)>>,
-    /// `(iox, ioy, ioz)` -> `(ierx, iery, ierz)`.
     pub ieren: HashMap<(u16, u16, u8), (u16, u16, u8)>,
-    /// `.gbufin`: `(x, y)` -> global network index `0..7`.
     pub gbufin: HashMap<(u16, u16), u8>,
-    /// `.gbufpin`: `(x, y, z)` -> global network index `0..7`.
     pub gbufpin: HashMap<(u16, u16, u8), u8>,
-    /// `.colbuf`: `(tile_x, tile_y)` -> `(colbuf_x, colbuf_y)`.
     pub colbuf: HashMap<(u16, u16), (u16, u16)>,
-    /// `.extra_bits` entries.
     pub extra_bits: Vec<ExtraBit>,
     pub wire_coords: Vec<TileCoord>,
     pub wire_downhill: Vec<Vec<PipId>>,
@@ -203,6 +195,7 @@ impl Ice40Device {
 
         enum Section {
             None,
+            Ignored,
             Pins(String),
             TileBits(TileKind),
             Ieren,
@@ -220,6 +213,23 @@ impl Ice40Device {
             },
         }
         let mut sec = Section::None;
+
+        fn check_xy(
+            x: u16,
+            y: u16,
+            width: u16,
+            height: u16,
+            line: usize,
+            ctx: &str,
+        ) -> Result<(), Ice40Error> {
+            if x >= width || y >= height {
+                return Err(Ice40Error::ChipDbParse {
+                    line,
+                    msg: format!("{ctx} coord ({x}, {y}) out of bounds ({width}x{height})"),
+                });
+            }
+            Ok(())
+        }
 
         for (idx, raw_line) in src.lines().enumerate() {
             let line_no = idx + 1;
@@ -268,12 +278,7 @@ impl Ice40Device {
                         }
                         let x = parse_u16(toks[1], line_no, "tile x")?;
                         let y = parse_u16(toks[2], line_no, "tile y")?;
-                        if x >= width || y >= height {
-                            return Err(Ice40Error::ChipDbParse {
-                                line: line_no,
-                                msg: format!("tile ({x}, {y}) out of bounds ({width}x{height})"),
-                            });
-                        }
+                        check_xy(x, y, width, height, line_no, toks[0])?;
                         let kind = match toks[0] {
                             ".logic_tile" => TileKind::Logic,
                             ".io_tile" => TileKind::Io,
@@ -326,6 +331,8 @@ impl Ice40Device {
                     ".gbufpin" => sec = Section::Gbufpin,
                     ".colbuf" => sec = Section::Colbuf,
                     ".extra_bits" => sec = Section::ExtraBits,
+                    // Explicitly allowlisted sections not yet consumed in Gate 1.
+                    ".extra_cell" | ".iolatch" => sec = Section::Ignored,
                     ".net" => {
                         if toks.len() < 2 {
                             return Err(Ice40Error::ChipDbParse {
@@ -351,13 +358,8 @@ impl Ice40Device {
                         }
                         let x = parse_u16(toks[1], line_no, "switch x")?;
                         let y = parse_u16(toks[2], line_no, "switch y")?;
+                        check_xy(x, y, width, height, line_no, toks[0])?;
                         let dst = parse_u32(toks[3], line_no, "switch dst")?;
-                        if x >= width || y >= height {
-                            return Err(Ice40Error::ChipDbParse {
-                                line: line_no,
-                                msg: format!("switch tile ({x}, {y}) out of bounds"),
-                            });
-                        }
                         if (dst as usize) >= wire_coords.len() {
                             return Err(Ice40Error::ChipDbParse {
                                 line: line_no,
@@ -384,25 +386,37 @@ impl Ice40Device {
                             is_buffer: toks[0] == ".buffer",
                         };
                     }
-                    _ => {}
+                    other => {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: format!("unexpected chipdb section `{other}`"),
+                        });
+                    }
                 }
                 continue;
             }
 
             match &mut sec {
-                Section::None => {}
+                Section::None | Section::Ignored => {}
                 Section::Pins(pkg) => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
-                    if toks.len() < 4 {
+                    if toks.len() != 4 {
                         return Err(Ice40Error::ChipDbParse {
                             line: line_no,
-                            msg: "expected <pin> <x> <y> <z>".into(),
+                            msg: "expected `<pin> <x> <y> <z>`".into(),
                         });
                     }
                     let pin = toks[0].to_owned();
                     let x = parse_u16(toks[1], line_no, "pin x")?;
                     let y = parse_u16(toks[2], line_no, "pin y")?;
                     let z = parse_u8(toks[3], line_no, "pin z")?;
+                    check_xy(x, y, width, height, line_no, ".pins")?;
+                    if z >= 2 {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: format!("pin z={z} out of range (expected 0..2)"),
+                        });
+                    }
                     packages.get_mut(pkg).unwrap().insert(pin, (x, y, z));
                 }
                 Section::TileBits(kind) => {
@@ -414,19 +428,32 @@ impl Ice40Device {
                         });
                     }
                     let name = toks[0].to_owned();
+                    let desc = tile_bits.get_mut(kind).unwrap();
                     let mut cbits = Vec::with_capacity(toks.len() - 1);
                     for &ct in &toks[1..] {
-                        cbits.push(parse_cbit(ct, line_no)?);
+                        let cb = parse_cbit(ct, line_no)?;
+                        if (cb.row as usize) >= desc.rows || (cb.col as usize) >= desc.cols {
+                            return Err(Ice40Error::ChipDbParse {
+                                line: line_no,
+                                msg: format!(
+                                    "cbit B{}[{}] out of bounds for {kind:?} ({}x{})",
+                                    cb.row, cb.col, desc.rows, desc.cols
+                                ),
+                            });
+                        }
+                        cbits.push(cb);
                     }
-                    tile_bits
-                        .get_mut(kind)
-                        .unwrap()
-                        .entries
-                        .insert(name, cbits);
+                    if *kind == TileKind::Logic && name.starts_with("LC_") && cbits.len() != 20 {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: format!("expected 20 cbits for `{name}`, got {}", cbits.len()),
+                        });
+                    }
+                    desc.entries.insert(name, cbits);
                 }
                 Section::Ieren => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
-                    if toks.len() < 6 {
+                    if toks.len() != 6 {
                         return Err(Ice40Error::ChipDbParse {
                             line: line_no,
                             msg: "expected 6 fields in .ieren".into(),
@@ -438,62 +465,101 @@ impl Ice40Device {
                     let ierx = parse_u16(toks[3], line_no, "ierx")?;
                     let iery = parse_u16(toks[4], line_no, "iery")?;
                     let ierz = parse_u8(toks[5], line_no, "ierz")?;
+                    check_xy(iox, ioy, width, height, line_no, ".ieren io")?;
+                    check_xy(ierx, iery, width, height, line_no, ".ieren ier")?;
                     ieren.insert((iox, ioy, ioz), (ierx, iery, ierz));
                 }
                 Section::Gbufin => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
-                    if toks.len() >= 3 {
-                        let x = parse_u16(toks[0], line_no, "gbufin x")?;
-                        let y = parse_u16(toks[1], line_no, "gbufin y")?;
-                        let glb = parse_u8(toks[2], line_no, "gbufin glb")?;
-                        gbufin.insert((x, y), glb);
+                    if toks.len() != 3 {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: "expected 3 fields in .gbufin".into(),
+                        });
                     }
+                    let x = parse_u16(toks[0], line_no, "gbufin x")?;
+                    let y = parse_u16(toks[1], line_no, "gbufin y")?;
+                    let glb = parse_u8(toks[2], line_no, "gbufin glb")?;
+                    check_xy(x, y, width, height, line_no, ".gbufin")?;
+                    if glb >= 8 {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: format!(".gbufin global index {glb} >= 8"),
+                        });
+                    }
+                    gbufin.insert((x, y), glb);
                 }
                 Section::Gbufpin => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
-                    if toks.len() >= 4 {
-                        let x = parse_u16(toks[0], line_no, "gbufpin x")?;
-                        let y = parse_u16(toks[1], line_no, "gbufpin y")?;
-                        let z = parse_u8(toks[2], line_no, "gbufpin z")?;
-                        let glb = parse_u8(toks[3], line_no, "gbufpin glb")?;
-                        gbufpin.insert((x, y, z), glb);
+                    if toks.len() != 4 {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: "expected 4 fields in .gbufpin".into(),
+                        });
                     }
+                    let x = parse_u16(toks[0], line_no, "gbufpin x")?;
+                    let y = parse_u16(toks[1], line_no, "gbufpin y")?;
+                    let z = parse_u8(toks[2], line_no, "gbufpin z")?;
+                    let glb = parse_u8(toks[3], line_no, "gbufpin glb")?;
+                    check_xy(x, y, width, height, line_no, ".gbufpin")?;
+                    if z >= 2 || glb >= 8 {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: format!(".gbufpin invalid z={z} glb={glb}"),
+                        });
+                    }
+                    gbufpin.insert((x, y, z), glb);
                 }
                 Section::Colbuf => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
-                    if toks.len() >= 4 {
-                        let cx = parse_u16(toks[0], line_no, "colbuf cx")?;
-                        let cy = parse_u16(toks[1], line_no, "colbuf cy")?;
-                        let tx = parse_u16(toks[2], line_no, "colbuf tx")?;
-                        let ty = parse_u16(toks[3], line_no, "colbuf ty")?;
-                        colbuf.insert((tx, ty), (cx, cy));
+                    if toks.len() != 4 {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: "expected 4 fields in .colbuf".into(),
+                        });
                     }
+                    let cx = parse_u16(toks[0], line_no, "colbuf cx")?;
+                    let cy = parse_u16(toks[1], line_no, "colbuf cy")?;
+                    let tx = parse_u16(toks[2], line_no, "colbuf tx")?;
+                    let ty = parse_u16(toks[3], line_no, "colbuf ty")?;
+                    check_xy(cx, cy, width, height, line_no, ".colbuf src")?;
+                    check_xy(tx, ty, width, height, line_no, ".colbuf dst")?;
+                    colbuf.insert((tx, ty), (cx, cy));
                 }
                 Section::ExtraBits => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
-                    if toks.len() >= 4 {
-                        extra_bits.push(ExtraBit {
-                            name: toks[0].to_owned(),
-                            bank: parse_u8(toks[1], line_no, "extra_bit bank")?,
-                            addr_x: parse_u16(toks[2], line_no, "extra_bit x")?,
-                            addr_y: parse_u16(toks[3], line_no, "extra_bit y")?,
+                    if toks.len() != 4 {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: "expected 4 fields in .extra_bits".into(),
                         });
                     }
+                    extra_bits.push(ExtraBit {
+                        name: toks[0].to_owned(),
+                        bank: parse_u8(toks[1], line_no, "extra_bit bank")?,
+                        addr_x: parse_u16(toks[2], line_no, "extra_bit x")?,
+                        addr_y: parse_u16(toks[3], line_no, "extra_bit y")?,
+                    });
                 }
                 Section::Net(wid) => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
-                    if toks.len() >= 3 {
-                        let x = parse_u16(toks[0], line_no, "net seg x")?;
-                        let y = parse_u16(toks[1], line_no, "net seg y")?;
-                        let wname = toks[2];
-                        let widx = wid.0 as usize;
-                        if !wire_coord_set[widx] {
-                            wire_coords[widx] = TileCoord { x, y };
-                            wire_coord_set[widx] = true;
-                        }
-                        if wname.starts_with("lutff_") || wname.starts_with("io_") {
-                            named_tile_wires.insert((x, y, wname.to_owned()), *wid);
-                        }
+                    if toks.len() != 3 {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: "expected 3 fields in .net segment".into(),
+                        });
+                    }
+                    let x = parse_u16(toks[0], line_no, "net seg x")?;
+                    let y = parse_u16(toks[1], line_no, "net seg y")?;
+                    check_xy(x, y, width, height, line_no, ".net")?;
+                    let wname = toks[2];
+                    let widx = wid.0 as usize;
+                    if !wire_coord_set[widx] {
+                        wire_coords[widx] = TileCoord { x, y };
+                        wire_coord_set[widx] = true;
+                    }
+                    if wname.starts_with("lutff_") || wname.starts_with("io_") {
+                        named_tile_wires.insert((x, y, wname.to_owned()), *wid);
                     }
                 }
                 Section::Switch {
@@ -504,10 +570,10 @@ impl Ice40Device {
                     is_buffer,
                 } => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
-                    if toks.len() < 2 {
+                    if toks.len() != 2 {
                         return Err(Ice40Error::ChipDbParse {
                             line: line_no,
-                            msg: "expected <pattern> <src_wire> in switch".into(),
+                            msg: "expected `<pattern> <src_wire>` in switch".into(),
                         });
                     }
                     if toks[0].len() != cbits.len() {
@@ -563,7 +629,6 @@ impl Ice40Device {
             return Err(Ice40Error::UnknownPackage(package.to_owned()));
         }
 
-        // Build BELs for every logic tile (8 ICESTORM_LCs) and IO tile (2 SB_IOs).
         let mut bels: Vec<Ice40Bel> = Vec::new();
         let mut io_bel_at: HashMap<(u16, u16, u8), BelId> = HashMap::new();
 
@@ -698,6 +763,9 @@ impl DeviceView for Ice40Device {
     fn bel_coord(&self, bel: BelId) -> Option<TileCoord> {
         self.bels.get(bel.0 as usize).map(|b| b.coord)
     }
+    fn bel_z(&self, bel: BelId) -> Option<u16> {
+        self.bels.get(bel.0 as usize).map(|b| b.z as u16)
+    }
     fn bel_pin_wire(&self, bel: BelId, pin: &str) -> Option<WireId> {
         self.bels
             .get(bel.0 as usize)
@@ -720,11 +788,11 @@ impl DeviceView for Ice40Device {
     }
 }
 
-/// Strict `.pcf` pin constraint parser (`set_io <signal> <pin>`).
-/// Rejects unknown flags, duplicate signal bindings, and duplicate pin bindings.
+/// Strict `.pcf` pin constraint parser (`set_io [--warn-no-port] <signal> <pin>`).
 #[derive(Debug, Default, Clone)]
 pub struct Ice40Pcf {
     pub port_to_pin: BTreeMap<String, String>,
+    pub warn_no_port: HashSet<String>,
 }
 
 impl Ice40Pcf {
@@ -744,10 +812,12 @@ impl Ice40Pcf {
                     msg: format!("unsupported PCF command `{}`", toks[0]),
                 });
             }
+            let mut warn_flag = false;
             let mut positional = Vec::new();
             for &t in &toks[1..] {
                 if t.starts_with('-') {
                     if t == "--warn-no-port" {
+                        warn_flag = true;
                         continue;
                     }
                     return Err(Ice40Error::PcfParse {
@@ -774,17 +844,21 @@ impl Ice40Pcf {
             if let Some(prev_sig) = used_pins.get(&pin) {
                 return Err(Ice40Error::PcfParse {
                     line: line_no,
-                    msg: format!("duplicate PCF binding for pin `{pin}` (already bound to `{prev_sig}`)"),
+                    msg: format!(
+                        "duplicate PCF binding for pin `{pin}` (already bound to `{prev_sig}`)"
+                    ),
                 });
             }
             used_pins.insert(pin.clone(), sig.clone());
+            if warn_flag {
+                out.warn_no_port.insert(sig.clone());
+            }
             out.port_to_pin.insert(sig, pin);
         }
         Ok(out)
     }
 }
 
-/// Shared logic-tile control set on iCE40 (all 8 LCs in a tile share CLK/CEN/SR/NegClk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TileControlSet {
     clk: Option<NetId>,
@@ -825,7 +899,6 @@ impl Arch for Ice40Arch {
         bel_kind == cell_kind
     }
 
-    /// Enforce iCE40 logic-tile shared `CLK`/`CEN`/`SR`/`NegClk` control-set legality.
     fn check_placement_legality(
         &self,
         db: &dyn DeviceView,
@@ -839,6 +912,16 @@ impl Arch for Ice40Arch {
             let cell = &netlist.cells[cid.0 as usize];
             if netlist.interner.resolve(cell.kind) != "ICESTORM_LC" {
                 continue;
+            }
+            if cell.params.get("CIN_CONST").is_some_and(|v| v == "1") {
+                let z = db
+                    .bel_z(bid)
+                    .ok_or_else(|| format!("out-of-range BEL {bid:?}"))?;
+                if z != 0 {
+                    return Err(format!(
+                        "cell {cid:?} has CIN_CONST=1 but is placed at z={z} (must be z=0)"
+                    ));
+                }
             }
             let dff_en = cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1");
             if !dff_en {
@@ -882,7 +965,6 @@ impl Arch for Ice40Arch {
     }
 }
 
-/// Strictly parse an exact-width binary string (e.g. 16-bit `LUT_INIT` or 6-bit `PIN_TYPE`).
 fn parse_exact_bin_param(s: &str, max_bits: usize, name: &str) -> Result<u32, PackError> {
     let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.len() > max_bits {
@@ -963,12 +1045,18 @@ fn classify_sb_dff(kind: &str) -> Option<DffSpec> {
     })
 }
 
+fn cell_port_signal(netlist: &Netlist, cell: &siloom_ir::Cell, port_name: &str) -> Option<Signal> {
+    cell.ports
+        .iter()
+        .find(|p| netlist.interner.resolve(p.port) == port_name)
+        .map(|p| p.signal)
+}
+
 /// Gate-1 iCE40 packer:
+/// - Packs `SB_CARRY` chains (+ fused `SB_LUT4`s) into vertical `RelativeCluster`s.
 /// - Folds constant inputs into `SB_LUT4` `LUT_INIT` and lowers to `ICESTORM_LC`.
-/// - Lowers `SB_DFF*` variants to `ICESTORM_LC` with `DFF_ENABLE=1` and pass-through LUT.
-/// - Materializes constant drivers for literal outputs / DFF inputs.
-/// - Inserts locked `SB_IO` cells for top-level module ports via `.pcf`.
-/// - Fails closed on unsupported primitives, modes, or malformed parameters.
+/// - Lowers `SB_DFF*` variants to `ICESTORM_LC` with `DFF_ENABLE=1`.
+/// - Inserts locked `SB_IO` cells and rejects surplus/typo `.pcf` bindings.
 pub struct Ice40Packer<'a> {
     pub device: &'a Ice40Device,
     pub pcf: &'a Ice40Pcf,
@@ -985,7 +1073,6 @@ impl Packer for Ice40Packer<'_> {
         out.provenance = netlist.provenance.clone();
         out.top_ports = netlist.top_ports.clone();
 
-        // Copy nets 1:1 (preserving NetIds), clearing driver/users so we rebuild cleanly.
         for n in &netlist.nets {
             let nid = out.add_net(n.hier_name.clone());
             out.nets[nid.0 as usize].is_clock = n.is_clock;
@@ -1018,15 +1105,305 @@ impl Packer for Ice40Packer<'_> {
         };
 
         let mut fixed_bels: BTreeMap<CellId, BelId> = BTreeMap::new();
+        let mut clusters: Vec<RelativeCluster> = Vec::new();
+        let mut consumed_cells: HashSet<CellId> = HashSet::new();
 
-        // 1. Lower every logical cell fail-closed.
+        // 1. Identify and pack `SB_CARRY` chains (+ fused `SB_LUT4`s consuming CO on I3).
+        let carry_cells: Vec<CellId> = netlist
+            .cells
+            .iter()
+            .filter(|c| netlist.interner.resolve(c.kind) == "SB_CARRY")
+            .map(|c| c.id)
+            .collect();
+
+        if !carry_cells.is_empty() {
+            // Map `CO net -> SB_CARRY CellId` and `CI net -> SB_CARRY CellId`.
+            let mut co_driver: HashMap<NetId, CellId> = HashMap::new();
+            let mut ci_consumer: HashMap<NetId, CellId> = HashMap::new();
+            for &cid in &carry_cells {
+                let c = &netlist.cells[cid.0 as usize];
+                if let Some(Signal::Net(co)) = cell_port_signal(netlist, c, "CO") {
+                    co_driver.insert(co, cid);
+                }
+                if let Some(Signal::Net(ci)) = cell_port_signal(netlist, c, "CI") {
+                    ci_consumer.insert(ci, cid);
+                }
+            }
+
+            // Map `I3 net -> SB_LUT4 CellId` for carry-sum LUT fusion.
+            let mut lut_by_i3: HashMap<NetId, Vec<CellId>> = HashMap::new();
+            for c in &netlist.cells {
+                if netlist.interner.resolve(c.kind) == "SB_LUT4" {
+                    if let Some(Signal::Net(i3)) = cell_port_signal(netlist, c, "I3") {
+                        lut_by_i3.entry(i3).or_default().push(c.id);
+                    }
+                }
+            }
+
+            // Find chain heads (SB_CARRY whose CI is not driven by another SB_CARRY).
+            let mut heads: Vec<CellId> = carry_cells
+                .iter()
+                .copied()
+                .filter(|&cid| {
+                    let c = &netlist.cells[cid.0 as usize];
+                    match cell_port_signal(netlist, c, "CI") {
+                        Some(Signal::Net(ci)) => !co_driver.contains_key(&ci),
+                        _ => true,
+                    }
+                })
+                .collect();
+            heads.sort();
+
+            for head in heads {
+                // Walk the chain from head -> tail.
+                let mut chain = Vec::new();
+                let mut cur = Some(head);
+                while let Some(cid) = cur {
+                    if !consumed_cells.insert(cid) {
+                        return Err(PackError::Failed("cyclic SB_CARRY chain detected".into()));
+                    }
+                    chain.push(cid);
+                    let c = &netlist.cells[cid.0 as usize];
+                    cur = match cell_port_signal(netlist, c, "CO") {
+                        Some(Signal::Net(co)) => ci_consumer.get(&co).copied(),
+                        _ => None,
+                    };
+                }
+
+                let mut chain_lcs: Vec<CellId> = Vec::new();
+                let head_ci = cell_port_signal(netlist, &netlist.cells[head.0 as usize], "CI")
+                    .ok_or_else(|| PackError::Failed("SB_CARRY missing CI port".into()))?;
+
+                // If initial CI is a fabric net, insert a carry-entry LC at slot 0:
+                // CO = maj(I1, I2, 0) = maj(ci, ci, 0) = ci!
+                let mut initial_const_ci: Option<bool> = None;
+                match head_ci {
+                    Signal::Const(ConstBit::Zero) => initial_const_ci = Some(false),
+                    Signal::Const(ConstBit::One) => initial_const_ci = Some(true),
+                    Signal::Const(ConstBit::X | ConstBit::Z) => {
+                        return Err(PackError::Failed("SB_CARRY CI cannot be X/Z".into()));
+                    }
+                    Signal::Net(ci_net) => {
+                        let entry_lc = out.add_cell(
+                            format!("$carry_entry_{}", head.0),
+                            "ICESTORM_LC",
+                        );
+                        out.cells[entry_lc.0 as usize]
+                            .params
+                            .insert("LUT_INIT".into(), "0000000000000000".into());
+                        out.cells[entry_lc.0 as usize]
+                            .params
+                            .insert("CARRY_ENABLE".into(), "1".into());
+                        out.cells[entry_lc.0 as usize]
+                            .params
+                            .insert("CIN_CONST".into(), "1".into());
+                        out.cells[entry_lc.0 as usize]
+                            .params
+                            .insert("CIN_SET".into(), "0".into());
+                        out.connect(entry_lc, "I1", PortDir::Input, ci_net)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        out.connect(entry_lc, "I2", PortDir::Input, ci_net)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        chain_lcs.push(entry_lc);
+                    }
+                }
+
+                let mut last_co_net: Option<NetId> = None;
+                for (step_idx, &carry_cid) in chain.iter().enumerate() {
+                    let c = &netlist.cells[carry_cid.0 as usize];
+                    let ci_sig = cell_port_signal(netlist, c, "CI");
+                    let i0_sig = cell_port_signal(netlist, c, "I0")
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    let i1_sig = cell_port_signal(netlist, c, "I1")
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    let co_net = match cell_port_signal(netlist, c, "CO") {
+                        Some(Signal::Net(n)) => Some(n),
+                        _ => None,
+                    };
+                    last_co_net = co_net;
+
+                    // Check if a matching SB_LUT4 consumes this carry's CI on I3 with matching I1/I2.
+                    let fused_lut: Option<CellId> = match ci_sig {
+                        Some(Signal::Net(ci_n)) => lut_by_i3.get(&ci_n).and_then(|cands| {
+                            cands.iter().copied().find(|&lcid| {
+                                if consumed_cells.contains(&lcid) {
+                                    return false;
+                                }
+                                let lc = &netlist.cells[lcid.0 as usize];
+                                cell_port_signal(netlist, lc, "I1") == Some(i0_sig)
+                                    && cell_port_signal(netlist, lc, "I2") == Some(i1_sig)
+                            })
+                        }),
+                        _ => None,
+                    };
+
+                    let lc_cid = out.add_cell(c.hier_name.clone(), "ICESTORM_LC");
+                    out.cells[lc_cid.0 as usize]
+                        .params
+                        .insert("CARRY_ENABLE".into(), "1".into());
+                    if step_idx == 0 {
+                        if let Some(set_val) = initial_const_ci {
+                            out.cells[lc_cid.0 as usize]
+                                .params
+                                .insert("CIN_CONST".into(), "1".into());
+                            out.cells[lc_cid.0 as usize]
+                                .params
+                                .insert("CIN_SET".into(), if set_val { "1" } else { "0" }.into());
+                        }
+                    }
+
+                    // Determine LUT_INIT (either from fused SB_LUT4 or 0x0000).
+                    let mut lut_init: u16 = 0;
+                    if let Some(lcid) = fused_lut {
+                        consumed_cells.insert(lcid);
+                        let lcell = &netlist.cells[lcid.0 as usize];
+                        let raw_init = lcell.params.get("LUT_INIT").ok_or_else(|| {
+                            PackError::Failed(format!("SB_LUT4 `{}` missing LUT_INIT", lcell.hier_name))
+                        })?;
+                        lut_init = parse_exact_bin_param(raw_init, 16, "LUT_INIT")? as u16;
+                        if let Some(sig_i0) = cell_port_signal(netlist, lcell, "I0") {
+                            match sig_i0 {
+                                Signal::Net(n) => out
+                                    .connect(lc_cid, "I0", PortDir::Input, n)
+                                    .map_err(|e| PackError::Failed(e.to_string()))?,
+                                Signal::Const(ConstBit::Zero) => {
+                                    lut_init = fold_lut4_const(lut_init, 0, false);
+                                }
+                                Signal::Const(ConstBit::One) => {
+                                    lut_init = fold_lut4_const(lut_init, 0, true);
+                                }
+                                Signal::Const(ConstBit::X | ConstBit::Z) => {
+                                    return Err(PackError::Failed("X/Z on fused LUT I0".into()));
+                                }
+                            }
+                        }
+                        if let Some(Signal::Net(o_net)) = cell_port_signal(netlist, lcell, "O") {
+                            out.connect(lc_cid, "O", PortDir::Output, o_net)
+                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                        }
+                        if let Some(Signal::Net(ci_n)) = ci_sig {
+                            // Dedicated lutff_{prev}/cout -> lutff_{cur}/in_3 PIP routes this!
+                            out.connect(lc_cid, "I3", PortDir::Input, ci_n)
+                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                        }
+                    }
+
+                    // Wire I1 (carry.I0) and I2 (carry.I1); materialize constants because
+                    // carry logic directly reads physical I1/I2 wires (cannot fold into LUT_INIT).
+                    for (port_name, sig) in [("I1", i0_sig), ("I2", i1_sig)] {
+                        let nid = match sig {
+                            Signal::Net(n) => n,
+                            Signal::Const(ConstBit::Zero) => get_const_net(&mut out, false)?,
+                            Signal::Const(ConstBit::One) => get_const_net(&mut out, true)?,
+                            Signal::Const(ConstBit::X | ConstBit::Z) => {
+                                return Err(PackError::Failed(format!(
+                                    "X/Z constant on SB_CARRY `{}` {port_name}",
+                                    c.hier_name
+                                )));
+                            }
+                        };
+                        out.connect(lc_cid, port_name, PortDir::Input, nid)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                    }
+
+                    out.cells[lc_cid.0 as usize]
+                        .params
+                        .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
+
+                    if let Some(co_n) = co_net {
+                        out.connect(lc_cid, "COUT", PortDir::Output, co_n)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                    }
+                    chain_lcs.push(lc_cid);
+                }
+
+                // Append the final carry-sum SB_LUT4 consuming `last_co_net` on I3 (if any)
+                // directly above the last carry LC so `lutff_{last}/cout -> lutff_{last+1}/in_3` routes!
+                if let Some(co_n) = last_co_net {
+                    if let Some(cands) = lut_by_i3.get(&co_n) {
+                        if let Some(&tail_lcid) =
+                            cands.iter().find(|&&lcid| !consumed_cells.contains(&lcid))
+                        {
+                            consumed_cells.insert(tail_lcid);
+                            let lcell = &netlist.cells[tail_lcid.0 as usize];
+                            let raw_init = lcell.params.get("LUT_INIT").ok_or_else(|| {
+                                PackError::Failed(format!(
+                                    "SB_LUT4 `{}` missing LUT_INIT",
+                                    lcell.hier_name
+                                ))
+                            })?;
+                            let mut lut_init =
+                                parse_exact_bin_param(raw_init, 16, "LUT_INIT")? as u16;
+                            let tail_lc = out.add_cell(lcell.hier_name.clone(), "ICESTORM_LC");
+                            for p in &lcell.ports {
+                                let pname = netlist.interner.resolve(p.port);
+                                match p.signal {
+                                    Signal::Net(nid) => out
+                                        .connect(tail_lc, pname, p.dir, nid)
+                                        .map_err(|e| PackError::Failed(e.to_string()))?,
+                                    Signal::Const(ConstBit::Zero) => {
+                                        let idx = match pname {
+                                            "I0" => 0,
+                                            "I1" => 1,
+                                            "I2" => 2,
+                                            "I3" => 3,
+                                            _ => continue,
+                                        };
+                                        lut_init = fold_lut4_const(lut_init, idx, false);
+                                    }
+                                    Signal::Const(ConstBit::One) => {
+                                        let idx = match pname {
+                                            "I0" => 0,
+                                            "I1" => 1,
+                                            "I2" => 2,
+                                            "I3" => 3,
+                                            _ => continue,
+                                        };
+                                        lut_init = fold_lut4_const(lut_init, idx, true);
+                                    }
+                                    Signal::Const(ConstBit::X | ConstBit::Z) => {
+                                        return Err(PackError::Failed("X/Z on tail LUT".into()));
+                                    }
+                                }
+                            }
+                            out.cells[tail_lc.0 as usize]
+                                .params
+                                .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
+                            chain_lcs.push(tail_lc);
+                        }
+                    }
+                }
+
+                // Emit RelativeCluster wrapping 8 LCs per logic tile vertically `(dx=0, dy=slot/8, dz=slot%8)`.
+                if !chain_lcs.is_empty() {
+                    let root = chain_lcs[0];
+                    let members = chain_lcs[1..]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &cid)| {
+                            let slot = i + 1;
+                            (cid, 0i16, (slot / 8) as i16, (slot % 8) as i16)
+                        })
+                        .collect();
+                    clusters.push(RelativeCluster {
+                        root,
+                        require_root_z: Some(0),
+                        members,
+                    });
+                }
+            }
+        }
+
+        // 2. Lower remaining unconsumed logical cells fail-closed.
         for cell in &netlist.cells {
+            if consumed_cells.contains(&cell.id) {
+                continue;
+            }
             let kind = netlist.interner.resolve(cell.kind);
             if kind == "SB_LUT4" {
-                let raw_init = cell
-                    .params
-                    .get("LUT_INIT")
-                    .ok_or_else(|| PackError::Failed(format!("SB_LUT4 `{}` missing LUT_INIT", cell.hier_name)))?;
+                let raw_init = cell.params.get("LUT_INIT").ok_or_else(|| {
+                    PackError::Failed(format!("SB_LUT4 `{}` missing LUT_INIT", cell.hier_name))
+                })?;
                 let mut lut_init = parse_exact_bin_param(raw_init, 16, "LUT_INIT")? as u16;
                 let mut net_conns: Vec<(&str, PortDir, NetId)> = Vec::new();
 
@@ -1072,7 +1449,6 @@ impl Packer for Ice40Packer<'_> {
                 }
             } else if let Some(dff) = classify_sb_dff(kind) {
                 let cid = out.add_cell(cell.hier_name.clone(), "ICESTORM_LC");
-                // Pass-through LUT4 on I0: F = I0 -> 0xAAAA.
                 out.cells[cid.0 as usize]
                     .params
                     .insert("LUT_INIT".into(), "1010101010101010".into());
@@ -1132,7 +1508,8 @@ impl Packer for Ice40Packer<'_> {
             }
         }
 
-        // 2. Insert SB_IO cells for all top-level ports (materializing constant outputs).
+        // 3. Insert SB_IO cells for top-level ports and reject surplus/typo PCF entries.
+        let mut matched_pcf_ports: HashSet<String> = HashSet::new();
         let top_ports = out.top_ports.clone();
         for tp in &top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
@@ -1144,6 +1521,7 @@ impl Packer for Ice40Packer<'_> {
                 let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
                     PackError::Failed(format!("missing PCF `set_io` for top port `{port_key}`"))
                 })?;
+                matched_pcf_ports.insert(port_key.clone());
                 let bel_id = self
                     .device
                     .pin_bel(pin_name)
@@ -1190,8 +1568,17 @@ impl Packer for Ice40Packer<'_> {
             }
         }
 
+        for pcf_port in self.pcf.port_to_pin.keys() {
+            if !matched_pcf_ports.contains(pcf_port) && !self.pcf.warn_no_port.contains(pcf_port) {
+                return Err(PackError::Failed(format!(
+                    "PCF binds unknown port `{pcf_port}` (not in top module; pass `--warn-no-port` if intentional)"
+                )));
+            }
+        }
+
         let mut pd = PackedDesign::from_netlist(out);
         pd.fixed_bels = fixed_bels;
+        pd.clusters = clusters;
         Ok(pd)
     }
 }
@@ -1212,7 +1599,6 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
         let w = self.device.meta.width as usize;
         let h = self.device.meta.height as usize;
 
-        // Track `Option<bool>` per config bit so any conflicting 0 vs 1 write fails closed!
         let mut grid: Vec<Vec<Vec<Vec<Option<bool>>>>> = vec![vec![Vec::new(); w]; h];
         for y in 0..h {
             for x in 0..w {
@@ -1261,14 +1647,18 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                          bit_idx: Option<usize>,
                          val: bool|
          -> Result<(), EmitError> {
-            let desc = self.device.tile_bits.get(&tk).ok_or_else(|| {
-                EmitError::Failed(format!("missing tile_bits for {tk:?}"))
-            })?;
+            let desc = self
+                .device
+                .tile_bits
+                .get(&tk)
+                .ok_or_else(|| EmitError::Failed(format!("missing tile_bits for {tk:?}")))?;
             let cbits = desc.entries.get(entry_name).ok_or_else(|| {
                 EmitError::Failed(format!("missing config entry `{entry_name}` in {tk:?}"))
             })?;
             if let Some(idx) = bit_idx {
-                let cb = cbits[idx];
+                let cb = *cbits.get(idx).ok_or_else(|| {
+                    EmitError::Failed(format!("cbit index {idx} out of range for `{entry_name}`"))
+                })?;
                 write_bit(grid, x, y, cb, val, entry_name)?;
             } else {
                 for &cb in cbits {
@@ -1306,45 +1696,32 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                             | TileKind::Dsp2
                             | TileKind::Dsp3
                             | TileKind::IpCon
-                    ) {
-                        // UP5K exception: tile (25, 14) leaves IPCON defaults unset unless DSP carry out used.
-                        if !(x == 25 && y == 14) {
-                            for lc_idx in 0..8 {
-                                let lc_name = format!("LC_{lc_idx}");
-                                for i in 0..16 {
-                                    let bit_val = (i % 8) >= 4;
-                                    if bit_val {
-                                        set_entry(
-                                            &mut grid,
-                                            x,
-                                            y,
-                                            tk,
-                                            &lc_name,
-                                            Some(LUT_PERM[i]),
-                                            true,
-                                        )?;
-                                    }
+                    ) && !(x == 25 && y == 14)
+                    {
+                        for lc_idx in 0..8 {
+                            let lc_name = format!("LC_{lc_idx}");
+                            for i in 0..16 {
+                                if (i % 8) >= 4 {
+                                    set_entry(
+                                        &mut grid,
+                                        x,
+                                        y,
+                                        tk,
+                                        &lc_name,
+                                        Some(LUT_PERM[i]),
+                                        true,
+                                    )?;
                                 }
-                                let casc = match tk {
-                                    TileKind::IpCon => {
-                                        format!("Cascade.IPCON_LC0{lc_idx}_inmux02_5")
-                                    }
-                                    TileKind::Dsp0 => {
-                                        format!("Cascade.MULT0_LC0{lc_idx}_inmux02_5")
-                                    }
-                                    TileKind::Dsp1 => {
-                                        format!("Cascade.MULT1_LC0{lc_idx}_inmux02_5")
-                                    }
-                                    TileKind::Dsp2 => {
-                                        format!("Cascade.MULT2_LC0{lc_idx}_inmux02_5")
-                                    }
-                                    TileKind::Dsp3 => {
-                                        format!("Cascade.MULT3_LC0{lc_idx}_inmux02_5")
-                                    }
-                                    _ => unreachable!(),
-                                };
-                                set_entry(&mut grid, x, y, tk, &casc, None, true)?;
                             }
+                            let casc = match tk {
+                                TileKind::IpCon => format!("Cascade.IPCON_LC0{lc_idx}_inmux02_5"),
+                                TileKind::Dsp0 => format!("Cascade.MULT0_LC0{lc_idx}_inmux02_5"),
+                                TileKind::Dsp1 => format!("Cascade.MULT1_LC0{lc_idx}_inmux02_5"),
+                                TileKind::Dsp2 => format!("Cascade.MULT2_LC0{lc_idx}_inmux02_5"),
+                                TileKind::Dsp3 => format!("Cascade.MULT3_LC0{lc_idx}_inmux02_5"),
+                                _ => unreachable!(),
+                            };
+                            set_entry(&mut grid, x, y, tk, &casc, None, true)?;
                         }
                     }
                 }
@@ -1373,10 +1750,13 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         .transpose()
                         .map_err(|e| EmitError::Failed(e.to_string()))?
                         .unwrap_or(0);
+                    let carry_en = cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1");
                     let dff_en = cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1");
                     let set_noreset = cell.params.get("SET_NORESET").is_some_and(|v| v == "1");
                     let async_sr = cell.params.get("ASYNC_SR").is_some_and(|v| v == "1");
                     let neg_clk = cell.params.get("NEG_CLK").is_some_and(|v| v == "1");
+                    let cin_const = cell.params.get("CIN_CONST").is_some_and(|v| v == "1");
+                    let cin_set = cell.params.get("CIN_SET").is_some_and(|v| v == "1");
 
                     let mut lc = [false; 20];
                     for i in 0..16 {
@@ -1384,6 +1764,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                             lc[LUT_PERM[i]] = true;
                         }
                     }
+                    lc[8] = carry_en;
                     lc[9] = dff_en;
                     lc[18] = set_noreset;
                     lc[19] = async_sr;
@@ -1394,6 +1775,9 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                     }
                     if dff_en {
                         set_entry(&mut grid, x, y, TileKind::Logic, "NegClk", None, neg_clk)?;
+                    }
+                    if cin_const {
+                        set_entry(&mut grid, x, y, TileKind::Logic, "CarryInSet", None, cin_set)?;
                     }
                 }
                 "SB_IO" => {
@@ -1410,7 +1794,6 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         let entry = format!("IOB_{z}.PINTYPE_{i}");
                         set_entry(&mut grid, x, y, TileKind::Io, &entry, None, val)?;
                     }
-                    // Derive input_en from actual D_IN_0 / D_IN_1 connectivity.
                     let input_en = cell.ports.iter().any(|p| {
                         matches!(
                             packed.netlist.interner.resolve(p.port),
@@ -1429,7 +1812,6 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                             None,
                             input_en,
                         )?;
-                        // Pullup disabled by default (REN=true on used UP5K pads).
                         set_entry(
                             &mut grid,
                             ierx as usize,
@@ -1465,7 +1847,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
             }
         }
 
-        // Unused pads: match nextpnr's UP5K default (IE=false, REN=false, cf_bit=true).
+        // Unused pads: IE=false, REN=false, cf_bit_35/39 left unset (matches nextpnr UP5K).
         for (&(iox, ioy, ioz), &(ierx, iery, ierz)) in &self.device.ieren {
             if !used_io_locs.contains(&(iox, ioy, ioz)) {
                 set_entry(
@@ -1489,7 +1871,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
             }
         }
 
-        // 3. Emit all routed PIP config bits, checking BOTH 0 and 1 bits of every mux pattern!
+        // 3. Emit all routed PIP config bits, checking BOTH 0 and 1 bits of every mux pattern.
         for (&net_id, pips) in &pr.net_pips {
             for &pip_id in pips {
                 let pip = self.device.pips.get(pip_id.0 as usize).ok_or_else(|| {
@@ -1533,13 +1915,34 @@ mod tests {
     use super::*;
     use siloom_physdb::archcheck;
 
+    fn minimal_logic_chipdb() -> &'static str {
+        "\
+.device test 2 2 6
+.pins p1
+a 0 0 0
+.logic_tile 1 1
+.logic_tile_bits 20 2
+LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[2] B1[3] B1[4] B1[5] B1[6] B1[7] B1[8] B1[9]
+.net 0
+1 1 lutff_0/in_0
+.net 1
+1 1 lutff_0/out
+.net 2
+1 1 sp0
+.net 3
+1 1 sp1
+.net 4
+1 1 lutff_global/clk
+.routing 1 1 0 B0[0] B0[1]
+01 2
+10 3
+"
+    }
+
     #[test]
     fn folds_lut4_constants_accurately() {
-        // NAND(I0, I1): only 0 when I0=1 & I1=1 (bits 3, 7, 11, 15 are 0 -> 0x7777).
         let nand_i0_i1: u16 = 0b0111_0111_0111_0111;
-        // Fix I0 = 1 -> becomes !I1 (bit 1 = 0 -> 1, bit 1 = 1 -> 0 -> 0x3333).
         assert_eq!(fold_lut4_const(nand_i0_i1, 0, true), 0b0011_0011_0011_0011);
-        // Fix I0 = 0 -> becomes constant 1 (0xFFFF).
         assert_eq!(fold_lut4_const(nand_i0_i1, 0, false), 0xFFFF);
     }
 
@@ -1549,36 +1952,16 @@ mod tests {
         assert!(Ice40Pcf::parse("set_io a 6\nset_io a 9").is_err());
         assert!(Ice40Pcf::parse("set_io a 6\nset_io b 6").is_err());
         let ok = Ice40Pcf::parse("set_io --warn-no-port a 6\nset_io b 9").unwrap();
-        assert_eq!(ok.port_to_pin["a"], "6");
-        assert_eq!(ok.port_to_pin["b"], "9");
+        assert!(ok.warn_no_port.contains("a"));
+        assert!(!ok.warn_no_port.contains("b"));
     }
 
     #[test]
     fn emitter_rejects_conflicting_mux_selections() {
-        let chipdb = "\
-.device test 2 2 4
-.pins p1
-a 0 0 0
-.logic_tile 1 1
-.logic_tile_bits 4 2
-LC_0 B0[0] B0[1]
-.net 0
-1 1 lutff_0/in_0
-.net 1
-1 1 lutff_0/out
-.net 2
-1 1 sp0
-.net 3
-1 1 sp1
-.routing 1 1 0 B0[0] B0[1]
-01 2
-10 3
-";
-        let dev = Ice40Device::from_icestorm_chipdb(chipdb, "p1").unwrap();
+        let dev = Ice40Device::from_icestorm_chipdb(minimal_logic_chipdb(), "p1").unwrap();
         let nl = Netlist::new("conflict");
         let packed = PackedDesign::from_netlist(nl);
         let mut pr = PlacedRouted::default();
-        // Select BOTH PIPs (pattern 01 and pattern 10) on the same mux!
         pr.net_pips.insert(NetId(0), vec![PipId(0), PipId(1)]);
 
         let emitter = Ice40Emitter { device: &dev };
@@ -1588,25 +1971,7 @@ LC_0 B0[0] B0[1]
 
     #[test]
     fn archcheck_rejects_incompatible_tile_clocks() {
-        let chipdb = "\
-.device test 2 2 6
-.pins p1
-a 0 0 0
-.logic_tile 1 1
-.logic_tile_bits 4 2
-LC_0 B0[0]
-.net 0
-1 1 lutff_0/in_0
-.net 1
-1 1 lutff_0/out
-.net 2
-1 1 lutff_1/in_0
-.net 3
-1 1 lutff_1/out
-.net 4
-1 1 lutff_global/clk
-";
-        let dev = Ice40Device::from_icestorm_chipdb(chipdb, "p1").unwrap();
+        let dev = Ice40Device::from_icestorm_chipdb(minimal_logic_chipdb(), "p1").unwrap();
         let arch = Ice40Arch;
         let mut nl = Netlist::new("clk_conflict");
         let clk_a = nl.add_net("clk_a");
@@ -1620,7 +1985,6 @@ LC_0 B0[0]
 
         let packed = PackedDesign::from_netlist(nl);
         let mut pr = PlacedRouted::default();
-        // Place both FFs in the SAME logic tile (1,1) at z=0 and z=1.
         pr.cell_to_bel.insert(c0, BelId(0));
         pr.cell_to_bel.insert(c1, BelId(1));
 

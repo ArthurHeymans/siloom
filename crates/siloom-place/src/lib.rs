@@ -225,13 +225,107 @@ impl Placer for BaselinePlacer {
         let mut state = PhysState::new(netlist.cells.len(), db.num_bels());
 
         // 1. Place fixed BEL locks first.
+        let mut partial_map: BTreeMap<CellId, BelId> = BTreeMap::new();
         for (&cell, &bel) in &packed.fixed_bels {
             state.place_cell(cell, bel, None)?;
+            partial_map.insert(cell, bel);
         }
 
-        // 2. Deterministic legal assignment for remaining cells, honoring
-        //    architecture-specific tile legality (e.g. shared CLK/CEN/SR).
-        let mut partial_map: BTreeMap<CellId, BelId> = packed.fixed_bels.clone();
+        // Build `(x, y, z, kind) -> BelId` lookup for O(1) cluster placement.
+        let mut bel_by_loc: std::collections::HashMap<(u16, u16, u16, &str), BelId> =
+            std::collections::HashMap::new();
+        for idx in 0..db.num_bels() {
+            let bid = BelId(idx as u32);
+            if let (Some(c), Some(z), Some(k)) = (db.bel_coord(bid), db.bel_z(bid), db.bel_kind(bid))
+            {
+                bel_by_loc.insert((c.x, c.y, z, k), bid);
+            }
+        }
+
+        // 2. Place relative placement clusters (e.g. carry chains) atomically.
+        for cluster in &packed.clusters {
+            let root_kind = netlist
+                .interner
+                .resolve(netlist.cells[cluster.root.0 as usize].kind);
+            let mut placed_cluster = false;
+
+            'candidate: for idx in 0..db.num_bels() {
+                let root_bel = BelId(idx as u32);
+                if state.bel_to_cell[idx].is_some() {
+                    continue;
+                }
+                let Some(bk) = db.bel_kind(root_bel) else {
+                    continue;
+                };
+                if !arch.bel_accepts_cell(bk, root_kind) {
+                    continue;
+                }
+                let (Some(rc), Some(rz)) = (db.bel_coord(root_bel), db.bel_z(root_bel)) else {
+                    continue;
+                };
+                if let Some(req_z) = cluster.require_root_z {
+                    if rz != req_z {
+                        continue;
+                    }
+                }
+
+                // Resolve all member BELs relative to `(rc.x, rc.y, rz)`.
+                let mut assignments: Vec<(CellId, BelId)> =
+                    Vec::with_capacity(1 + cluster.members.len());
+                assignments.push((cluster.root, root_bel));
+                let mut used_in_cand = std::collections::HashSet::new();
+                used_in_cand.insert(root_bel);
+
+                for &(m_cell, dx, dy, dz) in &cluster.members {
+                    let tx = rc.x as i32 + dx as i32;
+                    let ty = rc.y as i32 + dy as i32;
+                    let tz = rz as i32 + dz as i32;
+                    if tx < 0 || ty < 0 || tz < 0 {
+                        continue 'candidate;
+                    }
+                    let m_kind = netlist
+                        .interner
+                        .resolve(netlist.cells[m_cell.0 as usize].kind);
+                    let Some(&m_bel) =
+                        bel_by_loc.get(&(tx as u16, ty as u16, tz as u16, m_kind))
+                    else {
+                        continue 'candidate;
+                    };
+                    if state.bel_to_cell[m_bel.0 as usize].is_some()
+                        || !used_in_cand.insert(m_bel)
+                    {
+                        continue 'candidate;
+                    }
+                    assignments.push((m_cell, m_bel));
+                }
+
+                // Check architecture legality on the whole cluster.
+                for &(c, b) in &assignments {
+                    partial_map.insert(c, b);
+                }
+                if arch.check_placement_legality(db, packed, &partial_map).is_ok() {
+                    for &(c, b) in &assignments {
+                        state.place_cell(c, b, None)?;
+                    }
+                    placed_cluster = true;
+                    break;
+                } else {
+                    for &(c, _) in &assignments {
+                        partial_map.remove(&c);
+                    }
+                }
+            }
+
+            if !placed_cluster {
+                return Err(PlaceError::InsufficientBels {
+                    kind: format!("cluster({root_kind}, len={})", 1 + cluster.members.len()),
+                    need: 1 + cluster.members.len(),
+                    avail: 0,
+                });
+            }
+        }
+
+        // 3. Deterministic legal assignment for remaining unclustered cells.
         for cell in &netlist.cells {
             if state.cell_to_bel[cell.id.0 as usize].is_some() {
                 continue;

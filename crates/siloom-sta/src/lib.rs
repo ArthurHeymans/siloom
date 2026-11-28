@@ -1,5 +1,6 @@
 //! Shared incremental Static Timing Analysis (STA) engine:
 //! - Sink-specific driver-to-sink delays along each net's routed tree.
+//! - Real clock-target-to-net binding (separating clock `name` from `target`).
 //! - Architecture-driven endpoint & clock-port semantics.
 //! - Fail-closed combinational loop detection & explicit SDC subset.
 
@@ -12,6 +13,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClockConstraint {
     pub name: String,
+    pub target: String,
     pub period_ps: i32,
 }
 
@@ -58,6 +60,7 @@ impl SdcConstraints {
                 "create_clock" => {
                     let mut period_ns: Option<f64> = None;
                     let mut name: Option<String> = None;
+                    let mut target: Option<String> = None;
                     let mut i = 1;
                     while i < toks.len() {
                         match toks[i] {
@@ -87,9 +90,10 @@ impl SdcConstraints {
                                 )));
                             }
                             other => {
-                                if name.is_none() {
-                                    name = Some(other.to_owned());
+                                if target.is_some() {
+                                    return Err(SdcError::Malformed(line.to_owned()));
                                 }
+                                target = Some(other.to_owned());
                             }
                         }
                         i += 1;
@@ -98,11 +102,13 @@ impl SdcConstraints {
                         .ok_or_else(|| SdcError::Malformed(line.to_owned()))?
                         * 1000.0)
                         .round() as i32;
-                    let clk_name = name.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    let tgt = target.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    let clk_name = name.unwrap_or_else(|| tgt.clone());
                     out.clocks.insert(
                         clk_name.clone(),
                         ClockConstraint {
                             name: clk_name,
+                            target: tgt,
                             period_ps,
                         },
                     );
@@ -119,14 +125,16 @@ pub type SinkPinKey = (CellId, String);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TimingReport {
-    /// Worst Negative Slack (setup), in picoseconds.
+    /// Worst Negative Slack (setup) across constrained endpoints, in picoseconds.
     pub wns_ps: i32,
     /// Worst Hold Slack, in picoseconds.
     pub whs_ps: i32,
     /// Estimated Fmax in MHz (derived from worst endpoint arrival).
     pub fmax_mhz: u32,
-    /// Number of endpoints lacking a clock constraint.
+    /// Number of data capture endpoints lacking a matching clock constraint.
     pub unconstrained_endpoints: usize,
+    /// SDC clock targets that matched no net in the netlist.
+    pub unmatched_clocks: Vec<String>,
     /// Arrival time at each net's driver pin (max corner, ps).
     pub driver_arrival_max: BTreeMap<NetId, DelayPs>,
     /// Arrival time at each sink pin (max corner, ps) including sink-specific route delay.
@@ -169,7 +177,6 @@ pub struct StaEngine {
 }
 
 impl StaEngine {
-    /// Compute driver-to-sink routed delay for every wire reachable along `net`'s PIPs.
     fn routed_wire_delays(
         db: &dyn DeviceView,
         packed: &PackedDesign,
@@ -205,7 +212,6 @@ impl StaEngine {
             }
         }
 
-        // BFS along the routed tree from driver wire to accumulate sink-specific path delays.
         let mut delays: HashMap<WireId, DelayPair> = HashMap::new();
         let mut q = VecDeque::new();
         delays.insert(drv_wire, DelayPair::default());
@@ -293,29 +299,65 @@ impl StaEngine {
         netlist: &Netlist,
         sdc: &SdcConstraints,
     ) -> TimingReport {
-        let period_ps = sdc.clocks.values().map(|c| c.period_ps).min();
+        // Resolve each SDC clock target to its net in the netlist.
+        let mut net_name_to_id: HashMap<&str, NetId> = HashMap::new();
+        for n in &netlist.nets {
+            net_name_to_id.insert(n.hier_name.as_str(), n.id);
+        }
+        let mut net_to_period: HashMap<NetId, i32> = HashMap::new();
+        let mut unmatched_clocks = Vec::new();
+        for clk in sdc.clocks.values() {
+            if let Some(&nid) = net_name_to_id.get(clk.target.as_str()) {
+                net_to_period
+                    .entry(nid)
+                    .and_modify(|p| *p = (*p).min(clk.period_ps))
+                    .or_insert(clk.period_ps);
+            } else {
+                unmatched_clocks.push(clk.target.clone());
+            }
+        }
+
         let mut worst_path_max = 0i32;
         let mut worst_path_min = i32::MAX;
+        let mut worst_slack = i32::MAX;
         let mut unconstrained = 0usize;
 
         for cell in &netlist.cells {
             let kind = netlist.interner.resolve(cell.kind);
-            if arch.is_timing_endpoint(netlist, cell) {
-                for p in &cell.ports {
-                    if p.dir == PortDir::Input {
-                        let pname = netlist.interner.resolve(p.port);
-                        if arch.is_clock_port(kind, pname) {
-                            continue;
+            if !arch.is_timing_endpoint(netlist, cell) {
+                continue;
+            }
+            // Find the clock net connected to this endpoint cell (if any).
+            let mut cell_clk_net: Option<NetId> = None;
+            for p in &cell.ports {
+                if p.dir == PortDir::Input {
+                    let pname = netlist.interner.resolve(p.port);
+                    if arch.is_clock_port(kind, pname) {
+                        if let Signal::Net(nid) = p.signal {
+                            cell_clk_net = Some(nid);
+                            break;
                         }
-                        if let Signal::Net(_) = p.signal {
-                            let key = (cell.id, pname.to_owned());
-                            let arr_max = self.sink_arrival_max.get(&key).map_or(0, |d| d.0);
-                            let arr_min = self.sink_arrival_min.get(&key).map_or(0, |d| d.0);
-                            worst_path_max = worst_path_max.max(arr_max);
-                            worst_path_min = worst_path_min.min(arr_min);
-                            if period_ps.is_none() {
-                                unconstrained += 1;
-                            }
+                    }
+                }
+            }
+            let cell_period = cell_clk_net.and_then(|nid| net_to_period.get(&nid).copied());
+
+            for p in &cell.ports {
+                if p.dir == PortDir::Input {
+                    let pname = netlist.interner.resolve(p.port);
+                    if arch.is_clock_port(kind, pname) {
+                        continue;
+                    }
+                    if let Signal::Net(_) = p.signal {
+                        let key = (cell.id, pname.to_owned());
+                        let arr_max = self.sink_arrival_max.get(&key).map_or(0, |d| d.0);
+                        let arr_min = self.sink_arrival_min.get(&key).map_or(0, |d| d.0);
+                        worst_path_max = worst_path_max.max(arr_max);
+                        worst_path_min = worst_path_min.min(arr_min);
+                        if let Some(period) = cell_period {
+                            worst_slack = worst_slack.min(period - arr_max);
+                        } else {
+                            unconstrained += 1;
                         }
                     }
                 }
@@ -325,10 +367,10 @@ impl StaEngine {
         if worst_path_min == i32::MAX {
             worst_path_min = 0;
         }
-
-        let wns_ps = match period_ps {
-            Some(p) => p - worst_path_max,
-            None => 0,
+        let wns_ps = if worst_slack == i32::MAX {
+            0
+        } else {
+            worst_slack
         };
         let whs_ps = worst_path_min;
         let fmax_mhz = if worst_path_max > 0 {
@@ -342,6 +384,7 @@ impl StaEngine {
             whs_ps,
             fmax_mhz,
             unconstrained_endpoints: unconstrained,
+            unmatched_clocks,
             driver_arrival_max: self.driver_arrival_max.clone(),
             sink_arrival_max: self.sink_arrival_max.clone(),
             sink_arrival_min: self.sink_arrival_min.clone(),
@@ -377,7 +420,6 @@ impl TimingEngine for StaEngine {
     ) -> Result<TimingReport, StaError> {
         let netlist = &packed.netlist;
 
-        // 1. Collect the full dirty combinational cone starting from `dirty_nets`.
         let mut cone: BTreeSet<NetId> = BTreeSet::new();
         let mut bfs = VecDeque::new();
         for &n in dirty_nets {
@@ -403,7 +445,6 @@ impl TimingEngine for StaEngine {
             }
         }
 
-        // 2. Topological sort (Kahn's algorithm) over `cone` — detects combinational loops!
         let mut indegree: BTreeMap<NetId, usize> = cone.iter().map(|&n| (n, 0)).collect();
         let mut edges: BTreeMap<NetId, Vec<NetId>> = BTreeMap::new();
         for &nid in &cone {
@@ -450,7 +491,6 @@ impl TimingEngine for StaEngine {
             return Err(StaError::CombinationalLoop(loop_net));
         }
 
-        // 3. Propagate exact driver + sink-specific routed delays in topological order.
         for nid in topo {
             let drv_d = self.compute_driver_arrival(arch, netlist, nid);
             self.driver_arrival_max.insert(nid, drv_d.max);
@@ -523,21 +563,85 @@ mod tests {
     }
 
     #[test]
+    fn wrong_clock_target_reports_unmatched_and_unconstrained() {
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = MockArch;
+        let mut nl = Netlist::new("clk_mismatch");
+        let clk = nl.add_net("clk");
+        let d = nl.add_net("d");
+        let f0 = nl.add_cell("f0", "DFF");
+        let f1 = nl.add_cell("f1", "DFF");
+        nl.connect(f0, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(f0, "Q", PortDir::Output, d).unwrap();
+        nl.connect(f1, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(f1, "D", PortDir::Input, d).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 definitely_not_clk")
+            .unwrap();
+        let mut sta = StaEngine::default();
+        let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+        assert_eq!(rep.unmatched_clocks, vec!["definitely_not_clk"]);
+        assert_eq!(rep.unconstrained_endpoints, 1);
+    }
+
+    #[test]
+    fn two_clocks_apply_independent_periods_per_endpoint() {
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = MockArch;
+        let mut nl = Netlist::new("two_clk");
+        let clk_fast = nl.add_net("clk_fast");
+        let clk_slow = nl.add_net("clk_slow");
+        let d_fast = nl.add_net("d_fast");
+        let d_slow = nl.add_net("d_slow");
+
+        let f0 = nl.add_cell("f0", "DFF");
+        let f1 = nl.add_cell("f1", "DFF");
+        nl.connect(f0, "CLK", PortDir::Input, clk_fast).unwrap();
+        nl.connect(f0, "Q", PortDir::Output, d_fast).unwrap();
+        nl.connect(f1, "CLK", PortDir::Input, clk_fast).unwrap();
+        nl.connect(f1, "D", PortDir::Input, d_fast).unwrap();
+
+        let s0 = nl.add_cell("s0", "DFF");
+        let s1 = nl.add_cell("s1", "DFF");
+        nl.connect(s0, "CLK", PortDir::Input, clk_slow).unwrap();
+        nl.connect(s0, "Q", PortDir::Output, d_slow).unwrap();
+        nl.connect(s1, "CLK", PortDir::Input, clk_slow).unwrap();
+        nl.connect(s1, "D", PortDir::Input, d_slow).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        let sdc = SdcConstraints::parse_subset(
+            "create_clock -period 1.0 -name fast clk_fast\ncreate_clock -period 20.0 -name slow clk_slow",
+        )
+        .unwrap();
+        let mut sta = StaEngine::default();
+        let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+        assert!(rep.unmatched_clocks.is_empty());
+        assert_eq!(rep.unconstrained_endpoints, 0);
+        // Fast clock is 1000ps, DFF clk->q is 200ps -> slack on fast endpoint is 800ps.
+        assert_eq!(rep.wns_ps, 800);
+    }
+
+    #[test]
     fn branched_route_gives_sink_specific_delays_and_inc_matches_full_on_inc_and_dec() {
         let db = ChipDb::mock_grid(4, 4);
         let arch = MockArch;
         let mut nl = Netlist::new("branch");
+        let clk = nl.add_net("clk");
         let n0 = nl.add_net("n0");
         let dff_src = nl.add_cell("dff_src", "DFF");
         let dff_near = nl.add_cell("dff_near", "DFF");
         let dff_far = nl.add_cell("dff_far", "DFF");
+        nl.connect(dff_src, "CLK", PortDir::Input, clk).unwrap();
         nl.connect(dff_src, "Q", PortDir::Output, n0).unwrap();
+        nl.connect(dff_near, "CLK", PortDir::Input, clk).unwrap();
         nl.connect(dff_near, "D", PortDir::Input, n0).unwrap();
+        nl.connect(dff_far, "CLK", PortDir::Input, clk).unwrap();
         nl.connect(dff_far, "D", PortDir::Input, n0).unwrap();
 
         let packed = PackedDesign::from_netlist(nl);
-
-        // Pick 3 DFF BELs at (0,0), (0,0) -> no, (0,0), (1,0), (2,0).
         let dffs: Vec<_> = db
             .bels
             .iter()
@@ -549,12 +653,10 @@ mod tests {
         pr.cell_to_bel.insert(dff_near, dffs[1]);
         pr.cell_to_bel.insert(dff_far, dffs[2]);
 
-        // Build a branched route: src_Q -> T0(0,0) -> T0(1,0) -> near_D, and T0(1,0) -> T0(2,0) -> far_D.
         let src_w = db.bel_pin_wire(dffs[0], "Q").unwrap();
         let near_w = db.bel_pin_wire(dffs[1], "D").unwrap();
         let far_w = db.bel_pin_wire(dffs[2], "D").unwrap();
 
-        // Find shortest PIP chain helper via BFS.
         let find_path = |from: WireId, to: WireId| -> Vec<siloom_physdb::PipId> {
             let mut prev: HashMap<WireId, (WireId, siloom_physdb::PipId)> = HashMap::new();
             let mut q = VecDeque::new();
@@ -598,12 +700,8 @@ mod tests {
 
         let arr_near = rep.sink_arrival_max[&(dff_near, "D".into())].0;
         let arr_far = rep.sink_arrival_max[&(dff_far, "D".into())].0;
-        assert!(
-            arr_far > arr_near,
-            "far sink ({arr_far}ps) must have strictly larger arrival than near sink ({arr_near}ps)"
-        );
+        assert!(arr_far > arr_near);
 
-        // Now test incremental update on BOTH a delay decrease (remove far branch) and re-increase.
         pr.net_pips.insert(n0, p_near);
         let inc_dec = sta
             .incremental_update(&db, &arch, &packed, &pr, &sdc, &[n0])
