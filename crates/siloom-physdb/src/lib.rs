@@ -538,6 +538,9 @@ impl PackedDesign {
     }
 
     pub fn physical_pin<'a>(&'a self, cell: CellId, logical_port: &'a str) -> &'a str {
+        if self.pin_map.is_empty() {
+            return logical_port;
+        }
         self.pin_map
             .get(&(cell, logical_port.to_owned()))
             .map_or(logical_port, String::as_str)

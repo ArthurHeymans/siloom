@@ -16,16 +16,6 @@ use siloom_ir::NetId;
 use siloom_physdb::{Arch, DeviceView, PackedDesign};
 use std::collections::BTreeMap;
 
-/// Pluggable density-gradient solver seam (CPU SIMD reference or GPU `wgpu`/CUDA).
-pub trait DensitySolver: Send + Sync {
-    fn compute_density_grad(&self, xs: &[f32], ys: &[f32], grad_x: &mut [f32], grad_y: &mut [f32]);
-}
-
-/// Pluggable wirelength-gradient solver seam.
-pub trait WirelengthGrad: Send + Sync {
-    fn compute_wl_grad(&self, xs: &[f32], ys: &[f32], grad_x: &mut [f32], grad_y: &mut [f32]);
-}
-
 /// Placer interface.
 pub trait Placer: Send + Sync {
     fn place(
@@ -75,10 +65,10 @@ impl Default for AnalyticalPlacer {
 }
 
 impl AnalyticalPlacer {
-    /// Place with per-net criticalities in thousandths. Each steering net has
-    /// weight `1 + 3 * criticality / 1000`, retaining fractional weights in
-    /// fixed point. Unspecified nets use unit weight. Clocks, constant nets
-    /// and nets with more than 32 pins are not steering nets.
+    /// Place with per-net criticalities in thousandths. Critical nets receive
+    /// quadratic weighting `1 + (crit/1000)^2 * 10` (attenuated by `1/sqrt(fanout)`
+    /// for high-fanout nets). Clocks, constant nets, and nets with more than 64
+    /// pins are excluded from steering.
     pub fn place_with_net_weights(
         &self,
         db: &dyn DeviceView,

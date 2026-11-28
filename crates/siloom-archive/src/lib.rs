@@ -186,10 +186,39 @@ pub struct LoadedArchive {
 }
 
 impl LoadedArchive {
+    /// Load and validate a serialized [`ChipArchive`] directly from a file into
+    /// a single 16-byte-aligned buffer (avoiding an extra full-file copy).
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| ArchiveError::Corrupt(format!("cannot open archive: {e}")))?;
+        let len = file
+            .metadata()
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        let mut bytes = AlignedVec::<16>::with_capacity(len);
+        let mut buf = Vec::new();
+        if len > 0 {
+            bytes.resize(len, 0);
+            use std::io::Read;
+            file.read_exact(&mut bytes)
+                .map_err(|e| ArchiveError::Corrupt(format!("cannot read archive: {e}")))?;
+        } else {
+            use std::io::Read;
+            file.read_to_end(&mut buf)
+                .map_err(|e| ArchiveError::Corrupt(format!("cannot read archive: {e}")))?;
+            bytes.extend_from_slice(&buf);
+        }
+        Self::from_aligned(bytes)
+    }
+
     /// Validate and load a serialized [`ChipArchive`] byte buffer.
     pub fn from_bytes(raw: &[u8]) -> Result<Self, ArchiveError> {
         let mut bytes = AlignedVec::<16>::with_capacity(raw.len());
         bytes.extend_from_slice(raw);
+        Self::from_aligned(bytes)
+    }
+
+    fn from_aligned(bytes: AlignedVec<16>) -> Result<Self, ArchiveError> {
 
         let arch = rkyv::access::<ArchivedChipArchive, RancorError>(&bytes)
             .map_err(|e| ArchiveError::Validate(e.to_string()))?;

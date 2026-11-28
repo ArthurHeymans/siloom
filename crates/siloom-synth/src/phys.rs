@@ -2,8 +2,10 @@ use crate::cone::{INPUTS, parse_lut};
 use crate::mapper::is_keep_attr;
 use crate::{AigLutMapper, SynthError, TechLibrary};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
-use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted, WireId, archcheck};
-use siloom_route::PathFinderRouter;
+use siloom_physdb::{
+    Arch, BelId, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, WireId, archcheck,
+};
+use siloom_route::RouterCtx;
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,6 +237,17 @@ impl PhysicalPinSwapper {
         let mut report = sta
             .full_analyze(db, arch, packed, pr, sdc)
             .map_err(sta_error)?;
+        let tile_bels = TileBelIndex::build(db);
+        let mut cell_to_bel: Vec<Option<BelId>> = vec![None; packed.netlist.cells.len()];
+        let mut bel_to_cell: Vec<Option<CellId>> = vec![None; db.num_bels()];
+        for (&cid, &bid) in &pr.cell_to_bel {
+            if let Some(slot) = cell_to_bel.get_mut(cid.0 as usize) {
+                *slot = Some(bid);
+            }
+            if let Some(slot) = bel_to_cell.get_mut(bid.0 as usize) {
+                *slot = Some(cid);
+            }
+        }
         let mut accepted = 0;
         for idx in 0..packed.netlist.cells.len() {
             let cell = &packed.netlist.cells[idx];
@@ -308,13 +321,25 @@ impl PhysicalPinSwapper {
                         continue;
                     }
                     let new_table = swap_table(table, width, a, b);
-                    let old_init = packed.netlist.cells[idx].params.get_mut(init_key).unwrap();
-                    let old_init = std::mem::replace(old_init, format!("{new_table:0width$b}"));
+                    let Some(old_init) = packed.netlist.cells[idx]
+                        .params
+                        .get_mut(init_key)
+                        .map(|v| std::mem::replace(v, format!("{new_table:0width$b}")))
+                    else {
+                        continue;
+                    };
                     swap_inputs(&mut packed.netlist, id, pin_a, pin_b);
 
                     let dirty = [pin_a.net, pin_b.net];
                     let legal = arch
-                        .check_placement_legality(db, packed, &pr.cell_to_bel)
+                        .check_move_legality(
+                            db,
+                            packed,
+                            &cell_to_bel,
+                            &bel_to_cell,
+                            &tile_bels,
+                            &[id],
+                        )
                         .is_ok();
                     let trial =
                         legal.then(|| sta.incremental_update(db, arch, packed, pr, sdc, &dirty));
@@ -332,7 +357,9 @@ impl PhysicalPinSwapper {
                         _ => None,
                     };
                     swap_inputs(&mut packed.netlist, id, pin_a, pin_b);
-                    *packed.netlist.cells[idx].params.get_mut(init_key).unwrap() = old_init;
+                    if let Some(slot) = packed.netlist.cells[idx].params.get_mut(init_key) {
+                        *slot = old_init;
+                    }
                     if let Some(err) = failure {
                         sta.full_analyze(db, arch, packed, pr, sdc)
                             .map_err(sta_error)?;
@@ -370,6 +397,21 @@ impl PhysicalPinSwapper {
         pr: &mut PlacedRouted,
         sdc: &SdcConstraints,
         sta: &mut StaEngine,
+    ) -> Result<usize, SynthError> {
+        let mut router_ctx = RouterCtx::new(db, 1);
+        self.run_routed_aware_with_ctx(db, arch, packed, pr, sdc, sta, &mut router_ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_routed_aware_with_ctx(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &mut PackedDesign,
+        pr: &mut PlacedRouted,
+        sdc: &SdcConstraints,
+        sta: &mut StaEngine,
+        router_ctx: &mut RouterCtx,
     ) -> Result<usize, SynthError> {
         const ROUTED_CRIT_THRESHOLD: u32 = 700;
         const MAX_SWAP_NET_FANOUT: usize = 16;
@@ -459,7 +501,7 @@ impl PhysicalPinSwapper {
 
         // Tier 1: apply all critical candidates in one batch + single partial reroute.
         if let Some((cand_packed, cand_pr, _cand_report, next_sta, swaps)) =
-            try_routed_swaps(db, arch, packed, pr, sdc, &report, &candidates)
+            try_routed_swaps(db, arch, packed, pr, sdc, &report, &candidates, router_ctx)
         {
             *packed = cand_packed;
             *pr = cand_pr;
@@ -473,7 +515,16 @@ impl PhysicalPinSwapper {
         if candidates.len() > 1 {
             for cand in candidates.iter().take(MAX_FALLBACK_LUTS) {
                 if let Some((cand_packed, cand_pr, cand_report, next_sta, swaps)) =
-                    try_routed_swaps(db, arch, packed, pr, sdc, &report, std::slice::from_ref(cand))
+                    try_routed_swaps(
+                        db,
+                        arch,
+                        packed,
+                        pr,
+                        sdc,
+                        &report,
+                        std::slice::from_ref(cand),
+                        router_ctx,
+                    )
                 {
                     *packed = cand_packed;
                     *pr = cand_pr;
@@ -601,6 +652,7 @@ fn apply_candidate_swaps(
     applied
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_routed_swaps(
     db: &dyn DeviceView,
     arch: &dyn Arch,
@@ -609,6 +661,7 @@ fn try_routed_swaps(
     sdc: &SdcConstraints,
     prev_report: &TimingReport,
     cands: &[LutSwapCandidate],
+    router_ctx: &mut RouterCtx,
 ) -> Option<(PackedDesign, PlacedRouted, TimingReport, StaEngine, usize)> {
     let mut cand_packed = packed.clone();
     let mut cand_pr = pr.clone();
@@ -627,7 +680,7 @@ fn try_routed_swaps(
         return None;
     }
     let dirty_vec: Vec<NetId> = dirty_nets.into_iter().collect();
-    PathFinderRouter { max_iters: 8 }
+    router_ctx
         .reroute_nets(
             db,
             arch,
@@ -636,6 +689,7 @@ fn try_routed_swaps(
             &dirty_vec,
             &prev_report.net_criticality,
             &BTreeMap::new(),
+            8,
         )
         .ok()?;
     archcheck(db, arch, &cand_packed, &cand_pr).ok()?;

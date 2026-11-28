@@ -4,7 +4,7 @@ use siloom_physdb::{Arch, TileCoord};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const SCALE: i64 = 1024; // sub-tile precision
-const MAX_NET_PINS: usize = 32;
+const MAX_NET_PINS: usize = 64;
 
 pub(crate) struct SteeringNet {
     pub pins: Vec<CellId>,
@@ -45,7 +45,14 @@ impl SteeringNets {
             if pins.len() < 2 {
                 continue;
             }
-            let weight = 1000 + 3 * u64::from(weights.get(&n.id).copied().unwrap_or(0));
+            let c = u64::from(weights.get(&n.id).copied().unwrap_or(0));
+            let base_weight = 1000 + c + (c * c) / 100;
+            let fanout_div = if pins.len() > 8 {
+                ((pins.len() as u64 - 1).isqrt()).max(1)
+            } else {
+                1
+            };
+            let weight = (base_weight / fanout_div).max(100);
             for &p in &pins {
                 by_cell[p.0 as usize].push(nets.len());
             }

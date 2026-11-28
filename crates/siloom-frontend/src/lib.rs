@@ -47,6 +47,9 @@ pub struct FrontendOptions {
     pub io_buffers: Option<(String, String)>,
     /// Maximum memory depth (words) to blast into registers before failing closed.
     pub blast_memories_up_to: usize,
+    /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to Gowin `ALU` carry chains
+    /// instead of LUT4 ripple carry.
+    pub use_gowin_alu: bool,
 }
 
 impl Default for FrontendOptions {
@@ -59,6 +62,7 @@ impl Default for FrontendOptions {
             include_dirs: Vec::new(),
             io_buffers: None,
             blast_memories_up_to: 64,
+            use_gowin_alu: false,
         }
     }
 }
@@ -157,7 +161,7 @@ pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlis
             sv.memories[0].name, sv.memories[0].depth, sv.memories[0].width
         )));
     }
-    let mut b = Blaster::new(&sv.top, &opts.lib)?;
+    let mut b = Blaster::new(&sv.top, &opts.lib, opts.use_gowin_alu)?;
 
     // 1. Pre-allocate top-level input port nets (and optional IBUF cells).
     let mut input_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.inputs.len());
@@ -326,10 +330,11 @@ struct Blaster<'a> {
     nl: Netlist,
     lib: &'a TechLibrary,
     next_id: u32,
+    use_gowin_alu: bool,
 }
 
 impl<'a> Blaster<'a> {
-    fn new(top: &str, lib: &'a TechLibrary) -> Result<Self, FrontendError> {
+    fn new(top: &str, lib: &'a TechLibrary, use_gowin_alu: bool) -> Result<Self, FrontendError> {
         if lib.luts.is_empty() || lib.flops.is_empty() {
             return Err(FrontendError::Unsupported(
                 "TechLibrary must define at least one LUT and one flip-flop".into(),
@@ -339,6 +344,7 @@ impl<'a> Blaster<'a> {
             nl: Netlist::new(top),
             lib,
             next_id: 0,
+            use_gowin_alu,
         })
     }
 
@@ -520,12 +526,46 @@ impl<'a> Blaster<'a> {
         Ok((sum, cout))
     }
 
+    /// Emit a Gowin `ALU` carry chain (`alu_mode = "0"` for ADD, `"1"` for SUB).
+    fn gowin_alu_chain(
+        &mut self,
+        a: &[Signal],
+        b: &[Signal],
+        mut carry: Signal,
+        alu_mode: &str,
+    ) -> Result<(Vec<Signal>, Signal), FrontendError> {
+        let mut out = Vec::with_capacity(a.len());
+        for (&ab, &bb) in a.iter().zip(b.iter()) {
+            let cname = self.fresh_name("alu");
+            let sum_name = self.fresh_name("sum");
+            let cout_name = self.fresh_name("cout");
+            let sum_net = self.nl.add_net(sum_name);
+            let cout_net = self.nl.add_net(cout_name);
+            let cid = self.nl.add_cell(cname, "ALU");
+            self.nl.cells[cid.0 as usize]
+                .params
+                .insert("ALU_MODE".into(), alu_mode.to_owned());
+            self.connect(cid, "I0", PortDir::Input, ab)?;
+            self.connect(cid, "I1", PortDir::Input, bb)?;
+            self.connect(cid, "I3", PortDir::Input, Signal::Const(ConstBit::Zero))?;
+            self.connect(cid, "CIN", PortDir::Input, carry)?;
+            self.connect(cid, "SUM", PortDir::Output, Signal::Net(sum_net))?;
+            self.connect(cid, "COUT", PortDir::Output, Signal::Net(cout_net))?;
+            out.push(Signal::Net(sum_net));
+            carry = Signal::Net(cout_net);
+        }
+        Ok((out, carry))
+    }
+
     fn ripple_add(
         &mut self,
         a: &[Signal],
         b: &[Signal],
         mut carry: Signal,
     ) -> Result<(Vec<Signal>, Signal), FrontendError> {
+        if self.use_gowin_alu && (4..=64).contains(&a.len()) {
+            return self.gowin_alu_chain(a, b, carry, "0");
+        }
         let mut out = Vec::with_capacity(a.len());
         for (&ab, &bb) in a.iter().zip(b.iter()) {
             let (s, c) = self.full_add(ab, bb, carry)?;
@@ -540,6 +580,9 @@ impl<'a> Blaster<'a> {
         a: &[Signal],
         b: &[Signal],
     ) -> Result<(Vec<Signal>, Signal), FrontendError> {
+        if self.use_gowin_alu && (4..=64).contains(&a.len()) {
+            return self.gowin_alu_chain(a, b, Signal::Const(ConstBit::One), "1");
+        }
         let nb: Vec<Signal> = b
             .iter()
             .map(|&bit| self.not1(bit))

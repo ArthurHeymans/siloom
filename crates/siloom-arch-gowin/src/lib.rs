@@ -8,6 +8,17 @@
 //!   [`GowinDevice`] and the zero-copy `rkyv` [`GowinArchivedDevice`].
 
 mod apycula;
+mod cst;
+mod legality;
+mod timing;
+
+pub use cst::GowinCst;
+pub use legality::{
+    check_gowin_cls_legality, check_gowin_dsp_legality, check_gowin_placement_legality,
+    check_gowin_slice_legality,
+};
+pub use timing::GowinTiming;
+use legality::{DffSig, check_gowin_move_legality, dff_sig, is_registered_dsp};
 
 use serde_json::{Map, Value, json};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
@@ -63,6 +74,7 @@ pub struct GowinDevice {
     pub wire_names: Vec<String>,
     pub wire_downhill: Vec<Vec<PipId>>,
     pub pips: Vec<GowinPip>,
+    pub timing: GowinTiming,
 }
 
 impl GowinDevice {
@@ -364,6 +376,7 @@ impl GowinDevice {
             wire_names,
             wire_downhill,
             pips,
+            timing: GowinTiming::gw1n9c_c6i5(),
         })
     }
 
@@ -443,6 +456,8 @@ pub trait GowinDb: DeviceView {
     fn wire_name(&self, wire: WireId) -> String;
     /// `gowin_pack` PIP name (`X{x}Y{y}/{dst_local}/{src_local}`).
     fn pip_name(&self, pip: PipId) -> String;
+    /// Per-speed-grade silicon cell and setup/hold timing table.
+    fn timing(&self) -> &GowinTiming;
 }
 
 impl GowinDb for GowinDevice {
@@ -468,13 +483,16 @@ impl GowinDb for GowinDevice {
             format!("X{}Y{}/{}/{}", p.tile.x, p.tile.y, p.dst_local, p.src_local)
         })
     }
+    fn timing(&self) -> &GowinTiming {
+        &self.timing
+    }
 }
 
-pub const GOWIN_NAMES_SCHEMA_VERSION: u32 = 1;
+pub const GOWIN_NAMES_SCHEMA_VERSION: u32 = 2;
 
 /// Compact `rkyv` side-archive of Gowin vendor names (interned tile-local
-/// strings), paired with a [`ChipArchive`](siloom_archive::ChipArchive) of the
-/// same upstream digest.
+/// strings) and speed-grade timing, paired with a
+/// [`ChipArchive`](siloom_archive::ChipArchive) of the same upstream digest.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct GowinNamesArchive {
     pub schema_version: u32,
@@ -490,6 +508,7 @@ pub struct GowinNamesArchive {
     pub pip_y: Vec<u16>,
     pub pip_dst_sym: Vec<u32>,
     pub pip_src_sym: Vec<u32>,
+    pub timing: GowinTiming,
 }
 
 impl GowinNamesArchive {
@@ -541,6 +560,7 @@ impl GowinNamesArchive {
             pip_y,
             pip_dst_sym,
             pip_src_sym,
+            timing: dev.timing.clone(),
         })
     }
 
@@ -707,119 +727,8 @@ impl GowinDb for GowinArchivedDevice {
             n.strings[n.pip_src_sym[i] as usize]
         )
     }
-}
-
-/// Strict Gowin `.cst` constraint parser (`IO_LOC` and `IO_PORT`).
-#[derive(Debug, Default, Clone)]
-pub struct GowinCst {
-    pub port_to_pin: BTreeMap<String, String>,
-    /// Per-port `IO_PORT` electrical attributes (uppercased `KEY -> VALUE`, e.g. `IO_TYPE -> LVCMOS33`).
-    pub port_attrs: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-impl GowinCst {
-    pub fn parse(src: &str) -> Result<Self, GowinError> {
-        let mut out = Self::default();
-        let mut used_pins: HashMap<String, String> = HashMap::new();
-        for (idx, raw) in src.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = raw
-                .split("//")
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_end_matches(';')
-                .trim();
-            if line.is_empty() {
-                continue;
-            }
-            let toks: Vec<&str> = line.split_whitespace().collect();
-            match toks[0] {
-                "IO_LOC" => {
-                    if toks.len() != 3 {
-                        return Err(GowinError::CstParse {
-                            line: line_no,
-                            msg: format!("expected `IO_LOC \"<port>\" <pin>;`, got `{line}`"),
-                        });
-                    }
-                    let port = toks[1].trim_matches('"').to_owned();
-                    let pin = toks[2].trim_matches('"').to_owned();
-                    if port.is_empty() || pin.is_empty() {
-                        return Err(GowinError::CstParse {
-                            line: line_no,
-                            msg: format!("empty port or pin in `{line}`"),
-                        });
-                    }
-                    if out.port_to_pin.contains_key(&port) {
-                        return Err(GowinError::CstParse {
-                            line: line_no,
-                            msg: format!("duplicate IO_LOC for port `{port}`"),
-                        });
-                    }
-                    if let Some(prev) = used_pins.get(&pin) {
-                        return Err(GowinError::CstParse {
-                            line: line_no,
-                            msg: format!("duplicate IO_LOC for pin `{pin}` (already `{prev}`)"),
-                        });
-                    }
-                    used_pins.insert(pin.clone(), port.clone());
-                    out.port_to_pin.insert(port, pin);
-                }
-                "IO_PORT" => {
-                    if toks.len() < 3 {
-                        return Err(GowinError::CstParse {
-                            line: line_no,
-                            msg: format!(
-                                "expected `IO_PORT \"<port>\" KEY=VALUE ...;`, got `{line}`"
-                            ),
-                        });
-                    }
-                    let port = toks[1].trim_matches('"').to_owned();
-                    if port.is_empty() {
-                        return Err(GowinError::CstParse {
-                            line: line_no,
-                            msg: format!("empty port name in `{line}`"),
-                        });
-                    }
-                    let entry = out.port_attrs.entry(port.clone()).or_default();
-                    for &kv in &toks[2..] {
-                        let Some((raw_k, raw_v)) = kv.split_once('=') else {
-                            return Err(GowinError::CstParse {
-                                line: line_no,
-                                msg: format!(
-                                    "expected `KEY=VALUE` in IO_PORT for `{port}`, got `{kv}`"
-                                ),
-                            });
-                        };
-                        let key = raw_k.trim_matches('"').to_ascii_uppercase();
-                        let val = raw_v.trim_matches('"').to_ascii_uppercase();
-                        if key.is_empty() || val.is_empty() {
-                            return Err(GowinError::CstParse {
-                                line: line_no,
-                                msg: format!(
-                                    "empty key or value in IO_PORT `{kv}` for `{port}`"
-                                ),
-                            });
-                        }
-                        if entry.insert(key.clone(), val).is_some() {
-                            return Err(GowinError::CstParse {
-                                line: line_no,
-                                msg: format!("duplicate IO_PORT key `{key}` for port `{port}`"),
-                            });
-                        }
-                    }
-                }
-                _ => {
-                    return Err(GowinError::CstParse {
-                        line: line_no,
-                        msg: format!(
-                            "expected `IO_LOC` or `IO_PORT` constraint, got `{line}`"
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(out)
+    fn timing(&self) -> &GowinTiming {
+        &self.names.timing
     }
 }
 
@@ -1370,288 +1279,25 @@ fn parse_int_param(v: &str) -> Option<u64> {
     }
 }
 
-/// DFF shared-control signature `(kind, CLK, CE, LSR)` used for CLS compatibility.
-type DffSig = (String, Option<NetId>, Option<NetId>, Option<NetId>);
-
-fn dff_sig(nl: &Netlist, cell: &siloom_ir::Cell) -> DffSig {
-    let net_of = |names: &[&str]| -> Option<NetId> {
-        cell.ports.iter().find_map(|p| {
-            if names.contains(&nl.interner.resolve(p.port)) {
-                match p.signal {
-                    Signal::Net(n) => Some(n),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        })
-    };
-    (
-        nl.interner.resolve(cell.kind).to_owned(),
-        net_of(&["CLK"]),
-        net_of(&["CE"]),
-        net_of(&["SET", "RESET", "PRESET", "CLEAR"]),
-    )
-}
-
-/// Check Gowin CLS shared-control legality: two DFFs in the same `(x, y, cls_idx)`
-/// must share the same DFF cell kind and identical `CLK`, `CE`, and `LSR` nets.
-pub fn check_gowin_cls_legality(
-    db: &dyn DeviceView,
-    nl: &Netlist,
-    cell_to_bel: &BTreeMap<CellId, BelId>,
-) -> Result<(), String> {
-    let mut cls_sig: HashMap<(u16, u16, u16), DffSig> = HashMap::new();
-    for (&cell_id, &bel_id) in cell_to_bel {
-        let cell = &nl.cells[cell_id.0 as usize];
-        let kind = nl.interner.resolve(cell.kind);
-        if !is_gowin_dff(kind) {
-            continue;
-        }
-        let coord = db
-            .bel_coord(bel_id)
-            .ok_or_else(|| format!("unknown BEL {:?}", bel_id))?;
-        let z = db
-            .bel_z(bel_id)
-            .ok_or_else(|| format!("unknown BEL z {:?}", bel_id))?;
-        let cls_idx = (z / 2) / 2;
-        let sig = dff_sig(nl, cell);
-        let key = (coord.x, coord.y, cls_idx);
-        if let Some(prev) = cls_sig.get(&key) {
-            if prev != &sig {
-                return Err(format!(
-                    "incompatible DFFs in Gowin CLS X{}Y{}/CLS{}: {:?} vs {:?}",
-                    coord.x, coord.y, cls_idx, prev, sig
-                ));
-            }
-        } else {
-            cls_sig.insert(key, sig);
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct SliceOcc {
-    lut: Option<CellId>,
-    ff: Option<CellId>,
-    alu: Option<CellId>,
-}
-
-/// Check Gowin slice legality (mirrors nextpnr `GowinImpl::slice_valid`):
-/// - an `ALU` and a `LUT` never share a slice, and both slices of a CLS are
-///   either in ALU mode or in LUT mode;
-/// - a DFF in an ALU slice must be fed by that ALU's `SUM`, and a DFF in a LUT
-///   slice by that LUT's `F` (implicit `F{i} -> XD{i}`);
-/// - an `ALU.CIN` driven by `ALU.COUT` must sit on the same dedicated carry wire.
-pub fn check_gowin_slice_legality(
-    db: &dyn DeviceView,
-    nl: &Netlist,
-    cell_to_bel: &BTreeMap<CellId, BelId>,
-) -> Result<(), String> {
-    let mut slices: BTreeMap<(u16, u16, u16), SliceOcc> = BTreeMap::new();
-    for (&c, &b) in cell_to_bel {
-        let (Some(kind), Some(coord), Some(z)) = (db.bel_kind(b), db.bel_coord(b), db.bel_z(b))
-        else {
-            continue;
-        };
-        match kind {
-            "LUT4" => slices.entry((coord.x, coord.y, z / 2)).or_default().lut = Some(c),
-            "DFF" => slices.entry((coord.x, coord.y, z / 2)).or_default().ff = Some(c),
-            "ALU" if z >= ALU0_Z => {
-                slices
-                    .entry((coord.x, coord.y, z - ALU0_Z))
-                    .or_default()
-                    .alu = Some(c)
-            }
-            _ => {}
-        }
-    }
-    let name = |c: CellId| nl.cells[c.0 as usize].hier_name.as_str();
-    for (&(x, y, i), occ) in &slices {
-        if let (Some(alu), Some(lut)) = (occ.alu, occ.lut) {
-            return Err(format!(
-                "ALU `{}` and LUT `{}` share Gowin slice X{x}Y{y}/{i}",
-                name(alu),
-                name(lut)
-            ));
-        }
-        if let Some(alu) = occ.alu {
-            let adj = slices.get(&(x, y, i ^ 1)).copied().unwrap_or_default();
-            if let Some(lut) = adj.lut {
-                return Err(format!(
-                    "LUT `{}` in ALU-mode CLS X{x}Y{y}/{} (ALU `{}`)",
-                    name(lut),
-                    i ^ 1,
-                    name(alu)
-                ));
-            }
-            if adj.ff.is_some() && adj.alu.is_none() {
-                return Err(format!(
-                    "DFF without ALU in ALU-mode CLS X{x}Y{y}/{} (ALU `{}`)",
-                    i ^ 1,
-                    name(alu)
-                ));
-            }
-        }
-        if let Some(ff) = occ.ff {
-            let d = port_net(nl, ff, "D");
-            let (src, src_port) = match (occ.alu, occ.lut) {
-                (Some(alu), _) => (alu, "SUM"),
-                (None, Some(lut)) => (lut, "F"),
-                (None, None) => continue,
-            };
-            if d.is_none() || d != port_net(nl, src, src_port) {
-                return Err(format!(
-                    "DFF `{}` at X{x}Y{y}/DFF{i} is not fed by `{}`.{src_port}",
-                    name(ff),
-                    name(src)
-                ));
-            }
-        }
-    }
-    // Dedicated carry continuity.
-    for (&c, &b) in cell_to_bel {
-        if db.bel_kind(b) != Some("ALU") {
-            continue;
-        }
-        let Some(cin) = port_net(nl, c, "CIN") else {
-            continue;
-        };
-        let Some(drv) = net_driven_by(nl, cin, "ALU", "COUT") else {
-            continue;
-        };
-        let Some(&drv_bel) = cell_to_bel.get(&drv) else {
-            continue;
-        };
-        let w_cin = db.bel_pin_wire(b, "CIN");
-        if w_cin.is_none() || w_cin != db.bel_pin_wire(drv_bel, "COUT") {
-            return Err(format!(
-                "ALU `{}` CIN is not on the dedicated carry wire of `{}`.COUT",
-                name(c),
-                name(drv)
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// 8-bit sub-slot mask for DSP BEL overlap checks within a DSP tile
-/// (2 macros x 4 `MULT9X9` slots = 8 bits).
-fn dsp_subblock_mask(kind: &str, z: u16) -> u8 {
-    if z < DSP_BASE_Z {
-        return 0;
-    }
-    let rel = z - DSP_BASE_Z;
-    let mac = rel / 32;
-    let local = rel % 32;
-    if mac >= 2 {
-        return 0;
-    }
-    match kind {
-        "MULT9X9" => {
-            let pair = local / 4;
-            let sub = local % 4;
-            if pair < 2 && (sub == 1 || sub == 2) {
-                1u8 << (mac * 4 + pair * 2 + (sub - 1))
-            } else {
-                0
-            }
-        }
-        "MULT18X18" => {
-            let idx = local / 4;
-            if idx < 2 && local % 4 == 0 {
-                0b11u8 << (mac * 4 + idx * 2)
-            } else {
-                0
-            }
-        }
-        "MULTALU18X18" if local == 8 => 0b1111u8 << (mac * 4),
-        _ => 0,
-    }
-}
-
-/// True if a Gowin DSP cell has at least one pipeline/input/output register enabled.
-fn is_registered_dsp(cell: &siloom_ir::Cell) -> bool {
-    ["AREG", "BREG", "CREG", "DREG", "PIPE_REG", "OUT_REG", "PREG"]
-        .iter()
-        .any(|k| cell.params.get(*k).and_then(|v| parse_int_param(v)).unwrap_or(0) != 0)
-}
-
-/// Check Gowin DSP tile legality: overlapping DSP primitives (`MULT9X9`,
-/// `MULT18X18`, `MULTALU18X18`) within the same tile cannot share hardware
-/// multiplier sub-slots, 9-bit and 18-bit multipliers cannot mix within a
-/// macro, and paired `MULT9X9` cells must share control/sign/select nets.
-pub fn check_gowin_dsp_legality(
-    db: &dyn DeviceView,
-    nl: &Netlist,
-    cell_to_bel: &BTreeMap<CellId, BelId>,
-) -> Result<(), String> {
-    let mut tile_mask: HashMap<(u16, u16), u8> = HashMap::new();
-    let mut macro_kind: HashMap<(u16, u16, u16), &'static str> = HashMap::new();
-    let mut pair9_sig: HashMap<(u16, u16, u16), [Option<NetId>; 7]> = HashMap::new();
-    for (&cid, &bid) in cell_to_bel {
-        let (Some(kind), Some(coord), Some(z)) = (db.bel_kind(bid), db.bel_coord(bid), db.bel_z(bid))
-        else {
-            continue;
-        };
-        let mask = dsp_subblock_mask(kind, z);
-        if mask == 0 {
-            continue;
-        }
-        let used = tile_mask.entry((coord.x, coord.y)).or_insert(0);
-        if (*used & mask) != 0 {
-            return Err(format!(
-                "overlapping DSP primitive `{}` ({kind}) on tile X{}Y{}",
-                nl.cells[cid.0 as usize].hier_name, coord.x, coord.y
-            ));
-        }
-        *used |= mask;
-        let mac = (z - DSP_BASE_Z) / 32;
-        let width_cls = if kind == "MULT9X9" { "9" } else { "18" };
-        if let Some(&prev) = macro_kind.get(&(coord.x, coord.y, mac))
-            && prev != width_cls
-        {
-            return Err(format!(
-                "cannot mix 9-bit and 18-bit DSP primitives in macro {mac} on tile X{}Y{}",
-                coord.x, coord.y
-            ));
-        }
-        macro_kind.insert((coord.x, coord.y, mac), width_cls);
-        if kind == "MULT9X9" {
-            let local = (z - DSP_BASE_Z) % 32;
-            let pair = mac * 2 + (local / 4);
-            let sig = [
-                port_net(nl, cid, "CLK0"),
-                port_net(nl, cid, "CE0"),
-                port_net(nl, cid, "RESET0"),
-                port_net(nl, cid, "ASIGN"),
-                port_net(nl, cid, "BSIGN"),
-                port_net(nl, cid, "ASEL"),
-                port_net(nl, cid, "BSEL"),
-            ];
-            if let Some(prev) = pair9_sig.get(&(coord.x, coord.y, pair))
-                && prev != &sig
-            {
-                return Err(format!(
-                    "paired MULT9X9 `{}` on tile X{}Y{} has incompatible CLK/CE/RESET/SIGN/SEL nets",
-                    nl.cells[cid.0 as usize].hier_name, coord.x, coord.y
-                ));
-            }
-            pair9_sig.insert((coord.x, coord.y, pair), sig);
-        }
-    }
-    Ok(())
-}
-
 /// Technology library descriptor for Gowin primitives (`LUT1..4`, `DFF*`,
 /// `IBUF`/`OBUF`, `VCC`/`GND`) so `siloom-synth` stays architecture-agnostic.
 pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
     siloom_synth::TechLibrary::generic()
 }
 
-#[derive(Debug, Default)]
-pub struct GowinArch;
+#[derive(Debug, Clone, Default)]
+pub struct GowinArch {
+    pub timing: GowinTiming,
+}
+
+impl GowinArch {
+    /// Construct a `GowinArch` loaded with the device's speed-grade timing table.
+    pub fn from_device(db: &dyn GowinDb) -> Self {
+        Self {
+            timing: db.timing().clone(),
+        }
+    }
+}
 
 impl Arch for GowinArch {
     fn name(&self) -> &str {
@@ -1772,54 +1418,41 @@ impl Arch for GowinArch {
     }
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
         if is_gowin_dff(cell_kind) && port == "D" {
-            // Apycula GW1N-9C C6/I5 `di_clksetpos` max corner (400 ps).
-            DelayPs(400)
+            DelayPs(self.timing.dff_setup_ps)
         } else {
             DelayPs(0)
         }
     }
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-        // Real Apycula GW1N-9C C6/I5 silicon arc delays (min / max corner, ps).
+        let t = &self.timing;
         match cell_kind {
             "LUT1" | "LUT2" | "LUT3" | "LUT4" => match in_port {
-                "I0" => DelayPair { min: DelayPs(726), max: DelayPs(1032) },
-                "I1" => DelayPair { min: DelayPs(724), max: DelayPs(1099) },
-                "I2" => DelayPair { min: DelayPs(556), max: DelayPs(822) },
-                "I3" => DelayPair { min: DelayPs(372), max: DelayPs(626) },
-                _ => DelayPair { min: DelayPs(556), max: DelayPs(1032) },
+                "I0" => GowinTiming::pair(t.lut_i[0]),
+                "I1" => GowinTiming::pair(t.lut_i[1]),
+                "I2" => GowinTiming::pair(t.lut_i[2]),
+                "I3" => GowinTiming::pair(t.lut_i[3]),
+                _ => GowinTiming::pair(t.lut_i[0]),
             },
             "ALU" => match (in_port, out_port) {
-                ("CIN", "COUT") => DelayPair { min: DelayPs(31), max: DelayPs(57) },
-                ("CIN", "SUM") => DelayPair { min: DelayPs(426), max: DelayPs(563) },
-                ("I0", "COUT") => DelayPair { min: DelayPs(595), max: DelayPs(958) },
-                ("I1", "COUT") => DelayPair { min: DelayPs(674), max: DelayPs(1045) },
-                ("I3", "COUT") => DelayPair { min: DelayPs(302), max: DelayPs(550) },
-                ("I0", "SUM") => DelayPair { min: DelayPs(702), max: DelayPs(994) },
-                ("I1", "SUM") => DelayPair { min: DelayPs(517), max: DelayPs(728) },
-                ("I3", "SUM") => DelayPair { min: DelayPs(394), max: DelayPs(701) },
-                _ => DelayPair { min: DelayPs(517), max: DelayPs(728) },
+                ("CIN", "COUT") => GowinTiming::pair(t.alu_cin_cout),
+                ("CIN", "SUM") => GowinTiming::pair(t.alu_cin_sum),
+                ("I0", "COUT") => GowinTiming::pair(t.alu_i_cout[0]),
+                ("I1", "COUT") => GowinTiming::pair(t.alu_i_cout[1]),
+                ("I3", "COUT") => GowinTiming::pair(t.alu_i_cout[2]),
+                ("I0", "SUM") => GowinTiming::pair(t.alu_i_sum[0]),
+                ("I1", "SUM") => GowinTiming::pair(t.alu_i_sum[1]),
+                ("I3", "SUM") => GowinTiming::pair(t.alu_i_sum[2]),
+                _ => GowinTiming::pair(t.alu_i_sum[1]),
             },
             "VCC" | "GND" => DelayPair::uniform(0),
-            k if gowin_mux_level(k).is_some() && in_port == "S0" => DelayPair {
-                min: DelayPs(220),
-                max: DelayPs(330),
-            },
-            k if gowin_mux_level(k).is_some() => DelayPair {
-                min: DelayPs(100),
-                max: DelayPs(150),
-            },
-            k if is_gowin_dff(k) => DelayPair {
-                min: DelayPs(333),
-                max: DelayPs(458),
-            },
+            k if gowin_mux_level(k).is_some() && in_port == "S0" => GowinTiming::pair(t.mux_sel),
+            k if gowin_mux_level(k).is_some() => GowinTiming::pair(t.mux_in),
+            k if is_gowin_dff(k) => GowinTiming::pair(t.dff_clk_q),
             "IBUF" | "OBUF" | "IOBUF" | "TBUF" => DelayPair {
                 min: DelayPs(700),
                 max: DelayPs(1000),
             },
-            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" => DelayPair {
-                min: DelayPs(600),
-                max: DelayPs(900),
-            },
+            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" => GowinTiming::pair(t.bram_clk_q),
             k if is_gowin_dsp(k) => DelayPair {
                 min: DelayPs(1200),
                 max: DelayPs(1800),
@@ -1853,9 +1486,7 @@ impl Arch for GowinArch {
         packed: &PackedDesign,
         cell_to_bel: &BTreeMap<CellId, BelId>,
     ) -> Result<(), String> {
-        check_gowin_cls_legality(db, &packed.netlist, cell_to_bel)?;
-        check_gowin_slice_legality(db, &packed.netlist, cell_to_bel)?;
-        check_gowin_dsp_legality(db, &packed.netlist, cell_to_bel)
+        check_gowin_placement_legality(db, &packed.netlist, cell_to_bel)
     }
     fn check_move_legality(
         &self,
@@ -1866,131 +1497,7 @@ impl Arch for GowinArch {
         tile_bels: &TileBelIndex,
         moved: &[CellId],
     ) -> Result<(), String> {
-        let nl = &packed.netlist;
-        // Deduplicate touched tiles on the stack (typically 1-4 tiles).
-        let mut touched: Vec<(u16, u16)> = Vec::with_capacity(moved.len().min(8));
-        for &cid in moved {
-            if let Some(bid) = cell_to_bel[cid.0 as usize] {
-                if let Some(coord) = db.bel_coord(bid) {
-                    let t = (coord.x, coord.y);
-                    if !touched.contains(&t) {
-                        touched.push(t);
-                    }
-                }
-                // Check ALU carry continuity for moved ALUs (and their immediate successor).
-                if db.bel_kind(bid) == Some("ALU") {
-                    if let Some(cin) = port_net(nl, cid, "CIN") {
-                        if let Some(drv) = net_driven_by(nl, cin, "ALU", "COUT") {
-                            if let Some(drv_bel) = cell_to_bel[drv.0 as usize] {
-                                let w_cin = db.bel_pin_wire(bid, "CIN");
-                                if w_cin.is_none() || w_cin != db.bel_pin_wire(drv_bel, "COUT") {
-                                    return Err("ALU CIN carry discontinuity".into());
-                                }
-                            }
-                        }
-                    }
-                    if let Some(cout) = port_net(nl, cid, "COUT") {
-                        for u in &nl.nets[cout.0 as usize].users {
-                            if nl.interner.resolve(nl.cells[u.cell.0 as usize].kind) == "ALU"
-                                && nl.interner.resolve(u.port) == "CIN"
-                            {
-                                if let Some(u_bel) = cell_to_bel[u.cell.0 as usize] {
-                                    let w_cout = db.bel_pin_wire(bid, "COUT");
-                                    if w_cout.is_none() || w_cout != db.bel_pin_wire(u_bel, "CIN") {
-                                        return Err("ALU COUT carry discontinuity".into());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // O(1) per-tile check: inspect only the <=28 BELs on each touched tile.
-        for (x, y) in touched {
-            let mut slices = [SliceOcc::default(); 8];
-            let mut cls_dffs: [Option<CellId>; 4] = [None; 4];
-            let mut dsp_mask: u8 = 0;
-            for &bid in tile_bels.tile_bels(x, y) {
-                let Some(cid) = bel_to_cell[bid.0 as usize] else {
-                    continue;
-                };
-                let (Some(kind), Some(z)) = (db.bel_kind(bid), db.bel_z(bid)) else {
-                    continue;
-                };
-                let dm = dsp_subblock_mask(kind, z);
-                if dm != 0 {
-                    if (dsp_mask & dm) != 0 {
-                        return Err(format!("overlapping DSP primitive on tile X{x}Y{y}"));
-                    }
-                    dsp_mask |= dm;
-                    continue;
-                }
-                match kind {
-                    "LUT4" => {
-                        let si = (z / 2) as usize;
-                        if si < 8 {
-                            slices[si].lut = Some(cid);
-                        }
-                    }
-                    "DFF" => {
-                        let si = (z / 2) as usize;
-                        if si < 8 {
-                            slices[si].ff = Some(cid);
-                        }
-                        let cls_idx = ((z / 2) / 2) as usize;
-                        if cls_idx < 4 {
-                            if let Some(prev_cid) = cls_dffs[cls_idx] {
-                                if dff_sig(nl, &nl.cells[prev_cid.0 as usize])
-                                    != dff_sig(nl, &nl.cells[cid.0 as usize])
-                                {
-                                    return Err(format!(
-                                        "incompatible DFFs in Gowin CLS X{x}Y{y}/CLS{cls_idx}"
-                                    ));
-                                }
-                            } else {
-                                cls_dffs[cls_idx] = Some(cid);
-                            }
-                        }
-                    }
-                    "ALU" if z >= ALU0_Z => {
-                        let si = (z - ALU0_Z) as usize;
-                        if si < 8 {
-                            slices[si].alu = Some(cid);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for i in 0..8 {
-                let occ = slices[i];
-                if occ.alu.is_some() && occ.lut.is_some() {
-                    return Err(format!("ALU and LUT share Gowin slice X{x}Y{y}/{i}"));
-                }
-                if occ.alu.is_some() {
-                    let adj = slices[i ^ 1];
-                    if adj.lut.is_some() {
-                        return Err(format!("LUT in ALU-mode CLS X{x}Y{y}/{}", i ^ 1));
-                    }
-                    if adj.ff.is_some() && adj.alu.is_none() {
-                        return Err(format!("DFF without ALU in ALU-mode CLS X{x}Y{y}/{}", i ^ 1));
-                    }
-                }
-                if let Some(ff) = occ.ff {
-                    let d = port_net(nl, ff, "D");
-                    let (src, src_port) = match (occ.alu, occ.lut) {
-                        (Some(alu), _) => (alu, "SUM"),
-                        (None, Some(lut)) => (lut, "F"),
-                        (None, None) => continue,
-                    };
-                    if d.is_none() || d != port_net(nl, src, src_port) {
-                        return Err(format!("DFF at X{x}Y{y}/DFF{i} not fed by its slice"));
-                    }
-                }
-            }
-        }
-        Ok(())
+        check_gowin_move_legality(db, packed, cell_to_bel, bel_to_cell, tile_bels, moved)
     }
 }
 
@@ -3061,6 +2568,92 @@ impl Packer for GowinPacker<'_> {
     }
 }
 
+/// Opt-in automatic insertion of `BUFG` cells on high-fanout clock nets
+/// (`>= 4` clock-pin users) when spare `BUFG` BELs exist on the device, skipping
+/// nets already driven by or feeding a `BUFG` (matching `nextpnr-himbaechel`).
+pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<usize, PackError> {
+    const MIN_CLOCK_FANOUT: usize = 4;
+    let total_bufg_bels = (0..device.num_bels())
+        .filter(|&i| device.bel_kind(BelId(i as u32)) == Some("BUFG"))
+        .count();
+    let existing_bufgs = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "BUFG")
+        .count();
+    let mut spare_bufgs = total_bufg_bels.saturating_sub(existing_bufgs);
+    if spare_bufgs == 0 {
+        return Ok(0);
+    }
+
+    let arch = GowinArch::default();
+    let mut candidates: Vec<(usize, NetId)> = Vec::new();
+    for net in &nl.nets {
+        let Some(drv) = &net.driver else {
+            continue;
+        };
+        let drv_kind = nl.interner.resolve(nl.cells[drv.cell.0 as usize].kind);
+        if matches!(drv_kind, "BUFG" | "GSR" | "VCC" | "GND") {
+            continue;
+        }
+        // Never double-buffer a net that already feeds an explicit `BUFG`.
+        if net
+            .users
+            .iter()
+            .any(|u| nl.interner.resolve(nl.cells[u.cell.0 as usize].kind) == "BUFG")
+        {
+            continue;
+        }
+        let clk_users = net
+            .users
+            .iter()
+            .filter(|u| {
+                let uk = nl.interner.resolve(nl.cells[u.cell.0 as usize].kind);
+                let up = nl.interner.resolve(u.port);
+                arch.is_clock_port(uk, up)
+            })
+            .count();
+        if clk_users >= MIN_CLOCK_FANOUT {
+            candidates.push((clk_users, net.id));
+        }
+    }
+    candidates.sort_by_key(|&(cnt, nid)| (std::cmp::Reverse(cnt), nid));
+
+    let mut promoted = 0usize;
+    for (idx, (_, clk_net)) in candidates.into_iter().enumerate() {
+        if spare_bufgs == 0 {
+            break;
+        }
+        let orig_name = nl.nets[clk_net.0 as usize].hier_name.clone();
+        let bufg_name = format!("$PACKER_BUFG_{idx}_{orig_name}");
+        let gclk_name = format!("{bufg_name}_O");
+        let bufg_cell = nl.add_cell(bufg_name, "BUFG");
+        let gclk_net = nl.add_net(gclk_name);
+        nl.nets[gclk_net.0 as usize].is_clock = true;
+        nl.connect(bufg_cell, "I", PortDir::Input, clk_net)
+            .map_err(|e| PackError::Failed(e.to_string()))?;
+        nl.connect(bufg_cell, "O", PortDir::Output, gclk_net)
+            .map_err(|e| PackError::Failed(e.to_string()))?;
+
+        // Rewire all clock-pin users of `clk_net` onto `gclk_net`.
+        let clk_pins: Vec<(CellId, String)> = nl.nets[clk_net.0 as usize]
+            .users
+            .iter()
+            .filter_map(|u| {
+                let uk = nl.interner.resolve(nl.cells[u.cell.0 as usize].kind);
+                let up = nl.interner.resolve(u.port);
+                arch.is_clock_port(uk, up).then(|| (u.cell, up.to_owned()))
+            })
+            .collect();
+        for (cid, pname) in clk_pins {
+            rewire_port(nl, cid, &pname, PortDir::Input, gclk_net)?;
+        }
+        spare_bufgs -= 1;
+        promoted += 1;
+    }
+    Ok(promoted)
+}
+
 /// Emits `gowin_pack`-compatible PNR JSON (`NEXTPNR_BEL` + `ROUTING`).
 pub struct GowinEmitter<'a> {
     pub device: &'a dyn GowinDb,
@@ -3095,9 +2688,7 @@ impl BitstreamEmitter for GowinEmitter<'_> {
 
         // Defense-in-depth: verify CLS, slice, and DSP legality before emitting JSON.
         let view: &dyn DeviceView = self.device;
-        check_gowin_cls_legality(view, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
-        check_gowin_slice_legality(view, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
-        check_gowin_dsp_legality(view, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
+        check_gowin_placement_legality(view, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
 
         let mut cells_obj = Map::new();
         for cell in &nl.cells {
@@ -3389,7 +2980,7 @@ mod tests {
         assert!(err.to_string().contains("incompatible DFFs"));
 
         // GowinArch::check_placement_legality must also reject this placement during PnR.
-        let arch = GowinArch;
+        let arch = GowinArch::default();
         let arch_err = arch
             .check_placement_legality(&db, &packed, &pr.cell_to_bel)
             .unwrap_err();
@@ -3626,7 +3217,7 @@ mod tests {
             };
             map.insert(c, bel_at(1 + dx as u16, &name));
         }
-        let arch = GowinArch;
+        let arch = GowinArch::default();
         arch.check_placement_legality(&db, &packed, &map).unwrap();
 
         // Breaking carry continuity (u_alu6 + its DFF moved off the COUT0 -> CIN1 node) is illegal.
@@ -3785,8 +3376,8 @@ mod tests {
         assert!(e.contains("ALU-mode CLS"), "{e}");
         map.insert(lut, bel_at("LUT2"));
         check_gowin_slice_legality(&db, &nl, &map).unwrap();
-        assert!(GowinArch.bel_accepts_cell("ALU", "ALU"));
-        assert!(!GowinArch.bel_accepts_cell("LUT4", "ALU"));
+        assert!(GowinArch::default().bel_accepts_cell("ALU", "ALU"));
+        assert!(!GowinArch::default().bel_accepts_cell("LUT4", "ALU"));
     }
 
     #[test]
@@ -4084,7 +3675,7 @@ mod tests {
                     map.insert(c, bel_at_z(&db, 1 + dx, rz + dz));
                 }
                 assert_wide_wiring(&db, nl, &map);
-                GowinArch.check_placement_legality(&db, &packed, &map).unwrap();
+                GowinArch::default().check_placement_legality(&db, &packed, &map).unwrap();
             }
         }
     }
@@ -4132,11 +3723,11 @@ mod tests {
         wide_tree(&mut nl, 5, "s", &ins);
         let packed = packer.pack(&nl, &db).unwrap();
         let state = AnalyticalPlacer::default()
-            .place(&db, &GowinArch, &packed, 1)
+            .place(&db, &GowinArch::default(), &packed, 1)
             .unwrap();
         let pr = state.to_placed_routed();
         assert_wide_wiring(&db, &packed.netlist, &pr.cell_to_bel);
-        GowinArch
+        GowinArch::default()
             .check_placement_legality(&db, &packed, &pr.cell_to_bel)
             .unwrap();
 
@@ -4279,8 +3870,8 @@ mod tests {
         .unwrap();
         nl.connect(tbuf, "O", PortDir::Output, n_tri_pad).unwrap();
 
-        assert!(GowinArch.bel_accepts_cell("IOB", "IOBUF"));
-        assert!(GowinArch.bel_accepts_cell("IOB", "TBUF"));
+        assert!(GowinArch::default().bel_accepts_cell("IOB", "IOBUF"));
+        assert!(GowinArch::default().bel_accepts_cell("IOB", "TBUF"));
 
         let packed = packer.pack(&nl, &db).unwrap();
         let mut pr = PlacedRouted::default();
@@ -4396,9 +3987,9 @@ mod tests {
         nl.connect(sp, "DO[0]", PortDir::Output, n_do0).unwrap();
         nl.connect(sp, "DO[8]", PortDir::Output, n_do8).unwrap();
 
-        assert!(GowinArch.bel_accepts_cell("BSRAM", "SP"));
-        assert!(GowinArch.bel_accepts_cell("BSRAM", "SDP"));
-        assert!(GowinArch.bel_accepts_cell("rPLL", "rPLL"));
+        assert!(GowinArch::default().bel_accepts_cell("BSRAM", "SP"));
+        assert!(GowinArch::default().bel_accepts_cell("BSRAM", "SDP"));
+        assert!(GowinArch::default().bel_accepts_cell("rPLL", "rPLL"));
 
         let packed = packer.pack(&nl, &db).unwrap();
         let pnl = &packed.netlist;
@@ -4534,12 +4125,12 @@ mod tests {
             cst: &cst,
         };
 
-        assert_eq!(GowinArch.clock_buffer_ports("BUFG"), Some(("I", "O")));
-        assert!(GowinArch.bel_accepts_cell("BUFG", "BUFG"));
-        assert!(GowinArch.bel_accepts_cell("OSCZ", "OSCZ"));
-        assert!(!GowinArch.bel_accepts_cell("OSC", "OSCZ"));
-        assert_eq!(GowinArch.cell_delay("BUFG", "I", "O"), DelayPair::uniform(0));
-        assert_eq!(GowinArch.cell_delay("OSCZ", "", "OSCOUT"), DelayPair::uniform(0));
+        assert_eq!(GowinArch::default().clock_buffer_ports("BUFG"), Some(("I", "O")));
+        assert!(GowinArch::default().bel_accepts_cell("BUFG", "BUFG"));
+        assert!(GowinArch::default().bel_accepts_cell("OSCZ", "OSCZ"));
+        assert!(!GowinArch::default().bel_accepts_cell("OSC", "OSCZ"));
+        assert_eq!(GowinArch::default().cell_delay("BUFG", "I", "O"), DelayPair::uniform(0));
+        assert_eq!(GowinArch::default().cell_delay("OSCZ", "", "OSCOUT"), DelayPair::uniform(0));
 
         let mut nl = Netlist::new("osc_bufg");
         let n_osc = nl.add_net("osc_raw");
@@ -4580,7 +4171,7 @@ mod tests {
         );
 
         let state = AnalyticalPlacer::default()
-            .place(&db, &GowinArch, &packed, 1)
+            .place(&db, &GowinArch::default(), &packed, 1)
             .unwrap();
         let pr = state.to_placed_routed();
         let json = GowinEmitter { device: &db }
@@ -4629,10 +4220,10 @@ mod tests {
             cst: &cst,
         };
 
-        assert!(GowinArch.bel_accepts_cell("MULT18X18", "MULT18X18"));
-        assert!(GowinArch.bel_accepts_cell("MULT9X9", "MULT9X9"));
-        assert!(GowinArch.bel_accepts_cell("MULTALU18X18", "MULTALU18X18"));
-        assert!(GowinArch.is_clock_port("MULT18X18", "CLK0"));
+        assert!(GowinArch::default().bel_accepts_cell("MULT18X18", "MULT18X18"));
+        assert!(GowinArch::default().bel_accepts_cell("MULT9X9", "MULT9X9"));
+        assert!(GowinArch::default().bel_accepts_cell("MULTALU18X18", "MULTALU18X18"));
+        assert!(GowinArch::default().is_clock_port("MULT18X18", "CLK0"));
 
         let mut nl = Netlist::new("dsp_test");
         let (a0, b0, d0, clk) = (
@@ -4712,7 +4303,7 @@ mod tests {
         }
         bad_pr.cell_to_bel.insert(mult_id, BelId(2)); // MULT18X1800 (macro 0)
         bad_pr.cell_to_bel.insert(malu_id, BelId(5)); // MULTALU18X180 (macro 0)
-        let err = GowinArch
+        let err = GowinArch::default()
             .check_placement_legality(&db, &packed, &bad_pr.cell_to_bel)
             .unwrap_err();
         assert!(err.contains("overlapping DSP"), "{err}");
@@ -4724,7 +4315,7 @@ mod tests {
         }
         pr.cell_to_bel.insert(mult_id, BelId(2)); // MULT18X1800
         pr.cell_to_bel.insert(malu_id, BelId(6)); // MULTALU18X181
-        GowinArch
+        GowinArch::default()
             .check_placement_legality(&db, &packed, &pr.cell_to_bel)
             .unwrap();
 

@@ -1,0 +1,559 @@
+//! Reusable PnR + STA flow orchestration shared by `siloom-cli` subcommands.
+
+use clap::ValueEnum;
+use siloom_ir::{NetId, Netlist};
+use siloom_pack::Packer;
+use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted, archcheck};
+use siloom_place::{AnalyticalPlacer, Placer};
+use siloom_route::{RouteStats, RouterCtx};
+use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
+use siloom_synth::{
+    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
+    PhysicalLutRemapper, PhysicalPinSwapper, TechLibrary,
+};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+pub type FlowResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Optimization effort preset controlling how many PnR refinement passes run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum Effort {
+    /// Single analytical placement + single PathFinder route + STA.
+    Fast,
+    /// Analytical placement + PathFinder route + 1 bounded incremental
+    /// timing-driven repair of critical nets (default).
+    #[default]
+    Default,
+    /// Full multi-pass timing-driven re-placement, full TD reroutes, and
+    /// post-route arrival-aware LUT pin swapping.
+    High,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OptFlags {
+    pub enabled: bool,
+    pub verify: bool,
+    pub phys_remap: bool,
+}
+
+impl OptFlags {
+    pub fn optimize(&self, mut netlist: Netlist, lib: &TechLibrary) -> FlowResult<Netlist> {
+        if !self.enabled {
+            return Ok(netlist);
+        }
+        let lut_count = |nl: &Netlist| {
+            nl.cells
+                .iter()
+                .filter(|c| lib.is_lut_kind(nl.interner.resolve(c.kind)))
+                .count()
+        };
+        let before = lut_count(&netlist);
+        let original = self.verify.then(|| netlist.clone());
+        AigLutMapper::with_library(lib.clone()).run(&mut netlist)?;
+        if let Some(original) = original {
+            match ConeEquivOracle::default()
+                .with_library(lib.clone())
+                .check_combinational(&original, &netlist)
+            {
+                EquivalenceResult::Verified => {
+                    println!("siloom: LUT optimization equivalence verified")
+                }
+                EquivalenceResult::NotVerified(reason) => {
+                    return Err(format!("LUT optimization could not be verified: {reason}").into());
+                }
+                EquivalenceResult::Counterexample(details) => {
+                    return Err(format!("LUT optimization changed behavior: {details}").into());
+                }
+            }
+        }
+        println!("siloom: LUT count {before} → {}", lut_count(&netlist));
+        Ok(netlist)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StageTimings {
+    pub place_ms: u128,
+    pub route_ms: u128,
+    pub sta_ms: u128,
+    pub refine_ms: u128,
+}
+
+pub struct PnrOutcome {
+    pub packed: PackedDesign,
+    pub pr: PlacedRouted,
+    pub hpwl: u64,
+    pub report: TimingReport,
+    pub initial_reg_fmax: u32,
+    pub initial_wns: i32,
+    pub pin_swaps: usize,
+    pub td_place: bool,
+    pub td_passes: usize,
+    pub timings: StageTimings,
+    pub route_stats: RouteStats,
+}
+
+pub fn total_pips(pr: &PlacedRouted) -> usize {
+    pr.net_pips.values().map(Vec::len).sum()
+}
+
+/// Whether `new` is at least as good as `old`: neither exact reg-to-reg period
+/// nor setup WNS may regress.
+pub fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
+    new.worst_reg_period_ps <= old.worst_reg_period_ps && new.wns_ps >= old.wns_ps
+}
+
+/// Whether a closed-loop candidate strictly beats the current best.
+pub fn td_candidate_better(
+    cand_report: &TimingReport,
+    cand_pips: usize,
+    cand_hpwl: u64,
+    best_report: &TimingReport,
+    best_pips: usize,
+    best_hpwl: u64,
+) -> bool {
+    timing_not_worse(cand_report, best_report)
+        && (
+            std::cmp::Reverse(cand_report.worst_reg_period_ps),
+            cand_report.wns_ps,
+            std::cmp::Reverse(cand_pips),
+            std::cmp::Reverse(cand_hpwl),
+        ) > (
+            std::cmp::Reverse(best_report.worst_reg_period_ps),
+            best_report.wns_ps,
+            std::cmp::Reverse(best_pips),
+            std::cmp::Reverse(best_hpwl),
+        )
+}
+
+/// Incremental timing-driven repair: rip up and reroute only the most critical
+/// nets (`crit >= 700`) using the persistent [`RouterCtx`], accepting only if
+/// timing does not regress.
+#[allow(clippy::too_many_arguments)]
+fn incremental_timing_repair(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: &PackedDesign,
+    pr: &mut PlacedRouted,
+    router_ctx: &mut RouterCtx,
+    sta: &mut StaEngine,
+    sdc: &SdcConstraints,
+    report: TimingReport,
+) -> FlowResult<(TimingReport, usize)> {
+    const CRIT_THRESHOLD: u32 = 850;
+    const MAX_REPAIR_NETS: usize = 12;
+
+    if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
+        return Ok((report, 0));
+    }
+    let mut crit_nets: Vec<(u32, NetId)> = report
+        .net_criticality
+        .iter()
+        .filter_map(|(&nid, &c)| (c >= CRIT_THRESHOLD).then_some((c, nid)))
+        .collect();
+    if crit_nets.is_empty() {
+        return Ok((report, 0));
+    }
+    crit_nets.sort_by_key(|&(c, nid)| (std::cmp::Reverse(c), nid));
+    crit_nets.truncate(MAX_REPAIR_NETS);
+    let dirty: Vec<NetId> = crit_nets.into_iter().map(|(_, nid)| nid).collect();
+
+    let mut cand = pr.clone();
+    if let Err(err) = router_ctx.reroute_nets(
+        view,
+        arch,
+        packed,
+        &mut cand,
+        &dirty,
+        &report.net_criticality,
+        &report.sink_criticality,
+        6,
+    ) {
+        eprintln!("siloom: incremental TD repair skipped ({err})");
+        return Ok((report, 0));
+    }
+    if let Err(err) = archcheck(view, arch, packed, &cand) {
+        eprintln!("siloom: incremental TD repair failed archcheck ({err})");
+        return Ok((report, 0));
+    }
+    let cand_report = sta.full_analyze(view, arch, packed, &cand, sdc)?;
+    if !timing_not_worse(&cand_report, &report) {
+        return Ok((report, 0));
+    }
+    *pr = cand;
+    Ok((cand_report, 1))
+}
+
+/// Full timing-driven reroute pass (used in `Effort::High`).
+#[allow(clippy::too_many_arguments)]
+fn full_timing_refine(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: &PackedDesign,
+    pr: &mut PlacedRouted,
+    router_ctx: &mut RouterCtx,
+    sta: &mut StaEngine,
+    sdc: &SdcConstraints,
+    mut report: TimingReport,
+    max_passes: usize,
+    parallel: bool,
+) -> FlowResult<(TimingReport, usize)> {
+    let mut accepted = 0;
+    for _ in 0..max_passes {
+        if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
+            break;
+        }
+        let mut cand = pr.clone();
+        if let Err(err) = router_ctx.route_with_sink_criticality(
+            view,
+            arch,
+            packed,
+            &mut cand,
+            &report.net_criticality,
+            &report.sink_criticality,
+            32,
+            parallel,
+        ) {
+            eprintln!("siloom: full TD refine route failed ({err})");
+            break;
+        }
+        if let Err(err) = archcheck(view, arch, packed, &cand) {
+            eprintln!("siloom: full TD refine failed archcheck ({err})");
+            break;
+        }
+        let cand_report = sta.full_analyze(view, arch, packed, &cand, sdc)?;
+        if !timing_not_worse(&cand_report, &report) {
+            break;
+        }
+        let unchanged = cand.net_pips == pr.net_pips;
+        *pr = cand;
+        report = cand_report;
+        accepted += 1;
+        if unchanged {
+            break;
+        }
+    }
+    Ok((report, accepted))
+}
+
+/// Place, route, analyze, and refine using a single persistent [`RouterCtx`].
+#[allow(clippy::too_many_arguments)]
+pub fn place_route_and_refine(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed_base: PackedDesign,
+    lib: TechLibrary,
+    sdc: &SdcConstraints,
+    effort: Effort,
+    threads: usize,
+) -> FlowResult<PnrOutcome> {
+    let placer = AnalyticalPlacer::default();
+    let parallel = threads > 1;
+    let mut router_ctx = RouterCtx::new(view, threads);
+    let mut sta = StaEngine::default();
+    let mut timings = StageTimings::default();
+
+    let mut best_packed = packed_base.clone();
+
+    let t_place = Instant::now();
+    let state = placer.place(view, arch, &best_packed, 1)?;
+    let mut best_pr = state.to_placed_routed();
+    let mut best_hpwl = state.hpwl(view, &best_packed.netlist);
+    timings.place_ms = t_place.elapsed().as_millis();
+
+    let t_route = Instant::now();
+    router_ctx.route_with_sink_criticality(
+        view,
+        arch,
+        &best_packed,
+        &mut best_pr,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        32,
+        parallel,
+    )?;
+    archcheck(view, arch, &best_packed, &best_pr)?;
+    timings.route_ms = t_route.elapsed().as_millis();
+    let mut route_stats = router_ctx.last_stats();
+
+    let t_sta = Instant::now();
+    let initial = sta.full_analyze(view, arch, &best_packed, &best_pr, sdc)?;
+    timings.sta_ms = t_sta.elapsed().as_millis();
+    let (initial_reg_fmax, initial_wns) = (initial.reg_to_reg_fmax_mhz, initial.wns_ps);
+
+    if effort == Effort::Fast {
+        return Ok(PnrOutcome {
+            packed: best_packed,
+            pr: best_pr,
+            hpwl: best_hpwl,
+            report: initial,
+            initial_reg_fmax,
+            initial_wns,
+            pin_swaps: 0,
+            td_place: false,
+            td_passes: 0,
+            timings,
+            route_stats,
+        });
+    }
+
+    let t_ref = Instant::now();
+    let mut best_pin_swaps = 0usize;
+    let mut td_place = false;
+
+    if effort == Effort::Default {
+        let (report, td_passes) = if initial.wns_ps < 0 {
+            incremental_timing_repair(
+                view,
+                arch,
+                &best_packed,
+                &mut best_pr,
+                &mut router_ctx,
+                &mut sta,
+                sdc,
+                initial,
+            )?
+        } else {
+            (initial, 0)
+        };
+        route_stats = router_ctx.last_stats();
+        timings.refine_ms = t_ref.elapsed().as_millis();
+        return Ok(PnrOutcome {
+            packed: best_packed,
+            pr: best_pr,
+            hpwl: best_hpwl,
+            report,
+            initial_reg_fmax,
+            initial_wns,
+            pin_swaps: 0,
+            td_place: false,
+            td_passes,
+            timings,
+            route_stats,
+        });
+    }
+
+    // Effort::High: full TD reroute + closed-loop TD re-placement + routed-aware pin swap.
+    let (mut best_report, mut td_passes) = full_timing_refine(
+        view,
+        arch,
+        &best_packed,
+        &mut best_pr,
+        &mut router_ctx,
+        &mut sta,
+        sdc,
+        initial,
+        1,
+        parallel,
+    )?;
+
+    if best_report.worst_reg_period_ps > 0 && !best_report.net_criticality.is_empty() {
+        match placer.place_with_net_weights(
+            view,
+            arch,
+            &packed_base,
+            1,
+            &best_report.net_criticality,
+        ) {
+            Ok(cand_state) => {
+                let cand_packed = packed_base;
+                let mut cand_pr = cand_state.to_placed_routed();
+                match router_ctx.route_with_sink_criticality(
+                    view,
+                    arch,
+                    &cand_packed,
+                    &mut cand_pr,
+                    &best_report.net_criticality,
+                    &best_report.sink_criticality,
+                    32,
+                    parallel,
+                ) {
+                    Ok(()) => match archcheck(view, arch, &cand_packed, &cand_pr) {
+                        Ok(()) => match sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc) {
+                            Ok(cand_report) => {
+                                let cand_pips = total_pips(&cand_pr);
+                                let best_pips = total_pips(&best_pr);
+                                let cand_hpwl = cand_state.hpwl(view, &cand_packed.netlist);
+                                if td_candidate_better(
+                                    &cand_report,
+                                    cand_pips,
+                                    cand_hpwl,
+                                    &best_report,
+                                    best_pips,
+                                    best_hpwl,
+                                ) {
+                                    best_packed = cand_packed;
+                                    best_pr = cand_pr;
+                                    best_report = cand_report;
+                                    best_hpwl = cand_hpwl;
+                                    td_place = true;
+                                }
+                            }
+                            Err(err) => eprintln!("siloom: TD re-place STA failed ({err})"),
+                        },
+                        Err(err) => eprintln!("siloom: TD re-place archcheck failed ({err})"),
+                    },
+                    Err(err) => eprintln!("siloom: TD re-place route failed ({err})"),
+                }
+            }
+            Err(err) => eprintln!("siloom: TD re-place failed ({err})"),
+        }
+    }
+
+    let (mut report, post_passes) = full_timing_refine(
+        view,
+        arch,
+        &best_packed,
+        &mut best_pr,
+        &mut router_ctx,
+        &mut sta,
+        sdc,
+        best_report,
+        1,
+        parallel,
+    )?;
+    td_passes += post_passes;
+
+    // Post-route arrival-aware LUT pin swapping reusing `router_ctx`.
+    let pin_swapper = PhysicalPinSwapper::with_library(lib);
+    let mut post_packed = best_packed.clone();
+    let mut post_pr = best_pr.clone();
+    let mut post_sta = StaEngine::default();
+    match pin_swapper.run_routed_aware_with_ctx(
+        view,
+        arch,
+        &mut post_packed,
+        &mut post_pr,
+        sdc,
+        &mut post_sta,
+        &mut router_ctx,
+    ) {
+        Ok(routed_swaps) if routed_swaps > 0 => {
+            if let Err(err) = archcheck(view, arch, &post_packed, &post_pr) {
+                eprintln!("siloom: post-route pin swap failed archcheck ({err})");
+            } else if let Ok(post_report) =
+                post_sta.full_analyze(view, arch, &post_packed, &post_pr, sdc)
+            {
+                let post_pips = total_pips(&post_pr);
+                let best_pips = total_pips(&best_pr);
+                if td_candidate_better(
+                    &post_report,
+                    post_pips,
+                    best_hpwl,
+                    &report,
+                    best_pips,
+                    best_hpwl,
+                ) {
+                    best_packed = post_packed;
+                    best_pr = post_pr;
+                    report = post_report;
+                    best_pin_swaps += routed_swaps;
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(err) => eprintln!("siloom: post-route pin swap failed ({err})"),
+    }
+
+    route_stats = router_ctx.last_stats();
+    timings.refine_ms = t_ref.elapsed().as_millis();
+
+    Ok(PnrOutcome {
+        packed: best_packed,
+        pr: best_pr,
+        hpwl: best_hpwl,
+        report,
+        initial_reg_fmax,
+        initial_wns,
+        pin_swaps: best_pin_swaps,
+        td_place,
+        td_passes,
+        timings,
+        route_stats,
+    })
+}
+
+/// Optional post-PnR critical-cone physical LUT remapping (`--phys-remap`).
+#[allow(clippy::too_many_arguments)]
+pub fn maybe_phys_remap(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packer: &dyn Packer,
+    orig_nl: &Netlist,
+    lib: &TechLibrary,
+    sdc: &SdcConstraints,
+    opt: &OptFlags,
+    effort: Effort,
+    threads: usize,
+    outcome: &mut PnrOutcome,
+) -> FlowResult<bool> {
+    if !opt.phys_remap {
+        return Ok(false);
+    }
+    let mut remapped_nl = orig_nl.clone();
+    let changed = PhysicalLutRemapper::default()
+        .with_library(lib.clone())
+        .remap_critical_cones(&mut remapped_nl, &outcome.report)?;
+    if !changed {
+        return Ok(false);
+    }
+    if opt.verify {
+        match ConeEquivOracle::default()
+            .with_library(lib.clone())
+            .check_combinational(orig_nl, &remapped_nl)
+        {
+            EquivalenceResult::Verified => {
+                println!("siloom: physical LUT remapping equivalence verified");
+            }
+            EquivalenceResult::NotVerified(reason) => {
+                eprintln!("siloom: physical LUT remapping not verified ({reason}); keeping baseline");
+                return Ok(false);
+            }
+            EquivalenceResult::Counterexample(details) => {
+                return Err(format!("physical LUT remapping changed behavior: {details}").into());
+            }
+        }
+    }
+    let cand_packed = match packer.pack(&remapped_nl, view) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("siloom: phys-remap pack failed ({err}); keeping baseline");
+            return Ok(false);
+        }
+    };
+    let mut cand_outcome = match place_route_and_refine(
+        view,
+        arch,
+        cand_packed,
+        lib.clone(),
+        sdc,
+        effort,
+        threads,
+    ) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("siloom: phys-remap PnR failed ({err}); keeping baseline");
+            return Ok(false);
+        }
+    };
+    if let Err(err) = archcheck(view, arch, &cand_outcome.packed, &cand_outcome.pr) {
+        eprintln!("siloom: phys-remap archcheck failed ({err}); keeping baseline");
+        return Ok(false);
+    }
+    if td_candidate_better(
+        &cand_outcome.report,
+        total_pips(&cand_outcome.pr),
+        cand_outcome.hpwl,
+        &outcome.report,
+        total_pips(&outcome.pr),
+        outcome.hpwl,
+    ) {
+        cand_outcome.initial_reg_fmax = outcome.initial_reg_fmax;
+        cand_outcome.initial_wns = outcome.initial_wns;
+        *outcome = cand_outcome;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}

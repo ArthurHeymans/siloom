@@ -9,6 +9,7 @@ name = "siloom"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
 siloom-ir.workspace = true
 siloom-physdb.workspace = true
 siloom-archive.workspace = true

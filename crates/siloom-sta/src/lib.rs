@@ -657,18 +657,34 @@ impl StaEngine {
 
         let mut sink_slack_ps: BTreeMap<SinkPinKey, i32> = BTreeMap::new();
         let mut sink_criticality: BTreeMap<SinkPinKey, u32> = BTreeMap::new();
-        let max_clock_period = net_to_clock.values().map(|(_, p)| *p).max().unwrap_or(0);
-        let norm_span = max_clock_period.max(ref_period).max(1) as i64;
+        let mut min_all_slack = i32::MAX;
         for (key, &req) in &sink_req {
             let arr = self.sink_arrival_max.get(key).map_or(0, |d| d.0);
             let slack = req - arr;
+            min_all_slack = min_all_slack.min(slack);
             sink_slack_ps.insert(key.clone(), slack);
-            let crit = if slack <= 0 {
+        }
+        // Compute slack floor across constrained endpoints only so unconstrained I/O
+        // paths using synthetic `ref_period` never mask loosely constrained register paths.
+        let min_constrained_slack = endpoint_sinks
+            .iter()
+            .filter_map(|(k, per, _)| per.and_then(|_| sink_slack_ps.get(k).copied()))
+            .min()
+            .unwrap_or(min_all_slack);
+        let slack_floor = if min_constrained_slack == i32::MAX {
+            0i64
+        } else {
+            i64::from(min_constrained_slack.max(0))
+        };
+        let norm_span = i64::from(ref_period.max(1));
+        for (key, &slack) in &sink_slack_ps {
+            let rel_slack = i64::from(slack) - slack_floor;
+            let crit = if rel_slack <= 0 {
                 1000
-            } else if slack as i64 >= norm_span {
+            } else if rel_slack >= norm_span {
                 0
             } else {
-                (((norm_span - slack as i64) * 1000) / norm_span).clamp(0, 1000) as u32
+                (((norm_span - rel_slack) * 1000) / norm_span).clamp(0, 1000) as u32
             };
             sink_criticality.insert(key.clone(), crit);
         }
@@ -1288,5 +1304,40 @@ mod tests {
         // Zero mul/den must be ignored, leaving downstream DFF on z0/z1 unconstrained.
         assert!(!rep.derived_clocks.keys().any(|k| k.ends_with("->z0") || k.ends_with("->z1")));
         assert!(rep.unconstrained_endpoints >= 1);
+    }
+
+    #[test]
+    fn loose_clock_criticality_not_masked_by_unconstrained_io() {
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = MockArch;
+        let mut nl = Netlist::new("loose_clk");
+        let clk = nl.add_net("clk");
+        let q = nl.add_net("q");
+        let io_mid = nl.add_net("io_mid");
+        let io_out = nl.add_net("io_out");
+
+        let d0 = nl.add_cell("d0", "DFF");
+        let d1 = nl.add_cell("d1", "DFF");
+        let l0 = nl.add_cell("l0", "LUT4");
+        let l1 = nl.add_cell("l1", "LUT4");
+        let iob = nl.add_cell("obuf", "IOB");
+
+        nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d0, "Q", PortDir::Output, q).unwrap();
+        nl.connect(d1, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d1, "D", PortDir::Input, q).unwrap();
+
+        nl.connect(l0, "I0", PortDir::Input, q).unwrap();
+        nl.connect(l0, "F", PortDir::Output, io_mid).unwrap();
+        nl.connect(l1, "I0", PortDir::Input, io_mid).unwrap();
+        nl.connect(l1, "F", PortDir::Output, io_out).unwrap();
+        nl.connect(iob, "I", PortDir::Input, io_out).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 50.0 clk").unwrap();
+        let mut sta = StaEngine::default();
+        let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+        assert_eq!(rep.sink_criticality[&(d1, "D".into())], 1000);
     }
 }

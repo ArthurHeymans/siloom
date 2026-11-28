@@ -401,7 +401,7 @@ fn steering_excludes_globals_and_preserves_fractional_criticality() {
     }
     let ff = nl.add_cell("ff", "DFF");
     nl.connect(ff, "CLK", PortDir::Input, clock).unwrap();
-    for i in 0..32 {
+    for i in 0..64 {
         let lut = nl.add_cell(format!("lut{i}"), "LUT4");
         nl.connect(lut, "I0", PortDir::Input, fanout).unwrap();
         if i == 0 {
@@ -413,7 +413,7 @@ fn steering_excludes_globals_and_preserves_fractional_criticality() {
     }
     let nets = SteeringNets::new(&MockArch, &nl, &BTreeMap::from([(ordinary, 1)]));
     assert_eq!(nets.nets.len(), 1);
-    assert_eq!(nets.nets[0].weight, 1003);
+    assert_eq!(nets.nets[0].weight, 1001);
     assert!(nets.by_cell[ff.0 as usize].is_empty());
     assert!(nets.by_cell[vcc.0 as usize].is_empty());
 }

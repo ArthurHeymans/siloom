@@ -3,7 +3,7 @@
 //! Reads Apycula's XZ-compressed MessagePack `Device` struct directly without
 //! Python or intermediate `.gwdb` files.
 
-use crate::{GowinBel, GowinDevice, GowinError, GowinPip};
+use crate::{GowinBel, GowinDevice, GowinError, GowinPip, GowinTiming};
 use rmpv::Value;
 use siloom_physdb::{BelId, DelayPair, DelayPs, DeviceMeta, PipId, TileCoord, WireId};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -418,27 +418,97 @@ impl GowinDevice {
                 }
             }
         }
+        let parse_timing_quad = |arr: &[Value]| -> Option<(i32, i32)> {
+            let nums: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
+            if nums.len() >= 4 {
+                let min_ns = nums.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_ns = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let min_ps = (min_ns * 1000.0).round().max(0.0) as i32;
+                let max_ps = (max_ns * 1000.0).round().max(0.0) as i32;
+                Some((min_ps, max_ps))
+            } else {
+                None
+            }
+        };
         let mut class_delay: HashMap<String, DelayPair> = HashMap::new();
-        if let Some(wire_tbl) = map_get(&root, "timing")
-            .and_then(|t| map_get(t, &speed).or_else(|| map_get(t, "C6/I5")))
+        let sg_timing = map_get(&root, "timing")
+            .and_then(|t| map_get(t, &speed).or_else(|| map_get(t, "C6/I5")));
+        if let Some(wire_tbl) = sg_timing
             .and_then(|sg| map_get(sg, "wire"))
             .and_then(Value::as_map)
         {
             for (k, v) in wire_tbl {
-                if let (Some(cls), Some(arr)) = (k.as_str(), v.as_array()) {
-                    let nums: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
-                    if nums.len() >= 4 {
-                        let min_ps = (nums[0].min(nums[1]) * 1000.0).round().max(0.0) as i32;
-                        let max_ps = (nums[2].max(nums[3]) * 1000.0).round().max(0.0) as i32;
-                        class_delay.insert(
-                            cls.to_owned(),
-                            DelayPair {
-                                min: DelayPs(min_ps),
-                                max: DelayPs(max_ps),
-                            },
-                        );
-                    }
+                if let (Some(cls), Some(arr)) = (k.as_str(), v.as_array())
+                    && let Some((min_ps, max_ps)) = parse_timing_quad(arr)
+                {
+                    class_delay.insert(
+                        cls.to_owned(),
+                        DelayPair {
+                            min: DelayPs(min_ps),
+                            max: DelayPs(max_ps),
+                        },
+                    );
                 }
+            }
+        }
+        // Extract real per-speed-grade cell & setup/hold timing from Apycula `timing[speed]`.
+        let mut cell_timing = GowinTiming::gw1n9c_c6i5();
+        if let Some(sg) = sg_timing {
+            let read_pair = |cat: &str, key: &str| -> Option<(i32, i32)> {
+                let arr = map_get(sg, cat)?
+                    .as_map()
+                    .and_then(|m| m.iter().find_map(|(k, v)| (k.as_str() == Some(key)).then_some(v)))?
+                    .as_array()?;
+                parse_timing_quad(arr)
+            };
+            for (i, key) in ["a_f", "b_f", "c_f", "d_f"].iter().enumerate() {
+                if let Some(p) = read_pair("lut", key) {
+                    cell_timing.lut_i[i] = p;
+                }
+            }
+            if let Some(p) = read_pair("lut", "m0_ofx0") {
+                cell_timing.mux_sel = p;
+            }
+            if let (Some(a_ofx), Some(a_f)) = (read_pair("lut", "a_ofx"), read_pair("lut", "a_f")) {
+                cell_timing.mux_in = (
+                    a_ofx.0.saturating_sub(a_f.0).max(0),
+                    a_ofx.1.saturating_sub(a_f.1).max(0),
+                );
+            } else if let Some(p) = read_pair("lut", "fx_ofx1") {
+                cell_timing.mux_in = p;
+            }
+            if let Some(p) = read_pair("alu", "fci_fco") {
+                cell_timing.alu_cin_cout = p;
+            }
+            if let Some(p) = read_pair("alu", "fci_f0") {
+                cell_timing.alu_cin_sum = p;
+            }
+            for (i, key) in ["a0_fco", "b0_fco", "d0_fco"].iter().enumerate() {
+                if let Some(p) = read_pair("alu", key) {
+                    cell_timing.alu_i_cout[i] = p;
+                }
+            }
+            for (i, key) in ["a_f", "b_f", "d_f"].iter().enumerate() {
+                if let Some(p) = read_pair("alu", key) {
+                    cell_timing.alu_i_sum[i] = p;
+                }
+            }
+            if let Some(p) = read_pair("dff", "clk_qpos") {
+                cell_timing.dff_clk_q = p;
+            }
+            if let Some((_, max_ps)) = read_pair("dff", "di_clksetpos") {
+                cell_timing.dff_setup_ps = max_ps;
+            }
+            if let Some((_, max_ps)) = read_pair("dff", "di_clkholdpos") {
+                cell_timing.dff_hold_ps = max_ps;
+            }
+            if let Some(reg_p) = read_pair("bram", "clka_doa") {
+                // Conservative upper bound covering unregistered (`*_bypass`) BRAM outputs
+                // when `Arch::cell_delay` does not inspect cell params.
+                let bypass_max = read_pair("bram", "clk_do_bypass")
+                    .or_else(|| read_pair("bram", "clka_doa_bypass"))
+                    .map_or(reg_p.1, |b| b.1);
+                cell_timing.bram_clk_q = (reg_p.0, reg_p.1.max(bypass_max));
             }
         }
         let pip_delay_for = |src_w: &str| -> DelayPair {
@@ -879,6 +949,7 @@ impl GowinDevice {
             wire_names,
             wire_downhill,
             pips,
+            timing: cell_timing,
         })
     }
 }
