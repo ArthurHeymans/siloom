@@ -228,12 +228,15 @@ impl LoadedArchive {
             return Err(ArchiveError::Corrupt("mismatched PIP SoA lengths".into()));
         }
 
-        // Validate BEL symbols & pin CSR monotonicity/bounds.
+        // Validate BEL symbols & pin CSR zero-start, monotonicity, and bounds.
         for s in arch.bel_kind_sym.iter() {
             let sym: u32 = (*s).into();
             if (sym as usize) >= num_strings {
                 return Err(ArchiveError::Corrupt("BEL kind sym out of bounds".into()));
             }
+        }
+        if u32::from(arch.bel_pin_offsets[0]) != 0 {
+            return Err(ArchiveError::Corrupt("BEL pin CSR must start at offset 0".into()));
         }
         let mut prev_off = 0usize;
         for o in arch.bel_pin_offsets.iter() {
@@ -254,7 +257,20 @@ impl LoadedArchive {
             }
         }
 
-        // Validate wire downhill CSR monotonicity/bounds and copy contiguous PipId slice.
+        // Validate PIP endpoints first so we can verify CSR source ownership.
+        for (&s_le, &d_le) in arch.pip_src.iter().zip(arch.pip_dst.iter()) {
+            if (u32::from(s_le) as usize) >= num_wires
+                || (u32::from(d_le) as usize) >= num_wires
+            {
+                return Err(ArchiveError::Corrupt("PIP src/dst wire out of bounds".into()));
+            }
+        }
+
+        // Validate wire downhill CSR: zero-start, monotonic, exact source ownership,
+        // and exactly-once coverage of every PIP in `0..num_pips`.
+        if u32::from(arch.wire_downhill_offsets[0]) != 0 {
+            return Err(ArchiveError::Corrupt("wire CSR must start at offset 0".into()));
+        }
         let mut prev_w = 0usize;
         for o in arch.wire_downhill_offsets.iter() {
             let cur = u32::from(*o) as usize;
@@ -266,21 +282,32 @@ impl LoadedArchive {
         if prev_w != arch.wire_downhill_pips.len() {
             return Err(ArchiveError::Corrupt("wire CSR tail mismatch".into()));
         }
-        let mut downhill_pips = Vec::with_capacity(arch.wire_downhill_pips.len());
-        for &p_le in arch.wire_downhill_pips.iter() {
-            let pid = u32::from(p_le);
-            if (pid as usize) >= num_pips {
-                return Err(ArchiveError::Corrupt("downhill PIP ID out of bounds".into()));
-            }
-            downhill_pips.push(PipId(pid));
+        if arch.wire_downhill_pips.len() != num_pips {
+            return Err(ArchiveError::Corrupt(
+                "wire CSR downhill PIP count != num_pips (omitted or repeated PIP)".into(),
+            ));
         }
 
-        // Validate PIP endpoints.
-        for (&s_le, &d_le) in arch.pip_src.iter().zip(arch.pip_dst.iter()) {
-            if (u32::from(s_le) as usize) >= num_wires
-                || (u32::from(d_le) as usize) >= num_wires
-            {
-                return Err(ArchiveError::Corrupt("PIP src/dst wire out of bounds".into()));
+        let mut seen_pip = vec![false; num_pips];
+        let mut downhill_pips = Vec::with_capacity(num_pips);
+        for w_idx in 0..num_wires {
+            let start = u32::from(arch.wire_downhill_offsets[w_idx]) as usize;
+            let end = u32::from(arch.wire_downhill_offsets[w_idx + 1]) as usize;
+            for k in start..end {
+                let pid = u32::from(arch.wire_downhill_pips[k]) as usize;
+                if pid >= num_pips {
+                    return Err(ArchiveError::Corrupt("downhill PIP ID out of bounds".into()));
+                }
+                if u32::from(arch.pip_src[pid]) as usize != w_idx {
+                    return Err(ArchiveError::Corrupt(
+                        "downhill CSR lists PIP under wrong source wire".into(),
+                    ));
+                }
+                if seen_pip[pid] {
+                    return Err(ArchiveError::Corrupt("duplicate PIP ID in downhill CSR".into()));
+                }
+                seen_pip[pid] = true;
+                downhill_pips.push(PipId(pid as u32));
             }
         }
 
@@ -470,6 +497,16 @@ mod tests {
         assert!(matches!(
             LoadedArchive::from_bytes(&bad_ver),
             Err(ArchiveError::VersionMismatch { found: 999, .. })
+        ));
+
+        // Corrupt CSR ownership: assign PIP 0's pip_src to a different wire than its CSR row.
+        let mut bad_csr = ChipArchive::from_device_view(&db, 1);
+        let orig_src = bad_csr.pip_src[0];
+        bad_csr.pip_src[0] = (orig_src + 1) % (bad_csr.wire_x.len() as u32);
+        let bad_csr_bytes = bad_csr.to_bytes().unwrap();
+        assert!(matches!(
+            LoadedArchive::from_bytes(&bad_csr_bytes),
+            Err(ArchiveError::Corrupt(_))
         ));
     }
 }

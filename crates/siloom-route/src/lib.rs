@@ -341,9 +341,10 @@ impl Router for ParallelPathFinderRouter {
             }
 
             // 2. Route the 4 quadrants in parallel against a shared read-only snapshot.
+            //    Collect an indexed Vec<Result<...>> so error selection is deterministic in quadrant order.
             let pres_snap = &present_use;
             let hist_snap = &history_fp;
-            let quad_results: Result<Vec<Vec<(NetId, WireId, Vec<PipId>)>>, RouteError> =
+            let quad_results: Vec<Result<Vec<(NetId, WireId, Vec<PipId>)>, RouteError>> =
                 pool.install(|| {
                     quad_bins
                         .par_iter()
@@ -379,7 +380,8 @@ impl Router for ParallelPathFinderRouter {
                 });
 
             // 3. Deterministic commit of quadrants 0..4 in fixed order.
-            for q_out in quad_results? {
+            for res in quad_results {
+                let q_out = res?;
                 for (net_id, drv_wire, pips) in q_out {
                     let mut used = BTreeSet::new();
                     used.insert(drv_wire);
@@ -395,6 +397,50 @@ impl Router for ParallelPathFinderRouter {
                     net_wires.insert(net_id, used.into_iter().collect());
                     staged_pips.insert(net_id, pips);
                 }
+            }
+
+            // 3b. Deterministic cross-bin symmetry breaker: if two parallel quadrants
+            //     picked overlapping wires, serially reroute only the conflicting quadrant
+            //     nets in canonical NetId order so equal-cost ties cannot livelock!
+            let mut conflicted_quad: Vec<(NetId, WireId, Vec<WireId>)> = Vec::new();
+            for bin in &quad_bins {
+                for &(net_id, drv_wire, ref sinks) in bin {
+                    if let Some(ws) = net_wires.get(&net_id) {
+                        if ws.iter().any(|w| present_use[w.0 as usize] > 1) {
+                            conflicted_quad.push((net_id, drv_wire, sinks.clone()));
+                        }
+                    }
+                }
+            }
+            conflicted_quad.sort_by_key(|&(nid, _, _)| nid);
+            for (net_id, drv_wire, sinks) in conflicted_quad {
+                if let Some(old_ws) = net_wires.remove(&net_id) {
+                    for w in old_ws {
+                        present_use[w.0 as usize] = present_use[w.0 as usize].saturating_sub(1);
+                    }
+                }
+                let pips = PathFinderRouter::route_net_dijkstra(
+                    db,
+                    drv_wire,
+                    &sinks,
+                    &present_use,
+                    &history_fp,
+                    pres_fac_fp,
+                )
+                .ok_or(RouteError::Unroutable(net_id, iter + 1))?;
+                let mut used = BTreeSet::new();
+                used.insert(drv_wire);
+                for &pid in &pips {
+                    if let (Some(s), Some(d)) = (db.pip_src(pid), db.pip_dst(pid)) {
+                        used.insert(s);
+                        used.insert(d);
+                    }
+                }
+                for &w in &used {
+                    present_use[w.0 as usize] += 1;
+                }
+                net_wires.insert(net_id, used.into_iter().collect());
+                staged_pips.insert(net_id, pips);
             }
 
             // 4. Route boundary-crossing nets serially in deterministic NetId order.
@@ -512,6 +558,120 @@ mod tests {
         .unwrap();
 
         archcheck(&db, &arch, &packed, &pr1).unwrap();
+        assert_eq!(pr1.net_pips, pr4.net_pips);
+    }
+
+    #[test]
+    fn parallel_router_breaks_cross_quadrant_equal_cost_symmetry() {
+        use siloom_physdb::{BelInfo, DelayPair, DeviceMeta, PipInfo, TileCoord, WireInfo};
+
+        // Construct the exact counterexample: 2 nets in different quadrants (x=0 vs x=3)
+        // that can each route through two equal-cost shared wires A (id=4) or B (id=5).
+        let mut db = ChipDb {
+            meta: DeviceMeta {
+                family: "sym".into(),
+                part: "SYM".into(),
+                package: "V".into(),
+                speed_grade: "1".into(),
+                source_version: "test".into(),
+                width: 4,
+                height: 4,
+            },
+            bels: Vec::new(),
+            wires: Vec::new(),
+            pips: Vec::new(),
+        };
+        let mut add_w = |x: u16, y: u16, name: &str| -> WireId {
+            let id = WireId(db.wires.len() as u32);
+            db.wires.push(WireInfo {
+                id,
+                name: name.into(),
+                coord: TileCoord { x, y },
+                uphill: Vec::new(),
+                downhill: Vec::new(),
+            });
+            id
+        };
+        let d0 = add_w(0, 0, "d0");
+        let s0 = add_w(0, 0, "s0");
+        let d1 = add_w(3, 0, "d1");
+        let s1 = add_w(3, 0, "s1");
+        let wa = add_w(1, 0, "A");
+        let wb = add_w(2, 0, "B");
+
+        let mut add_p = |src: WireId, dst: WireId| {
+            let id = PipId(db.pips.len() as u32);
+            db.pips.push(PipInfo {
+                id,
+                src,
+                dst,
+                delay: DelayPair::uniform(100),
+            });
+            db.wires[src.0 as usize].downhill.push(id);
+            db.wires[dst.0 as usize].uphill.push(id);
+        };
+        // Both nets can use either A or B with identical cost.
+        add_p(d0, wa);
+        add_p(wa, s0);
+        add_p(d0, wb);
+        add_p(wb, s0);
+        add_p(d1, wa);
+        add_p(wa, s1);
+        add_p(d1, wb);
+        add_p(wb, s1);
+
+        let mut add_bel = |x: u16, p: &str, w: WireId| -> BelId {
+            let id = BelId(db.bels.len() as u32);
+            let mut pins = BTreeMap::new();
+            pins.insert(p.into(), w);
+            db.bels.push(BelInfo {
+                id,
+                name: format!("B{}", id.0),
+                kind: "LUT4".into(),
+                coord: TileCoord { x, y: 0 },
+                z: id.0 as u16,
+                pins,
+            });
+            id
+        };
+        let b_d0 = add_bel(0, "F", d0);
+        let b_s0 = add_bel(0, "I0", s0);
+        let b_d1 = add_bel(3, "F", d1);
+        let b_s1 = add_bel(3, "I0", s1);
+
+        let mut nl = Netlist::new("sym");
+        let c0 = nl.add_cell("c0", "LUT4");
+        let c1 = nl.add_cell("c1", "LUT4");
+        let c2 = nl.add_cell("c2", "LUT4");
+        let c3 = nl.add_cell("c3", "LUT4");
+        let n0 = nl.add_net("n0");
+        let n1 = nl.add_net("n1");
+        nl.connect(c0, "F", PortDir::Output, n0).unwrap();
+        nl.connect(c1, "I0", PortDir::Input, n0).unwrap();
+        nl.connect(c2, "F", PortDir::Output, n1).unwrap();
+        nl.connect(c3, "I0", PortDir::Input, n1).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let mut pr1 = PlacedRouted::default();
+        pr1.cell_to_bel.insert(c0, b_d0);
+        pr1.cell_to_bel.insert(c1, b_s0);
+        pr1.cell_to_bel.insert(c2, b_d1);
+        pr1.cell_to_bel.insert(c3, b_s1);
+        let mut pr4 = pr1.clone();
+
+        ParallelPathFinderRouter {
+            max_iters: 8,
+            num_threads: 1,
+        }
+        .route(&db, &MockArch, &packed, &mut pr1)
+        .unwrap();
+        ParallelPathFinderRouter {
+            max_iters: 8,
+            num_threads: 4,
+        }
+        .route(&db, &MockArch, &packed, &mut pr4)
+        .unwrap();
+        archcheck(&db, &MockArch, &packed, &pr1).unwrap();
         assert_eq!(pr1.net_pips, pr4.net_pips);
     }
 }
