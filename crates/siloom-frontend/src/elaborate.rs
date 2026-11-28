@@ -769,15 +769,13 @@ impl<'a> Elaborator<'a> {
                 if let Some(w) = lit.width {
                     Ok(EvalBits::sized(const_bits(lit.value, w as usize)))
                 } else {
-                    // Default width for unsized literals in self-determined contexts: 32 bits
-                    // (or minimum needed if >32 bits), while marking `unsized_val` so it adapts
-                    // to the width of any sized peer or LHS target.
+                    // Verilog-2001: unsized integer literals are at least 32 bits wide.
                     let min_bits = if lit.value == 0 {
                         1
                     } else {
                         (128 - lit.value.leading_zeros()) as usize
                     };
-                    let width = min_bits.max(1);
+                    let width = min_bits.max(32);
                     Ok(EvalBits {
                         bits: const_bits(lit.value, width),
                         unsized_val: Some(lit.value),
@@ -1127,12 +1125,14 @@ impl<'a> Elaborator<'a> {
                 Expr::Number(lit, _) => {
                     if let Some(w) = lit.width {
                         let w = w as usize;
-                        format!("{:0w$b}", lit.value)
+                        let mask = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+                        format!("{:0w$b}", lit.value & mask)
                     } else {
-                        lit.value.to_string()
+                        // Emit 32-bit binary (matching Yosys JSON) to avoid decimal/binary ambiguity.
+                        format!("{:032b}", lit.value as u32)
                     }
                 }
-                other => self.eval_const_int(other)?.to_string(),
+                other => format!("{:032b}", self.eval_const_int(other)? as u32),
             };
             self.nl.cells[cid.0 as usize]
                 .params
@@ -1503,14 +1503,37 @@ fn const_bits(value: u128, width: usize) -> Vec<Signal> {
         .collect()
 }
 
+fn zero_extend(bits: &[Signal], width: usize) -> Vec<Signal> {
+    let mut out = Vec::with_capacity(width);
+    out.extend_from_slice(&bits[..bits.len().min(width)]);
+    out.resize(width, Signal::Const(ConstBit::Zero));
+    out
+}
+
 fn align_pair(
     a: &EvalBits,
     b: &EvalBits,
     span: Span,
 ) -> Result<(Vec<Signal>, Vec<Signal>), FrontendError> {
     match (a.unsized_val, b.unsized_val) {
-        (Some(av), None) => Ok((const_bits(av, b.len()), b.bits.clone())),
-        (None, Some(bv)) => Ok((a.bits.clone(), const_bits(bv, a.len()))),
+        (Some(av), None) => {
+            let min_a = if av == 0 {
+                1
+            } else {
+                (128 - av.leading_zeros()) as usize
+            };
+            let w = b.len().max(min_a);
+            Ok((const_bits(av, w), zero_extend(&b.bits, w)))
+        }
+        (None, Some(bv)) => {
+            let min_b = if bv == 0 {
+                1
+            } else {
+                (128 - bv.leading_zeros()) as usize
+            };
+            let w = a.len().max(min_b);
+            Ok((zero_extend(&a.bits, w), const_bits(bv, w)))
+        }
         (Some(av), Some(bv)) => {
             let w = a.len().max(b.len());
             Ok((const_bits(av, w), const_bits(bv, w)))

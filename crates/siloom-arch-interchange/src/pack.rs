@@ -99,6 +99,15 @@ impl Packer for InterchangePacker<'_> {
             packed.fixed_bels.insert(io_cell, bel_id);
         }
 
+        // Preserve any XDC electrical/pin properties (e.g. IOSTANDARD) on the packed I/O cell.
+        for (port_name, props) in &self.xdc.port_properties {
+            let io_cell = find_io_cell_for_port(&packed.netlist, &top_port_nets, port_name)?;
+            let attrs = &mut packed.netlist.cells[io_cell.0 as usize].attrs;
+            for (k, v) in props {
+                attrs.insert(k.clone(), v.clone());
+            }
+        }
+
         // 4. Pack LUT1..6 + FDRE/FDSE/FDCE/FDPE pairs into slice clusters (dz = +1).
         let mut clustered: HashSet<CellId> = HashSet::new();
         for cell in &netlist.cells {

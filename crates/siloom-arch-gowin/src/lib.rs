@@ -1571,15 +1571,25 @@ fn dsp_subblock_mask(kind: &str, z: u16) -> u8 {
     }
 }
 
+/// True if a Gowin DSP cell has at least one pipeline/input/output register enabled.
+fn is_registered_dsp(cell: &siloom_ir::Cell) -> bool {
+    ["AREG", "BREG", "CREG", "DREG", "PIPE_REG", "OUT_REG", "PREG"]
+        .iter()
+        .any(|k| cell.params.get(*k).and_then(|v| parse_int_param(v)).unwrap_or(0) != 0)
+}
+
 /// Check Gowin DSP tile legality: overlapping DSP primitives (`MULT9X9`,
 /// `MULT18X18`, `MULTALU18X18`) within the same tile cannot share hardware
-/// multiplier sub-slots.
+/// multiplier sub-slots, 9-bit and 18-bit multipliers cannot mix within a
+/// macro, and paired `MULT9X9` cells must share control/sign/select nets.
 pub fn check_gowin_dsp_legality(
     db: &dyn DeviceView,
     nl: &Netlist,
     cell_to_bel: &BTreeMap<CellId, BelId>,
 ) -> Result<(), String> {
     let mut tile_mask: HashMap<(u16, u16), u8> = HashMap::new();
+    let mut macro_kind: HashMap<(u16, u16, u16), &'static str> = HashMap::new();
+    let mut pair9_sig: HashMap<(u16, u16, u16), [Option<NetId>; 7]> = HashMap::new();
     for (&cid, &bid) in cell_to_bel {
         let (Some(kind), Some(coord), Some(z)) = (db.bel_kind(bid), db.bel_coord(bid), db.bel_z(bid))
         else {
@@ -1597,6 +1607,39 @@ pub fn check_gowin_dsp_legality(
             ));
         }
         *used |= mask;
+        let mac = (z - DSP_BASE_Z) / 32;
+        let width_cls = if kind == "MULT9X9" { "9" } else { "18" };
+        if let Some(&prev) = macro_kind.get(&(coord.x, coord.y, mac))
+            && prev != width_cls
+        {
+            return Err(format!(
+                "cannot mix 9-bit and 18-bit DSP primitives in macro {mac} on tile X{}Y{}",
+                coord.x, coord.y
+            ));
+        }
+        macro_kind.insert((coord.x, coord.y, mac), width_cls);
+        if kind == "MULT9X9" {
+            let local = (z - DSP_BASE_Z) % 32;
+            let pair = mac * 2 + (local / 4);
+            let sig = [
+                port_net(nl, cid, "CLK0"),
+                port_net(nl, cid, "CE0"),
+                port_net(nl, cid, "RESET0"),
+                port_net(nl, cid, "ASIGN"),
+                port_net(nl, cid, "BSIGN"),
+                port_net(nl, cid, "ASEL"),
+                port_net(nl, cid, "BSEL"),
+            ];
+            if let Some(prev) = pair9_sig.get(&(coord.x, coord.y, pair))
+                && prev != &sig
+            {
+                return Err(format!(
+                    "paired MULT9X9 `{}` on tile X{}Y{} has incompatible CLK/CE/RESET/SIGN/SEL nets",
+                    nl.cells[cid.0 as usize].hier_name, coord.x, coord.y
+                ));
+            }
+            pair9_sig.insert((coord.x, coord.y, pair), sig);
+        }
     }
     Ok(())
 }
@@ -1631,7 +1674,7 @@ impl Arch for GowinArch {
                 | "PLLVR"
         ) || is_gowin_dff(kind)
             || is_gowin_osc(kind)
-            || is_gowin_dsp(kind)
+            || (is_gowin_dsp(kind) && is_registered_dsp(cell))
     }
     fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         matches!(
@@ -1653,30 +1696,75 @@ impl Arch for GowinArch {
         if !matches!(cell_kind, "rPLL" | "PLLVR") {
             return Vec::new();
         }
-        let idiv = params
-            .get("IDIV_SEL")
-            .and_then(|v| parse_int_param(v))
-            .unwrap_or(0)
-            + 1;
-        let fbdiv = params
-            .get("FBDIV_SEL")
-            .and_then(|v| parse_int_param(v))
-            .unwrap_or(0)
-            + 1;
-        let sdiv = params
-            .get("DYN_SDIV_SEL")
-            .and_then(|v| parse_int_param(v))
-            .unwrap_or(2)
-            .max(1);
-        let clkout_bypass = params
-            .get("CLKOUT_BYPASS")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let (mul, den) = if clkout_bypass { (1, 1) } else { (fbdiv, idiv) };
+        let is_true = |k: &str| {
+            params
+                .get(k)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        };
+        // Dynamic dividers or external feedback cannot be derived statically; leave unconstrained
+        // rather than deriving a potentially optimistic period.
+        if is_true("DYN_IDIV_SEL") || is_true("DYN_FBDIV_SEL") || is_true("DYN_ODIV_SEL") {
+            return Vec::new();
+        }
+        if let Some(fb) = params.get("CLKFB_SEL")
+            && !fb.eq_ignore_ascii_case("internal")
+        {
+            return Vec::new();
+        }
+        let parse_or_default = |k: &str, def: u64| -> Option<u64> {
+            match params.get(k) {
+                Some(v) => parse_int_param(v),
+                None => Some(def),
+            }
+        };
+        let (Some(idiv_sel), Some(fbdiv_sel), Some(sdiv_raw)) = (
+            parse_or_default("IDIV_SEL", 0),
+            parse_or_default("FBDIV_SEL", 0),
+            parse_or_default("DYN_SDIV_SEL", 2),
+        ) else {
+            return Vec::new();
+        };
+        let idiv = idiv_sel + 1;
+        let fbdiv = fbdiv_sel + 1;
+        if sdiv_raw == 0 {
+            return Vec::new();
+        }
+        let (clkout_m, clkout_d) = if is_true("CLKOUT_BYPASS") {
+            (1, 1)
+        } else {
+            (fbdiv, idiv)
+        };
+        let (clkoutp_m, clkoutp_d) = if is_true("CLKOUTP_BYPASS") {
+            (1, 1)
+        } else {
+            (fbdiv, idiv)
+        };
+        let (clkoutd_m, clkoutd_d) = if is_true("CLKOUTD_BYPASS") {
+            (1, 1)
+        } else {
+            let (src_m, src_d) = if params
+                .get("CLKOUTD_SRC")
+                .is_some_and(|v| v.eq_ignore_ascii_case("CLKOUTP"))
+            {
+                (clkoutp_m, clkoutp_d)
+            } else {
+                (clkout_m, clkout_d)
+            };
+            (src_m, src_d.saturating_mul(sdiv_raw))
+        };
+        let (d3_src_m, d3_src_d) = if params
+            .get("CLKOUTD3_SRC")
+            .is_some_and(|v| v.eq_ignore_ascii_case("CLKOUTP"))
+        {
+            (clkoutp_m, clkoutp_d)
+        } else {
+            (clkout_m, clkout_d)
+        };
         vec![
-            ("CLKIN", "CLKOUT", mul, den),
-            ("CLKIN", "CLKOUTP", mul, den),
-            ("CLKIN", "CLKOUTD", mul, den.saturating_mul(sdiv)),
-            ("CLKIN", "CLKOUTD3", mul, den.saturating_mul(3)),
+            ("CLKIN", "CLKOUT", clkout_m, clkout_d),
+            ("CLKIN", "CLKOUTP", clkoutp_m, clkoutp_d),
+            ("CLKIN", "CLKOUTD", clkoutd_m, clkoutd_d),
+            ("CLKIN", "CLKOUTD3", d3_src_m, d3_src_d.saturating_mul(3)),
         ]
     }
     fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
@@ -2505,6 +2593,42 @@ fn bind_dsp_control_channel0(nl: &mut Netlist, cell: CellId) {
     }
 }
 
+/// Fail closed if any DSP cascade/shift bus port is actively connected to a non-constant
+/// fabric/cascade signal (instead of silently disconnecting it and altering the circuit).
+fn reject_connected_dsp_cascade_ports(
+    nl: &Netlist,
+    consts: &ConstNets,
+    cell: CellId,
+    prefixes: &[&str],
+) -> Result<(), PackError> {
+    let c = &nl.cells[cell.0 as usize];
+    for p in &c.ports {
+        let pname = nl.interner.resolve(p.port);
+        if !prefixes.iter().any(|pfx| pname.starts_with(pfx)) {
+            continue;
+        }
+        let Signal::Net(n) = p.signal else {
+            continue;
+        };
+        if consts.is_const(Some(n)) {
+            continue;
+        }
+        let net = &nl.nets[n.0 as usize];
+        let has_other_endpoint = net
+            .driver
+            .as_ref()
+            .is_some_and(|d| d.cell != cell)
+            || net.users.iter().any(|u| u.cell != cell);
+        if has_other_endpoint {
+            return Err(PackError::Failed(format!(
+                "DSP `{}` has active cascade port `{pname}` on net `{}` (DSP cascades are not yet supported)",
+                c.hier_name, net.hier_name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Pack a Gowin DSP cell (`MULT9X9`, `MULT18X18`, `MULTALU18X18`) onto its Apycula
 /// BEL pinout and set the attributes/parameters required by `gowin_pack`.
 fn pack_dsp_cell(
@@ -2520,7 +2644,7 @@ fn pack_dsp_cell(
             set_dsp_net_type_attr(nl, consts, cell, "BSEL");
             strip_port_brackets(nl, cell);
             bind_dsp_control_channel0(nl, cell);
-            // Cascade shift buses (`SIA`/`SIB`/`SOA`/`SOB`) are internal DSP wires not in BEL portmaps.
+            reject_connected_dsp_cascade_ports(nl, consts, cell, &["SIA", "SIB", "SOA", "SOB"])?;
             disconnect_port_prefixes(nl, cell, &["SIA", "SIB", "SOA", "SOB"]);
             Ok(())
         }
@@ -2589,6 +2713,7 @@ fn pack_dsp_cell(
                 copy_cell_port(nl, cell, "ACCLOAD0", "ACCLOAD1")?;
             }
             bind_dsp_control_channel0(nl, cell);
+            reject_connected_dsp_cascade_ports(nl, consts, cell, &["CASI", "CASO"])?;
             disconnect_port_prefixes(nl, cell, &["CASI", "CASO"]);
             Ok(())
         }

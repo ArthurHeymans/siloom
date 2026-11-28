@@ -7,7 +7,6 @@ use siloom_physdb::{Arch, DeviceView, PackedDesign, PipId, PlacedRouted, WireId}
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 
 const COST_SCALE: i64 = 1024;
@@ -252,96 +251,10 @@ fn heuristic_per_tile(db: &dyn DeviceView) -> i64 {
 }
 
 /// Structural device fingerprint used to cache `heuristic_per_tile` across
-/// repeated `route` / `reroute_nets` calls without depending on memory addresses.
-#[derive(PartialEq, Eq)]
-struct DeviceFingerprint {
-    family: String,
-    part: String,
-    package: String,
-    speed_grade: String,
-    source_version: String,
-    width: u16,
-    height: u16,
-    num_bels: usize,
-    num_wires: usize,
-    num_pips: usize,
-    sample_hash: u64,
-}
-
-impl DeviceFingerprint {
-    fn of(db: &dyn DeviceView) -> Self {
-        let meta = db.meta();
-        let num_pips = db.num_pips();
-        let mut h = 0xcbf29ce484222325u64;
-        let mix = |h: &mut u64, v: u64| {
-            *h ^= v;
-            *h = h.wrapping_mul(0x100000001b3);
-        };
-        const SAMPLES: usize = 16;
-        if num_pips > 0 {
-            for i in 0..SAMPLES {
-                let p = (i * (num_pips - 1)) / (SAMPLES - 1);
-                let pid = PipId(p as u32);
-                if let (Some(d), Some(src), Some(dst)) =
-                    (db.pip_delay(pid), db.pip_src(pid), db.pip_dst(pid))
-                {
-                    mix(&mut h, u64::from(src.0));
-                    mix(&mut h, u64::from(dst.0));
-                    mix(&mut h, d.max.0 as u64);
-                    if let (Some(sc), Some(dc)) = (db.wire_coord(src), db.wire_coord(dst)) {
-                        mix(
-                            &mut h,
-                            (u64::from(sc.x) << 48)
-                                | (u64::from(sc.y) << 32)
-                                | (u64::from(dc.x) << 16)
-                                | u64::from(dc.y),
-                        );
-                    }
-                }
-            }
-        }
-        Self {
-            family: meta.family.clone(),
-            part: meta.part.clone(),
-            package: meta.package.clone(),
-            speed_grade: meta.speed_grade.clone(),
-            source_version: meta.source_version.clone(),
-            width: meta.width,
-            height: meta.height,
-            num_bels: db.num_bels(),
-            num_wires: db.num_wires(),
-            num_pips,
-            sample_hash: h,
-        }
-    }
-}
-
-/// Cached [`heuristic_per_tile`] lookup so repeated `reroute_nets` / `route`
-/// calls on large devices do not rescan all PIPs.
+/// Compute the exact admissible [`heuristic_per_tile`] for `db` without lossy
+/// cross-device sampling/caching so A* can never reuse an inadmissible bound.
 fn cached_heuristic_per_tile(db: &dyn DeviceView) -> i64 {
-    const MIN_PIPS_TO_CACHE: usize = 1024;
-    const MAX_CACHE_ENTRIES: usize = 16;
-    if db.num_pips() <= MIN_PIPS_TO_CACHE {
-        return heuristic_per_tile(db);
-    }
-    static CACHE: OnceLock<Mutex<Vec<(DeviceFingerprint, i64)>>> = OnceLock::new();
-    let fp = DeviceFingerprint::of(db);
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(&(_, val)) = guard.iter().find(|(k, _)| *k == fp)
-    {
-        return val;
-    }
-    let val = heuristic_per_tile(db);
-    if let Ok(mut guard) = cache.lock()
-        && !guard.iter().any(|(k, _)| *k == fp)
-    {
-        if guard.len() >= MAX_CACHE_ENTRIES {
-            guard.remove(0);
-        }
-        guard.push((fp, val));
-    }
-    val
+    heuristic_per_tile(db)
 }
 
 /// Delay-aware seed cost for tapping tree wire `tw` at accumulated driver

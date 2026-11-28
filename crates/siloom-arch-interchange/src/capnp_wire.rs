@@ -533,6 +533,11 @@ impl MessageReader {
                 let stride = data_words
                     .checked_add(ptr_words)
                     .ok_or_else(|| CapnpError::InvalidPointer("composite stride overflow".into()))?;
+                if stride == 0 && elem_count > 0 {
+                    return Err(CapnpError::InvalidPointer(
+                        "zero-stride composite list with non-zero element count".into(),
+                    ));
+                }
                 let required = elem_count
                     .checked_mul(stride)
                     .ok_or_else(|| CapnpError::InvalidPointer("composite words overflow".into()))?;

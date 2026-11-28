@@ -1,13 +1,12 @@
-//! FPGA Interchange `PhysicalNetlist` JSON emitter (`InterchangeEmitter`)
-//! ready for RapidWright ingestion.
+//! Siloom FPGA Interchange `PhysicalNetlist` JSON emitter (`InterchangeEmitter`).
 
 use crate::device::InterchangeDevice;
 use serde_json::{Value, json};
 use siloom_pack::{BitstreamEmitter, EmitError};
 use siloom_physdb::{DeviceView, PackedDesign, PlacedRouted};
 
-/// Emits an FPGA Interchange `PhysicalNetlist` JSON document containing
-/// `cell -> tile/site/bel` placements and routed PIP trees.
+/// Emits Siloom's FPGA Interchange `PhysicalNetlist` JSON document containing
+/// `cell -> tile/site/bel` placements (with cell parameters/attributes) and routed PIP trees.
 pub struct InterchangeEmitter<'a> {
     device: &'a InterchangeDevice,
 }
@@ -50,6 +49,8 @@ impl BitstreamEmitter for InterchangeEmitter<'_> {
                     "z": bel.z,
                 },
                 "fixed": packed.fixed_bels.contains_key(&cell.id),
+                "params": cell.params,
+                "attrs": cell.attrs,
             }));
         }
 
@@ -72,7 +73,12 @@ impl BitstreamEmitter for InterchangeEmitter<'_> {
                     .get(drv_port)
                     .and_then(|&w| self.device.node_info(w))
                     .map(|n| n.name.as_str())
-                    .unwrap_or("");
+                    .ok_or_else(|| {
+                        EmitError::Failed(format!(
+                            "missing BEL pin `{drv_port}` on `{}` ({bel_id:?}) for net `{}`",
+                            bel.bel_name, net.hier_name
+                        ))
+                    })?;
                 json!({
                     "cell": drv_cell.hier_name,
                     "port": drv_port,
@@ -102,7 +108,12 @@ impl BitstreamEmitter for InterchangeEmitter<'_> {
                     .get(u_port)
                     .and_then(|&w| self.device.node_info(w))
                     .map(|n| n.name.as_str())
-                    .unwrap_or("");
+                    .ok_or_else(|| {
+                        EmitError::Failed(format!(
+                            "missing BEL pin `{u_port}` on `{}` ({bel_id:?}) for net `{}`",
+                            bel.bel_name, net.hier_name
+                        ))
+                    })?;
                 sinks_val.push(json!({
                     "cell": u_cell.hier_name,
                     "port": u_port,

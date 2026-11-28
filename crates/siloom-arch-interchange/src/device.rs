@@ -291,10 +291,11 @@ impl InterchangeDevice {
         }
     }
 
-    /// Decode an FPGA Interchange `DeviceResources` Cap'n Proto message
+    /// Decode Siloom's compact Cap'n Proto interchange device message
     /// (either standard unpacked or packed).
     ///
-    /// Wire layout matches the Interchange `DeviceResources` schema:
+    /// Note: this uses Siloom's compact Cap'n Proto wire layout (distinct from the
+    /// full upstream RapidWright `DeviceResources.capnp` schema):
     /// - Root `Device`:
     ///   - data: `width: u16 @0`, `height: u16 @1`
     ///   - ptrs: `name: Text @0`, `strList: List(Text) @1`, `tiles: List(Tile) @2`,

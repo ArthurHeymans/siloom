@@ -350,13 +350,12 @@ impl StaEngine {
         }
 
         // Propagate clock constraints through architecture-declared input/clock buffers
-        // and clock-generating cells (e.g. PLLs / dividers), guarded against cycles.
-        const MAX_CLOCK_PROP_PASSES: usize = 32;
+        // and clock-generating cells (e.g. PLLs / dividers) via BFS worklist:
+        // - User SDC `create_clock` nets are never overwritten.
+        // - Each non-SDC net is visited at most once, so chains of any length propagate
+        //   completely regardless of cell order and cycles cannot shrink periods.
+        let sdc_clock_nets: HashSet<NetId> = net_to_clock.keys().copied().collect();
         let mut derived_clocks: BTreeMap<String, i32> = BTreeMap::new();
-        let mut visited: HashSet<(NetId, i32)> = net_to_clock
-            .iter()
-            .map(|(&nid, (_, per))| (nid, *per))
-            .collect();
         let find_port_net = |cell: &siloom_ir::Cell, port_name: &str| -> Option<NetId> {
             cell.ports.iter().find_map(|p| {
                 if netlist.interner.resolve(p.port) == port_name {
@@ -369,57 +368,76 @@ impl StaEngine {
                 }
             })
         };
-        let mut changed = true;
-        let mut passes = 0usize;
-        while changed && passes < MAX_CLOCK_PROP_PASSES {
-            changed = false;
-            passes += 1;
-            for cell in &netlist.cells {
-                let kind = netlist.interner.resolve(cell.kind);
-                if let Some((in_name, out_name)) = arch.clock_buffer_ports(kind)
-                    && let (Some(in_n), Some(out_n)) =
-                        (find_port_net(cell, in_name), find_port_net(cell, out_name))
-                    && let Some((base_clk, per)) = net_to_clock.get(&in_n).cloned()
-                {
-                    let improves = net_to_clock
-                        .get(&out_n)
-                        .is_none_or(|(_, cur)| per < *cur);
-                    if improves && visited.insert((out_n, per)) {
-                        net_to_clock.insert(out_n, (base_clk, per));
-                        changed = true;
-                    }
+        // Pre-index clock-propagating edges: input_net -> Vec<(out_net, mul, den, is_generated)>.
+        let mut clk_edges: HashMap<NetId, Vec<(NetId, u64, u64, bool)>> = HashMap::new();
+        for cell in &netlist.cells {
+            let kind = netlist.interner.resolve(cell.kind);
+            if let Some((in_name, out_name)) = arch.clock_buffer_ports(kind)
+                && let (Some(in_n), Some(out_n)) =
+                    (find_port_net(cell, in_name), find_port_net(cell, out_name))
+            {
+                clk_edges.entry(in_n).or_default().push((out_n, 1, 1, false));
+            }
+            for (in_name, out_name, mul, den) in arch.generated_clocks(kind, &cell.params) {
+                if mul == 0 || den == 0 {
+                    continue;
                 }
-
-                for (in_name, out_name, mul, den) in arch.generated_clocks(kind, &cell.params) {
-                    if mul == 0 || den == 0 {
-                        continue;
-                    }
-                    let (Some(in_n), Some(out_n)) =
-                        (find_port_net(cell, in_name), find_port_net(cell, out_name))
-                    else {
-                        continue;
-                    };
-                    let Some((base_clk, per)) = net_to_clock.get(&in_n).cloned() else {
-                        continue;
-                    };
-                    if per <= 0 {
-                        continue;
-                    }
-                    let derived_per = ((per as u128).saturating_mul(den as u128) / (mul as u128))
-                        .clamp(1, i32::MAX as u128) as i32;
-                    let improves = net_to_clock
-                        .get(&out_n)
-                        .is_none_or(|(_, cur)| derived_per < *cur);
-                    if improves && visited.insert((out_n, derived_per)) {
+                if let (Some(in_n), Some(out_n)) =
+                    (find_port_net(cell, in_name), find_port_net(cell, out_name))
+                {
+                    clk_edges
+                        .entry(in_n)
+                        .or_default()
+                        .push((out_n, mul, den, true));
+                }
+            }
+        }
+        let mut worklist: VecDeque<NetId> = {
+            let mut seeds: Vec<NetId> = net_to_clock.keys().copied().collect();
+            seeds.sort_by_key(|n| n.0);
+            seeds.into()
+        };
+        let mut expanded: HashSet<NetId> = HashSet::new();
+        while let Some(in_n) = worklist.pop_front() {
+            if !expanded.insert(in_n) {
+                continue;
+            }
+            let Some((base_clk, per)) = net_to_clock.get(&in_n).cloned() else {
+                continue;
+            };
+            if per <= 0 {
+                continue;
+            }
+            let Some(edges) = clk_edges.get(&in_n) else {
+                continue;
+            };
+            for &(out_n, mul, den, is_gen) in edges {
+                // Never overwrite an explicit SDC clock root or revisit an already-expanded net.
+                if sdc_clock_nets.contains(&out_n) || expanded.contains(&out_n) {
+                    continue;
+                }
+                let out_per = if is_gen {
+                    ((per as u128).saturating_mul(den as u128) / (mul as u128))
+                        .clamp(1, i32::MAX as u128) as i32
+                } else {
+                    per
+                };
+                let improves = net_to_clock
+                    .get(&out_n)
+                    .is_none_or(|(_, cur)| out_per < *cur);
+                if improves {
+                    if is_gen {
                         let out_net_name = &netlist.nets[out_n.0 as usize].hier_name;
                         let derived_name = format!("{base_clk}->{out_net_name}");
-                        net_to_clock.insert(out_n, (derived_name.clone(), derived_per));
+                        net_to_clock.insert(out_n, (derived_name.clone(), out_per));
                         derived_clocks
                             .entry(derived_name)
-                            .and_modify(|p| *p = (*p).min(derived_per))
-                            .or_insert(derived_per);
-                        changed = true;
+                            .and_modify(|p| *p = (*p).min(out_per))
+                            .or_insert(out_per);
+                    } else {
+                        net_to_clock.insert(out_n, (base_clk.clone(), out_per));
                     }
+                    worklist.push_back(out_n);
                 }
             }
         }

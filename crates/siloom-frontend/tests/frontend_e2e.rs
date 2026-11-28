@@ -362,3 +362,49 @@ fn custom_tech_library_emits_library_specific_primitives() {
         "custom_cnt.v"
     );
 }
+
+#[test]
+fn unsized_comparisons_signed_literals_and_binary_instance_params() {
+    // 1. Unsized literal widening: `a == 4` on 2-bit `a` must be constant 0, and `(1 + 1) == 0` must be constant 0.
+    let rtl_cmp = r#"
+        module cmp_check(input [1:0] a, output y_eq4, output y_lt5, output y_sum);
+            assign y_eq4 = (a == 4);
+            assign y_lt5 = (a < 5);
+            assign y_sum = ((1 + 1) == 0);
+        endmodule
+    "#;
+    let raw = elaborate_verilog(rtl_cmp).expect("elaborate cmp_check");
+    let ref_rtl = r#"
+        module cmp_check(input [1:0] a, output y_eq4, output y_lt5, output y_sum);
+            assign y_eq4 = 1'b0;
+            assign y_lt5 = 1'b1;
+            assign y_sum = 1'b0;
+        endmodule
+    "#;
+    let expected = elaborate_verilog(ref_rtl).expect("elaborate ref");
+    assert_eq!(
+        ConeEquivOracle::default().check_combinational(&raw, &expected),
+        EquivalenceResult::Verified
+    );
+
+    // 2. Signed literals fail closed with Unsupported instead of silently dropping `'s`.
+    let err = elaborate_verilog("module s(output y); assign y = (4'shf < 4'sh0); endmodule")
+        .unwrap_err();
+    assert!(
+        matches!(err, FrontendError::Unsupported { .. }),
+        "expected Unsupported for signed literal, got {err:?}"
+    );
+
+    // 3. Unsized integer instance parameters emit 32-bit binary strings (avoiding decimal/binary ambiguity).
+    let inst_rtl = r#"
+        module p(input wire a, output wire y);
+            MY_CELL #(.FREQ_DIV(10)) u0 (.I(a), .O(y));
+        endmodule
+    "#;
+    let inst_nl = elaborate_verilog(inst_rtl).expect("elaborate instance");
+    let cell = inst_nl.cells.iter().find(|c| c.hier_name == "u0").unwrap();
+    assert_eq!(
+        cell.params.get("FREQ_DIV").map(String::as_str),
+        Some("00000000000000000000000000001010")
+    );
+}

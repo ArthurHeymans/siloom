@@ -372,9 +372,14 @@ impl<'a> Lexer<'a> {
                 Some(w)
             };
 
-            // Optional signed specifier `s` / `S`
+            // Signed literals (`'s` / `'S`) are not yet supported; fail closed instead of
+            // silently interpreting them as unsigned.
             if matches!(self.peek(), Some(b's' | b'S')) {
-                self.bump();
+                return Err(FrontendError::Unsupported {
+                    line: start_line,
+                    col: start_col,
+                    message: "signed numeric literals (`'s`) are not yet supported".into(),
+                });
             }
 
             let base_char = self.bump().ok_or_else(|| FrontendError::Lex {
