@@ -212,14 +212,14 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&pnr_json_path, out_json)?;
 
     println!(
-        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} fmax={}MHz db_load={}ms total={}ms",
+        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} unconstrained={} db_load={}ms total={}ms",
         device.meta.part,
         device.meta.package,
         packed.netlist.cells.len(),
         packed.netlist.nets.len(),
         pr.net_pips.values().map(Vec::len).sum::<usize>(),
         state.hpwl(&device, &packed.netlist),
-        report.fmax_mhz,
+        report.unconstrained_endpoints,
         t_db.as_millis(),
         t0.elapsed().as_millis()
     );

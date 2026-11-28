@@ -62,8 +62,12 @@ impl GowinDevice {
         let mut family_code = String::new();
         let mut part = String::new();
         let mut package = String::new();
+        let mut speed_grade = String::new();
         let mut width: u16 = 0;
         let mut height: u16 = 0;
+        let mut expected_nw: Option<usize> = None;
+        let mut expected_nb: Option<usize> = None;
+        let mut expected_np: Option<usize> = None;
 
         let mut wire_coords: Vec<TileCoord> = Vec::new();
         let mut wire_names: Vec<String> = Vec::new();
@@ -82,30 +86,51 @@ impl GowinDevice {
             let toks: Vec<&str> = line.split_whitespace().collect();
             match toks[0] {
                 "DEVICE" => {
-                    if toks.len() != 9 {
+                    if expected_nw.is_some() {
                         return Err(GowinError::DbParse {
                             line: line_no,
-                            msg: "expected DEVICE <fam> <part> <pkg> <w> <h> <nw> <nb> <np>".into(),
+                            msg: "duplicate DEVICE header".into(),
+                        });
+                    }
+                    if toks.len() != 10 {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: "expected DEVICE <fam> <part> <pkg> <speed> <w> <h> <nw> <nb> <np>"
+                                .into(),
                         });
                     }
                     family_code = toks[1].to_owned();
                     part = toks[2].to_owned();
                     package = toks[3].to_owned();
-                    width = toks[4].parse().map_err(|_| GowinError::DbParse {
+                    speed_grade = toks[4].to_owned();
+                    width = toks[5].parse().map_err(|_| GowinError::DbParse {
                         line: line_no,
                         msg: "bad width".into(),
                     })?;
-                    height = toks[5].parse().map_err(|_| GowinError::DbParse {
+                    height = toks[6].parse().map_err(|_| GowinError::DbParse {
                         line: line_no,
                         msg: "bad height".into(),
                     })?;
-                    let nw: usize = toks[6].parse().map_err(|_| GowinError::DbParse {
+                    let nw: usize = toks[7].parse().map_err(|_| GowinError::DbParse {
                         line: line_no,
                         msg: "bad num_wires".into(),
                     })?;
+                    let nb: usize = toks[8].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad num_bels".into(),
+                    })?;
+                    let np: usize = toks[9].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad num_pips".into(),
+                    })?;
+                    expected_nw = Some(nw);
+                    expected_nb = Some(nb);
+                    expected_np = Some(np);
                     wire_coords.reserve(nw);
                     wire_names.reserve(nw);
                     wire_downhill.reserve(nw);
+                    bels.reserve(nb);
+                    pips.reserve(np);
                 }
                 "W" => {
                     if toks.len() != 4 {
@@ -122,6 +147,12 @@ impl GowinDevice {
                         line: line_no,
                         msg: "bad wire y".into(),
                     })?;
+                    if x >= width || y >= height {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: format!("wire coord ({x},{y}) out of bounds ({width}x{height})"),
+                        });
+                    }
                     wire_coords.push(TileCoord { x, y });
                     wire_names.push(toks[3].to_owned());
                     wire_downhill.push(Vec::new());
@@ -145,6 +176,12 @@ impl GowinDevice {
                         line: line_no,
                         msg: "bad bel z".into(),
                     })?;
+                    if x >= width || y >= height {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: format!("bel coord ({x},{y}) out of bounds ({width}x{height})"),
+                        });
+                    }
                     let kind = toks[4].to_owned();
                     let name = toks[5].to_owned();
                     let mut pins = BTreeMap::new();
@@ -157,10 +194,24 @@ impl GowinDevice {
                             line: line_no,
                             msg: format!("bad wire id `{ws}`"),
                         })?;
+                        if (wid as usize) >= wire_coords.len() {
+                            return Err(GowinError::DbParse {
+                                line: line_no,
+                                msg: format!("bel pin `{pn}` wire id {wid} out of bounds"),
+                            });
+                        }
                         pins.insert(pn.to_owned(), WireId(wid));
                     }
                     let id = BelId(bels.len() as u32);
-                    bel_by_loc_name.insert((x, y, name.clone()), id);
+                    if bel_by_loc_name
+                        .insert((x, y, name.clone()), id)
+                        .is_some()
+                    {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: format!("duplicate BEL X{x}Y{y}/{name}"),
+                        });
+                    }
                     bels.push(GowinBel {
                         id,
                         kind,
@@ -193,7 +244,12 @@ impl GowinDevice {
                             msg: format!("PIN `{pin}` references unknown BEL X{x}Y{y}/{bname}"),
                         }
                     })?;
-                    pin_to_bel.insert(pin, bid);
+                    if pin_to_bel.insert(pin.clone(), bid).is_some() {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: format!("duplicate PIN `{pin}`"),
+                        });
+                    }
                 }
                 "P" => {
                     if toks.len() != 7 {
@@ -218,6 +274,20 @@ impl GowinDevice {
                         line: line_no,
                         msg: "bad pip y".into(),
                     })?;
+                    if (src.0 as usize) >= wire_coords.len()
+                        || (dst.0 as usize) >= wire_coords.len()
+                    {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: format!("pip wire id out of bounds ({src:?} -> {dst:?})"),
+                        });
+                    }
+                    if x >= width || y >= height {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: format!("pip coord ({x},{y}) out of bounds ({width}x{height})"),
+                        });
+                    }
                     let pid = PipId(pips.len() as u32);
                     pips.push(GowinPip {
                         src,
@@ -241,12 +311,30 @@ impl GowinDevice {
             }
         }
 
+        let nw = expected_nw.ok_or_else(|| GowinError::DbParse {
+            line: 1,
+            msg: "missing DEVICE header".into(),
+        })?;
+        let nb = expected_nb.unwrap();
+        let np = expected_np.unwrap();
+        if wire_coords.len() != nw || bels.len() != nb || pips.len() != np {
+            return Err(GowinError::DbParse {
+                line: 1,
+                msg: format!(
+                    "header count mismatch: got ({},{},{}) expected ({nw},{nb},{np})",
+                    wire_coords.len(),
+                    bels.len(),
+                    pips.len()
+                ),
+            });
+        }
+
         Ok(Self {
             meta: DeviceMeta {
                 family: "gowin".into(),
                 part,
                 package,
-                speed_grade: "C6/I5".into(),
+                speed_grade,
                 source_version: format!("apycula-{family_code}"),
                 width,
                 height,
@@ -435,11 +523,19 @@ impl Packer for GowinPacker<'_> {
 
         for cell in &mut packed_nl.cells {
             let kind = netlist.interner.resolve(cell.kind);
+            // Fail closed on constant inputs until $PACKER_GND/$PACKER_VCC routing or folding is implemented.
+            for p in &cell.ports {
+                if let Signal::Const(cb) = p.signal {
+                    return Err(PackError::Failed(format!(
+                        "unsupported constant {cb:?} on {kind} `{}` port `{}`",
+                        cell.hier_name,
+                        netlist.interner.resolve(p.port)
+                    )));
+                }
+            }
             match kind {
                 "LUT1" | "LUT2" | "LUT3" | "LUT4" => {}
                 "IBUF" | "OBUF" => {
-                    // Find the top-level port net attached to IBUF.I or OBUF.O, and strip the
-                    // external pad port so the router only routes the fabric-side net!
                     let pad_port = if kind == "IBUF" { "I" } else { "O" };
                     let pad_net = cell
                         .ports
@@ -455,6 +551,23 @@ impl Packer for GowinPacker<'_> {
                                 cell.hier_name
                             ))
                         })?;
+                    // Validate that the pad net has ONLY this buffer terminal before excluding it.
+                    let ninfo = &packed_nl.nets[pad_net.0 as usize];
+                    let valid_pad_net = if kind == "IBUF" {
+                        ninfo.driver.is_none()
+                            && ninfo.users.len() == 1
+                            && ninfo.users[0].cell == cell.id
+                    } else {
+                        ninfo.users.is_empty()
+                            && ninfo.driver.as_ref().is_some_and(|d| d.cell == cell.id)
+                    };
+                    if !valid_pad_net {
+                        return Err(PackError::Failed(format!(
+                            "pad net `{}` on {kind} `{}` has unexpected extra fabric connections",
+                            ninfo.hier_name, cell.hier_name
+                        )));
+                    }
+
                     let port_name = port_net_to_name.get(&pad_net).ok_or_else(|| {
                         PackError::Failed(format!(
                             "{kind} `{}` pad net {:?} is not a top-level port",
@@ -471,7 +584,6 @@ impl Packer for GowinPacker<'_> {
                         .map_err(|e| PackError::Failed(e.to_string()))?;
                     fixed_bels.insert(cell.id, bel);
 
-                    // Clear driver/users on the external pad net so archcheck/router ignore it.
                     packed_nl.nets[pad_net.0 as usize].driver = None;
                     packed_nl.nets[pad_net.0 as usize].users.clear();
                 }
@@ -661,5 +773,13 @@ mod tests {
         assert_eq!(cst.port_to_pin["a"], "3");
         assert_eq!(cst.port_to_pin["y"], "10");
         assert!(GowinCst::parse("IO_LOC \"a\" 3;\nIO_LOC \"b\" 3;").is_err());
+    }
+
+    #[test]
+    fn gwdb_parser_rejects_bad_counts_and_oob_wires() {
+        let bad_count = "DEVICE GW1N-9C P QFN88P C6/I5 2 2 1 0 0\n";
+        assert!(GowinDevice::from_gwdb(bad_count).is_err());
+        let oob_pip = "DEVICE GW1N-9C P QFN88P C6/I5 2 2 1 0 1\nW 0 0 X0Y0/A\nP 0 99 0 0 B A\n";
+        assert!(GowinDevice::from_gwdb(oob_pip).is_err());
     }
 }

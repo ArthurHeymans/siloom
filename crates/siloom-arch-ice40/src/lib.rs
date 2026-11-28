@@ -1161,18 +1161,74 @@ impl Packer for Ice40Packer<'_> {
                 }
             }
 
-            // Determine which SB_CARRY cells are chain heads:
-            // - Any SB_CARRY whose CI is not driven by another SB_CARRY, OR
-            // - Any secondary branch (index >= 1) of a forked CO -> CI fanout!
+            // Classify every SB_CARRY CO net: does it have any fabric (non-dedicated) sink?
+            // A sink is dedicated ONLY if it is:
+            //   (a) the single primary next SB_CARRY.CI (when no fork exists), OR
+            //   (b) a single fusable SB_LUT4 whose I3 == co_net and I1/I2 match that next SB_CARRY
+            //       (or a single tail SB_LUT4 on I3 when co_net has no SB_CARRY consumer).
+            // Any other consumer (top-level output, DFF, forked SB_CARRY, non-I3 LUT pin, multiple LUTs)
+            // forces a carry-to-fabric pass-out LC right after this carry stage, splitting the chain.
+            let mut needs_passout: HashSet<CellId> = HashSet::new();
+            for &cid in &carry_cells {
+                let c = &netlist.cells[cid.0 as usize];
+                let Some(Signal::Net(co_net)) = cell_port_signal(netlist, c, "CO") else {
+                    continue;
+                };
+                let top_uses_co = netlist
+                    .top_ports
+                    .iter()
+                    .any(|tp| tp.dir == PortDir::Output && tp.bits.contains(&Signal::Net(co_net)));
+                let carry_users = ci_consumers.get(&co_net).map_or(&[][..], Vec::as_slice);
+                if top_uses_co || carry_users.len() > 1 {
+                    needs_passout.insert(cid);
+                    continue;
+                }
+                let next_carry = carry_users.first().copied();
+                let mut dedicated_lut_count = 0usize;
+                for u in &netlist.nets[co_net.0 as usize].users {
+                    let uc = &netlist.cells[u.cell.0 as usize];
+                    let ukind = netlist.interner.resolve(uc.kind);
+                    let uport = netlist.interner.resolve(u.port);
+                    if Some(u.cell) == next_carry && uport == "CI" {
+                        continue;
+                    }
+                    if ukind == "SB_LUT4" && uport == "I3" && dedicated_lut_count == 0 {
+                        if let Some(nc) = next_carry {
+                            let ncell = &netlist.cells[nc.0 as usize];
+                            let ni0 = cell_port_signal(netlist, ncell, "I0")
+                                .unwrap_or(Signal::Const(ConstBit::Zero));
+                            let ni1 = cell_port_signal(netlist, ncell, "I1")
+                                .unwrap_or(Signal::Const(ConstBit::Zero));
+                            if cell_port_signal(netlist, uc, "I1") == Some(ni0)
+                                && cell_port_signal(netlist, uc, "I2") == Some(ni1)
+                            {
+                                dedicated_lut_count += 1;
+                                continue;
+                            }
+                        } else {
+                            // Tail LUT consuming CO on I3 can sit right above the last carry LC.
+                            dedicated_lut_count += 1;
+                            continue;
+                        }
+                    }
+                    // Anything else (DFF, non-I3 LUT pin, second LUT, non-matching LUT) needs fabric!
+                    needs_passout.insert(cid);
+                    break;
+                }
+            }
+
+            // Build primary chain edges: stop chaining whenever a stage needs a fabric pass-out,
+            // so all downstream SB_CARRY stages re-enter cleanly via carry-entry LCs!
             let mut primary_next: HashMap<CellId, CellId> = HashMap::new();
-            let mut forked_heads: HashSet<CellId> = HashSet::new();
+            let mut split_heads: HashSet<CellId> = HashSet::new();
             for (&co_net, &drv_cid) in &co_driver {
                 if let Some(consumers) = ci_consumers.get(&co_net) {
-                    if let Some(&first) = consumers.first() {
+                    if needs_passout.contains(&drv_cid) {
+                        for &branch in consumers {
+                            split_heads.insert(branch);
+                        }
+                    } else if let Some(&first) = consumers.first() {
                         primary_next.insert(drv_cid, first);
-                    }
-                    for &branch in consumers.iter().skip(1) {
-                        forked_heads.insert(branch);
                     }
                 }
             }
@@ -1181,7 +1237,7 @@ impl Packer for Ice40Packer<'_> {
                 .iter()
                 .copied()
                 .filter(|&cid| {
-                    if forked_heads.contains(&cid) {
+                    if split_heads.contains(&cid) {
                         return true;
                     }
                     let c = &netlist.cells[cid.0 as usize];
@@ -1356,24 +1412,8 @@ impl Packer for Ice40Packer<'_> {
                         .params
                         .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
 
-                    // Determine if this carry's CO has any fabric consumers (e.g. top-level output,
-                    // forked SB_CARRY, DFF, or non-next-stage LUT). If so at the tail, we'll insert
-                    // a carry-to-fabric pass-out LC (LUT_INIT = 0xFF00 -> O = I3).
-                    let is_last = step_idx + 1 == chain.len();
-                    let next_has_fabric_needs = if let Some(co_n) = co_net {
-                        let top_uses_co = netlist.top_ports.iter().any(|tp| {
-                            tp.dir == PortDir::Output
-                                && tp.bits.contains(&Signal::Net(co_n))
-                        });
-                        let fork_uses_co =
-                            ci_consumers.get(&co_n).is_some_and(|v| v.len() > 1);
-                        top_uses_co || fork_uses_co
-                    } else {
-                        false
-                    };
-
                     if let Some(co_n) = co_net {
-                        if is_last && next_has_fabric_needs {
+                        if needs_passout.contains(&carry_cid) {
                             // Drive an internal dedicated COUT net into a pass-out LC at slot+1
                             // whose fabric output `O` drives `co_n`.
                             let ded_co = out.add_net(format!("$carry_ded_co_{}", carry_cid.0));
@@ -1479,6 +1519,15 @@ impl Packer for Ice40Packer<'_> {
                         require_root_z: Some(0),
                         members,
                     });
+                }
+            }
+
+            // Fail closed on pure carry cycles (no head, so never visited above).
+            for &cid in &carry_cells {
+                if !consumed_cells.contains(&cid) {
+                    return Err(PackError::Failed(format!(
+                        "pure cyclic SB_CARRY loop involving cell {cid:?}"
+                    )));
                 }
             }
         }
@@ -2079,5 +2128,76 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
 
         let err = archcheck(&dev, &arch, &packed, &pr).unwrap_err();
         assert!(err.to_string().contains("incompatible DFF control sets"));
+    }
+
+    #[test]
+    fn packer_rejects_pure_carry_cycle_and_splits_forks_and_taps() {
+        let dev = Ice40Device::from_icestorm_chipdb(minimal_logic_chipdb(), "p1").unwrap();
+        let pcf = Ice40Pcf::default();
+        let packer = Ice40Packer {
+            device: &dev,
+            pcf: &pcf,
+        };
+
+        // 1. Pure carry cycle (c0.CO -> c1.CI, c1.CO -> c0.CI) has no head and must fail closed.
+        let mut cyc = Netlist::new("cyc");
+        let n0 = cyc.add_net("n0");
+        let n1 = cyc.add_net("n1");
+        let c0 = cyc.add_cell("c0", "SB_CARRY");
+        let c1 = cyc.add_cell("c1", "SB_CARRY");
+        cyc.connect(c0, "CI", PortDir::Input, n1).unwrap();
+        cyc.connect(c0, "CO", PortDir::Output, n0).unwrap();
+        cyc.connect(c1, "CI", PortDir::Input, n0).unwrap();
+        cyc.connect(c1, "CO", PortDir::Output, n1).unwrap();
+        let err = packer.pack(&cyc, &dev).unwrap_err();
+        assert!(err.to_string().contains("pure cyclic SB_CARRY"));
+
+        // 2. Carry fork (head.CO feeds TWO SB_CARRY.CI branches) + tail-to-DFF:
+        //    must emit a pass-out LC at the fork and 3 independent RelativeClusters!
+        let mut fork = Netlist::new("fork");
+        let a = fork.add_net("a");
+        let b = fork.add_net("b");
+        let co_fork = fork.add_net("co_fork");
+        let co_left = fork.add_net("co_left");
+        let co_right = fork.add_net("co_right");
+        let clk = fork.add_net("clk");
+        let q = fork.add_net("q");
+
+        let c_head = fork.add_cell("c_head", "SB_CARRY");
+        fork.connect_signal(c_head, "CI", PortDir::Input, Signal::Const(ConstBit::Zero))
+            .unwrap();
+        fork.connect(c_head, "I0", PortDir::Input, a).unwrap();
+        fork.connect(c_head, "I1", PortDir::Input, b).unwrap();
+        fork.connect(c_head, "CO", PortDir::Output, co_fork)
+            .unwrap();
+
+        let c_l = fork.add_cell("c_l", "SB_CARRY");
+        fork.connect(c_l, "CI", PortDir::Input, co_fork).unwrap();
+        fork.connect(c_l, "I0", PortDir::Input, a).unwrap();
+        fork.connect(c_l, "I1", PortDir::Input, b).unwrap();
+        fork.connect(c_l, "CO", PortDir::Output, co_left).unwrap();
+
+        let c_r = fork.add_cell("c_r", "SB_CARRY");
+        fork.connect(c_r, "CI", PortDir::Input, co_fork).unwrap();
+        fork.connect(c_r, "I0", PortDir::Input, a).unwrap();
+        fork.connect(c_r, "I1", PortDir::Input, b).unwrap();
+        fork.connect(c_r, "CO", PortDir::Output, co_right).unwrap();
+
+        // Tail-to-DFF on co_left!
+        let dff = fork.add_cell("dff", "SB_DFF");
+        fork.connect(dff, "C", PortDir::Input, clk).unwrap();
+        fork.connect(dff, "D", PortDir::Input, co_left).unwrap();
+        fork.connect(dff, "Q", PortDir::Output, q).unwrap();
+
+        let packed = packer.pack(&fork, &dev).unwrap();
+        // 3 clusters: c_head(+passout), c_l(entry+c_l+passout), c_r(entry+c_r).
+        assert_eq!(packed.clusters.len(), 3);
+        let passouts = packed
+            .netlist
+            .cells
+            .iter()
+            .filter(|c| c.hier_name.starts_with("$carry_passout_"))
+            .count();
+        assert_eq!(passouts, 2, "expected pass-out LCs for fork AND tail-to-DFF");
     }
 }
