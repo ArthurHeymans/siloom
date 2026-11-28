@@ -11,3 +11,5 @@ thiserror.workspace = true
 siloom-ir.workspace = true
 siloom-physdb.workspace = true
 siloom-pack.workspace = true
+rkyv.workspace = true
+siloom-archive.workspace = true

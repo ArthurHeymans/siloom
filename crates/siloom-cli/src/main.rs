@@ -1,4 +1,7 @@
-use siloom_arch_gowin::{GowinArch, GowinCst, GowinDevice, GowinEmitter, GowinPacker};
+use siloom_arch_gowin::{
+    GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter, GowinNamesArchive,
+    GowinPacker,
+};
 use siloom_arch_ice40::{Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf};
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_ir::{Netlist, PortDir};
@@ -55,43 +58,76 @@ fn run_mock() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn run_ice40(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Outcome of resolving `--archive <path>` against the text DB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveUse {
+    /// No `--archive`: the text DB is the `DeviceView`.
+    TextOnly,
+    /// Archive existed with a matching `upstream_digest` and was loaded directly.
+    Hit,
+    /// Archive was missing/stale/invalid: rebuilt from the text DB, written, and loaded.
+    Rebuilt,
+}
+
+impl std::fmt::Display for ArchiveUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TextOnly => "text",
+            Self::Hit => "archive-hit",
+            Self::Rebuilt => "archive-rebuilt",
+        })
+    }
+}
+
+/// Read and validate a [`LoadedArchive`] whose digest must equal `digest`.
+fn load_chip_archive(path: &str, digest: u64) -> Result<LoadedArchive, String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read `{path}`: {e}"))?;
+    let loaded = LoadedArchive::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    if loaded.upstream_digest() != digest {
+        return Err(format!(
+            "stale archive: upstream_digest {:016x} != DB digest {digest:016x}",
+            loaded.upstream_digest()
+        ));
+    }
+    Ok(loaded)
+}
+
+/// Serialize `view` into a [`ChipArchive`], write it to `path`, and load it back.
+fn write_chip_archive(view: &dyn DeviceView, digest: u64, path: &str) -> CliResult<LoadedArchive> {
+    let bytes = ChipArchive::from_device_view(view, digest).to_bytes()?;
+    fs::write(path, &bytes)?;
+    Ok(LoadedArchive::from_bytes(&bytes)?)
+}
+
+fn take_value(args: &[String], i: &mut usize, flag: &str) -> CliResult<String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for `{flag}`").into())
+}
+
+fn run_ice40(args: &[String]) -> CliResult<()> {
     let mut chipdb_path = None;
     let mut json_path = None;
     let mut pcf_path = None;
     let mut sdc_path = None;
     let mut asc_path = None;
+    let mut archive_path: Option<String> = None;
     let mut package = "sg48".to_owned();
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--chipdb" => {
-                i += 1;
-                chipdb_path = args.get(i).cloned();
-            }
-            "--json" => {
-                i += 1;
-                json_path = args.get(i).cloned();
-            }
-            "--pcf" => {
-                i += 1;
-                pcf_path = args.get(i).cloned();
-            }
-            "--sdc" => {
-                i += 1;
-                sdc_path = args.get(i).cloned();
-            }
-            "--asc" => {
-                i += 1;
-                asc_path = args.get(i).cloned();
-            }
-            "--package" => {
-                i += 1;
-                if let Some(p) = args.get(i) {
-                    package = p.clone();
-                }
-            }
+        let flag = args[i].as_str();
+        match flag {
+            "--chipdb" => chipdb_path = Some(take_value(args, &mut i, flag)?),
+            "--json" => json_path = Some(take_value(args, &mut i, flag)?),
+            "--pcf" => pcf_path = Some(take_value(args, &mut i, flag)?),
+            "--sdc" => sdc_path = Some(take_value(args, &mut i, flag)?),
+            "--asc" => asc_path = Some(take_value(args, &mut i, flag)?),
+            "--archive" => archive_path = Some(take_value(args, &mut i, flag)?),
+            "--package" => package = take_value(args, &mut i, flag)?,
             other => return Err(format!("unknown ice40 option `{other}`").into()),
         }
         i += 1;
@@ -103,9 +139,45 @@ fn run_ice40(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let asc_path = asc_path.ok_or("missing --asc <path>")?;
 
     let t0 = Instant::now();
-    let chipdb_txt = fs::read_to_string(&chipdb_path)?;
-    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, &package)?;
-    let t_db = t0.elapsed();
+    let chipdb_raw = fs::read(&chipdb_path)?;
+    let chipdb_txt = std::str::from_utf8(&chipdb_raw)?;
+    // The iCE40 packer/emitter need the full IceStorm tile config tables, so the
+    // text DB is always parsed; the archive (when given) is the PnR/STA DeviceView.
+    let device = Ice40Device::from_icestorm_chipdb(chipdb_txt, &package)?;
+    let t_text = t0.elapsed();
+
+    let t_arch = Instant::now();
+    let (archive, archive_use) = match &archive_path {
+        None => (None, ArchiveUse::TextOnly),
+        Some(ap) => {
+            let digest = fnv1a_bytes(&chipdb_raw);
+            let loaded = load_chip_archive(ap, digest).and_then(|a| {
+                if a.meta().package != device.meta.package || a.meta().part != device.meta.part {
+                    Err(format!(
+                        "archive is for {}/{} but {}/{} was requested",
+                        a.meta().part,
+                        a.meta().package,
+                        device.meta.part,
+                        device.meta.package
+                    ))
+                } else {
+                    Ok(a)
+                }
+            });
+            match loaded {
+                Ok(a) => (Some(a), ArchiveUse::Hit),
+                Err(reason) => {
+                    eprintln!("siloom ice40: rebuilding archive `{ap}` ({reason})");
+                    (Some(write_chip_archive(&device, digest, ap)?), ArchiveUse::Rebuilt)
+                }
+            }
+        }
+    };
+    let t_arch = t_arch.elapsed();
+    let view: &dyn DeviceView = match &archive {
+        Some(a) => a,
+        None => &device,
+    };
 
     let json_txt = fs::read_to_string(&json_path)?;
     let netlist = Netlist::from_yosys_json(&json_txt, None)?;
@@ -115,72 +187,78 @@ fn run_ice40(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         None => SdcConstraints::default(),
     };
 
+    let t_pnr = Instant::now();
     let arch = Ice40Arch;
     let packer = Ice40Packer {
         device: &device,
         pcf: &pcf,
     };
-    let packed = packer.pack(&netlist, &device)?;
-    let state = AnalyticalPlacer::default().place(&device, &arch, &packed, 1)?;
+    let packed = packer.pack(&netlist, view)?;
+    let state = AnalyticalPlacer::default().place(view, &arch, &packed, 1)?;
     let mut pr = state.to_placed_routed();
-    ParallelPathFinderRouter::default().route(&device, &arch, &packed, &mut pr)?;
-    archcheck(&device, &arch, &packed, &pr)?;
+    ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
+    archcheck(view, &arch, &packed, &pr)?;
 
     let mut sta = StaEngine::default();
-    let report = sta.full_analyze(&device, &arch, &packed, &pr, &sdc)?;
+    let report = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
 
     let emitter = Ice40Emitter { device: &device };
-    let asc = emitter.emit_config(&device, &packed, &pr)?;
+    let asc = emitter.emit_config(view, &packed, &pr)?;
     fs::write(&asc_path, asc)?;
+    let t_pnr = t_pnr.elapsed();
 
     println!(
-        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz unconstrained={} unmatched_clocks={:?} db_load={}ms total={}ms",
-        device.meta.part,
-        device.meta.package,
+        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz unconstrained={} unmatched_clocks={:?} device={} text_db_load={}ms archive_load={}ms pnr={}ms total={}ms",
+        view.meta().part,
+        view.meta().package,
         packed.netlist.cells.len(),
         packed.netlist.nets.len(),
         pr.net_pips.values().map(Vec::len).sum::<usize>(),
-        state.hpwl(&device, &packed.netlist),
+        state.hpwl(view, &packed.netlist),
         report.wns_ps,
         report.fmax_mhz,
         report.unconstrained_endpoints,
         report.unmatched_clocks,
-        t_db.as_millis(),
+        archive_use,
+        t_text.as_millis(),
+        t_arch.as_millis(),
+        t_pnr.as_millis(),
         t0.elapsed().as_millis()
     );
     Ok(())
 }
 
-fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+/// Path of the Gowin vendor-names side archive paired with `--archive <path>`.
+fn gowin_names_path(archive: &str) -> String {
+    format!("{archive}.gwnames")
+}
+
+fn load_gowin_archive(path: &str, digest: u64) -> Result<GowinArchivedDevice, String> {
+    let view = load_chip_archive(path, digest)?;
+    let names_path = gowin_names_path(path);
+    let raw = fs::read(&names_path).map_err(|e| format!("cannot read `{names_path}`: {e}"))?;
+    let names = GowinNamesArchive::from_bytes(&raw).map_err(|e| e.to_string())?;
+    GowinArchivedDevice::new(view, names).map_err(|e| e.to_string())
+}
+
+fn run_gowin(args: &[String]) -> CliResult<()> {
     let mut db_path = None;
     let mut json_path = None;
     let mut cst_path = None;
     let mut sdc_path = None;
     let mut pnr_json_path = None;
+    let mut archive_path: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--db" => {
-                i += 1;
-                db_path = args.get(i).cloned();
-            }
-            "--json" => {
-                i += 1;
-                json_path = args.get(i).cloned();
-            }
-            "--cst" => {
-                i += 1;
-                cst_path = args.get(i).cloned();
-            }
-            "--sdc" => {
-                i += 1;
-                sdc_path = args.get(i).cloned();
-            }
-            "--pnr-json" => {
-                i += 1;
-                pnr_json_path = args.get(i).cloned();
-            }
+        let flag = args[i].as_str();
+        match flag {
+            "--db" => db_path = Some(take_value(args, &mut i, flag)?),
+            "--json" => json_path = Some(take_value(args, &mut i, flag)?),
+            "--cst" => cst_path = Some(take_value(args, &mut i, flag)?),
+            "--sdc" => sdc_path = Some(take_value(args, &mut i, flag)?),
+            "--pnr-json" => pnr_json_path = Some(take_value(args, &mut i, flag)?),
+            "--archive" => archive_path = Some(take_value(args, &mut i, flag)?),
             other => return Err(format!("unknown gowin option `{other}`").into()),
         }
         i += 1;
@@ -192,7 +270,35 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let pnr_json_path = pnr_json_path.ok_or("missing --pnr-json <path>")?;
 
     let t0 = Instant::now();
-    let device = GowinDevice::from_gwdb(&fs::read_to_string(&db_path)?)?;
+    let text_device;
+    let archived_device;
+    let (device, archive_use): (&dyn GowinDb, ArchiveUse) = match &archive_path {
+        None => {
+            text_device = GowinDevice::from_gwdb(&fs::read_to_string(&db_path)?)?;
+            (&text_device, ArchiveUse::TextOnly)
+        }
+        Some(ap) => {
+            let raw = fs::read(&db_path)?;
+            let digest = fnv1a_bytes(&raw);
+            match load_gowin_archive(ap, digest) {
+                Ok(dev) => {
+                    archived_device = dev;
+                    (&archived_device, ArchiveUse::Hit)
+                }
+                Err(reason) => {
+                    eprintln!("siloom gowin: rebuilding archive `{ap}` ({reason})");
+                    let dev = GowinDevice::from_gwdb(std::str::from_utf8(&raw)?)?;
+                    let view = write_chip_archive(&dev, digest, ap)?;
+                    let names_bytes = GowinNamesArchive::from_device(&dev, digest)?.to_bytes()?;
+                    fs::write(gowin_names_path(ap), &names_bytes)?;
+                    let names = GowinNamesArchive::from_bytes(&names_bytes)?;
+                    archived_device = GowinArchivedDevice::new(view, names)?;
+                    (&archived_device, ArchiveUse::Rebuilt)
+                }
+            }
+        }
+    };
+    let view: &dyn DeviceView = device;
     let t_db = t0.elapsed();
 
     let netlist = Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?;
@@ -202,37 +308,38 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         None => SdcConstraints::default(),
     };
 
+    let t_pnr = Instant::now();
     let arch = GowinArch;
-    let packer = GowinPacker {
-        device: &device,
-        cst: &cst,
-    };
-    let packed = packer.pack(&netlist, &device)?;
-    let state = AnalyticalPlacer::default().place(&device, &arch, &packed, 1)?;
+    let packer = GowinPacker { device, cst: &cst };
+    let packed = packer.pack(&netlist, view)?;
+    let state = AnalyticalPlacer::default().place(view, &arch, &packed, 1)?;
     let mut pr = state.to_placed_routed();
-    ParallelPathFinderRouter::default().route(&device, &arch, &packed, &mut pr)?;
-    archcheck(&device, &arch, &packed, &pr)?;
+    ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
+    archcheck(view, &arch, &packed, &pr)?;
 
     let mut sta = StaEngine::default();
-    let report = sta.full_analyze(&device, &arch, &packed, &pr, &sdc)?;
+    let report = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
 
-    let emitter = GowinEmitter { device: &device };
-    let out_json = emitter.emit_config(&device, &packed, &pr)?;
+    let emitter = GowinEmitter { device };
+    let out_json = emitter.emit_config(view, &packed, &pr)?;
     fs::write(&pnr_json_path, out_json)?;
+    let t_pnr = t_pnr.elapsed();
 
     println!(
-        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz unconstrained={} unmatched_clocks={:?} db_load={}ms total={}ms",
-        device.meta.part,
-        device.meta.package,
+        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz unconstrained={} unmatched_clocks={:?} device={} db_load={}ms pnr={}ms total={}ms",
+        view.meta().part,
+        view.meta().package,
         packed.netlist.cells.len(),
         packed.netlist.nets.len(),
         pr.net_pips.values().map(Vec::len).sum::<usize>(),
-        state.hpwl(&device, &packed.netlist),
+        state.hpwl(view, &packed.netlist),
         report.wns_ps,
         report.fmax_mhz,
         report.unconstrained_endpoints,
         report.unmatched_clocks,
+        archive_use,
         t_db.as_millis(),
+        t_pnr.as_millis(),
         t0.elapsed().as_millis()
     );
     Ok(())

@@ -3,6 +3,13 @@
 
 Resolves exact `(package, variant, speed)` from `db.packages[part]` and merges
 explicit `db.nodes` membership (including rim aliases) with `wire2global`.
+
+Also exports `ALU0..ALU5` BELs (z = 30 + idx), the dedicated carry-chain nodes
+(`COUT{i}`/`CIN{i+1}` intra-tile and `X{x-1}Y{y}/COUT5`/`X{x}Y{y}/CIN0`
+inter-tile, merged as single wires exactly like nextpnr-himbaechel nodes, so
+they carry no configurable PIP), and the global `VCC`/`VSS` constant sources
+(as `VCC`/`GND` BELs driving the chip-wide constant wires, plus every
+`<dst> <- VCC|VSS` fabric PIP) for `$PACKER_VCC`/`$PACKER_GND` routing.
 """
 import argparse
 import os
@@ -67,6 +74,25 @@ def main():
             key = cdb.wire2global(r + 1, c + 1, db, w)
             uf.union(first_key, key)
 
+    def is_logic(r, c):
+        return 0 <= c < db.cols and "ALU0" in db.tiles[db.grid[r][c]].bels
+
+    # Dedicated ALU carry-chain nodes (mirrors nextpnr gowin_arch_gen.py).
+    for r in range(db.rows):
+        for c in range(db.cols):
+            if not is_logic(r, c):
+                continue
+            for i in range(5):
+                uf.union(
+                    cdb.wire2global(r + 1, c + 1, db, f"COUT{i}"),
+                    cdb.wire2global(r + 1, c + 1, db, f"CIN{i + 1}"),
+                )
+            if c > 1 and is_logic(r, c - 1):
+                uf.union(
+                    cdb.wire2global(r + 1, c, db, "COUT5"),
+                    cdb.wire2global(r + 1, c + 1, db, "CIN0"),
+                )
+
     node_id = {}
     wires = []  # (x, y, rep_local_name)
 
@@ -119,6 +145,19 @@ def main():
                     if f_w != xd_w and (f_w, xd_w) not in seen_pips:
                         seen_pips.add((f_w, xd_w))
                         pips.append((f_w, xd_w, c, r, f"XD{idx}", f"F{idx}"))
+                elif bname.startswith("ALU") and bname[3:].isdigit():
+                    idx = int(bname[3:])
+                    z = 30 + idx
+                    pins = [
+                        ("CIN", get_wire(r, c, f"CIN{idx}")),
+                        ("COUT", get_wire(r, c, f"COUT{idx}")),
+                        ("I0", get_wire(r, c, f"A{idx}")),
+                        ("I1", get_wire(r, c, f"B{idx}")),
+                        ("I2", get_wire(r, c, f"C{idx}")),
+                        ("I3", get_wire(r, c, f"D{idx}")),
+                        ("SUM", get_wire(r, c, f"F{idx}")),
+                    ]
+                    bels.append((c, r, z, "ALU", bname, pins))
                 elif bname in ("IOBA", "IOBB"):
                     z = 0 if bname == "IOBA" else 1
                     pins = [(pn, get_wire(r, c, wn)) for pn, wn in sorted(bel.portmap.items())]
@@ -132,12 +171,14 @@ def main():
                         continue
                     dst_id = get_wire(r, c, dst_w)
                     for src_w in sorted(srcs.keys()):
-                        if src_w in ("VCC", "VSS"):
-                            continue
                         src_id = get_wire(r, c, src_w)
                         if src_id != dst_id and (src_id, dst_id) not in seen_pips:
                             seen_pips.add((src_id, dst_id))
                             pips.append((src_id, dst_id, c, r, dst_w, src_w))
+
+    # Global constant drivers (chip-wide `VCC`/`VSS` wires) at tile (0, 0).
+    bels.append((0, 0, 900, "VCC", "VCC", [("V", get_wire(0, 0, "VCC"))]))
+    bels.append((0, 0, 901, "GND", "GND", [("G", get_wire(0, 0, "VSS"))]))
 
     pin_table = db.pinout[variant][pkg]
     pins_out = []

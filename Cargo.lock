@@ -328,8 +328,10 @@ dependencies = [
 name = "siloom-arch-gowin"
 version = "0.1.0"
 dependencies = [
+ "rkyv",
  "serde",
  "serde_json",
+ "siloom-archive",
  "siloom-ir",
  "siloom-pack",
  "siloom-physdb",
