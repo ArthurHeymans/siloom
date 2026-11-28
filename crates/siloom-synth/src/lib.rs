@@ -9,10 +9,12 @@ mod cone;
 mod equiv;
 mod mapper;
 mod phys;
+pub mod tech;
 
 pub use equiv::ConeEquivOracle;
 pub use mapper::AigLutMapper;
 pub use phys::PhysicalPinSwapper;
+pub use tech::{CombCellSpec, FlopSchema, LutSpec, TechLibrary};
 
 #[cfg(test)]
 mod tests;

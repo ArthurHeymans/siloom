@@ -1,4 +1,4 @@
-use crate::{Aig, AigLit, truth_mask};
+use crate::{Aig, AigLit, TechLibrary, truth_mask};
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 use std::collections::BTreeMap;
 
@@ -8,62 +8,34 @@ pub(crate) struct Gate {
     pub(crate) table: u16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum LutFamily {
-    GenericF,
-    GenericO,
-    Ice40,
-}
-
 pub(crate) const INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
 
-impl LutFamily {
-    pub(crate) fn output(self) -> &'static str {
-        match self {
-            Self::GenericF => "F",
-            Self::GenericO | Self::Ice40 => "O",
-        }
-    }
-
-    pub(crate) fn init(self) -> &'static str {
-        match self {
-            Self::Ice40 => "LUT_INIT",
-            _ => "INIT",
-        }
-    }
-}
-
-pub(crate) fn parse_lut(nl: &Netlist, cell: &Cell) -> Result<Option<(LutFamily, Gate)>, String> {
+pub(crate) fn parse_lut(
+    nl: &Netlist,
+    cell: &Cell,
+    lib: &TechLibrary,
+) -> Result<Option<(usize, Gate)>, String> {
     let kind = nl.interner.resolve(cell.kind);
-    let n = match kind {
-        "LUT1" => 1,
-        "LUT2" => 2,
-        "LUT3" => 3,
-        "LUT4" | "SB_LUT4" => 4,
-        _ => return Ok(None),
+    let Some(spec_idx) = lib.match_lut(kind, |port_name| {
+        cell.ports
+            .iter()
+            .any(|p| p.dir == PortDir::Output && nl.interner.resolve(p.port) == port_name)
+    }) else {
+        return Ok(None);
     };
-    let family = if kind == "SB_LUT4" {
-        LutFamily::Ice40
-    } else if cell
-        .ports
-        .iter()
-        .any(|p| nl.interner.resolve(p.port) == "F")
-    {
-        LutFamily::GenericF
-    } else {
-        LutFamily::GenericO
-    };
+    let spec = &lib.luts[spec_idx];
+    let n = spec.arity;
     let err = |detail: &str| format!("{} `{}`: {detail}", kind, cell.hier_name);
     let init = cell
         .params
-        .get(family.init())
-        .ok_or_else(|| err("missing INIT"))?;
+        .get(spec.init_param)
+        .ok_or_else(|| err(&format!("missing {}", spec.init_param)))?;
     if cell.params.len() != 1 {
         return Err(err("unsupported LUT parameters"));
     }
-    let table = parse_init(init, n).ok_or_else(|| err("invalid INIT"))?;
-    let gate = parse_gate(nl, cell, &INPUTS[..n], family.output(), table)?;
-    Ok(Some((family, gate)))
+    let table = parse_init(init, n).ok_or_else(|| err(&format!("invalid {}", spec.init_param)))?;
+    let gate = parse_gate(nl, cell, &INPUTS[..n], spec.output_port, table)?;
+    Ok(Some((spec_idx, gate)))
 }
 
 pub(crate) fn parse_gate(

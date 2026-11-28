@@ -891,6 +891,32 @@ struct TileControlSet {
     neg_clk: bool,
 }
 
+/// Technology library descriptor for Lattice iCE40 primitives (`SB_LUT4`,
+/// `SB_DFF*`, `SB_CARRY`) so `siloom-synth` stays architecture-agnostic.
+pub fn ice40_tech_library() -> siloom_synth::TechLibrary {
+    let mut lib = siloom_synth::TechLibrary::generic();
+    lib.luts.push(siloom_synth::LutSpec {
+        kind: "SB_LUT4",
+        arity: 4,
+        output_port: "O",
+        init_param: "LUT_INIT",
+        family: "sb_lut4",
+    });
+    lib.flops.push(siloom_synth::FlopSchema {
+        kind_prefix: "SB_DFF",
+        suffixes: &["", "E", "R", "S", "SR", "SS", "ER", "ES", "ESR", "ESS"],
+        allow_neg_prefix: true,
+        clk_port: "C",
+    });
+    lib.comb_cells.push(siloom_synth::CombCellSpec {
+        kind: "SB_CARRY",
+        inputs: &["I0", "I1", "CI"],
+        output: "CO",
+        table: 0xe8,
+    });
+    lib
+}
+
 #[derive(Debug, Default)]
 pub struct Ice40Arch;
 
@@ -905,6 +931,13 @@ impl Arch for Ice40Arch {
     }
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
         matches!(port, "CLK" | "C")
+    }
+    fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
+        match cell_kind {
+            "SB_GB" => Some(("USER_SIGNAL_TO_GLOBAL_BUFFER", "GLOBAL_BUFFER_OUTPUT")),
+            "SB_GB_IO" => Some(("PACKAGE_PIN", "GLOBAL_BUFFER_OUTPUT")),
+            _ => None,
+        }
     }
     fn cell_delay(&self, cell_kind: &str, _in_port: &str, _out_port: &str) -> DelayPair {
         match cell_kind {

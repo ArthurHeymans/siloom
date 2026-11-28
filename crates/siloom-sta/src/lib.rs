@@ -330,17 +330,14 @@ impl StaEngine {
             }
         }
 
-        // Propagate clock constraints through pure input/clock buffers (e.g., IBUF, BUFG, SB_GB).
+        // Propagate clock constraints through architecture-declared input/clock buffers.
         let mut changed = true;
         while changed {
             changed = false;
             for cell in &netlist.cells {
                 let kind = netlist.interner.resolve(cell.kind);
-                let (in_name, out_name) = match kind {
-                    "IBUF" | "BUFG" | "BUF" => ("I", "O"),
-                    "SB_GB" => ("USER_SIGNAL_TO_GLOBAL_BUFFER", "GLOBAL_BUFFER_OUTPUT"),
-                    "SB_GB_IO" => ("PACKAGE_PIN", "GLOBAL_BUFFER_OUTPUT"),
-                    _ => continue,
+                let Some((in_name, out_name)) = arch.clock_buffer_ports(kind) else {
+                    continue;
                 };
                 let in_net = cell.ports.iter().find_map(|p| {
                     if netlist.interner.resolve(p.port) == in_name {

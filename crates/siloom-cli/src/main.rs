@@ -1,8 +1,10 @@
 use siloom_arch_gowin::{
     GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter, GowinNamesArchive,
-    GowinPacker,
+    GowinPacker, gowin_tech_library,
 };
-use siloom_arch_ice40::{Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf};
+use siloom_arch_ice40::{
+    Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
+};
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
@@ -12,7 +14,7 @@ use siloom_route::{ParallelPathFinderRouter, PathFinderRouter, Router};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
-    PhysicalPinSwapper,
+    PhysicalPinSwapper, TechLibrary,
 };
 use std::fs;
 use std::time::Instant;
@@ -131,26 +133,24 @@ impl OptFlags {
         true
     }
 
-    fn optimize(&self, mut netlist: Netlist) -> CliResult<Netlist> {
+    fn optimize(&self, mut netlist: Netlist, lib: &TechLibrary) -> CliResult<Netlist> {
         if !self.enabled {
             return Ok(netlist);
         }
         let lut_count = |nl: &Netlist| {
             nl.cells
                 .iter()
-                .filter(|c| {
-                    matches!(
-                        nl.interner.resolve(c.kind),
-                        "LUT1" | "LUT2" | "LUT3" | "LUT4" | "SB_LUT4"
-                    )
-                })
+                .filter(|c| lib.is_lut_kind(nl.interner.resolve(c.kind)))
                 .count()
         };
         let before = lut_count(&netlist);
         let original = self.verify.then(|| netlist.clone());
-        AigLutMapper.run(&mut netlist)?;
+        AigLutMapper::with_library(lib.clone()).run(&mut netlist)?;
         if let Some(original) = original {
-            match ConeEquivOracle::default().check_combinational(&original, &netlist) {
+            match ConeEquivOracle::default()
+                .with_library(lib.clone())
+                .check_combinational(&original, &netlist)
+            {
                 EquivalenceResult::Verified => {
                     println!("siloom: LUT optimization equivalence verified")
                 }
@@ -241,7 +241,10 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
     };
 
     let json_txt = fs::read_to_string(&json_path)?;
-    let netlist = opt.optimize(Netlist::from_yosys_json(&json_txt, None)?)?;
+    let netlist = opt.optimize(
+        Netlist::from_yosys_json(&json_txt, None)?,
+        &ice40_tech_library(),
+    )?;
     let pcf = Ice40Pcf::parse(&fs::read_to_string(&pcf_path)?)?;
     let sdc = match sdc_path {
         Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
@@ -259,7 +262,8 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
     let mut pr = state.to_placed_routed();
     let mut sta = StaEngine::default();
     if opt.enabled {
-        PhysicalPinSwapper.run(view, &arch, &mut packed, &pr, &sdc, &mut sta)?;
+        PhysicalPinSwapper::with_library(ice40_tech_library())
+            .run(view, &arch, &mut packed, &pr, &sdc, &mut sta)?;
     }
     ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
     archcheck(view, &arch, &packed, &pr)?;
@@ -414,10 +418,10 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let view: &dyn DeviceView = device;
     let t_db = t0.elapsed();
 
-    let netlist = opt.optimize(Netlist::from_yosys_json(
-        &fs::read_to_string(&json_path)?,
-        None,
-    )?)?;
+    let netlist = opt.optimize(
+        Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?,
+        &gowin_tech_library(),
+    )?;
     let cst = GowinCst::parse(&fs::read_to_string(&cst_path)?)?;
     let sdc = match sdc_path {
         Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
@@ -432,7 +436,8 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let mut pr = state.to_placed_routed();
     let mut sta = StaEngine::default();
     if opt.enabled {
-        PhysicalPinSwapper.run(view, &arch, &mut packed, &pr, &sdc, &mut sta)?;
+        PhysicalPinSwapper::with_library(gowin_tech_library())
+            .run(view, &arch, &mut packed, &pr, &sdc, &mut sta)?;
     }
     ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
     archcheck(view, &arch, &packed, &pr)?;
@@ -533,7 +538,7 @@ mod tests {
         assert!(flags.enabled);
         let mut nl = Netlist::new("unmodeled_design");
         nl.add_cell("opaque", "UNMODELED_PRIMITIVE");
-        let err = flags.optimize(nl).unwrap_err();
+        let err = flags.optimize(nl, &TechLibrary::generic()).unwrap_err();
         assert!(
             err.to_string()
                 .contains("LUT optimization could not be verified")

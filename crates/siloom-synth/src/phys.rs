@@ -1,14 +1,20 @@
-use crate::SynthError;
 use crate::cone::{INPUTS, parse_lut};
+use crate::{SynthError, TechLibrary};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 
 /// Timing-driven pin swapping on placed, unrouted standalone LUTs.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PhysicalPinSwapper;
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalPinSwapper {
+    library: TechLibrary,
+}
 
 impl PhysicalPinSwapper {
+    pub fn with_library(library: TechLibrary) -> Self {
+        Self { library }
+    }
+
     /// Return the number of accepted swaps. Call after placement and before
     /// routing; any nonempty PIP list is rejected. STA then models cell arcs
     /// with zero interconnect delay, so routed timing can differ.
@@ -45,24 +51,26 @@ impl PhysicalPinSwapper {
                 continue;
             };
             let kind = packed.netlist.interner.resolve(cell.kind);
-            if !matches!(kind, "LUT2" | "LUT3" | "LUT4" | "SB_LUT4")
-                || arch.is_timing_endpoint(&packed.netlist, cell)
-            {
+            if arch.is_timing_endpoint(&packed.netlist, cell) {
                 continue;
             }
-            // Skip architecture-specific variants this pass cannot model.
-            let Ok(Some((family, gate))) = parse_lut(&packed.netlist, cell) else {
+            // Skip primitives outside this library or single-input LUTs.
+            let Ok(Some((spec_idx, gate))) = parse_lut(&packed.netlist, cell, &self.library) else {
                 continue;
             };
             let n = gate.inputs.len();
+            if n < 2 {
+                continue;
+            }
+            let spec = &self.library.luts[spec_idx];
             let mut delays = [0; 4];
             for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
-                *delay = arch.cell_delay(kind, pin, family.output()).max.0;
+                *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
             }
             if delays[..n].iter().all(|&delay| delay == delays[0]) {
                 continue;
             }
-            let init_key = family.init();
+            let init_key = spec.init_param;
             let width = 1 << n;
             let mut table = gate.table;
             let wires = INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin(id, pin)));

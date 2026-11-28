@@ -51,6 +51,30 @@ fn lut_depth(nl: &Netlist, output: NetId) -> usize {
         .unwrap_or(0)
 }
 
+fn custom_fixed4_library() -> TechLibrary {
+    let mut lib = TechLibrary::generic();
+    lib.luts.push(LutSpec {
+        kind: "CUSTOM_LUT4",
+        arity: 4,
+        output_port: "O",
+        init_param: "LUT_INIT",
+        family: "custom_lut4",
+    });
+    lib.flops.push(FlopSchema {
+        kind_prefix: "CUSTOM_DFF",
+        suffixes: &[""],
+        allow_neg_prefix: false,
+        clk_port: "C",
+    });
+    lib.comb_cells.push(CombCellSpec {
+        kind: "CUSTOM_CARRY",
+        inputs: &["I0", "I1", "CI"],
+        output: "CO",
+        table: 0xe8,
+    });
+    lib
+}
+
 mod physical {
     use super::*;
     use siloom_physdb::{
@@ -79,7 +103,7 @@ mod physical {
             })
         }
         fn bel_accepts_cell(&self, bel_kind: &str, kind: &str) -> bool {
-            (bel_kind == "LUT4" && matches!(kind, "LUT2" | "LUT3" | "LUT4" | "SB_LUT4"))
+            (bel_kind == "LUT4" && matches!(kind, "LUT2" | "LUT3" | "LUT4" | "CUSTOM_LUT4"))
                 || bel_kind == kind
         }
     }
@@ -107,7 +131,7 @@ mod physical {
         nl.connect(src, "Q", PortDir::Output, late).unwrap();
         let lut = nl.add_cell("swap_me", kind);
         let output = nl.add_net("lut_out");
-        let (init_key, output_pin) = if kind == "SB_LUT4" {
+        let (init_key, output_pin) = if kind == "CUSTOM_LUT4" {
             ("LUT_INIT", "O")
         } else {
             ("INIT", "F")
@@ -151,7 +175,7 @@ mod physical {
         }
         let mut packed = PackedDesign::from_netlist(nl);
         packed.pin_map.insert((lut, "I1".into()), "ALT_I1".into());
-        if kind == "SB_LUT4" {
+        if kind == "CUSTOM_LUT4" {
             packed.pin_map.insert((lut, "O".into()), "F".into());
         }
         let sdc = SdcConstraints::parse_subset("create_clock -period 0.6 clk").unwrap();
@@ -170,11 +194,12 @@ mod physical {
 
     #[test]
     fn swaps_asymmetric_pins_and_preserves_truth_tables() {
+        let lib = super::custom_fixed4_library();
         for (kind, n, init, expected) in [
             ("LUT2", 2, 0x2, 0x4),
             ("LUT3", 3, 0x62, 0x64),
             ("LUT4", 4, 0xb319, 0xd519),
-            ("SB_LUT4", 4, 0xb319, 0xd519),
+            ("CUSTOM_LUT4", 4, 0xb319, 0xd519),
         ] {
             let Fixture {
                 db,
@@ -194,7 +219,7 @@ mod physical {
                 .full_analyze(&db, &AsymmetricArch, &packed, &pr, &sdc)
                 .unwrap();
             assert_eq!(
-                PhysicalPinSwapper
+                PhysicalPinSwapper::with_library(lib.clone())
                     .run(&db, &AsymmetricArch, &mut packed, &pr, &sdc, &mut sta)
                     .unwrap(),
                 1,
@@ -232,7 +257,12 @@ mod physical {
                 assert_eq!(nl.interner.resolve(user.port), pin);
             }
             assert_eq!(packed.pin_map, pin_map);
-            assert_eq!(compare(&original, nl), EquivalenceResult::Verified);
+            assert_eq!(
+                ConeEquivOracle::default()
+                    .with_library(lib.clone())
+                    .check_combinational(&original, nl),
+                EquivalenceResult::Verified
+            );
         }
     }
 
@@ -251,7 +281,7 @@ mod physical {
             .full_analyze(&db, &AsymmetricArch, &packed, &pr, &sdc)
             .unwrap();
         assert_eq!(
-            PhysicalPinSwapper
+            PhysicalPinSwapper::default()
                 .run(&db, &AsymmetricArch, &mut packed, &pr, &sdc, &mut sta)
                 .unwrap(),
             0
@@ -277,7 +307,7 @@ mod physical {
         } = fixture("LUT2", 2, 0x2, false);
         pr.net_pips.insert(late, vec![PipId(0)]);
         let original = packed.clone();
-        let err = PhysicalPinSwapper
+        let err = PhysicalPinSwapper::default()
             .run(
                 &db,
                 &AsymmetricArch,
@@ -326,12 +356,12 @@ fn mapper_absorbs_the_late_input_into_the_output_lut() {
     let (_, y) = lut(&mut orig, "out", &[ab, cde], "1000");
     port(&mut orig, "y", PortDir::Output, &[y]);
     let mut depth = orig.clone();
-    AigLutMapper.run(&mut depth).unwrap();
+    AigLutMapper::default().run(&mut depth).unwrap();
     // By symmetry there are several depth- and area-equivalent covers. Mark
     // a primary input that the deterministic unit-depth cover puts two LUTs away.
     let late = *x.iter().find(|&&n| arrival(&depth, y, n) == 1100).unwrap();
     let mut timing = orig.clone();
-    AigLutMapper
+    AigLutMapper::default()
         .map_with_arrivals(&mut timing, &BTreeMap::from([(late, 900)]), 100)
         .unwrap();
     assert_eq!(arrival(&timing, y, late), 1000);
@@ -396,7 +426,7 @@ fn mapper_removes_redundant_luts() {
     let (_, out) = lut(&mut nl, "out", &[ab, zero], "0110");
     port(&mut nl, "y", PortDir::Output, &[out]);
     let expected = nl.clone();
-    AigLutMapper.run(&mut nl).unwrap();
+    AigLutMapper::default().run(&mut nl).unwrap();
     assert_eq!((expected.cells.len(), lut_depth(&expected, out)), (6, 5));
     assert_eq!((nl.cells.len(), lut_depth(&nl, out)), (1, 1));
     assert_eq!(nl.interner.resolve(nl.cells[0].kind), "LUT2");
@@ -413,7 +443,7 @@ fn cut_mapper_collapses_cascades_to_minimum_depth_and_keeps_family_ports() {
     }
     port(&mut nl, "y", PortDir::Output, &[y]);
     let original = nl.clone();
-    AigLutMapper.run(&mut nl).unwrap();
+    AigLutMapper::default().run(&mut nl).unwrap();
     assert_eq!((original.cells.len(), lut_depth(&original, y)), (5, 5));
     assert_eq!((nl.cells.len(), lut_depth(&nl, y)), (2, 2));
     assert_eq!(compare(&original, &nl), EquivalenceResult::Verified);
@@ -432,7 +462,7 @@ fn cuts_cross_lut_port_conventions_and_reuse_a_boundary_driver() {
     nl.nets[y.0 as usize].driver.as_mut().unwrap().port = o;
     port(&mut nl, "y", PortDir::Output, &[shared, y]);
     let original = nl.clone();
-    AigLutMapper.run(&mut nl).unwrap();
+    AigLutMapper::default().run(&mut nl).unwrap();
     assert_eq!(nl.cells.len(), 2);
     assert_eq!(nl.nets[y.0 as usize].driver.as_ref().unwrap().port, o);
     assert_eq!(nl.nets[shared.0 as usize].users.len(), 1);
@@ -440,24 +470,27 @@ fn cuts_cross_lut_port_conventions_and_reuse_a_boundary_driver() {
 }
 
 #[test]
-fn sb_carry_and_flip_flop_are_fixed_boundaries() {
+fn custom_carry_and_flip_flop_are_fixed_boundaries() {
+    let lib = custom_fixed4_library();
     let (mut nl, x) = design(4);
     let (_, tmp) = lut(&mut nl, "tmp", &x[..1], "01");
     let (_, carry_in) = lut(&mut nl, "carry_in", &[tmp], "01");
-    let carry = nl.add_cell("carry", "SB_CARRY");
+    let carry = nl.add_cell("carry", "CUSTOM_CARRY");
     let c = nl.add_net("c");
     nl.connect(carry, "CI", PortDir::Input, carry_in).unwrap();
     nl.connect(carry, "I0", PortDir::Input, x[1]).unwrap();
     nl.connect(carry, "I1", PortDir::Input, x[2]).unwrap();
     nl.connect(carry, "CO", PortDir::Output, c).unwrap();
-    let ff = nl.add_cell("ff", "SB_DFF");
+    let ff = nl.add_cell("ff", "CUSTOM_DFF");
     let q = nl.add_net("q");
     nl.connect(ff, "D", PortDir::Input, c).unwrap();
     nl.connect(ff, "C", PortDir::Input, x[3]).unwrap();
     nl.connect(ff, "Q", PortDir::Output, q).unwrap();
     port(&mut nl, "y", PortDir::Output, &[q]);
     let original = nl.clone();
-    AigLutMapper.run(&mut nl).unwrap();
+    AigLutMapper::with_library(lib.clone())
+        .run(&mut nl)
+        .unwrap();
     assert_eq!(nl.cells.len(), 3);
     for cell in &nl.cells[..2] {
         let before = original
@@ -467,14 +500,20 @@ fn sb_carry_and_flip_flop_are_fixed_boundaries() {
             .unwrap();
         assert_eq!(before.ports, cell.ports);
     }
-    assert_eq!(compare(&original, &nl), EquivalenceResult::Verified);
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(lib)
+            .check_combinational(&original, &nl),
+        EquivalenceResult::Verified
+    );
 }
 
 #[test]
-fn ice40_lut_retains_primitive_and_init_convention() {
+fn custom_fixed_arity_lut_retains_primitive_and_init_convention() {
+    let lib = custom_fixed4_library();
     let (mut nl, x) = design(1);
     let y = nl.add_net("y");
-    let sb = nl.add_cell("sb", "SB_LUT4");
+    let sb = nl.add_cell("sb", "CUSTOM_LUT4");
     nl.connect(sb, "O", PortDir::Output, y).unwrap();
     nl.connect(sb, "I0", PortDir::Input, x[0]).unwrap();
     for pin in ["I1", "I2", "I3"] {
@@ -486,11 +525,18 @@ fn ice40_lut_retains_primitive_and_init_convention() {
         .insert("LUT_INIT".into(), "16'h5555".into());
     port(&mut nl, "y", PortDir::Output, &[y]);
     let expected = nl.clone();
-    AigLutMapper.run(&mut nl).unwrap();
-    assert_eq!(nl.interner.resolve(nl.cells[0].kind), "SB_LUT4");
+    AigLutMapper::with_library(lib.clone())
+        .run(&mut nl)
+        .unwrap();
+    assert_eq!(nl.interner.resolve(nl.cells[0].kind), "CUSTOM_LUT4");
     assert_eq!(nl.cells[0].params["LUT_INIT"], "0101010101010101");
     assert_eq!(nl.cells[0].ports.len(), 5);
-    assert_eq!(compare(&expected, &nl), EquivalenceResult::Verified);
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(lib)
+            .check_combinational(&expected, &nl),
+        EquivalenceResult::Verified
+    );
 }
 
 #[test]
@@ -521,7 +567,7 @@ fn mapper_preserves_fixed_cells_and_provenance_oracle_checks_flop_inputs() {
     nl.provenance.attach_cell_span(root, span);
     nl.provenance.attach_net_span(d, span);
     let expected = nl.clone();
-    AigLutMapper.run(&mut nl).unwrap();
+    AigLutMapper::default().run(&mut nl).unwrap();
     assert_eq!(compare(&expected, &nl), EquivalenceResult::Verified);
     for &id in &[ff, ib, ob] {
         let mut original = expected.cells[id.0 as usize].clone();
@@ -563,7 +609,7 @@ fn unknown_cells_are_fixed_by_mapper_and_not_verified_by_oracle() {
     let (_, y) = lut(&mut nl, "y", &[out_net], "01");
     port(&mut nl, "y", PortDir::Output, &[y]);
     let mut fixed = nl.cells[opaque.0 as usize].clone();
-    AigLutMapper.run(&mut nl).unwrap();
+    AigLutMapper::default().run(&mut nl).unwrap();
     fixed.id = CellId(0);
     assert_eq!(nl.cells[0], fixed);
     assert!(nl.nets[in_net.0 as usize].driver.is_some());
@@ -599,7 +645,7 @@ fn oracle_rejects_loops_even_if_lut_has_constant_truth_table() {
     assert!(
         matches!(compare(&nl, &nl), EquivalenceResult::NotVerified(reason) if reason.contains("loop"))
     );
-    assert!(AigLutMapper.run(&mut nl).is_err());
+    assert!(AigLutMapper::default().run(&mut nl).is_err());
 }
 
 fn wide_and(n: usize, reverse: bool, last_init: &str) -> Netlist {
@@ -696,8 +742,8 @@ fn deterministic_lut_network_fuzz() {
             port(&mut nl, "y", PortDir::Output, &nets[nets.len() - 3..]);
             let mut a = nl.clone();
             let mut b = nl.clone();
-            AigLutMapper.run(&mut a).unwrap();
-            AigLutMapper.run(&mut b).unwrap();
+            AigLutMapper::default().run(&mut a).unwrap();
+            AigLutMapper::default().run(&mut b).unwrap();
             before += nl.cells.len();
             after += a.cells.len();
             assert_eq!(a.cells, b.cells);

@@ -1,0 +1,139 @@
+//! Data-driven technology library descriptors for architecture-agnostic
+//! synthesis, physical pin swapping, and combinational equivalence checking.
+//!
+//! Architecture crates (e.g. `siloom-arch-ice40`, `siloom-arch-gowin`) supply
+//! their own [`TechLibrary`] describing LUT, flip-flop, and combinational
+//! primitive schemas so `siloom-synth` stays completely free of device names.
+
+/// Schema for a K-input LUT primitive (`1 <= arity <= 4`, pins `I0..I{arity-1}`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LutSpec {
+    /// Cell kind name (e.g. `"LUT4"`).
+    pub kind: &'static str,
+    /// Number of inputs (`1..=4`).
+    pub arity: usize,
+    /// Output port name (e.g. `"F"` or `"O"`).
+    pub output_port: &'static str,
+    /// Parameter storing the LSB-first truth table (e.g. `"INIT"`).
+    pub init_param: &'static str,
+    /// Logical family tag used to pick the matching output LUT when remapping
+    /// (e.g. shrink a 2-input cut to `LUT2` in the same family, or keep a
+    /// fixed-arity 4-input LUT if that family only defines `arity == 4`).
+    pub family: &'static str,
+}
+
+/// Schema for a family of flip-flop primitives acting as sequential boundaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlopSchema {
+    /// Prefix of the cell kind (e.g. `"DFF"`).
+    pub kind_prefix: &'static str,
+    /// Allowed suffixes after `kind_prefix` (and optional leading `'N'` when
+    /// `allow_neg_prefix` is true).
+    pub suffixes: &'static [&'static str],
+    /// Whether an optional `'N'` (falling-edge) precedes the suffix.
+    pub allow_neg_prefix: bool,
+    /// Required clock input port name (e.g. `"CLK"`).
+    pub clk_port: &'static str,
+}
+
+/// Schema for a fixed combinational primitive (buffers, constants, carry cells).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CombCellSpec {
+    pub kind: &'static str,
+    pub inputs: &'static [&'static str],
+    pub output: &'static str,
+    pub table: u16,
+}
+
+/// Architecture-supplied primitive library for `siloom-synth`.
+#[derive(Clone, Debug)]
+pub struct TechLibrary {
+    pub luts: Vec<LutSpec>,
+    pub flops: Vec<FlopSchema>,
+    pub comb_cells: Vec<CombCellSpec>,
+}
+
+impl Default for TechLibrary {
+    fn default() -> Self {
+        Self::generic()
+    }
+}
+
+impl TechLibrary {
+    /// Generic technology library (`LUT1..4` with `F`/`O` outputs & `INIT`,
+    /// `DFF*` with `CLK`, `IBUF`/`OBUF`, `VCC`/`GND`). Contains no device-specific
+    /// primitives.
+    pub fn generic() -> Self {
+        Self {
+            luts: vec![
+                LutSpec { kind: "LUT1", arity: 1, output_port: "F", init_param: "INIT", family: "generic_f" },
+                LutSpec { kind: "LUT2", arity: 2, output_port: "F", init_param: "INIT", family: "generic_f" },
+                LutSpec { kind: "LUT3", arity: 3, output_port: "F", init_param: "INIT", family: "generic_f" },
+                LutSpec { kind: "LUT4", arity: 4, output_port: "F", init_param: "INIT", family: "generic_f" },
+                LutSpec { kind: "LUT1", arity: 1, output_port: "O", init_param: "INIT", family: "generic_o" },
+                LutSpec { kind: "LUT2", arity: 2, output_port: "O", init_param: "INIT", family: "generic_o" },
+                LutSpec { kind: "LUT3", arity: 3, output_port: "O", init_param: "INIT", family: "generic_o" },
+                LutSpec { kind: "LUT4", arity: 4, output_port: "O", init_param: "INIT", family: "generic_o" },
+            ],
+            flops: vec![FlopSchema {
+                kind_prefix: "DFF",
+                suffixes: &["", "E", "R", "RE", "S", "SE", "C", "CE", "P", "PE"],
+                allow_neg_prefix: true,
+                clk_port: "CLK",
+            }],
+            comb_cells: vec![
+                CombCellSpec { kind: "IBUF", inputs: &["I"], output: "O", table: 0b10 },
+                CombCellSpec { kind: "OBUF", inputs: &["I"], output: "O", table: 0b10 },
+                CombCellSpec { kind: "VCC", inputs: &[], output: "V", table: 1 },
+                CombCellSpec { kind: "GND", inputs: &[], output: "G", table: 0 },
+            ],
+        }
+    }
+
+    /// Find the index of the [`LutSpec`] matching a cell's kind and output port.
+    pub fn match_lut(&self, kind: &str, has_port: impl Fn(&str) -> bool) -> Option<usize> {
+        self.luts
+            .iter()
+            .position(|spec| spec.kind == kind && has_port(spec.output_port))
+            .or_else(|| self.luts.iter().position(|spec| spec.kind == kind))
+    }
+
+    /// Pick the smallest [`LutSpec`] in the same family as `origin_idx` whose
+    /// `arity >= min_inputs` (or the largest in that family if none match).
+    pub fn select_lut(&self, origin_idx: usize, min_inputs: usize) -> &LutSpec {
+        let origin = &self.luts[origin_idx];
+        let needed = min_inputs.max(1);
+        self.luts
+            .iter()
+            .filter(|s| s.family == origin.family && s.arity >= needed)
+            .min_by_key(|s| s.arity)
+            .unwrap_or(origin)
+    }
+
+    /// If `kind` matches a registered flip-flop schema, return its required clock port name.
+    pub fn match_flop_clk(&self, kind: &str) -> Option<&'static str> {
+        for flop in &self.flops {
+            if let Some(rest) = kind.strip_prefix(flop.kind_prefix) {
+                let rest = if flop.allow_neg_prefix {
+                    rest.strip_prefix('N').unwrap_or(rest)
+                } else {
+                    rest
+                };
+                if flop.suffixes.contains(&rest) {
+                    return Some(flop.clk_port);
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up a fixed combinational primitive by kind.
+    pub fn match_comb_cell(&self, kind: &str) -> Option<&CombCellSpec> {
+        self.comb_cells.iter().find(|c| c.kind == kind)
+    }
+
+    /// Whether `kind` is any LUT primitive registered in this library.
+    pub fn is_lut_kind(&self, kind: &str) -> bool {
+        self.luts.iter().any(|s| s.kind == kind)
+    }
+}

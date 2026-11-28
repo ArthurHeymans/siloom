@@ -1,5 +1,5 @@
 use crate::cone::{Gate, lower_gate, parse_gate, parse_lut, signal_lit, topological};
-use crate::{Aig, AigLit, AigNode, EquivalenceOracle, EquivalenceResult};
+use crate::{Aig, AigLit, AigNode, EquivalenceOracle, EquivalenceResult, TechLibrary};
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -9,9 +9,10 @@ const TABLE_INPUT_LIMIT: usize = 14;
 /// An exact combinational oracle. Known flip-flops cut the graph at Q; every
 /// input pin (including D, clock, enable and reset) is an observable sink.
 /// This does not claim sequential equivalence for changes to state elements.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ConeEquivOracle {
     sat_step_budget: u64,
+    library: TechLibrary,
 }
 
 impl Default for ConeEquivOracle {
@@ -23,14 +24,22 @@ impl Default for ConeEquivOracle {
 impl ConeEquivOracle {
     /// Maximum SAT literal inspections and branching steps per verification,
     /// shared by all large cones. Exact small-cone simulation is not charged.
-    pub const fn new(sat_step_budget: u64) -> Self {
-        Self { sat_step_budget }
+    pub fn new(sat_step_budget: u64) -> Self {
+        Self {
+            sat_step_budget,
+            library: TechLibrary::generic(),
+        }
+    }
+
+    pub fn with_library(mut self, library: TechLibrary) -> Self {
+        self.library = library;
+        self
     }
 }
 
 impl EquivalenceOracle for ConeEquivOracle {
     fn check_combinational(&self, reference: &Netlist, candidate: &Netlist) -> EquivalenceResult {
-        match check(reference, candidate, self.sat_step_budget) {
+        match check(reference, candidate, self.sat_step_budget, &self.library) {
             Ok(None) => EquivalenceResult::Verified,
             Ok(Some(details)) => EquivalenceResult::Counterexample(details),
             Err(reason) => EquivalenceResult::NotVerified(reason),
@@ -69,7 +78,7 @@ struct Circuit {
 }
 
 impl Circuit {
-    fn read(nl: &Netlist) -> Result<Self, String> {
+    fn read(nl: &Netlist, lib: &TechLibrary) -> Result<Self, String> {
         let mut model = Self::default();
         let mut names = BTreeSet::new();
         for port in &nl.top_ports {
@@ -106,9 +115,9 @@ impl Circuit {
         };
         for cell in &nl.cells {
             let kind = nl.interner.resolve(cell.kind);
-            let gate = if let Some((_, lut)) = parse_lut(nl, cell)? {
+            let gate = if let Some((_, lut)) = parse_lut(nl, cell, lib)? {
                 lut
-            } else if is_flop(kind) {
+            } else if let Some(expected_clk) = lib.match_flop_clk(kind) {
                 let spec = FlopSpec {
                     kind: kind.into(),
                     params: cell.params.clone(),
@@ -119,7 +128,6 @@ impl Circuit {
                 }
                 let mut names = BTreeSet::new();
                 let (mut q, mut d, mut clk) = (false, false, false);
-                let expected_clk = if kind.starts_with("SB_DFF") { "C" } else { "CLK" };
                 for port in &cell.ports {
                     let name = nl.interner.resolve(port.port);
                     let pin = Pin::Flop(cell.hier_name.clone(), name.into());
@@ -148,17 +156,13 @@ impl Circuit {
                 }
                 continue;
             } else if cell.params.is_empty() {
-                match kind {
-                    "IBUF" | "OBUF" => parse_gate(nl, cell, &["I"], "O", 0b10)?,
-                    "SB_CARRY" => parse_gate(nl, cell, &["I0", "I1", "CI"], "CO", 0xe8)?,
-                    "VCC" => parse_gate(nl, cell, &[], "V", 1)?,
-                    "GND" => parse_gate(nl, cell, &[], "G", 0)?,
-                    _ => {
-                        return Err(format!(
-                            "unsupported primitive `{kind}` ({})",
-                            cell.hier_name
-                        ));
-                    }
+                if let Some(comb) = lib.match_comb_cell(kind) {
+                    parse_gate(nl, cell, comb.inputs, comb.output, comb.table)?
+                } else {
+                    return Err(format!(
+                        "unsupported primitive `{kind}` ({})",
+                        cell.hier_name
+                    ));
                 }
             } else {
                 return Err(format!(
@@ -197,31 +201,14 @@ impl Circuit {
     }
 }
 
-fn is_flop(kind: &str) -> bool {
-    if let Some(rest) = kind.strip_prefix("SB_DFF") {
-        let rest = rest.strip_prefix('N').unwrap_or(rest);
-        return matches!(
-            rest,
-            "" | "E" | "R" | "S" | "SR" | "SS" | "ER" | "ES" | "ESR" | "ESS"
-        );
-    }
-    if let Some(rest) = kind.strip_prefix("DFF") {
-        let rest = rest.strip_prefix('N').unwrap_or(rest);
-        return matches!(
-            rest,
-            "" | "E" | "R" | "RE" | "S" | "SE" | "C" | "CE" | "P" | "PE"
-        );
-    }
-    false
-}
-
 fn check(
     reference: &Netlist,
     candidate: &Netlist,
     mut budget: u64,
+    lib: &TechLibrary,
 ) -> Result<Option<String>, String> {
-    let lhs = Circuit::read(reference).map_err(|e| format!("reference: {e}"))?;
-    let rhs = Circuit::read(candidate).map_err(|e| format!("candidate: {e}"))?;
+    let lhs = Circuit::read(reference, lib).map_err(|e| format!("reference: {e}"))?;
+    let rhs = Circuit::read(candidate, lib).map_err(|e| format!("candidate: {e}"))?;
     if lhs.inputs.keys().ne(rhs.inputs.keys())
         || lhs.outputs.keys().ne(rhs.outputs.keys())
         || lhs.flops != rhs.flops

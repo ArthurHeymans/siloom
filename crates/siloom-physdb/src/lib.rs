@@ -336,6 +336,11 @@ pub trait Arch: Send + Sync {
     fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool;
     /// Whether `port` on `cell_kind` is a clock pin (not a data capture endpoint).
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool;
+    /// Optional `(input_port, output_port)` pair if `cell_kind` is a pure
+    /// input/clock buffer through which SDC clock constraints propagate.
+    fn clock_buffer_ports(&self, _cell_kind: &str) -> Option<(&'static str, &'static str)> {
+        None
+    }
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair;
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool;
     /// Optional architecture-specific placement legality check (e.g. shared
@@ -366,6 +371,10 @@ impl Arch for MockArch {
 
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
         cell_kind == "DFF" && port == "CLK"
+    }
+
+    fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
+        matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
     }
 
     fn cell_delay(&self, cell_kind: &str, _in_port: &str, _out_port: &str) -> DelayPair {

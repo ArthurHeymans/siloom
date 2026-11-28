@@ -1359,6 +1359,12 @@ pub fn check_gowin_slice_legality(
     Ok(())
 }
 
+/// Technology library descriptor for Gowin primitives (`LUT1..4`, `DFF*`,
+/// `IBUF`/`OBUF`, `VCC`/`GND`) so `siloom-synth` stays architecture-agnostic.
+pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
+    siloom_synth::TechLibrary::generic()
+}
+
 #[derive(Debug, Default)]
 pub struct GowinArch;
 
@@ -1372,6 +1378,9 @@ impl Arch for GowinArch {
     }
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
         port == "CLK"
+    }
+    fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
+        matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
     }
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
         match cell_kind {

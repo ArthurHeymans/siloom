@@ -1,12 +1,14 @@
-use crate::cone::{INPUTS, LutFamily, lower_gate, parse_lut, topological};
-use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, truth_mask};
+use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
+use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, TechLibrary, truth_mask};
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, ProvenanceTable, Signal, SpanId};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Four-input cut mapper for LUT-only regions. Non-LUT cells
 /// delimit regions; their pins are not rewritten.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AigLutMapper;
+#[derive(Clone, Debug, Default)]
+pub struct AigLutMapper {
+    library: TechLibrary,
+}
 
 impl LogicPass for AigLutMapper {
     fn name(&self) -> &str {
@@ -19,6 +21,10 @@ impl LogicPass for AigLutMapper {
 }
 
 impl AigLutMapper {
+    pub fn with_library(library: TechLibrary) -> Self {
+        Self { library }
+    }
+
     /// Map using a uniform LUT delay and max-corner boundary input arrivals.
     /// Missing boundary arrivals default to zero. Arrivals of remapped LUT
     /// outputs are recomputed, not taken from the original netlist.
@@ -31,7 +37,9 @@ impl AigLutMapper {
         if lut_delay_ps < 0 {
             return Err(SynthError::Failed("LUT delay must be nonnegative".into()));
         }
-        if let Some(mapped) = map(netlist, arrivals_ps, lut_delay_ps).map_err(SynthError::Failed)? {
+        if let Some(mapped) =
+            map(netlist, arrivals_ps, lut_delay_ps, &self.library).map_err(SynthError::Failed)?
+        {
             *netlist = mapped;
         }
         Ok(())
@@ -53,6 +61,7 @@ fn map(
     nl: &Netlist,
     arrivals_ps: &BTreeMap<NetId, i32>,
     lut_delay_ps: i32,
+    lib: &TechLibrary,
 ) -> Result<Option<Netlist>, String> {
     let mut gates = Vec::new();
     let mut formats = Vec::new();
@@ -63,14 +72,14 @@ fn map(
         if is_keep_attr(cell) {
             continue;
         }
-        if let Some((family, gate)) = parse_lut(nl, cell)? {
+        if let Some((spec_idx, gate)) = parse_lut(nl, cell, lib)? {
             let i = gates.len();
             by_cell[cell.id.0 as usize] = Some(i);
             *by_net
                 .get_mut(gate.output.0 as usize)
                 .ok_or("invalid LUT output net")? = Some(i);
             gates.push(gate);
-            formats.push(family);
+            formats.push(spec_idx);
             cells.push(cell.id);
         }
     }
@@ -93,7 +102,7 @@ fn map(
             }));
         }
     }
-    let mut out = Emitter::new(nl);
+    let mut out = Emitter::new(nl, lib);
     for cell in &nl.cells {
         if by_cell[cell.id.0 as usize].is_none() {
             let kind = nl.interner.resolve(cell.kind);
@@ -110,7 +119,7 @@ fn map(
     }
     let mut aig = Aig::default();
     let mut nets = BTreeMap::new();
-    let mut origins = vec![LutFamily::GenericF]; // Node zero has no family.
+    let mut origins = vec![0usize]; // Node zero has no LUT spec.
     for i in order {
         for &input in &gates[i].inputs {
             if let Signal::Net(net) = input {
@@ -126,7 +135,7 @@ fn map(
         .collect();
     aig.pos.extend(roots.iter().map(|&(net, _, _)| nets[&net]));
     let remap = aig.sweep();
-    let mut families = vec![LutFamily::GenericF; aig.nodes().len()];
+    let mut families = vec![0usize; aig.nodes().len()];
     for (old, new) in remap.into_iter().enumerate() {
         if let Some(new) = new {
             families[new.node_index()] = origins[old];
@@ -140,8 +149,8 @@ fn map(
 fn emit_cover(
     out: &mut Emitter<'_>,
     aig: &Aig,
-    roots: &[(NetId, CellId, LutFamily)],
-    families: &[LutFamily],
+    roots: &[(NetId, CellId, usize)],
+    families: &[usize],
     cover: &[Option<Cut>],
 ) -> Result<(), String> {
     // A positive AND already emitted at a boundary can also implement a
@@ -398,6 +407,7 @@ fn reduce_support(mut leaves: Vec<usize>, mut table: u16) -> (Vec<usize>, u16) {
 
 struct Emitter<'a> {
     source: &'a Netlist,
+    lib: &'a TechLibrary,
     nl: Netlist,
     cell_names: BTreeSet<String>,
     net_names: BTreeSet<String>,
@@ -407,7 +417,7 @@ struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    fn new(source: &'a Netlist) -> Self {
+    fn new(source: &'a Netlist, lib: &'a TechLibrary) -> Self {
         let mut nl = source.clone();
         nl.cells.clear();
         for net in &mut nl.nets {
@@ -418,6 +428,7 @@ impl<'a> Emitter<'a> {
         nl.provenance = ProvenanceTable::default();
         let mut out = Self {
             source,
+            lib,
             nl,
             cell_names: source.cells.iter().map(|c| c.hier_name.clone()).collect(),
             net_names: source.nets.iter().map(|n| n.hier_name.clone()).collect(),
@@ -481,20 +492,16 @@ impl<'a> Emitter<'a> {
 
     fn lut(
         &mut self,
-        family: LutFamily,
+        spec_idx: usize,
         source: Option<CellId>,
         output: NetId,
         leaves: &[usize],
         nets: &[Option<NetId>],
         table: u16,
     ) -> Result<(), String> {
-        let n = leaves.len().max(1);
-        let (kind, pin_count) = if family == LutFamily::Ice40 {
-            ("SB_LUT4", 4)
-        } else {
-            (["LUT1", "LUT2", "LUT3", "LUT4"][n - 1], n)
-        };
-        let id = self.add_cell(source, kind);
+        let spec = self.lib.select_lut(spec_idx, leaves.len());
+        let pin_count = spec.arity;
+        let id = self.add_cell(source, spec.kind);
         let width = 1 << pin_count;
         let mut init = 0;
         for i in 0..width {
@@ -503,14 +510,14 @@ impl<'a> Emitter<'a> {
         }
         self.nl.cells[id.0 as usize]
             .params
-            .insert(family.init().into(), format!("{init:0width$b}"));
+            .insert(spec.init_param.into(), format!("{init:0width$b}"));
         for (i, pin) in INPUTS[..pin_count].iter().enumerate() {
             let sig = leaves.get(i).map_or(Signal::Const(ConstBit::Zero), |&j| {
                 Signal::Net(nets[j].unwrap())
             });
             self.connect(id, pin, PortDir::Input, sig)?;
         }
-        self.connect(id, family.output(), PortDir::Output, Signal::Net(output))
+        self.connect(id, spec.output_port, PortDir::Output, Signal::Net(output))
     }
 }
 
