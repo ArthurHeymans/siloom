@@ -183,8 +183,15 @@ impl GowinDevice {
         lzma_rs::xz_decompress(&mut Cursor::new(xz_bytes), &mut decompressed)
             .map_err(|e| db_err(format!("xz decompress failed: {e}")))?;
 
-        let root = rmpv::decode::read_value(&mut Cursor::new(&decompressed))
+        let mut cursor = Cursor::new(&decompressed);
+        let root = rmpv::decode::read_value(&mut cursor)
             .map_err(|e| db_err(format!("msgpack decode failed: {e}")))?;
+        if cursor.position() as usize != decompressed.len() {
+            return Err(db_err(format!(
+                "trailing {} bytes after msgpack payload",
+                decompressed.len() - cursor.position() as usize
+            )));
+        }
 
         // 1. Parse `grid`: Vec<Vec<i64>>
         let grid_val = map_get(&root, "grid").ok_or_else(|| db_err("missing `grid`"))?;

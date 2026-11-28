@@ -21,6 +21,17 @@ impl LogicPass for AigLutMapper {
     }
 }
 
+fn is_keep_attr(cell: &siloom_ir::Cell) -> bool {
+    cell.attrs.get("keep").is_some_and(|v| {
+        let t = v.trim();
+        t.eq_ignore_ascii_case("true")
+            || (!t.is_empty()
+                && t.bytes().all(|b| b == b'0' || b == b'1')
+                && t.bytes().any(|b| b == b'1'))
+            || t.parse::<i64>().is_ok_and(|n| n != 0)
+    })
+}
+
 fn map(nl: &Netlist) -> Result<Option<Netlist>, String> {
     let mut gates = Vec::new();
     let mut formats = Vec::new();
@@ -28,6 +39,9 @@ fn map(nl: &Netlist) -> Result<Option<Netlist>, String> {
     let mut by_cell = vec![None; nl.cells.len()];
     let mut by_net = vec![None; nl.nets.len()];
     for cell in &nl.cells {
+        if is_keep_attr(cell) {
+            continue;
+        }
         if let Some((family, gate)) = parse_lut(nl, cell)? {
             let i = gates.len();
             by_cell[cell.id.0 as usize] = Some(i);

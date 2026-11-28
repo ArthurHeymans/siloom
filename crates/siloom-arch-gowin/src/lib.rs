@@ -1010,9 +1010,10 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
         compact_remove_cells(nl, &remove);
     }
 
-    // Lower literal constants on ALU inputs onto the canonical constant nets.
+    // Lower literal 0/1 constants on ALU and LUT1..4 inputs onto the canonical constant nets.
     for ci in 0..nl.cells.len() {
-        if nl.interner.resolve(nl.cells[ci].kind) != "ALU" {
+        let kind = nl.interner.resolve(nl.cells[ci].kind).to_owned();
+        if !matches!(kind.as_str(), "ALU" | "LUT1" | "LUT2" | "LUT3" | "LUT4") {
             continue;
         }
         for pi in 0..nl.cells[ci].ports.len() {
@@ -1026,7 +1027,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 (PortDir::Input, siloom_ir::ConstBit::One) => true,
                 _ => {
                     return Err(PackError::Failed(format!(
-                        "unsupported constant {cb:?} on ALU `{}` port `{pname}`",
+                        "unsupported constant {cb:?} on {kind} `{}` port `{pname}`",
                         nl.cells[ci].hier_name
                     )));
                 }
@@ -1435,8 +1436,20 @@ fn pack_alu_chains(
                 .map(String::as_str)
                 .unwrap_or("0")
                 .to_owned();
-            let has_raw = params.contains_key("RAW_ALU_LUT")
-                || nl.cells[cur.0 as usize].attrs.contains_key("RAW_ALU_LUT");
+            let raw_lut = params
+                .get("RAW_ALU_LUT")
+                .or_else(|| nl.cells[cur.0 as usize].attrs.get("RAW_ALU_LUT"));
+            if let Some(raw_val) = raw_lut {
+                let valid = matches!(raw_val.len(), 16 | 32)
+                    && raw_val.bytes().all(|b| b == b'0' || b == b'1');
+                if !valid {
+                    return Err(PackError::Failed(format!(
+                        "invalid RAW_ALU_LUT `{raw_val}` on ALU `{}` (expected 16- or 32-bit binary string)",
+                        nl.cells[cur.0 as usize].hier_name
+                    )));
+                }
+            }
+            let has_raw = raw_lut.is_some();
             if !params.contains_key("ALU_MODE") {
                 nl.cells[cur.0 as usize]
                     .params
@@ -2387,20 +2400,37 @@ mod tests {
         // HEAD + ALU + TAIL = 3 -> padded with a dummy to keep ALUs paired.
         assert_eq!(packed.clusters[0].members.len(), 3);
 
-        // Fail closed: X on an ALU input, literal constants on non-ALU primitives.
+        // Literal 0/1 on LUT1..4 inputs lowers cleanly onto $PACKER_GND/$PACKER_VCC
+        // (matching AigLutMapper constant-output LUTs), while X/Z and non-ALU/LUT constants fail closed.
+        let mut const_lut = nl.clone();
+        let bl = const_lut.add_cell("u_lut_c", "LUT1");
+        const_lut
+            .connect_signal(bl, "I0", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+        assert!(packer.pack(&const_lut, &db).is_ok());
+
         let mut bad_x = nl.clone();
         let bx = bad_x.add_cell("u_alu_x", "ALU");
         bad_x
             .connect_signal(bx, "CIN", PortDir::Input, Signal::Const(siloom_ir::ConstBit::X))
             .unwrap();
         assert!(packer.pack(&bad_x, &db).unwrap_err().to_string().contains("unsupported constant"));
-        let mut bad_lut = nl.clone();
-        let bl = bad_lut.add_cell("u_lut_c", "LUT1");
-        bad_lut
-            .connect_signal(bl, "I0", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+
+        let mut bad_dff = nl.clone();
+        let bd = bad_dff.add_cell("u_dff_c", "DFF");
+        bad_dff
+            .connect_signal(bd, "D", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
             .unwrap();
-        let err = packer.pack(&bad_lut, &db).unwrap_err().to_string();
-        assert!(err.contains("unsupported constant") && err.contains("LUT1"), "{err}");
+        let err = packer.pack(&bad_dff, &db).unwrap_err().to_string();
+        assert!(err.contains("unsupported constant") && err.contains("DFF"), "{err}");
+
+        let mut bad_raw = nl.clone();
+        let alu_id = cell_named(&bad_raw, "u_alu");
+        bad_raw.cells[alu_id.0 as usize]
+            .params
+            .insert("RAW_ALU_LUT".into(), "zzzz".into());
+        let err = packer.pack(&bad_raw, &db).unwrap_err().to_string();
+        assert!(err.contains("invalid RAW_ALU_LUT"), "{err}");
     }
 
     #[test]

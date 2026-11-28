@@ -274,14 +274,22 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let pnr_json_path = pnr_json_path.ok_or("missing --pnr-json <path>")?;
 
     let is_apycula = db_path.ends_with(".msgpack.xz");
-    let family_code = family.unwrap_or_else(|| {
-        std::path::Path::new(&db_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_suffix(".msgpack.xz"))
-            .unwrap_or("GW1N-9C")
-            .to_owned()
-    });
+    let file_family = std::path::Path::new(&db_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_suffix(".msgpack.xz"))
+        .map(str::to_owned);
+    let family_code = match (family, file_family) {
+        (Some(explicit), Some(inferred)) if is_apycula && explicit != inferred => {
+            return Err(format!(
+                "--family `{explicit}` conflicts with Apycula DB filename family `{inferred}`"
+            )
+            .into());
+        }
+        (Some(explicit), _) => explicit,
+        (None, Some(inferred)) => inferred,
+        (None, None) => "GW1N-9C".to_owned(),
+    };
 
     let load_gowin_source = |raw: &[u8]| -> CliResult<GowinDevice> {
         if is_apycula {
@@ -307,10 +315,12 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
         }
         Some(ap) => {
             let raw = fs::read(&db_path)?;
-            // Mix `part` into digest for `.msgpack.xz` so switching parts rebuilds cleanly.
+            // Mix `family_code` and `part` into digest for `.msgpack.xz` so switching either rebuilds cleanly.
             let digest = if is_apycula {
-                let mut key = Vec::with_capacity(raw.len() + part.len() + 1);
+                let mut key = Vec::with_capacity(raw.len() + family_code.len() + part.len() + 2);
                 key.extend_from_slice(&raw);
+                key.push(0);
+                key.extend_from_slice(family_code.as_bytes());
                 key.push(0);
                 key.extend_from_slice(part.as_bytes());
                 fnv1a_bytes(&key)

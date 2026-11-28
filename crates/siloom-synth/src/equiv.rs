@@ -118,7 +118,8 @@ impl Circuit {
                     return Err(format!("duplicate flip-flop `{}`", cell.hier_name));
                 }
                 let mut names = BTreeSet::new();
-                let (mut q, mut d) = (false, false);
+                let (mut q, mut d, mut clk) = (false, false, false);
+                let expected_clk = if kind.starts_with("SB_DFF") { "C" } else { "CLK" };
                 for port in &cell.ports {
                     let name = nl.interner.resolve(port.port);
                     let pin = Pin::Flop(cell.hier_name.clone(), name.into());
@@ -134,12 +135,16 @@ impl Circuit {
                         (PortDir::Input, name, sig) if name != "Q" => {
                             model.outputs.insert(pin, sig);
                             d |= name == "D";
+                            clk |= name == expected_clk;
                         }
                         _ => return Err(format!("unsupported flip-flop pin `{pin}`")),
                     }
                 }
-                if !(d && q) {
-                    return Err(format!("flip-flop `{}` missing D or Q", cell.hier_name));
+                if !(d && q && clk) {
+                    return Err(format!(
+                        "flip-flop `{}` missing required D, Q, or {expected_clk} pin",
+                        cell.hier_name
+                    ));
                 }
                 continue;
             } else if cell.params.is_empty() {
