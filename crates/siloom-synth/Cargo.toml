@@ -8,4 +8,5 @@ license.workspace = true
 thiserror.workspace = true
 siloom-ir.workspace = true
 siloom-physdb.workspace = true
+siloom-route.workspace = true
 siloom-sta.workspace = true

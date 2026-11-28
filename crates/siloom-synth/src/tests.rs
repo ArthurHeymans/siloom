@@ -479,6 +479,168 @@ mod physical {
             .unwrap_err();
         assert!(err.to_string().contains("nonnegative"));
     }
+
+    struct FastI3Arch;
+
+    impl Arch for FastI3Arch {
+        fn name(&self) -> &str {
+            "fast-i3-test"
+        }
+        fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
+            MockArch.is_timing_endpoint(nl, cell)
+        }
+        fn is_clock_port(&self, kind: &str, port: &str) -> bool {
+            MockArch.is_clock_port(kind, port)
+        }
+        fn cell_delay(&self, kind: &str, input: &str, _output: &str) -> DelayPair {
+            DelayPair::uniform(match (kind, input) {
+                ("DFF", "CLK") => 400,
+                (_, "I0") => 600,
+                (_, "I1") => 450,
+                (_, "I2") => 300,
+                (_, "I3") => 100,
+                _ => 100,
+            })
+        }
+        fn bel_accepts_cell(&self, bel_kind: &str, kind: &str) -> bool {
+            (bel_kind == "LUT4" && matches!(kind, "LUT2" | "LUT3" | "LUT4")) || bel_kind == kind
+        }
+    }
+
+    #[test]
+    fn routed_aware_pin_swap_moves_late_routed_net_to_fastest_pin_and_improves_wns() {
+        use siloom_physdb::archcheck;
+        use siloom_route::{PathFinderRouter, Router};
+
+        let mut nl = Netlist::new("routed_pin_swap");
+        let clk_gen = nl.add_cell("clk_gen", "LUT4");
+        nl.cells[clk_gen.0 as usize]
+            .params
+            .insert("INIT".into(), "0xffff".into());
+        nl.cells[clk_gen.0 as usize]
+            .attrs
+            .insert("keep".into(), "1".into());
+        let clk = nl.add_net("clk");
+        for p in ["I0", "I1", "I2", "I3"] {
+            nl.connect_signal(clk_gen, p, PortDir::Input, Signal::Const(ConstBit::Zero))
+                .unwrap();
+        }
+        nl.connect(clk_gen, "F", PortDir::Output, clk).unwrap();
+
+        // Four launch DFFs driving the 4 LUT inputs: identical pre-route arrival (400ps),
+        // but placed at very different Manhattan distances so routed arrivals diverge sharply.
+        let mut q_nets = Vec::new();
+        let mut launch_dffs = Vec::new();
+        for i in 0..4 {
+            let dff = nl.add_cell(format!("launch_{i}"), "DFF");
+            let q = nl.add_net(format!("q_{i}"));
+            nl.connect(dff, "CLK", PortDir::Input, clk).unwrap();
+            nl.connect_signal(dff, "D", PortDir::Input, Signal::Const(ConstBit::Zero))
+                .unwrap();
+            nl.connect(dff, "Q", PortDir::Output, q).unwrap();
+            launch_dffs.push(dff);
+            q_nets.push(q);
+        }
+
+        // Asymmetric 4-LUT: q_0 (far, late routed net) starts on slowest pin I0,
+        // while q_3 (near, early routed net) starts on fastest pin I3.
+        let (lut_id, lut_out) = super::lut(&mut nl, "u_lut", &q_nets, "0xb319");
+        let cap = nl.add_cell("capture", "DFF");
+        let y = nl.add_net("y");
+        nl.connect(cap, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(cap, "D", PortDir::Input, lut_out).unwrap();
+        nl.connect(cap, "Q", PortDir::Output, y).unwrap();
+        port(&mut nl, "y", PortDir::Output, &[y]);
+
+        let db = ChipDb::mock_grid(6, 6);
+        let bel_at = |kind: &str, gx: u16, gy: u16| -> BelId {
+            db.bels
+                .iter()
+                .find(|b| b.kind == kind && b.coord.x == gx && b.coord.y == gy)
+                .unwrap()
+                .id
+        };
+        let mut pr = PlacedRouted::default();
+        pr.cell_to_bel.insert(clk_gen, bel_at("LUT4", 2, 2));
+        pr.cell_to_bel.insert(launch_dffs[0], bel_at("DFF", 0, 0)); // far -> late routed arrival
+        pr.cell_to_bel.insert(launch_dffs[1], bel_at("DFF", 3, 3));
+        pr.cell_to_bel.insert(launch_dffs[2], bel_at("DFF", 4, 4));
+        pr.cell_to_bel.insert(launch_dffs[3], bel_at("DFF", 5, 5)); // same tile -> earliest routed arrival
+        pr.cell_to_bel.insert(lut_id, bel_at("LUT4", 5, 5));
+        pr.cell_to_bel.insert(cap, bel_at("DFF", 5, 4));
+
+        let mut packed = PackedDesign::from_netlist(nl);
+        let original_nl = packed.netlist.clone();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 1.5 clk").unwrap();
+        let mut sta = StaEngine::default();
+
+        // Pre-route pin swapping sees identical DFF Q arrivals (400ps) and does 0 swaps.
+        assert_eq!(
+            PhysicalPinSwapper::default()
+                .run(&db, &FastI3Arch, &mut packed, &pr, &sdc, &mut sta)
+                .unwrap(),
+            0
+        );
+
+        // Route the design so real wire delays create a large arrival skew.
+        PathFinderRouter::default()
+            .route(&db, &FastI3Arch, &packed, &mut pr)
+            .unwrap();
+        archcheck(&db, &FastI3Arch, &packed, &pr).unwrap();
+        let before = sta
+            .full_analyze(&db, &FastI3Arch, &packed, &pr, &sdc)
+            .unwrap();
+
+        let swaps = PhysicalPinSwapper::default()
+            .run_routed_aware(&db, &FastI3Arch, &mut packed, &mut pr, &sdc, &mut sta)
+            .unwrap();
+        assert!(swaps >= 1, "expected routed-aware pin swap to accept >= 1 swap");
+        archcheck(&db, &FastI3Arch, &packed, &pr).unwrap();
+
+        let after = StaEngine::default()
+            .full_analyze(&db, &FastI3Arch, &packed, &pr, &sdc)
+            .unwrap();
+        assert_eq!(
+            sta.incremental_update(&db, &FastI3Arch, &packed, &pr, &sdc, &[])
+                .unwrap(),
+            after
+        );
+
+        // Late-arriving far net `q_0` must now be assigned to fastest LUT pin `I3`.
+        let i3_sig = packed.netlist.cells[lut_id.0 as usize]
+            .ports
+            .iter()
+            .find(|p| packed.netlist.interner.resolve(p.port) == "I3")
+            .unwrap()
+            .signal;
+        assert_eq!(i3_sig, Signal::Net(q_nets[0]));
+
+        // Truth-table permutation must be formally equivalent to the original netlist.
+        assert_eq!(
+            ConeEquivOracle::default().check_combinational(&original_nl, &packed.netlist),
+            EquivalenceResult::Verified
+        );
+
+        // WNS and Fmax must strictly improve!
+        assert!(
+            after.wns_ps > before.wns_ps,
+            "expected WNS to improve: before={}ps after={}ps",
+            before.wns_ps,
+            after.wns_ps
+        );
+        assert!(
+            after.worst_reg_period_ps < before.worst_reg_period_ps,
+            "expected period to decrease: before={}ps after={}ps",
+            before.worst_reg_period_ps,
+            after.worst_reg_period_ps
+        );
+        assert!(
+            after.reg_to_reg_fmax_mhz > before.reg_to_reg_fmax_mhz,
+            "expected Fmax to increase: before={}MHz after={}MHz",
+            before.reg_to_reg_fmax_mhz,
+            after.reg_to_reg_fmax_mhz
+        );
+    }
 }
 
 #[test]

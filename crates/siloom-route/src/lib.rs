@@ -5,7 +5,7 @@
 use siloom_ir::{CellId, NetId};
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PipId, PlacedRouted, WireId};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use thiserror::Error;
 
 const COST_SCALE: i64 = 1024;
@@ -524,6 +524,63 @@ impl PathFinderRouter {
         let bad = nets.first().map_or(NetId(0), |s| s.id);
         Err(RouteError::Unroutable(bad, self.max_iters))
     }
+
+    /// Rip up and reroute only `dirty_nets` (plus any nets that become
+    /// congested with them during PathFinder negotiation), preserving all
+    /// other existing routes in `pr.net_pips`.
+    ///
+    /// Atomic on failure: `pr.net_pips` is only updated when a 0-congestion
+    /// route is found.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reroute_nets(
+        &self,
+        db: &dyn DeviceView,
+        _arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &mut PlacedRouted,
+        dirty_nets: &[NetId],
+        net_criticality: &BTreeMap<NetId, u32>,
+        sink_criticality: &BTreeMap<SinkCritKey, u32>,
+    ) -> Result<(), RouteError> {
+        if dirty_nets.is_empty() {
+            return Ok(());
+        }
+        let mut nets = collect_nets(db, packed, pr, net_criticality, sink_criticality)?;
+        nets.sort_by_key(route_order);
+        let dirty_set: BTreeSet<NetId> = dirty_nets.iter().copied().collect();
+        let h_per_tile = heuristic_per_tile(db);
+        let mut st = RouteState::new(db.num_wires());
+        let mut scratch = Scratch::new(db.num_wires());
+
+        for spec in &nets {
+            if !dirty_set.contains(&spec.id)
+                && let Some(existing_pips) = pr.net_pips.get(&spec.id)
+            {
+                st.commit(db, spec, existing_pips.clone());
+            }
+        }
+
+        let mut pres_fac_fp: i64 = COST_SCALE / 2;
+        for iter in 0..self.max_iters {
+            for spec in &nets {
+                if st.needs_reroute(spec.id) {
+                    st.reroute(db, spec, pres_fac_fp, h_per_tile, &mut scratch, iter)?;
+                }
+            }
+            if st.update_history() == 0 {
+                pr.net_pips = st.staged_pips;
+                return Ok(());
+            }
+            pres_fac_fp = pres_fac_fp.saturating_mul(3) / 2;
+        }
+
+        let bad = dirty_nets
+            .first()
+            .copied()
+            .or_else(|| nets.first().map(|s| s.id))
+            .unwrap_or(NetId(0));
+        Err(RouteError::Unroutable(bad, self.max_iters))
+    }
 }
 
 impl Router for PathFinderRouter {
@@ -721,6 +778,32 @@ impl ParallelPathFinderRouter {
             first_net.unwrap_or(NetId(0)),
             self.max_iters,
         ))
+    }
+
+    /// Rip up and reroute only `dirty_nets` (see [`PathFinderRouter::reroute_nets`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reroute_nets(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &mut PlacedRouted,
+        dirty_nets: &[NetId],
+        net_criticality: &BTreeMap<NetId, u32>,
+        sink_criticality: &BTreeMap<SinkCritKey, u32>,
+    ) -> Result<(), RouteError> {
+        PathFinderRouter {
+            max_iters: self.max_iters,
+        }
+        .reroute_nets(
+            db,
+            arch,
+            packed,
+            pr,
+            dirty_nets,
+            net_criticality,
+            sink_criticality,
+        )
     }
 }
 
@@ -1321,5 +1404,74 @@ mod tests {
             let first = BTreeMap::from([((cf, "I0".into()), 10), ((cs, "I0".into()), 900)]);
             assert_eq!(s2_src(&route(&first, threads)), x);
         }
+    }
+
+    #[test]
+    fn reroute_nets_updates_only_dirty_nets_and_stays_legal() {
+        let db = ChipDb::mock_grid(6, 6);
+        let arch = MockArch;
+        let mut nl = Netlist::new("partial_reroute");
+        let l0 = nl.add_cell("l0", "LUT4");
+        let l1 = nl.add_cell("l1", "LUT4");
+        let l2 = nl.add_cell("l2", "LUT4");
+        let l3 = nl.add_cell("l3", "LUT4");
+        let n0 = nl.add_net("n0");
+        let n1 = nl.add_net("n1");
+        let n2 = nl.add_net("n2");
+        nl.connect(l0, "F", PortDir::Output, n0).unwrap();
+        nl.connect(l1, "I0", PortDir::Input, n0).unwrap();
+        nl.connect(l1, "F", PortDir::Output, n1).unwrap();
+        nl.connect(l2, "I0", PortDir::Input, n1).unwrap();
+        nl.connect(l2, "F", PortDir::Output, n2).unwrap();
+        nl.connect(l3, "I0", PortDir::Input, n2).unwrap();
+
+        let mut packed = PackedDesign::from_netlist(nl);
+        let lut_at = |x: u16, y: u16, z: u16| -> BelId {
+            db.bels
+                .iter()
+                .find(|b| b.kind == "LUT4" && b.coord.x == x && b.coord.y == y && b.z == z)
+                .unwrap()
+                .id
+        };
+        let mut pr = PlacedRouted::default();
+        pr.cell_to_bel.insert(l0, lut_at(0, 0, 0));
+        pr.cell_to_bel.insert(l1, lut_at(2, 0, 0));
+        pr.cell_to_bel.insert(l2, lut_at(4, 0, 0));
+        pr.cell_to_bel.insert(l3, lut_at(5, 2, 0));
+
+        let router = PathFinderRouter::default();
+        router.route(&db, &arch, &packed, &mut pr).unwrap();
+        archcheck(&db, &arch, &packed, &pr).unwrap();
+
+        let saved_n0 = pr.net_pips[&n0].clone();
+        let saved_n1 = pr.net_pips[&n1].clone();
+
+        // Retarget `n2`'s sink on `l3` from `I0` to `I3`.
+        let i3_sym = packed.netlist.interner.intern("I3");
+        packed.netlist.cells[l3.0 as usize].ports[0].port = i3_sym;
+        packed.netlist.nets[n2.0 as usize].users[0].port = i3_sym;
+
+        router
+            .reroute_nets(
+                &db,
+                &arch,
+                &packed,
+                &mut pr,
+                &[n2],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        archcheck(&db, &arch, &packed, &pr).unwrap();
+
+        // Untouched nets keep their exact PIPs; `n2` now reaches `I3`.
+        assert_eq!(pr.net_pips[&n0], saved_n0);
+        assert_eq!(pr.net_pips[&n1], saved_n1);
+        let i3_wire = db.bel_pin_wire(pr.cell_to_bel[&l3], "I3").unwrap();
+        assert!(
+            pr.net_pips[&n2]
+                .iter()
+                .any(|&pid| db.pip_dst(pid) == Some(i3_wire))
+        );
     }
 }

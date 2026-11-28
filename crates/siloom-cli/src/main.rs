@@ -14,7 +14,7 @@ use siloom_route::{ParallelPathFinderRouter, PathFinderRouter, Router};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
-    PhysicalPinSwapper, TechLibrary,
+    PhysicalLutRemapper, PhysicalPinSwapper, TechLibrary,
 };
 use std::fs;
 use std::time::Instant;
@@ -245,7 +245,7 @@ fn place_route_and_refine(
         }
     }
 
-    let (report, post_passes) = timing_driven_refine(
+    let (mut report, post_passes) = timing_driven_refine(
         view,
         arch,
         &best_packed,
@@ -256,6 +256,38 @@ fn place_route_and_refine(
         TIMING_REFINE_PASSES.saturating_sub(1),
     )?;
     td_passes += post_passes;
+
+    // Post-route arrival-aware LUT pin swapping with selective net rerouting.
+    let mut post_packed = best_packed.clone();
+    let mut post_pr = best_pr.clone();
+    let mut post_sta = StaEngine::default();
+    if let Ok(routed_swaps) = pin_swapper.run_routed_aware(
+        view,
+        arch,
+        &mut post_packed,
+        &mut post_pr,
+        sdc,
+        &mut post_sta,
+    ) && routed_swaps > 0
+        && archcheck(view, arch, &post_packed, &post_pr).is_ok()
+        && let Ok(post_report) = post_sta.full_analyze(view, arch, &post_packed, &post_pr, sdc)
+    {
+        let post_pips = total_pips(&post_pr);
+        let best_pips = total_pips(&best_pr);
+        if td_candidate_better(
+            &post_report,
+            post_pips,
+            best_hpwl,
+            &report,
+            best_pips,
+            best_hpwl,
+        ) {
+            best_packed = post_packed;
+            best_pr = post_pr;
+            report = post_report;
+            best_pin_swaps += routed_swaps;
+        }
+    }
 
     Ok(PnrOutcome {
         packed: best_packed,
@@ -268,6 +300,78 @@ fn place_route_and_refine(
         td_place,
         td_passes,
     })
+}
+
+/// Optional post-PnR critical-cone physical LUT remapping (`--phys-remap`).
+///
+/// Remaps critical cones using real physical STA arrivals, verifies equivalence
+/// when `--verify-opt` is set (fail-closed), then re-packs, re-places,
+/// re-routes, `archcheck`s, and re-analyzes. Keeps the remapped result ONLY if
+/// [`td_candidate_better`] strictly improves over the baseline.
+#[allow(clippy::too_many_arguments)]
+fn maybe_phys_remap(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packer: &dyn Packer,
+    orig_nl: &Netlist,
+    lib: &TechLibrary,
+    sdc: &SdcConstraints,
+    opt: &OptFlags,
+    outcome: &mut PnrOutcome,
+) -> CliResult<bool> {
+    if !opt.phys_remap {
+        return Ok(false);
+    }
+    let mut remapped_nl = orig_nl.clone();
+    let changed = PhysicalLutRemapper::default()
+        .with_library(lib.clone())
+        .remap_critical_cones(&mut remapped_nl, &outcome.report)?;
+    if !changed {
+        return Ok(false);
+    }
+    if opt.verify {
+        match ConeEquivOracle::default()
+            .with_library(lib.clone())
+            .check_combinational(orig_nl, &remapped_nl)
+        {
+            EquivalenceResult::Verified => {
+                println!("siloom: physical LUT remapping equivalence verified");
+            }
+            EquivalenceResult::NotVerified(reason) => {
+                return Err(
+                    format!("physical LUT remapping could not be verified: {reason}").into(),
+                );
+            }
+            EquivalenceResult::Counterexample(details) => {
+                return Err(format!("physical LUT remapping changed behavior: {details}").into());
+            }
+        }
+    }
+    let Ok(cand_packed) = packer.pack(&remapped_nl, view) else {
+        return Ok(false);
+    };
+    let Ok(mut cand_outcome) = place_route_and_refine(view, arch, cand_packed, lib.clone(), sdc)
+    else {
+        return Ok(false);
+    };
+    if archcheck(view, arch, &cand_outcome.packed, &cand_outcome.pr).is_err() {
+        return Ok(false);
+    }
+    if td_candidate_better(
+        &cand_outcome.report,
+        total_pips(&cand_outcome.pr),
+        cand_outcome.hpwl,
+        &outcome.report,
+        total_pips(&outcome.pr),
+        outcome.hpwl,
+    ) {
+        cand_outcome.initial_reg_fmax = outcome.initial_reg_fmax;
+        cand_outcome.initial_wns = outcome.initial_wns;
+        *outcome = cand_outcome;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Outcome of resolving `--archive <path>` against the text DB.
@@ -322,6 +426,7 @@ fn take_value(args: &[String], i: &mut usize, flag: &str) -> CliResult<String> {
 struct OptFlags {
     enabled: bool,
     verify: bool,
+    phys_remap: bool,
 }
 
 impl OptFlags {
@@ -332,6 +437,7 @@ impl OptFlags {
                 self.enabled = true;
                 self.verify = true;
             }
+            "--phys-remap" => self.phys_remap = true,
             _ => return false,
         }
         true
@@ -460,20 +566,32 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
 
     let t_pnr = Instant::now();
     let arch = Ice40Arch;
+    let lib = ice40_tech_library();
     let packer = Ice40Packer {
         device: &device,
         pcf: &pcf,
     };
     let packed_base = packer.pack(&netlist, view)?;
-    let outcome = place_route_and_refine(view, &arch, packed_base, ice40_tech_library(), &sdc)?;
+    let mut outcome = place_route_and_refine(view, &arch, packed_base, lib.clone(), &sdc)?;
+    let phys_remap_accepted =
+        maybe_phys_remap(view, &arch, &packer, &netlist, &lib, &sdc, &opt, &mut outcome)?;
 
     let emitter = Ice40Emitter { device: &device };
     let asc = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
     fs::write(&asc_path, asc)?;
     let t_pnr = t_pnr.elapsed();
+    let phys_remap_str = if opt.phys_remap {
+        if phys_remap_accepted {
+            " phys_remap=yes"
+        } else {
+            " phys_remap=no"
+        }
+    } else {
+        ""
+    };
 
     println!(
-        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} text_db_load={}ms archive_load={}ms pnr={}ms total={}ms",
+        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} text_db_load={}ms archive_load={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         outcome.packed.netlist.cells.len(),
@@ -482,6 +600,7 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
         outcome.hpwl,
         outcome.pin_swaps,
         if outcome.td_place { "yes" } else { "no" },
+        phys_remap_str,
         outcome.report.wns_ps,
         outcome.report.fmax_mhz,
         outcome.report.reg_to_reg_fmax_mhz,
@@ -639,17 +758,29 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
 
     let t_pnr = Instant::now();
     let arch = GowinArch;
+    let lib = gowin_tech_library();
     let packer = GowinPacker { device, cst: &cst };
     let packed_base = packer.pack(&netlist, view)?;
-    let outcome = place_route_and_refine(view, &arch, packed_base, gowin_tech_library(), &sdc)?;
+    let mut outcome = place_route_and_refine(view, &arch, packed_base, lib.clone(), &sdc)?;
+    let phys_remap_accepted =
+        maybe_phys_remap(view, &arch, &packer, &netlist, &lib, &sdc, &opt, &mut outcome)?;
 
     let emitter = GowinEmitter { device };
     let out_json = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
     fs::write(&pnr_json_path, out_json)?;
     let t_pnr = t_pnr.elapsed();
+    let phys_remap_str = if opt.phys_remap {
+        if phys_remap_accepted {
+            " phys_remap=yes"
+        } else {
+            " phys_remap=no"
+        }
+    } else {
+        ""
+    };
 
     println!(
-        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} db_load={}ms pnr={}ms total={}ms",
+        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} db_load={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         outcome.packed.netlist.cells.len(),
@@ -658,6 +789,7 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
         outcome.hpwl,
         outcome.pin_swaps,
         if outcome.td_place { "yes" } else { "no" },
+        phys_remap_str,
         outcome.report.wns_ps,
         outcome.report.fmax_mhz,
         outcome.report.reg_to_reg_fmax_mhz,
@@ -863,5 +995,152 @@ mod tests {
                 .unwrap()
         );
         assert!(outcome.td_passes <= TIMING_REFINE_PASSES);
+    }
+
+    #[test]
+    fn phys_remap_flag_parses_independently() {
+        let mut flags = OptFlags::default();
+        assert!(flags.parse("--phys-remap"));
+        assert!(flags.phys_remap);
+        assert!(!flags.enabled);
+        assert!(!flags.verify);
+    }
+
+    #[test]
+    fn maybe_phys_remap_improves_critical_cone_and_never_regresses() {
+        use siloom_ir::{ConstBit, Signal, TopPort};
+        use siloom_synth::{FlopSchema, LutSpec};
+
+        let mut nl = Netlist::new("phys_remap_cli");
+        let clk_gen = nl.add_cell("clk_gen", "LUT4");
+        nl.cells[clk_gen.0 as usize]
+            .params
+            .insert("INIT".into(), "0xffff".into());
+        nl.cells[clk_gen.0 as usize]
+            .attrs
+            .insert("keep".into(), "1".into());
+        let clk = nl.add_net("clk");
+        for p in ["I0", "I1", "I2", "I3"] {
+            nl.connect_signal(clk_gen, p, PortDir::Input, Signal::Const(ConstBit::Zero))
+                .unwrap();
+        }
+        nl.connect(clk_gen, "F", PortDir::Output, clk).unwrap();
+
+        let mut x = Vec::new();
+        for i in 0..5 {
+            let dff = nl.add_cell(format!("src_{i}"), "DFF");
+            let q = nl.add_net(format!("x{i}"));
+            nl.connect(dff, "CLK", PortDir::Input, clk).unwrap();
+            nl.connect_signal(dff, "D", PortDir::Input, Signal::Const(ConstBit::Zero))
+                .unwrap();
+            nl.connect(dff, "Q", PortDir::Output, q).unwrap();
+            x.push(q);
+        }
+
+        // A `keep` LUT delays `x[0]` by one level, creating a late boundary signal `late`.
+        let buf = nl.add_cell("delay_late", "LUT4");
+        nl.cells[buf.0 as usize]
+            .params
+            .insert("INIT".into(), "0xaaaa".into());
+        nl.cells[buf.0 as usize]
+            .attrs
+            .insert("keep".into(), "1".into());
+        let late = nl.add_net("late");
+        nl.connect(buf, "I0", PortDir::Input, x[0]).unwrap();
+        nl.connect(buf, "I1", PortDir::Input, x[0]).unwrap();
+        nl.connect(buf, "I2", PortDir::Input, x[0]).unwrap();
+        nl.connect(buf, "I3", PortDir::Input, x[0]).unwrap();
+        nl.connect(buf, "F", PortDir::Output, late).unwrap();
+
+        // Critical cone: 5-input AND with `late` buried at depth 2.
+        let l1 = nl.add_cell("c_l1", "LUT4");
+        nl.cells[l1.0 as usize]
+            .params
+            .insert("INIT".into(), "0x8888".into());
+        let l1_out = nl.add_net("c_l1_out");
+        nl.connect(l1, "I0", PortDir::Input, late).unwrap();
+        nl.connect(l1, "I1", PortDir::Input, x[1]).unwrap();
+        nl.connect(l1, "I2", PortDir::Input, x[1]).unwrap();
+        nl.connect(l1, "I3", PortDir::Input, x[1]).unwrap();
+        nl.connect(l1, "F", PortDir::Output, l1_out).unwrap();
+
+        let l2 = nl.add_cell("c_l2", "LUT4");
+        nl.cells[l2.0 as usize]
+            .params
+            .insert("INIT".into(), "0x8080".into());
+        let l2_out = nl.add_net("c_l2_out");
+        nl.connect(l2, "I0", PortDir::Input, x[2]).unwrap();
+        nl.connect(l2, "I1", PortDir::Input, x[3]).unwrap();
+        nl.connect(l2, "I2", PortDir::Input, x[4]).unwrap();
+        nl.connect(l2, "I3", PortDir::Input, x[4]).unwrap();
+        nl.connect(l2, "F", PortDir::Output, l2_out).unwrap();
+
+        let l3 = nl.add_cell("c_out", "LUT4");
+        nl.cells[l3.0 as usize]
+            .params
+            .insert("INIT".into(), "0x8888".into());
+        let l3_out = nl.add_net("c_out_net");
+        nl.connect(l3, "I0", PortDir::Input, l1_out).unwrap();
+        nl.connect(l3, "I1", PortDir::Input, l2_out).unwrap();
+        nl.connect(l3, "I2", PortDir::Input, l2_out).unwrap();
+        nl.connect(l3, "I3", PortDir::Input, l2_out).unwrap();
+        nl.connect(l3, "F", PortDir::Output, l3_out).unwrap();
+
+        let cap = nl.add_cell("capture", "DFF");
+        let y = nl.add_net("y");
+        nl.connect(cap, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(cap, "D", PortDir::Input, l3_out).unwrap();
+        nl.connect(cap, "Q", PortDir::Output, y).unwrap();
+        nl.top_ports.push(TopPort {
+            name: "y".into(),
+            dir: PortDir::Output,
+            bits: vec![Signal::Net(y)],
+        });
+
+        let lib = TechLibrary {
+            luts: vec![LutSpec {
+                kind: "LUT4",
+                arity: 4,
+                output_port: "F",
+                init_param: "INIT",
+                family: "lut4",
+            }],
+            flops: vec![FlopSchema {
+                kind_prefix: "DFF",
+                suffixes: &[""],
+                allow_neg_prefix: false,
+                clk_port: "CLK",
+            }],
+            comb_cells: Vec::new(),
+        };
+
+        let db = ChipDb::mock_grid(6, 6);
+        let arch = MockArch;
+        let sdc = SdcConstraints::parse_subset("create_clock -period 0.5 clk").unwrap();
+        let packed_base = MockPacker.pack(&nl, &db).unwrap();
+        let mut outcome =
+            place_route_and_refine(&db, &arch, packed_base, lib.clone(), &sdc).unwrap();
+        let before_report = outcome.report.clone();
+
+        let opt = OptFlags {
+            enabled: false,
+            verify: true,
+            phys_remap: true,
+        };
+        let accepted = maybe_phys_remap(
+            &db,
+            &arch,
+            &MockPacker,
+            &nl,
+            &lib,
+            &sdc,
+            &opt,
+            &mut outcome,
+        )
+        .unwrap();
+        assert!(accepted, "expected --phys-remap to accept improving remap");
+        assert!(timing_not_worse(&outcome.report, &before_report));
+        assert!(outcome.report.worst_reg_period_ps < before_report.worst_reg_period_ps);
+        archcheck(&db, &arch, &outcome.packed, &outcome.pr).unwrap();
     }
 }

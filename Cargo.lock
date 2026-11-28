@@ -505,6 +505,7 @@ version = "0.1.0"
 dependencies = [
  "siloom-ir",
  "siloom-physdb",
+ "siloom-route",
  "siloom-sta",
  "thiserror",
 ]
