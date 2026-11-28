@@ -308,7 +308,7 @@ impl GowinDevice {
             pin_table.insert(pin_num, loc_name);
         }
 
-        // 4. Parse `corner_tiles_io`
+        // 4. Parse `corner_tiles_io` and `extra_func` (for disabled PLL tiles).
         let mut corner_tiles_io: HashMap<(usize, usize), String> = HashMap::new();
         if let Some(ct_val) = map_get(&root, "corner_tiles_io") {
             if let Some(ct_map) = ct_val.as_map() {
@@ -322,6 +322,27 @@ impl GowinDevice {
                             }
                         }
                     }
+                }
+            }
+        }
+        let mut disabled_plls: HashSet<(usize, usize)> = HashSet::new();
+        if let Some(ef_map) = map_get(&root, "extra_func").and_then(Value::as_map) {
+            for (k, v) in ef_map {
+                let Some(coord) = k.as_array() else { continue };
+                if coord.len() != 2 {
+                    continue;
+                }
+                let (Some(r), Some(c)) = (coord[0].as_i64(), coord[1].as_i64()) else {
+                    continue;
+                };
+                if r < 0 || c < 0 {
+                    continue;
+                }
+                let pll_disabled = map_get(v, "disabled")
+                    .and_then(|d| map_get(d, "PLL"))
+                    .is_some_and(|pv| pv.as_bool() == Some(true) || pv.as_i64().is_some_and(|n| n != 0));
+                if pll_disabled {
+                    disabled_plls.insert((r as usize, c as usize));
                 }
             }
         }
@@ -620,13 +641,32 @@ impl GowinDevice {
                         let z = if bname == "IOBA" { 0 } else { 1 };
                         let mut pins = BTreeMap::new();
                         for (pn, wn) in portmap {
-                            pins.insert(pn.clone(), get_wire(r, c, wn));
+                            // Apycula names the tristate enable pin `OE`, while Gowin
+                            // primitives (`IOBUF`/`TBUF`) and nextpnr use `OEN`.
+                            let bel_pin = if pn == "OE" { "OEN" } else { pn.as_str() };
+                            pins.insert(bel_pin.to_owned(), get_wire(r, c, wn));
                         }
                         let bid = push_bel(c as u16, r as u16, z, "IOB", bname, pins);
                         if let Some(ref base) = tbrl {
                             let suffix = bname.chars().last().unwrap();
                             io_loc_map.insert(format!("{base}{suffix}"), bid);
                         }
+                    } else if bname == "BSRAM" && !portmap.is_empty() {
+                        let mut pins = BTreeMap::new();
+                        for (pn, wn) in portmap {
+                            pins.insert(pn.clone(), get_wire(r, c, wn));
+                        }
+                        push_bel(c as u16, r as u16, crate::BSRAM_Z, "BSRAM", "BSRAM", pins);
+                    } else if (bname == "RPLLA" || bname == "PLLVR")
+                        && !portmap.is_empty()
+                        && !disabled_plls.contains(&(r, c))
+                    {
+                        let bel_kind = if bname == "PLLVR" { "PLLVR" } else { "rPLL" };
+                        let mut pins = BTreeMap::new();
+                        for (pn, wn) in portmap {
+                            pins.insert(pn.clone(), get_wire(r, c, wn));
+                        }
+                        push_bel(c as u16, r as u16, crate::PLL_Z, bel_kind, "PLL", pins);
                     }
                 }
 
