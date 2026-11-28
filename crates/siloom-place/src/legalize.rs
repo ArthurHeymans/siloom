@@ -1,0 +1,313 @@
+use crate::{PhysState, PlaceError, UndoJournal, global::SCALE};
+use siloom_ir::CellId;
+use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, TileBelIndex, TileCoord};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap},
+};
+
+pub(crate) type Point = (i64, i64);
+pub(crate) type Assignment = Vec<(CellId, BelId)>;
+
+/// A single cell or a rigid relative-placement cluster.
+pub(crate) struct Unit {
+    pub root: CellId,
+    require_root_z: Option<u16>,
+    // Ordered by relative offset, for matching footprints in swaps.
+    pub members: Vec<(CellId, i16, i16, i16)>,
+}
+
+impl Unit {
+    pub fn cells(&self) -> impl Iterator<Item = CellId> + '_ {
+        std::iter::once(self.root).chain(self.members.iter().map(|m| m.0))
+    }
+}
+
+pub(crate) struct PlacementCtx<'a> {
+    pub db: &'a dyn DeviceView,
+    pub arch: &'a dyn Arch,
+    pub packed: &'a PackedDesign,
+    pub tiles: TileBelIndex,
+    pub coords: Vec<Option<TileCoord>>,
+    pub bel_kinds: Vec<Option<&'a str>>,
+    pub cell_kinds: Vec<&'a str>,
+    pub units: Vec<Unit>,
+    bels_by_loc: HashMap<(u16, u16, u16), Vec<BelId>>,
+}
+
+impl<'a> PlacementCtx<'a> {
+    pub fn new(db: &'a dyn DeviceView, arch: &'a dyn Arch, packed: &'a PackedDesign) -> Self {
+        let nl = &packed.netlist;
+        let cell_kinds = nl
+            .cells
+            .iter()
+            .map(|c| nl.interner.resolve(c.kind))
+            .collect();
+        let mut coords = Vec::with_capacity(db.num_bels());
+        let mut bel_kinds = Vec::with_capacity(db.num_bels());
+        let mut bels_by_loc: HashMap<_, Vec<_>> = HashMap::new();
+        for i in 0..db.num_bels() {
+            let b = BelId(i as u32);
+            let coord = db.bel_coord(b);
+            coords.push(coord);
+            bel_kinds.push(db.bel_kind(b));
+            if !packed.clusters.is_empty()
+                && let (Some(c), Some(z)) = (coord, db.bel_z(b))
+            {
+                bels_by_loc.entry((c.x, c.y, z)).or_default().push(b);
+            }
+        }
+        let mut clustered = vec![false; nl.cells.len()];
+        let mut units = Vec::new();
+        for c in &packed.clusters {
+            let mut members = c.members.clone();
+            members.sort_unstable_by_key(|&(cell, x, y, z)| (x, y, z, cell));
+            let unit = Unit {
+                root: c.root,
+                require_root_z: c.require_root_z,
+                members,
+            };
+            for cell in unit.cells() {
+                clustered[cell.0 as usize] = true;
+            }
+            units.push(unit);
+        }
+        // Reserve the most constrained footprints before assigning single cells.
+        units.sort_unstable_by_key(|u| {
+            (
+                Reverse(u.cells().any(|c| packed.fixed_bels.contains_key(&c))),
+                Reverse(u.members.len()),
+                u.root,
+            )
+        });
+        units.extend(
+            nl.cells
+                .iter()
+                .filter(|c| !clustered[c.id.0 as usize])
+                .map(|c| Unit {
+                    root: c.id,
+                    require_root_z: None,
+                    members: Vec::new(),
+                }),
+        );
+        Self {
+            db,
+            arch,
+            packed,
+            tiles: TileBelIndex::build(db),
+            coords,
+            bel_kinds,
+            cell_kinds,
+            units,
+            bels_by_loc,
+        }
+    }
+
+    pub fn fits(&self, cell: CellId, bel: BelId) -> bool {
+        self.bel_kinds[bel.0 as usize].is_some_and(|k| {
+            self.arch
+                .bel_accepts_cell(k, self.cell_kinds[cell.0 as usize])
+        })
+    }
+
+    pub fn root_fits(&self, unit: &Unit, bel: BelId) -> bool {
+        self.fits(unit.root, bel)
+            && unit
+                .require_root_z
+                .is_none_or(|z| self.db.bel_z(bel) == Some(z))
+    }
+
+    /// Resolve a unit onto empty BELs (or its own BELs) at the requested anchor.
+    pub fn resolve(
+        &self,
+        state: &PhysState,
+        unit: &Unit,
+        anchor: BelId,
+        out: &mut Assignment,
+    ) -> bool {
+        out.clear();
+        if state.bel_to_cell[anchor.0 as usize].is_some_and(|c| c != unit.root)
+            || !self.root_fits(unit, anchor)
+        {
+            return false;
+        }
+        out.push((unit.root, anchor));
+        if unit.members.is_empty() {
+            return true;
+        }
+        let (Some(coord), Some(z)) = (self.coords[anchor.0 as usize], self.db.bel_z(anchor)) else {
+            return false;
+        };
+        for &(cell, dx, dy, dz) in &unit.members {
+            let Some(loc) = offset(coord, z, (dx, dy, dz)) else {
+                return false;
+            };
+            let locked = self.packed.fixed_bels.get(&cell).copied();
+            let Some(&bel) = self.bels_by_loc.get(&loc).and_then(|bels| {
+                bels.iter().find(|&&b| {
+                    locked.is_none_or(|expected| expected == b)
+                        && state.bel_to_cell[b.0 as usize].is_none_or(|occ| occ == cell)
+                        && self.fits(cell, b)
+                        && !out.iter().any(|&(_, used)| used == b)
+                })
+            }) else {
+                return false;
+            };
+            out.push((cell, bel));
+        }
+        true
+    }
+
+    pub fn is_legal(&self, state: &PhysState, moved: &[CellId]) -> bool {
+        self.arch
+            .check_move_legality(
+                self.db,
+                self.packed,
+                &state.cell_to_bel,
+                &state.bel_to_cell,
+                &self.tiles,
+                moved,
+            )
+            .is_ok()
+    }
+
+    pub fn legalize(&self, positions: Option<&[Point]>) -> Result<PhysState, PlaceError> {
+        let mut state = PhysState::new(self.cell_kinds.len(), self.db.num_bels());
+        for (&cell, &bel) in &self.packed.fixed_bels {
+            state.place_cell(cell, bel, None)?;
+        }
+        let mut moved: Vec<_> = self.packed.fixed_bels.keys().copied().collect();
+        if !moved.is_empty() && !self.is_legal(&state, &moved) {
+            return Err(PlaceError::InsufficientBels {
+                kind: "fixed BEL locks".into(),
+                need: moved.len(),
+                avail: 0,
+            });
+        }
+        let mut journal = UndoJournal::default();
+        let mut assign = Vec::new();
+        let mut compatible = BTreeMap::new();
+        for unit in &self.units {
+            let root_idx = unit.root.0 as usize;
+            if unit.members.is_empty() && state.cell_to_bel[root_idx].is_some() {
+                continue;
+            }
+            let kind = self.cell_kinds[root_idx];
+            let candidates = compatible.entry(kind).or_insert_with(|| {
+                self.bel_kinds
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, k)| {
+                        k.is_some_and(|k| self.arch.bel_accepts_cell(k, kind))
+                            .then_some(BelId(i as u32))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let fixed = state.cell_to_bel[root_idx];
+            let mut try_bel = |bel| -> Result<bool, PlaceError> {
+                if !self.resolve(&state, unit, bel, &mut assign) {
+                    return Ok(false);
+                }
+                moved.clear();
+                for &(cell, bel) in &assign {
+                    state.place_cell(cell, bel, Some(&mut journal))?;
+                    moved.push(cell);
+                }
+                if self.is_legal(&state, &moved) {
+                    journal.clear();
+                    Ok(true)
+                } else {
+                    state.rollback(&mut journal);
+                    Ok(false)
+                }
+            };
+            let found = if let Some(bel) = fixed {
+                try_bel(bel)?
+            } else if let Some(pos) = positions.filter(|_| !candidates.is_empty()) {
+                self.try_nearest(pos[root_idx], &mut try_bel)?
+            } else {
+                let mut found = false;
+                for &bel in candidates.iter() {
+                    if try_bel(bel)? {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !found {
+                return Err(PlaceError::InsufficientBels {
+                    kind: kind.to_owned(),
+                    need: 1 + unit.members.len(),
+                    avail: 0,
+                });
+            }
+        }
+        Ok(state)
+    }
+
+    /// Visit candidate BELs in increasing (Euclidean distance, BelId) order,
+    /// without sorting the device-wide BEL list once for each cell. A ring only
+    /// needs collecting when an unvisited tile could outrank the heap minimum.
+    fn try_nearest(
+        &self,
+        (px, py): Point,
+        try_bel: &mut impl FnMut(BelId) -> Result<bool, PlaceError>,
+    ) -> Result<bool, PlaceError> {
+        let (w, h) = (
+            i32::from(self.db.meta().width),
+            i32::from(self.db.meta().height),
+        );
+        if w == 0 || h == 0 {
+            return Ok(false);
+        }
+        let cx = ((px + SCALE / 2) / SCALE).clamp(0, i64::from(w - 1)) as i32;
+        let cy = ((py + SCALE / 2) / SCALE).clamp(0, i64::from(h - 1)) as i32;
+        let last = cx.max(w - 1 - cx).max(cy.max(h - 1 - cy));
+        let mut heap = BinaryHeap::new();
+        for r in 0..=last {
+            let mut add_tile = |x: i32, y: i32| {
+                if x < 0 || x >= w || y < 0 || y >= h {
+                    return;
+                }
+                let dx = i64::from(x) * SCALE - px;
+                let dy = i64::from(y) * SCALE - py;
+                let d2 = dx * dx + dy * dy;
+                heap.extend(
+                    self.tiles
+                        .tile_bels(x as u16, y as u16)
+                        .iter()
+                        .map(|&b| Reverse((d2, b))),
+                );
+            };
+            if r == 0 {
+                add_tile(cx, cy);
+            } else {
+                for x in (cx - r).max(0)..=(cx + r).min(w - 1) {
+                    add_tile(x, cy - r);
+                    add_tile(x, cy + r);
+                }
+                for y in (cy - r + 1).max(0)..=(cy + r - 1).min(h - 1) {
+                    add_tile(cx - r, y);
+                    add_tile(cx + r, y);
+                }
+            }
+            let lower_bound = (i64::from(r) * SCALE + SCALE / 2).pow(2);
+            while heap
+                .peek()
+                .is_some_and(|&Reverse((d2, _))| r == last || d2 < lower_bound)
+            {
+                let Reverse((_, b)) = heap.pop().unwrap();
+                if try_bel(b)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn offset(coord: TileCoord, z: u16, (dx, dy, dz): (i16, i16, i16)) -> Option<(u16, u16, u16)> {
+    let add = |a: u16, b: i16| u16::try_from(i32::from(a) + i32::from(b)).ok();
+    Some((add(coord.x, dx)?, add(coord.y, dy)?, add(z, dz)?))
+}
