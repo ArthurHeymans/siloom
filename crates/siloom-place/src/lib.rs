@@ -588,26 +588,27 @@ impl Placer for AnalyticalPlacer {
                     let Some(loc_bels) = bels_by_loc.get(&(tx as u16, ty as u16, tz as u16)) else {
                         continue 'cand;
                     };
+                    // Compute exact required BEL if this member is already placed or fixed.
+                    let required_bel = match (
+                        state.cell_to_bel[m_cell.0 as usize],
+                        packed.fixed_bels.get(&m_cell).copied(),
+                    ) {
+                        (Some(e), Some(l)) if e != l => continue 'cand,
+                        (Some(e), _) => Some(e),
+                        (None, Some(l)) => Some(l),
+                        (None, None) => None,
+                    };
                     let Some(&m_bel) = loc_bels.iter().find(|&&b| {
-                        db.bel_kind(b)
-                            .is_some_and(|bk| arch.bel_accepts_cell(bk, m_kind))
+                        required_bel.map_or(true, |req| b == req)
+                            && db
+                                .bel_kind(b)
+                                .is_some_and(|bk| arch.bel_accepts_cell(bk, m_kind))
                             && state.bel_to_cell[b.0 as usize]
                                 .map_or(true, |occ| occ == m_cell)
                             && !used.contains(&b)
                     }) else {
                         continue 'cand;
                     };
-                    // Require every already-placed or fixed member to match its exact relative BEL!
-                    if let Some(existing) = state.cell_to_bel[m_cell.0 as usize] {
-                        if existing != m_bel {
-                            continue 'cand;
-                        }
-                    }
-                    if let Some(&locked) = packed.fixed_bels.get(&m_cell) {
-                        if locked != m_bel {
-                            continue 'cand;
-                        }
-                    }
                     used.insert(m_bel);
                     assignments.push((m_cell, m_bel));
                 }
@@ -685,7 +686,9 @@ impl Placer for AnalyticalPlacer {
             partial_map.insert(cell.id, bel);
         }
 
-        // 4. O(degree) bounded greedy HPWL swap refinement using UndoJournal.
+        // 4. Local incident-net bounded greedy HPWL swap refinement using UndoJournal.
+        // Each trial evaluates only the nets touched by the swapped pair (scanning pins
+        // of those touched nets; high-fanout nets like clocks still scale with their pin count).
         let movable: Vec<CellId> = netlist
             .cells
             .iter()
@@ -852,5 +855,70 @@ mod tests {
         assert_eq!(analyt.cell_to_bel[io_in.0 as usize], Some(iobs[0]));
         assert_eq!(analyt.cell_to_bel[io_out.0 as usize], Some(iobs[1]));
         let _ = archcheck;
+    }
+
+    #[test]
+    fn cluster_placement_selects_locked_member_when_multiple_compatible_bels_share_loc() {
+        use siloom_physdb::{BelInfo, ChipDb, DeviceMeta, MockArch, RelativeCluster, TileCoord};
+        use std::collections::BTreeMap;
+
+        // Synthetic device with 1 LUT4 at (0,0,z=0) and TWO compatible DFF BELs at (0,0,z=1).
+        let db = ChipDb {
+            meta: DeviceMeta {
+                family: "mock".into(),
+                part: "MULTI_BEL".into(),
+                package: "pkg".into(),
+                speed_grade: "1".into(),
+                source_version: "test".into(),
+                width: 1,
+                height: 1,
+            },
+            bels: vec![
+                BelInfo {
+                    id: BelId(0),
+                    name: "LUT0".into(),
+                    kind: "LUT4".into(),
+                    coord: TileCoord { x: 0, y: 0 },
+                    z: 0,
+                    pins: BTreeMap::new(),
+                },
+                BelInfo {
+                    id: BelId(1),
+                    name: "DFF0_A".into(),
+                    kind: "DFF".into(),
+                    coord: TileCoord { x: 0, y: 0 },
+                    z: 1,
+                    pins: BTreeMap::new(),
+                },
+                BelInfo {
+                    id: BelId(2),
+                    name: "DFF0_B".into(),
+                    kind: "DFF".into(),
+                    coord: TileCoord { x: 0, y: 0 },
+                    z: 1,
+                    pins: BTreeMap::new(),
+                },
+            ],
+            wires: vec![],
+            pips: vec![],
+        };
+        let arch = MockArch;
+        let mut nl = Netlist::new("multi_bel_cluster");
+        let root = nl.add_cell("u_lut", "LUT4");
+        let member = nl.add_cell("u_dff", "DFF");
+        let mut packed = PackedDesign::from_netlist(nl);
+        // Lock the member to the SECOND compatible BEL at (0,0,z=1).
+        packed.fixed_bels.insert(member, BelId(2));
+        packed.clusters.push(RelativeCluster {
+            root,
+            require_root_z: None,
+            members: vec![(member, 0, 0, 1)],
+        });
+
+        let state = AnalyticalPlacer::default()
+            .place(&db, &arch, &packed, 1)
+            .unwrap();
+        assert_eq!(state.cell_to_bel[root.0 as usize], Some(BelId(0)));
+        assert_eq!(state.cell_to_bel[member.0 as usize], Some(BelId(2)));
     }
 }

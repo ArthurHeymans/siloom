@@ -496,6 +496,62 @@ pub fn is_gowin_dff(kind: &str) -> bool {
     )
 }
 
+/// Check Gowin CLS shared-control legality: two DFFs in the same `(x, y, cls_idx)`
+/// must share the same DFF cell kind and identical `CLK`, `CE`, and `LSR` nets.
+pub fn check_gowin_cls_legality(
+    db: &dyn DeviceView,
+    nl: &Netlist,
+    cell_to_bel: &BTreeMap<CellId, BelId>,
+) -> Result<(), String> {
+    let mut cls_sig: HashMap<(u16, u16, u16), (String, Option<NetId>, Option<NetId>, Option<NetId>)> =
+        HashMap::new();
+    for (&cell_id, &bel_id) in cell_to_bel {
+        let cell = &nl.cells[cell_id.0 as usize];
+        let kind = nl.interner.resolve(cell.kind);
+        if !is_gowin_dff(kind) {
+            continue;
+        }
+        let coord = db
+            .bel_coord(bel_id)
+            .ok_or_else(|| format!("unknown BEL {:?}", bel_id))?;
+        let z = db
+            .bel_z(bel_id)
+            .ok_or_else(|| format!("unknown BEL z {:?}", bel_id))?;
+        let cls_idx = (z / 2) / 2;
+        let net_of = |names: &[&str]| -> Option<NetId> {
+            cell.ports.iter().find_map(|p| {
+                let pn = nl.interner.resolve(p.port);
+                if names.contains(&pn) {
+                    match p.signal {
+                        Signal::Net(n) => Some(n),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        };
+        let sig = (
+            kind.to_owned(),
+            net_of(&["CLK"]),
+            net_of(&["CE"]),
+            net_of(&["SET", "RESET", "PRESET", "CLEAR"]),
+        );
+        let key = (coord.x, coord.y, cls_idx);
+        if let Some(prev) = cls_sig.get(&key) {
+            if prev != &sig {
+                return Err(format!(
+                    "incompatible DFFs in Gowin CLS X{}Y{}/CLS{}: {:?} vs {:?}",
+                    coord.x, coord.y, cls_idx, prev, sig
+                ));
+            }
+        } else {
+            cls_sig.insert(key, sig);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 pub struct GowinArch;
 
@@ -534,6 +590,14 @@ impl Arch for GowinArch {
             ("IOB", "IBUF" | "OBUF") => true,
             _ => false,
         }
+    }
+    fn check_placement_legality(
+        &self,
+        db: &dyn DeviceView,
+        packed: &PackedDesign,
+        cell_to_bel: &BTreeMap<CellId, BelId>,
+    ) -> Result<(), String> {
+        check_gowin_cls_legality(db, &packed.netlist, cell_to_bel)
     }
 }
 
@@ -794,52 +858,8 @@ impl BitstreamEmitter for GowinEmitter<'_> {
             ports_obj.insert(tp.name.clone(), json!({ "direction": dir, "bits": bits }));
         }
 
-        // Fail closed if two DFFs placed in the same Gowin CLS `(x, y, cls_idx)` have
-        // incompatible DFF kinds or different shared control nets (CLK / CE / LSR).
-        let mut cls_sig: HashMap<(u16, u16, u16), (String, Option<NetId>, Option<NetId>, Option<NetId>)> =
-            HashMap::new();
-        for cell in &nl.cells {
-            let kind = nl.interner.resolve(cell.kind);
-            if !is_gowin_dff(kind) {
-                continue;
-            }
-            let &bel_id = pr
-                .cell_to_bel
-                .get(&cell.id)
-                .ok_or_else(|| EmitError::Failed(format!("unplaced cell {:?}", cell.id)))?;
-            let bel = &self.device.bels[bel_id.0 as usize];
-            let cls_idx = (bel.z / 2) / 2;
-            let net_of = |names: &[&str]| -> Option<NetId> {
-                cell.ports.iter().find_map(|p| {
-                    let pn = nl.interner.resolve(p.port);
-                    if names.contains(&pn) {
-                        match p.signal {
-                            Signal::Net(n) => Some(n),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })
-            };
-            let sig = (
-                kind.to_owned(),
-                net_of(&["CLK"]),
-                net_of(&["CE"]),
-                net_of(&["SET", "RESET", "PRESET", "CLEAR"]),
-            );
-            let key = (bel.coord.x, bel.coord.y, cls_idx);
-            if let Some(prev) = cls_sig.get(&key) {
-                if prev != &sig {
-                    return Err(EmitError::Failed(format!(
-                        "incompatible DFFs in Gowin CLS X{}Y{}/CLS{}: {:?} vs {:?}",
-                        bel.coord.x, bel.coord.y, cls_idx, prev, sig
-                    )));
-                }
-            } else {
-                cls_sig.insert(key, sig);
-            }
-        }
+        // Defense-in-depth: verify CLS shared-control legality before emitting JSON.
+        check_gowin_cls_legality(self.device, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
 
         let mut cells_obj = Map::new();
         for cell in &nl.cells {
@@ -1107,5 +1127,12 @@ mod tests {
         let emitter = GowinEmitter { device: &db };
         let err = emitter.emit_config(&db, &packed, &pr).unwrap_err();
         assert!(err.to_string().contains("incompatible DFFs"));
+
+        // GowinArch::check_placement_legality must also reject this placement during PnR.
+        let arch = GowinArch;
+        let arch_err = arch
+            .check_placement_legality(&db, &packed, &pr.cell_to_bel)
+            .unwrap_err();
+        assert!(arch_err.contains("incompatible DFFs"));
     }
 }
