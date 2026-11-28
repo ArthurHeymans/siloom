@@ -326,6 +326,7 @@ impl GowinDevice {
             }
         }
         let mut disabled_plls: HashSet<(usize, usize)> = HashSet::new();
+        let mut gsr_bel: Option<(usize, usize, String)> = None;
         if let Some(ef_map) = map_get(&root, "extra_func").and_then(Value::as_map) {
             for (k, v) in ef_map {
                 let Some(coord) = k.as_array() else { continue };
@@ -343,6 +344,12 @@ impl GowinDevice {
                     .is_some_and(|pv| pv.as_bool() == Some(true) || pv.as_i64().is_some_and(|n| n != 0));
                 if pll_disabled {
                     disabled_plls.insert((r as usize, c as usize));
+                }
+                if let Some(gsr_wire) = map_get(v, "gsr")
+                    .and_then(|g| map_get(g, "wire"))
+                    .and_then(Value::as_str)
+                {
+                    gsr_bel = Some((r as usize, c as usize, gsr_wire.to_owned()));
                 }
             }
         }
@@ -716,6 +723,11 @@ impl GowinDevice {
         let mut gnd_pins = BTreeMap::new();
         gnd_pins.insert("G".into(), get_wire(0, 0, "VSS"));
         push_bel(0, 0, 901, "GND", "GND", gnd_pins);
+        if let Some((gr, gc, ref gwire)) = gsr_bel {
+            let mut gsr_pins = BTreeMap::new();
+            gsr_pins.insert("GSRI".into(), get_wire(gr, gc, gwire));
+            push_bel(gc as u16, gr as u16, 902, "GSR", "GSR", gsr_pins);
+        }
         drop(get_wire);
 
         let mut wire_downhill: Vec<Vec<PipId>> = vec![Vec::new(); wire_coords.len()];

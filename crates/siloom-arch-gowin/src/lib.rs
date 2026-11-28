@@ -1607,7 +1607,7 @@ impl Arch for GowinArch {
                 min: DelayPs(600),
                 max: DelayPs(900),
             },
-            "rPLL" | "PLLVR" => DelayPair::uniform(0),
+            "rPLL" | "PLLVR" | "GSR" => DelayPair::uniform(0),
             _ => DelayPair::uniform(350),
         }
     }
@@ -1616,7 +1616,7 @@ impl Arch for GowinArch {
             ("LUT4", "LUT1" | "LUT2" | "LUT3" | "LUT4") => true,
             ("DFF", k) if is_gowin_dff(k) => true,
             ("IOB", "IBUF" | "OBUF" | "IOBUF" | "TBUF") => true,
-            ("ALU", "ALU") | ("VCC", "VCC") | ("GND", "GND") => true,
+            ("ALU", "ALU") | ("VCC", "VCC") | ("GND", "GND") | ("GSR", "GSR") => true,
             ("BSRAM", "SP" | "SDP") => true,
             ("rPLL", "rPLL") | ("PLLVR", "PLLVR") => true,
             (b, c) if gowin_mux_level(b).is_some() => b == c,
@@ -2218,6 +2218,7 @@ impl Packer for GowinPacker<'_> {
         let mut alu_cells: Vec<CellId> = Vec::new();
         let mut bsram_cells: Vec<CellId> = Vec::new();
         let mut pll_cells: Vec<CellId> = Vec::new();
+        let mut has_gsr = false;
 
         for ci in 0..packed_nl.cells.len() {
             let cell = &packed_nl.cells[ci];
@@ -2239,6 +2240,15 @@ impl Packer for GowinPacker<'_> {
                 "ALU" => alu_cells.push(cell_id),
                 "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" => bsram_cells.push(cell_id),
                 "rPLL" | "PLLVR" => pll_cells.push(cell_id),
+                "GSR" => {
+                    has_gsr = true;
+                    if let Some(bel) = (0..self.device.num_bels())
+                        .map(|i| BelId(i as u32))
+                        .find(|&b| self.device.bel_kind(b) == Some("GSR"))
+                    {
+                        fixed_bels.insert(cell_id, bel);
+                    }
+                }
                 "VCC" | "GND" => {
                     let bel = self.const_bel(&kind)?;
                     fixed_bels.insert(cell_id, bel);
@@ -2340,6 +2350,29 @@ impl Packer for GowinPacker<'_> {
 
         // ALU carry chains (may create `$PACKER_VCC` and carry-in/out/dummy ALUs).
         let alu_pos = pack_alu_chains(&mut packed_nl, &mut consts, &alu_cells, &mut clusters)?;
+
+        // Gowin requires a placed & routed GSR cell (`GSRMODE = ACTIVE_LOW`): without GSR,
+        // `gowin_pack` leaves GOE disabled; without routing `$PACKER_VCC` to `GSR.GSRI`, the
+        // chip stays held in active-low global reset on real silicon.
+        if !has_gsr {
+            if let Some(gsr_bel) = (0..self.device.num_bels())
+                .map(|i| BelId(i as u32))
+                .find(|&b| self.device.bel_kind(b) == Some("GSR"))
+            {
+                let vcc = consts.get_or_create(&mut packed_nl, true)?;
+                let gsr_name = if packed_nl.cells.iter().any(|c| c.hier_name == "GSR") {
+                    "$PACKER_GSR"
+                } else {
+                    "GSR"
+                };
+                let gsr_cell = packed_nl.add_cell(gsr_name, "GSR");
+                packed_nl
+                    .connect(gsr_cell, "GSRI", PortDir::Input, vcc)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                fixed_bels.insert(gsr_cell, gsr_bel);
+            }
+        }
+
         for (kind, net) in [("VCC", consts.vcc), ("GND", consts.gnd)] {
             let drv = net.and_then(|n| packed_nl.nets[n.0 as usize].driver.as_ref());
             if let Some(drv) = drv
@@ -2594,42 +2627,6 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                     "attributes": attrs,
                     "port_directions": pdirs,
                     "connections": conns,
-                }),
-            );
-        }
-
-        // gowin_pack requires a GSR cell to enable global outputs (GOE/DONE/GWD/GSR fuses).
-        // Emit a default active-high-disabled (GSRI = $PACKER_VCC) GSR cell if none is present.
-        let has_gsr = nl
-            .cells
-            .iter()
-            .any(|c| nl.interner.resolve(c.kind) == "GSR");
-        if !has_gsr {
-            let vcc_bit = nl
-                .nets
-                .iter()
-                .find(|n| n.hier_name == "$PACKER_VCC")
-                .map_or(1_u32, |n| n.id.0 + 2);
-            let gsr_name = if cells_obj.contains_key("GSR") {
-                "$PACKER_GSR"
-            } else {
-                "GSR"
-            };
-            cells_obj.insert(
-                gsr_name.into(),
-                json!({
-                    "type": "GSR",
-                    "parameters": {},
-                    "attributes": {
-                        "NEXTPNR_BEL": "X0Y0/GSR",
-                        "BEL_STRENGTH": "00000000000000000000000000000001",
-                    },
-                    "port_directions": {
-                        "GSRI": "input",
-                    },
-                    "connections": {
-                        "GSRI": [vcc_bit],
-                    },
                 }),
             );
         }
@@ -3676,14 +3673,16 @@ mod tests {
     #[test]
     fn iobuf_tbuf_and_io_port_pack_and_emit_with_default_gsr() {
         let db = GowinDevice::from_gwdb(
-            "DEVICE GW2A-18C P QFN88 C8/I7 2 2 8 4 0\n\
+            "DEVICE GW2A-18C P QFN88 C8/I7 2 2 9 5 0\n\
              W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\n\
              W 0 0 X0Y0/IA\nW 0 0 X0Y0/OA\nW 0 0 X0Y0/OEA\n\
              W 0 0 X0Y0/IB\nW 0 0 X0Y0/OB\nW 0 0 X0Y0/OEB\n\
+             W 1 1 X1Y1/C4\n\
              B 0 0 0 IOB IOBA I=2 O=3 OEN=4\n\
              B 0 0 1 IOB IOBB I=5 O=6 OEN=7\n\
              B 0 0 900 VCC VCC V=0\n\
              B 0 0 901 GND GND G=1\n\
+             B 1 1 902 GSR GSR GSRI=8\n\
              PIN 10 0 0 IOBA\n\
              PIN 11 0 0 IOBB\n",
         )
@@ -3758,9 +3757,9 @@ mod tests {
         assert_eq!(cells["u_tbuf"]["attributes"]["IO_TYPE"], "LVCMOS33");
         assert_eq!(cells["u_tbuf"]["parameters"]["NET_OEN"], "GND");
 
-        // Default GSR cell emitted with X0Y0/GSR and GSRI tied to $PACKER_VCC.
+        // Default GSR cell placed on the device's real GSR BEL (X1Y1/GSR) and tied to $PACKER_VCC.
         assert_eq!(cells["GSR"]["type"], "GSR");
-        assert_eq!(cells["GSR"]["attributes"]["NEXTPNR_BEL"], "X0Y0/GSR");
+        assert_eq!(cells["GSR"]["attributes"]["NEXTPNR_BEL"], "X1Y1/GSR");
         let vcc_bits = &doc["modules"]["io_tri"]["netnames"]["$PACKER_VCC"]["bits"];
         assert_eq!(&cells["GSR"]["connections"]["GSRI"], vcc_bits);
 
@@ -3780,17 +3779,19 @@ mod tests {
     #[test]
     fn sp_bram_and_rpll_pack_place_and_emit() {
         let db = GowinDevice::from_gwdb(
-            "DEVICE GW2A-18C P QFN88 C8/I7 3 3 22 4 0\n\
+            "DEVICE GW2A-18C P QFN88 C8/I7 3 3 23 5 0\n\
              W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\n\
              W 1 1 X1Y1/CLK0\nW 1 1 X1Y1/CE1\nW 1 1 X1Y1/CE0\nW 1 1 X1Y1/LSR0\nW 1 1 X1Y1/LSR1\n\
              W 1 1 X1Y1/AD0\nW 1 1 X1Y1/DI0\nW 1 1 X1Y1/DI8\nW 1 1 X1Y1/DI9\n\
              W 1 1 X1Y1/DO0\nW 1 1 X1Y1/DO8\nW 1 1 X1Y1/DO9\nW 1 1 X1Y1/BLK0\n\
              W 2 2 X2Y2/CLKIN\nW 2 2 X2Y2/CLKOUT\nW 2 2 X2Y2/LOCK\n\
              W 2 2 X2Y2/RESET\nW 2 2 X2Y2/RESET_P\nW 2 2 X2Y2/FBDSEL0\nW 2 2 X2Y2/IDSEL0\n\
+             W 0 0 X0Y0/C4\n\
              B 0 0 900 VCC VCC V=0\n\
              B 0 0 901 GND GND G=1\n\
              B 1 1 100 BSRAM BSRAM CLK=2 CE=3 OCE=4 RESET=5 WRE=6 AD0=7 DI0=8 DI8=9 DI9=10 DO0=11 DO8=12 DO9=13 BLKSEL0=14\n\
-             B 2 2 275 rPLL PLL CLKIN=15 CLKOUT=16 LOCK=17 RESET=18 RESET_P=19 FBDSEL0=20 IDSEL0=21\n",
+             B 2 2 275 rPLL PLL CLKIN=15 CLKOUT=16 LOCK=17 RESET=18 RESET_P=19 FBDSEL0=20 IDSEL0=21\n\
+             B 0 0 902 GSR GSR GSRI=22\n",
         )
         .unwrap();
         let cst = GowinCst::default();
