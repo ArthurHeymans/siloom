@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +140,9 @@ pub struct TimingReport {
     pub unconstrained_endpoints: usize,
     /// SDC clock targets that matched no net in the netlist.
     pub unmatched_clocks: Vec<String>,
+    /// Derived / generated clocks propagated through clock-generating cells (`name -> period_ps`).
+    #[serde(default)]
+    pub derived_clocks: BTreeMap<String, i32>,
     /// Arrival time at each net's driver pin (max corner, ps).
     pub driver_arrival_max: BTreeMap<NetId, DelayPs>,
     /// Arrival time at each sink pin (max corner, ps) including sink-specific route delay.
@@ -282,17 +285,17 @@ impl StaEngine {
         let mut best_min = i32::MAX;
         let mut has_input = false;
         for p in &cell.ports {
-            if p.dir == PortDir::Input {
-                if let Signal::Net(_) = p.signal {
-                    has_input = true;
-                    let in_port = netlist.interner.resolve(p.port);
-                    let key = (cell.id, in_port.to_owned());
-                    let in_max = self.sink_arrival_max.get(&key).map_or(0, |d| d.0);
-                    let in_min = self.sink_arrival_min.get(&key).map_or(0, |d| d.0);
-                    let cd = arch.cell_delay(kind, in_port, out_port);
-                    best_max = best_max.max(in_max + cd.max.0);
-                    best_min = best_min.min(in_min + cd.min.0);
-                }
+            if p.dir == PortDir::Input
+                && let Signal::Net(_) = p.signal
+            {
+                has_input = true;
+                let in_port = netlist.interner.resolve(p.port);
+                let key = (cell.id, in_port.to_owned());
+                let in_max = self.sink_arrival_max.get(&key).map_or(0, |d| d.0);
+                let in_min = self.sink_arrival_min.get(&key).map_or(0, |d| d.0);
+                let cd = arch.cell_delay(kind, in_port, out_port);
+                best_max = best_max.max(in_max + cd.max.0);
+                best_min = best_min.min(in_min + cd.min.0);
             }
         }
         if !has_input {
@@ -328,63 +331,94 @@ impl StaEngine {
                 }
             }
         }
-        let mut net_to_period: HashMap<NetId, i32> = HashMap::new();
+        let mut net_to_clock: HashMap<NetId, (String, i32)> = HashMap::new();
         let mut unmatched_clocks = Vec::new();
         for clk in sdc.clocks.values() {
             if let Some(&nid) = net_name_to_id.get(clk.target.as_str()) {
-                net_to_period
+                net_to_clock
                     .entry(nid)
-                    .and_modify(|p| *p = (*p).min(clk.period_ps))
-                    .or_insert(clk.period_ps);
+                    .and_modify(|(name, p)| {
+                        if clk.period_ps < *p {
+                            *name = clk.name.clone();
+                            *p = clk.period_ps;
+                        }
+                    })
+                    .or_insert_with(|| (clk.name.clone(), clk.period_ps));
             } else {
                 unmatched_clocks.push(clk.target.clone());
             }
         }
 
-        // Propagate clock constraints through architecture-declared input/clock buffers.
+        // Propagate clock constraints through architecture-declared input/clock buffers
+        // and clock-generating cells (e.g. PLLs / dividers), guarded against cycles.
+        const MAX_CLOCK_PROP_PASSES: usize = 32;
+        let mut derived_clocks: BTreeMap<String, i32> = BTreeMap::new();
+        let mut visited: HashSet<(NetId, i32)> = net_to_clock
+            .iter()
+            .map(|(&nid, (_, per))| (nid, *per))
+            .collect();
+        let find_port_net = |cell: &siloom_ir::Cell, port_name: &str| -> Option<NetId> {
+            cell.ports.iter().find_map(|p| {
+                if netlist.interner.resolve(p.port) == port_name {
+                    match p.signal {
+                        Signal::Net(n) => Some(n),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        };
         let mut changed = true;
-        while changed {
+        let mut passes = 0usize;
+        while changed && passes < MAX_CLOCK_PROP_PASSES {
             changed = false;
+            passes += 1;
             for cell in &netlist.cells {
                 let kind = netlist.interner.resolve(cell.kind);
-                let Some((in_name, out_name)) = arch.clock_buffer_ports(kind) else {
-                    continue;
-                };
-                let in_net = cell.ports.iter().find_map(|p| {
-                    if netlist.interner.resolve(p.port) == in_name {
-                        match p.signal {
-                            Signal::Net(n) => Some(n),
-                            _ => None,
-                        }
-                    } else {
-                        None
+                if let Some((in_name, out_name)) = arch.clock_buffer_ports(kind)
+                    && let (Some(in_n), Some(out_n)) =
+                        (find_port_net(cell, in_name), find_port_net(cell, out_name))
+                    && let Some((base_clk, per)) = net_to_clock.get(&in_n).cloned()
+                {
+                    let improves = net_to_clock
+                        .get(&out_n)
+                        .is_none_or(|(_, cur)| per < *cur);
+                    if improves && visited.insert((out_n, per)) {
+                        net_to_clock.insert(out_n, (base_clk, per));
+                        changed = true;
                     }
-                });
-                let out_net = cell.ports.iter().find_map(|p| {
-                    if netlist.interner.resolve(p.port) == out_name {
-                        match p.signal {
-                            Signal::Net(n) => Some(n),
-                            _ => None,
-                        }
-                    } else {
-                        None
+                }
+
+                for (in_name, out_name, mul, den) in arch.generated_clocks(kind, &cell.params) {
+                    if mul == 0 || den == 0 {
+                        continue;
                     }
-                });
-                if let (Some(in_n), Some(out_n)) = (in_net, out_net) {
-                    if let Some(&per) = net_to_period.get(&in_n) {
-                        let entry = net_to_period.entry(out_n);
-                        match entry {
-                            std::collections::hash_map::Entry::Vacant(v) => {
-                                v.insert(per);
-                                changed = true;
-                            }
-                            std::collections::hash_map::Entry::Occupied(mut o) => {
-                                if per < *o.get() {
-                                    *o.get_mut() = per;
-                                    changed = true;
-                                }
-                            }
-                        }
+                    let (Some(in_n), Some(out_n)) =
+                        (find_port_net(cell, in_name), find_port_net(cell, out_name))
+                    else {
+                        continue;
+                    };
+                    let Some((base_clk, per)) = net_to_clock.get(&in_n).cloned() else {
+                        continue;
+                    };
+                    if per <= 0 {
+                        continue;
+                    }
+                    let derived_per = ((per as u128).saturating_mul(den as u128) / (mul as u128))
+                        .clamp(1, i32::MAX as u128) as i32;
+                    let improves = net_to_clock
+                        .get(&out_n)
+                        .is_none_or(|(_, cur)| derived_per < *cur);
+                    if improves && visited.insert((out_n, derived_per)) {
+                        let out_net_name = &netlist.nets[out_n.0 as usize].hier_name;
+                        let derived_name = format!("{base_clk}->{out_net_name}");
+                        net_to_clock.insert(out_n, (derived_name.clone(), derived_per));
+                        derived_clocks
+                            .entry(derived_name)
+                            .and_modify(|p| *p = (*p).min(derived_per))
+                            .or_insert(derived_per);
+                        changed = true;
                     }
                 }
             }
@@ -402,18 +436,18 @@ impl StaEngine {
                     continue;
                 }
                 for p in &ucell.ports {
-                    if p.dir == PortDir::Output {
-                        if let Signal::Net(on) = p.signal {
-                            net_succs[net.id.0 as usize].push(on);
-                            indeg[on.0 as usize] += 1;
-                        }
+                    if p.dir == PortDir::Output
+                        && let Signal::Net(on) = p.signal
+                    {
+                        net_succs[net.id.0 as usize].push(on);
+                        indeg[on.0 as usize] += 1;
                     }
                 }
             }
         }
         let mut q = VecDeque::new();
-        for i in 0..n_nets {
-            if indeg[i] == 0 {
+        for (i, &deg) in indeg.iter().enumerate() {
+            if deg == 0 {
                 q.push_back(NetId(i as u32));
             }
         }
@@ -447,19 +481,18 @@ impl StaEngine {
             }
             let mut best: Option<i32> = None;
             for p in &dcell.ports {
-                if p.dir == PortDir::Input {
-                    if let Signal::Net(in_nid) = p.signal {
-                        if let Some(in_reg_drv) = reg_drv_arr[in_nid.0 as usize] {
-                            let in_port = netlist.interner.resolve(p.port);
-                            let key = (dcell.id, in_port.to_owned());
-                            let full_drv = self.driver_arrival_max.get(&in_nid).map_or(0, |d| d.0);
-                            let full_sink = self.sink_arrival_max.get(&key).map_or(full_drv, |d| d.0);
-                            let wire_d = (full_sink - full_drv).max(0);
-                            let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
-                            let cand = in_reg_drv + wire_d + cd;
-                            best = Some(best.map_or(cand, |b| b.max(cand)));
-                        }
-                    }
+                if p.dir == PortDir::Input
+                    && let Signal::Net(in_nid) = p.signal
+                    && let Some(in_reg_drv) = reg_drv_arr[in_nid.0 as usize]
+                {
+                    let in_port = netlist.interner.resolve(p.port);
+                    let key = (dcell.id, in_port.to_owned());
+                    let full_drv = self.driver_arrival_max.get(&in_nid).map_or(0, |d| d.0);
+                    let full_sink = self.sink_arrival_max.get(&key).map_or(full_drv, |d| d.0);
+                    let wire_d = (full_sink - full_drv).max(0);
+                    let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
+                    let cand = in_reg_drv + wire_d + cd;
+                    best = Some(best.map_or(cand, |b| b.max(cand)));
                 }
             }
             reg_drv_arr[nid.0 as usize] = best;
@@ -485,15 +518,15 @@ impl StaEngine {
             for p in &cell.ports {
                 if p.dir == PortDir::Input {
                     let pname = netlist.interner.resolve(p.port);
-                    if arch.is_clock_port(kind, pname) {
-                        if let Signal::Net(nid) = p.signal {
-                            cell_clk_net = Some(nid);
-                            break;
-                        }
+                    if arch.is_clock_port(kind, pname)
+                        && let Signal::Net(nid) = p.signal
+                    {
+                        cell_clk_net = Some(nid);
+                        break;
                     }
                 }
             }
-            let cell_period = cell_clk_net.and_then(|nid| net_to_period.get(&nid).copied());
+            let cell_period = cell_clk_net.and_then(|nid| net_to_clock.get(&nid).map(|(_, p)| *p));
 
             for p in &cell.ports {
                 if p.dir == PortDir::Input {
@@ -508,12 +541,12 @@ impl StaEngine {
                         let setup = arch.setup_time(kind, pname).0;
                         let eff_max = arr_max + setup;
                         worst_path_max = worst_path_max.max(eff_max);
-                        if !is_io {
-                            if let Some(reg_drv) = reg_drv_arr[nid.0 as usize] {
-                                let full_drv = self.driver_arrival_max.get(&nid).map_or(0, |d| d.0);
-                                let wire_d = (arr_max - full_drv).max(0);
-                                worst_reg_max = worst_reg_max.max(reg_drv + wire_d + setup);
-                            }
+                        if !is_io
+                            && let Some(reg_drv) = reg_drv_arr[nid.0 as usize]
+                        {
+                            let full_drv = self.driver_arrival_max.get(&nid).map_or(0, |d| d.0);
+                            let wire_d = (arr_max - full_drv).max(0);
+                            worst_reg_max = worst_reg_max.max(reg_drv + wire_d + setup);
                         }
                         worst_path_min = worst_path_min.min(arr_min);
                         if let Some(period) = cell_period {
@@ -579,25 +612,25 @@ impl StaEngine {
                     best_req = best_req.min(sreq - wire_d);
                 }
             }
-            if best_req < i32::MAX {
-                if let Some(drv) = &net.driver {
-                    let dcell = &netlist.cells[drv.cell.0 as usize];
-                    if !arch.is_timing_endpoint(netlist, dcell) {
-                        let dkind = netlist.interner.resolve(dcell.kind);
-                        let out_port = netlist.interner.resolve(drv.port);
-                        for p in &dcell.ports {
-                            if p.dir == PortDir::Input {
-                                if let Signal::Net(_) = p.signal {
-                                    let in_port = netlist.interner.resolve(p.port);
-                                    let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
-                                    let ireq = best_req - cd;
-                                    let ikey = (dcell.id, in_port.to_owned());
-                                    sink_req
-                                        .entry(ikey)
-                                        .and_modify(|r| *r = (*r).min(ireq))
-                                        .or_insert(ireq);
-                                }
-                            }
+            if best_req < i32::MAX
+                && let Some(drv) = &net.driver
+            {
+                let dcell = &netlist.cells[drv.cell.0 as usize];
+                if !arch.is_timing_endpoint(netlist, dcell) {
+                    let dkind = netlist.interner.resolve(dcell.kind);
+                    let out_port = netlist.interner.resolve(drv.port);
+                    for p in &dcell.ports {
+                        if p.dir == PortDir::Input
+                            && let Signal::Net(_) = p.signal
+                        {
+                            let in_port = netlist.interner.resolve(p.port);
+                            let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
+                            let ireq = best_req - cd;
+                            let ikey = (dcell.id, in_port.to_owned());
+                            sink_req
+                                .entry(ikey)
+                                .and_modify(|r| *r = (*r).min(ireq))
+                                .or_insert(ireq);
                         }
                     }
                 }
@@ -606,7 +639,7 @@ impl StaEngine {
 
         let mut sink_slack_ps: BTreeMap<SinkPinKey, i32> = BTreeMap::new();
         let mut sink_criticality: BTreeMap<SinkPinKey, u32> = BTreeMap::new();
-        let max_clock_period = net_to_period.values().copied().max().unwrap_or(0);
+        let max_clock_period = net_to_clock.values().map(|(_, p)| *p).max().unwrap_or(0);
         let norm_span = max_clock_period.max(ref_period).max(1) as i64;
         for (key, &req) in &sink_req {
             let arr = self.sink_arrival_max.get(key).map_or(0, |d| d.0);
@@ -644,6 +677,7 @@ impl StaEngine {
             worst_reg_period_ps: worst_reg_max,
             unconstrained_endpoints: unconstrained,
             unmatched_clocks,
+            derived_clocks,
             driver_arrival_max: self.driver_arrival_max.clone(),
             sink_arrival_max: self.sink_arrival_max.clone(),
             sink_arrival_min: self.sink_arrival_min.clone(),
@@ -696,12 +730,11 @@ impl TimingEngine for StaEngine {
                     continue;
                 }
                 for p in &cell.ports {
-                    if p.dir == PortDir::Output {
-                        if let Signal::Net(out_net) = p.signal {
-                            if cone.insert(out_net) {
-                                bfs.push_back(out_net);
-                            }
-                        }
+                    if p.dir == PortDir::Output
+                        && let Signal::Net(out_net) = p.signal
+                        && cone.insert(out_net)
+                    {
+                        bfs.push_back(out_net);
                     }
                 }
             }
@@ -716,13 +749,12 @@ impl TimingEngine for StaEngine {
                     continue;
                 }
                 for p in &cell.ports {
-                    if p.dir == PortDir::Output {
-                        if let Signal::Net(out_net) = p.signal {
-                            if cone.contains(&out_net) {
-                                edges.entry(nid).or_default().push(out_net);
-                                *indegree.get_mut(&out_net).unwrap() += 1;
-                            }
-                        }
+                    if p.dir == PortDir::Output
+                        && let Signal::Net(out_net) = p.signal
+                        && cone.contains(&out_net)
+                    {
+                        edges.entry(nid).or_default().push(out_net);
+                        *indegree.get_mut(&out_net).unwrap() += 1;
                     }
                 }
             }
@@ -1046,5 +1078,197 @@ mod tests {
         assert!(rep.reg_to_reg_fmax_mhz > 0);
         assert!(rep.sink_slack_ps.contains_key(&(d1, "D".into())));
         assert!(rep.net_criticality.contains_key(&n_q));
+    }
+
+    #[test]
+    fn generated_clock_propagates_through_buffers_to_dff_endpoints() {
+        struct MockPllArch;
+
+        impl Arch for MockPllArch {
+            fn name(&self) -> &str {
+                "mock-pll"
+            }
+            fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+                MockArch.is_timing_endpoint(netlist, cell)
+                    || netlist.interner.resolve(cell.kind) == "CYCLE_PLL"
+            }
+            fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+                MockArch.is_io_endpoint(netlist, cell)
+            }
+            fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
+                MockArch.is_clock_port(cell_kind, port)
+            }
+            fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
+                MockArch.clock_buffer_ports(cell_kind)
+            }
+            fn generated_clocks(
+                &self,
+                cell_kind: &str,
+                params: &BTreeMap<String, String>,
+            ) -> Vec<(&'static str, &'static str, u64, u64)> {
+                if cell_kind == "PLL" {
+                    let mul = params
+                        .get("MUL")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(1);
+                    let den = params
+                        .get("DIV")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(1);
+                    vec![("CLKIN", "CLKOUT", mul, den)]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
+                MockArch.cell_delay(cell_kind, in_port, out_port)
+            }
+            fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
+                MockArch.bel_accepts_cell(bel_kind, cell_kind)
+            }
+        }
+
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = MockPllArch;
+        let mut nl = Netlist::new("pll_clk");
+        let n_pad = nl.add_net("clk_in");
+        let n_ibuf = nl.add_net("clk_ibuf");
+        let n_pll = nl.add_net("pll_out");
+        let n_clk = nl.add_net("clk_fast");
+        let n_q = nl.add_net("q");
+        let n_lut = nl.add_net("lut_f");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "clk_in".into(),
+            dir: PortDir::Input,
+            bits: vec![Signal::Net(n_pad)],
+        });
+
+        let ibuf = nl.add_cell("u_ibuf", "IBUF");
+        nl.connect(ibuf, "I", PortDir::Input, n_pad).unwrap();
+        nl.connect(ibuf, "O", PortDir::Output, n_ibuf).unwrap();
+
+        let pll = nl.add_cell("u_pll", "PLL");
+        nl.cells[pll.0 as usize]
+            .params
+            .insert("MUL".into(), "2".into());
+        nl.cells[pll.0 as usize]
+            .params
+            .insert("DIV".into(), "1".into());
+        nl.connect(pll, "CLKIN", PortDir::Input, n_ibuf).unwrap();
+        nl.connect(pll, "CLKOUT", PortDir::Output, n_pll).unwrap();
+
+        let bufg = nl.add_cell("u_bufg", "BUFG");
+        nl.connect(bufg, "I", PortDir::Input, n_pll).unwrap();
+        nl.connect(bufg, "O", PortDir::Output, n_clk).unwrap();
+
+        let d0 = nl.add_cell("u_d0", "DFF");
+        nl.connect(d0, "CLK", PortDir::Input, n_clk).unwrap();
+        nl.connect(d0, "Q", PortDir::Output, n_q).unwrap();
+
+        let lut = nl.add_cell("u_lut", "LUT4");
+        nl.connect(lut, "I0", PortDir::Input, n_q).unwrap();
+        nl.connect(lut, "F", PortDir::Output, n_lut).unwrap();
+
+        let d1 = nl.add_cell("u_d1", "DFF");
+        nl.connect(d1, "CLK", PortDir::Input, n_clk).unwrap();
+        nl.connect(d1, "D", PortDir::Input, n_lut).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        // 20ns input clock -> 2x PLL -> 10ns (10_000 ps) derived clock.
+        let sdc = SdcConstraints::parse_subset("create_clock -period 20.0 -name sys clk_in")
+            .unwrap();
+        let mut sta = StaEngine::default();
+        let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+
+        assert!(rep.unmatched_clocks.is_empty());
+        assert_eq!(rep.unconstrained_endpoints, 0);
+        assert_eq!(rep.derived_clocks.get("sys->pll_out"), Some(&10_000));
+        // DFF clk->q (200ps) + LUT4 (350ps) = 550ps; WNS = 10_000 - 550 = 9450ps.
+        assert_eq!(rep.worst_reg_period_ps, 550);
+        assert_eq!(rep.wns_ps, 9_450);
+        assert_eq!(rep.reg_to_reg_fmax_mhz, (1_000_000 / 550) as u32);
+    }
+
+    #[test]
+    fn generated_clock_guards_against_cycles_and_zero_ratios() {
+        struct BadPllArch;
+
+        impl Arch for BadPllArch {
+            fn name(&self) -> &str {
+                "bad-pll"
+            }
+            fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+                MockArch.is_timing_endpoint(netlist, cell)
+                    || netlist.interner.resolve(cell.kind) == "CYCLE_PLL"
+            }
+            fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
+                MockArch.is_clock_port(cell_kind, port)
+            }
+            fn generated_clocks(
+                &self,
+                cell_kind: &str,
+                _params: &BTreeMap<String, String>,
+            ) -> Vec<(&'static str, &'static str, u64, u64)> {
+                match cell_kind {
+                    "ZERO_PLL" => vec![("IN", "OUT0", 0, 1), ("IN", "OUT1", 1, 0)],
+                    "CYCLE_PLL" => vec![("IN", "OUT", 2, 1)],
+                    _ => Vec::new(),
+                }
+            }
+            fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
+                MockArch.cell_delay(cell_kind, in_port, out_port)
+            }
+            fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
+                MockArch.bel_accepts_cell(bel_kind, cell_kind)
+            }
+        }
+
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = BadPllArch;
+        let mut nl = Netlist::new("guard_clk");
+        let clk = nl.add_net("clk");
+        let z0 = nl.add_net("z0");
+        let z1 = nl.add_net("z1");
+        let c_a = nl.add_net("c_a");
+        let c_b = nl.add_net("c_b");
+
+        let zero_pll = nl.add_cell("u_zero", "ZERO_PLL");
+        nl.connect(zero_pll, "IN", PortDir::Input, clk).unwrap();
+        nl.connect(zero_pll, "OUT0", PortDir::Output, z0).unwrap();
+        nl.connect(zero_pll, "OUT1", PortDir::Output, z1).unwrap();
+
+        // Mark cycle cells as timing endpoints? No, keep them unconnected to combinational
+        // data paths by only having them as non-endpoint? Wait: combinational loop detector
+        // checks non-endpoint cells! Make them clock-only cycle via DFF? No, test zero_pll
+        // and a self-feeding clock generator marked as timing endpoint so STA doesn't flag
+        // combinational loop before clock propagation runs.
+        let d0 = nl.add_cell("u_d0", "DFF");
+        let d1 = nl.add_cell("u_d1", "DFF");
+        let q = nl.add_net("q");
+        nl.connect(d0, "CLK", PortDir::Input, z0).unwrap();
+        nl.connect(d0, "Q", PortDir::Output, q).unwrap();
+        nl.connect(d1, "CLK", PortDir::Input, z1).unwrap();
+        nl.connect(d1, "D", PortDir::Input, q).unwrap();
+
+        // Cycle of two 2x clock generators: must terminate cleanly via pass/visited guard.
+        let p0 = nl.add_cell("u_cyc0", "CYCLE_PLL");
+        let p1 = nl.add_cell("u_cyc1", "CYCLE_PLL");
+        nl.connect(p0, "IN", PortDir::Input, clk).unwrap();
+        nl.connect(p0, "OUT", PortDir::Output, c_a).unwrap();
+        nl.connect(p1, "IN", PortDir::Input, c_a).unwrap();
+        nl.connect(p1, "OUT", PortDir::Output, c_b).unwrap();
+        let p2 = nl.add_cell("u_cyc2", "CYCLE_PLL");
+        nl.connect(p2, "IN", PortDir::Input, c_b).unwrap();
+        nl.connect(p2, "OUT", PortDir::Output, clk).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+        let mut sta = StaEngine::default();
+        let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+        // Zero mul/den must be ignored, leaving downstream DFF on z0/z1 unconstrained.
+        assert!(!rep.derived_clocks.keys().any(|k| k.ends_with("->z0") || k.ends_with("->z1")));
+        assert!(rep.unconstrained_endpoints >= 1);
     }
 }

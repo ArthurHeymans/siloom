@@ -9,8 +9,10 @@ members = [
     "crates/siloom-place",
     "crates/siloom-route",
     "crates/siloom-synth",
+    "crates/siloom-frontend",
     "crates/siloom-arch-ice40",
     "crates/siloom-arch-gowin",
+    "crates/siloom-arch-interchange",
     "crates/siloom-cli",
     "xtask",
 ]
@@ -37,5 +39,7 @@ siloom-pack = { path = "crates/siloom-pack" }
 siloom-place = { path = "crates/siloom-place" }
 siloom-route = { path = "crates/siloom-route" }
 siloom-synth = { path = "crates/siloom-synth" }
+siloom-frontend = { path = "crates/siloom-frontend" }
 siloom-arch-ice40 = { path = "crates/siloom-arch-ice40" }
 siloom-arch-gowin = { path = "crates/siloom-arch-gowin" }
+siloom-arch-interchange = { path = "crates/siloom-arch-interchange" }

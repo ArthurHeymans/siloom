@@ -207,6 +207,39 @@ struct ParsedTile {
     clock_pips: BTreeMap<String, Vec<String>>,
 }
 
+/// Map an Apycula DSP BEL name (`MULT9X9{mac}{idx}`, `MULT18X18{mac}{idx}`,
+/// `MULTALU18X18{mac}`) to `(bel_kind, z)` matching nextpnr `gowin_arch_gen.py`.
+fn dsp_bel_spec(bname: &str) -> Option<(&'static str, u16)> {
+    if let Some(rest) = bname.strip_prefix("MULT9X9") {
+        let b = rest.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit() {
+            let mac = u16::from(b[0] - b'0');
+            let idx = u16::from(b[1] - b'0');
+            if mac < 2 && idx < 4 {
+                return Some(("MULT9X9", crate::DSP_BASE_Z + mac * 32 + (idx / 2) * 4 + (idx % 2) + 1));
+            }
+        }
+    } else if let Some(rest) = bname.strip_prefix("MULT18X18") {
+        let b = rest.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit() {
+            let mac = u16::from(b[0] - b'0');
+            let idx = u16::from(b[1] - b'0');
+            if mac < 2 && idx < 2 {
+                return Some(("MULT18X18", crate::DSP_BASE_Z + mac * 32 + idx * 4));
+            }
+        }
+    } else if let Some(rest) = bname.strip_prefix("MULTALU18X18") {
+        let b = rest.as_bytes();
+        if b.len() == 1 && b[0].is_ascii_digit() {
+            let mac = u16::from(b[0] - b'0');
+            if mac < 2 {
+                return Some(("MULTALU18X18", crate::DSP_BASE_Z + 8 + mac * 32));
+            }
+        }
+    }
+    None
+}
+
 impl GowinDevice {
     /// Load a Gowin device directly from an Apycula `.msgpack.xz` file in pure Rust.
     pub fn from_apycula_msgpack_xz(
@@ -327,6 +360,8 @@ impl GowinDevice {
         }
         let mut disabled_plls: HashSet<(usize, usize)> = HashSet::new();
         let mut gsr_bel: Option<(usize, usize, String)> = None;
+        let mut osc_bel: Option<(usize, usize, String)> = None;
+        let mut bufg_bels: HashMap<(usize, usize), Vec<String>> = HashMap::new();
         if let Some(ef_map) = map_get(&root, "extra_func").and_then(Value::as_map) {
             for (k, v) in ef_map {
                 let Some(coord) = k.as_array() else { continue };
@@ -339,17 +374,37 @@ impl GowinDevice {
                 if r < 0 || c < 0 {
                     continue;
                 }
+                let (ru, cu) = (r as usize, c as usize);
                 let pll_disabled = map_get(v, "disabled")
                     .and_then(|d| map_get(d, "PLL"))
                     .is_some_and(|pv| pv.as_bool() == Some(true) || pv.as_i64().is_some_and(|n| n != 0));
                 if pll_disabled {
-                    disabled_plls.insert((r as usize, c as usize));
+                    disabled_plls.insert((ru, cu));
                 }
                 if let Some(gsr_wire) = map_get(v, "gsr")
                     .and_then(|g| map_get(g, "wire"))
                     .and_then(Value::as_str)
                 {
-                    gsr_bel = Some((r as usize, c as usize, gsr_wire.to_owned()));
+                    gsr_bel = Some((ru, cu, gsr_wire.to_owned()));
+                }
+                if let Some(osc_type) = map_get(v, "osc")
+                    .and_then(|o| map_get(o, "type"))
+                    .and_then(Value::as_str)
+                {
+                    osc_bel = Some((ru, cu, osc_type.to_owned()));
+                }
+                if let Some(buf_wires) = map_get(v, "buf")
+                    .and_then(|b| map_get(b, "BUFG"))
+                    .and_then(Value::as_array)
+                {
+                    let wires: Vec<String> = buf_wires
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    if !wires.is_empty() {
+                        bufg_bels.insert((ru, cu), wires);
+                    }
                 }
             }
         }
@@ -674,6 +729,58 @@ impl GowinDevice {
                             pins.insert(pn.clone(), get_wire(r, c, wn));
                         }
                         push_bel(c as u16, r as u16, crate::PLL_Z, bel_kind, "PLL", pins);
+                    } else if let Some((dsp_kind, dsp_z)) = dsp_bel_spec(bname)
+                        && !portmap.is_empty()
+                    {
+                        let mut pins = BTreeMap::new();
+                        for (pn, wn) in portmap {
+                            pins.insert(pn.clone(), get_wire(r, c, wn));
+                        }
+                        push_bel(c as u16, r as u16, dsp_z, dsp_kind, bname, pins);
+                    }
+                }
+
+                // Global clock buffer (`BUFG`) BELs from `extra_func[(r, c)]["buf"]["BUFG"]`.
+                // `BUFG` is a zero-fuse clock-gate marker in `gowin_pack`: its output sits on
+                // the real `GLOBAL_CLK` clock-gate wire (`CLK0`/`CLK1` -> `SPINE*`), while its
+                // input uses a tile-local `BUFG{i}_I` wire fed by parallel copies of the real
+                // fabric-to-gate PIPs (emitting the real `X{c}Y{r}/{wire}/{src}` PIP names) so
+                // the input and output nets never collide on the same wire in the router.
+                if let Some(wires) = bufg_bels.get(&(r, c)) {
+                    for (i, wire) in wires.iter().enumerate() {
+                        let w_in = get_wire(r, c, &format!("BUFG{i}_I"));
+                        let w_out = get_wire(r, c, wire);
+                        let mut pins = BTreeMap::new();
+                        pins.insert("I".into(), w_in);
+                        pins.insert("O".into(), w_out);
+                        push_bel(
+                            c as u16,
+                            r as u16,
+                            crate::BUFG_Z + i as u16,
+                            "BUFG",
+                            &format!("BUFG{i}"),
+                            pins,
+                        );
+                        for pip_map in [&t.pips, &t.clock_pips] {
+                            if let Some(srcs) = pip_map.get(wire) {
+                                for src_w in srcs {
+                                    let src_id = get_wire(r, c, src_w);
+                                    if src_id != w_in && seen_pips.insert((src_id, w_in)) {
+                                        pips.push(GowinPip {
+                                            src: src_id,
+                                            dst: w_in,
+                                            tile: TileCoord {
+                                                x: c as u16,
+                                                y: r as u16,
+                                            },
+                                            dst_local: wire.clone(),
+                                            src_local: src_w.clone(),
+                                            delay: pip_delay_for(src_w),
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -727,6 +834,18 @@ impl GowinDevice {
             let mut gsr_pins = BTreeMap::new();
             gsr_pins.insert("GSRI".into(), get_wire(gr, gc, gwire));
             push_bel(gc as u16, gr as u16, 902, "GSR", "GSR", gsr_pins);
+        }
+        if let Some((or, oc, ref otype)) = osc_bel {
+            let mut osc_pins = BTreeMap::new();
+            if let Some(pm) = tiles
+                .get(&grid[or][oc])
+                .and_then(|t| t.bels.get(otype))
+            {
+                for (pn, wn) in pm {
+                    osc_pins.insert(pn.clone(), get_wire(or, oc, wn));
+                }
+            }
+            push_bel(oc as u16, or as u16, crate::OSC_Z, otype, otype, osc_pins);
         }
         drop(get_wire);
 

@@ -589,8 +589,14 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
         ""
     };
 
+    let derived_clocks_str = if outcome.report.derived_clocks.is_empty() {
+        String::new()
+    } else {
+        format!(" derived_clocks={}", outcome.report.derived_clocks.len())
+    };
+
     println!(
-        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} text_db_load={}ms archive_load={}ms pnr={}ms total={}ms",
+        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?}{} device={} text_db_load={}ms archive_load={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         outcome.packed.netlist.cells.len(),
@@ -608,6 +614,7 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
         outcome.td_passes,
         outcome.report.unconstrained_endpoints,
         outcome.report.unmatched_clocks,
+        derived_clocks_str,
         archive_use,
         t_text.as_millis(),
         t_arch.as_millis(),
@@ -708,7 +715,7 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
             let raw = fs::read(&db_path)?;
             // Mix importer revision, `family_code`, and `part` into digest for `.msgpack.xz`
             // so importer timing upgrades or part/family switches invalidate stale archives.
-            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v3-bsram-pll-gsr";
+            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v4-bufg-osc-dsp";
             let digest = if is_apycula {
                 let mut key = Vec::with_capacity(
                     raw.len() + GOWIN_IMPORTER_REV.len() + family_code.len() + part.len() + 3,
@@ -778,8 +785,14 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
         ""
     };
 
+    let derived_clocks_str = if outcome.report.derived_clocks.is_empty() {
+        String::new()
+    } else {
+        format!(" derived_clocks={}", outcome.report.derived_clocks.len())
+    };
+
     println!(
-        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} db_load={}ms pnr={}ms total={}ms",
+        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?}{} device={} db_load={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         outcome.packed.netlist.cells.len(),
@@ -797,6 +810,7 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
         outcome.td_passes,
         outcome.report.unconstrained_endpoints,
         outcome.report.unmatched_clocks,
+        derived_clocks_str,
         archive_use,
         t_db.as_millis(),
         t_pnr.as_millis(),

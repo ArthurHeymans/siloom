@@ -853,10 +853,27 @@ pub fn is_gowin_dff(kind: &str) -> bool {
 pub const ALU0_Z: u16 = 30;
 /// Number of ALU-capable slices per CLU tile.
 pub const ALUS_PER_TILE: usize = 6;
+/// `z` of `BUFG0` (matches nextpnr `gowin_arch_gen.py` `BUFG_Z = 76`).
+pub const BUFG_Z: u16 = 76;
 /// `z` of `BSRAM` BELs (matches nextpnr `gowin_arch_gen.py` `BSRAM_Z = 100`).
 pub const BSRAM_Z: u16 = 100;
+/// `z` of `OSC*` BELs (matches nextpnr `gowin_arch_gen.py` `OSC_Z = 274`).
+pub const OSC_Z: u16 = 274;
 /// `z` of `PLL` (`rPLL`/`PLLVR`) BELs (matches nextpnr `gowin_arch_gen.py` `PLL_Z = 275`).
 pub const PLL_Z: u16 = 275;
+/// Base `z` of DSP multiplier BELs (`MULT18X18_0_0_Z = 520` in nextpnr `gowin_arch_gen.py`).
+pub const DSP_BASE_Z: u16 = 520;
+
+pub fn is_gowin_osc(kind: &str) -> bool {
+    matches!(
+        kind,
+        "OSC" | "OSCZ" | "OSCH" | "OSCF" | "OSCW" | "OSCO" | "OSCA"
+    )
+}
+
+pub fn is_gowin_dsp(kind: &str) -> bool {
+    matches!(kind, "MULT9X9" | "MULT18X18" | "MULTALU18X18")
+}
 
 fn is_gowin_lut(kind: &str) -> bool {
     matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4")
@@ -1303,6 +1320,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "OBUF"
                 | "IOBUF"
                 | "TBUF"
+                | "BUFG"
                 | "SP"
                 | "SPX9"
                 | "SDP"
@@ -1311,7 +1329,9 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "rPLL"
                 | "PLLVR"
                 | "GSR"
-        ) {
+        ) && !is_gowin_osc(kind.as_str())
+            && !is_gowin_dsp(kind.as_str())
+        {
             continue;
         }
         for pi in 0..nl.cells[ci].ports.len() {
@@ -1516,6 +1536,71 @@ pub fn check_gowin_slice_legality(
     Ok(())
 }
 
+/// 8-bit sub-slot mask for DSP BEL overlap checks within a DSP tile
+/// (2 macros x 4 `MULT9X9` slots = 8 bits).
+fn dsp_subblock_mask(kind: &str, z: u16) -> u8 {
+    if z < DSP_BASE_Z {
+        return 0;
+    }
+    let rel = z - DSP_BASE_Z;
+    let mac = rel / 32;
+    let local = rel % 32;
+    if mac >= 2 {
+        return 0;
+    }
+    match kind {
+        "MULT9X9" => {
+            let pair = local / 4;
+            let sub = local % 4;
+            if pair < 2 && (sub == 1 || sub == 2) {
+                1u8 << (mac * 4 + pair * 2 + (sub - 1))
+            } else {
+                0
+            }
+        }
+        "MULT18X18" => {
+            let idx = local / 4;
+            if idx < 2 && local % 4 == 0 {
+                0b11u8 << (mac * 4 + idx * 2)
+            } else {
+                0
+            }
+        }
+        "MULTALU18X18" if local == 8 => 0b1111u8 << (mac * 4),
+        _ => 0,
+    }
+}
+
+/// Check Gowin DSP tile legality: overlapping DSP primitives (`MULT9X9`,
+/// `MULT18X18`, `MULTALU18X18`) within the same tile cannot share hardware
+/// multiplier sub-slots.
+pub fn check_gowin_dsp_legality(
+    db: &dyn DeviceView,
+    nl: &Netlist,
+    cell_to_bel: &BTreeMap<CellId, BelId>,
+) -> Result<(), String> {
+    let mut tile_mask: HashMap<(u16, u16), u8> = HashMap::new();
+    for (&cid, &bid) in cell_to_bel {
+        let (Some(kind), Some(coord), Some(z)) = (db.bel_kind(bid), db.bel_coord(bid), db.bel_z(bid))
+        else {
+            continue;
+        };
+        let mask = dsp_subblock_mask(kind, z);
+        if mask == 0 {
+            continue;
+        }
+        let used = tile_mask.entry((coord.x, coord.y)).or_insert(0);
+        if (*used & mask) != 0 {
+            return Err(format!(
+                "overlapping DSP primitive `{}` ({kind}) on tile X{}Y{}",
+                nl.cells[cid.0 as usize].hier_name, coord.x, coord.y
+            ));
+        }
+        *used |= mask;
+    }
+    Ok(())
+}
+
 /// Technology library descriptor for Gowin primitives (`LUT1..4`, `DFF*`,
 /// `IBUF`/`OBUF`, `VCC`/`GND`) so `siloom-synth` stays architecture-agnostic.
 pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
@@ -1545,6 +1630,8 @@ impl Arch for GowinArch {
                 | "rPLL"
                 | "PLLVR"
         ) || is_gowin_dff(kind)
+            || is_gowin_osc(kind)
+            || is_gowin_dsp(kind)
     }
     fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         matches!(
@@ -1553,7 +1640,44 @@ impl Arch for GowinArch {
         )
     }
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
-        matches!(port, "CLK" | "CLKA" | "CLKB" | "CLKIN" | "CLKFB")
+        matches!(
+            port,
+            "CLK" | "CLKA" | "CLKB" | "CLKIN" | "CLKFB" | "CLK0" | "CLK1" | "CLK2" | "CLK3"
+        )
+    }
+    fn generated_clocks(
+        &self,
+        cell_kind: &str,
+        params: &BTreeMap<String, String>,
+    ) -> Vec<(&'static str, &'static str, u64, u64)> {
+        if !matches!(cell_kind, "rPLL" | "PLLVR") {
+            return Vec::new();
+        }
+        let idiv = params
+            .get("IDIV_SEL")
+            .and_then(|v| parse_int_param(v))
+            .unwrap_or(0)
+            + 1;
+        let fbdiv = params
+            .get("FBDIV_SEL")
+            .and_then(|v| parse_int_param(v))
+            .unwrap_or(0)
+            + 1;
+        let sdiv = params
+            .get("DYN_SDIV_SEL")
+            .and_then(|v| parse_int_param(v))
+            .unwrap_or(2)
+            .max(1);
+        let clkout_bypass = params
+            .get("CLKOUT_BYPASS")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let (mul, den) = if clkout_bypass { (1, 1) } else { (fbdiv, idiv) };
+        vec![
+            ("CLKIN", "CLKOUT", mul, den),
+            ("CLKIN", "CLKOUTP", mul, den),
+            ("CLKIN", "CLKOUTD", mul, den.saturating_mul(sdiv)),
+            ("CLKIN", "CLKOUTD3", mul, den.saturating_mul(3)),
+        ]
     }
     fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
         matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
@@ -1608,7 +1732,12 @@ impl Arch for GowinArch {
                 min: DelayPs(600),
                 max: DelayPs(900),
             },
-            "rPLL" | "PLLVR" | "GSR" => DelayPair::uniform(0),
+            k if is_gowin_dsp(k) => DelayPair {
+                min: DelayPs(1200),
+                max: DelayPs(1800),
+            },
+            "rPLL" | "PLLVR" | "GSR" | "BUFG" => DelayPair::uniform(0),
+            k if is_gowin_osc(k) => DelayPair::uniform(0),
             _ => DelayPair::uniform(350),
         }
     }
@@ -1617,9 +1746,15 @@ impl Arch for GowinArch {
             ("LUT4", "LUT1" | "LUT2" | "LUT3" | "LUT4") => true,
             ("DFF", k) if is_gowin_dff(k) => true,
             ("IOB", "IBUF" | "OBUF" | "IOBUF" | "TBUF") => true,
-            ("ALU", "ALU") | ("VCC", "VCC") | ("GND", "GND") | ("GSR", "GSR") => true,
+            ("ALU", "ALU") | ("VCC", "VCC") | ("GND", "GND") | ("GSR", "GSR") | ("BUFG", "BUFG") => {
+                true
+            }
             ("BSRAM", "SP" | "SDP") => true,
             ("rPLL", "rPLL") | ("PLLVR", "PLLVR") => true,
+            ("MULT9X9", "MULT9X9")
+            | ("MULT18X18", "MULT18X18")
+            | ("MULTALU18X18", "MULTALU18X18") => true,
+            (b, c) if is_gowin_osc(b) => b == c,
             (b, c) if gowin_mux_level(b).is_some() => b == c,
             _ => false,
         }
@@ -1631,7 +1766,8 @@ impl Arch for GowinArch {
         cell_to_bel: &BTreeMap<CellId, BelId>,
     ) -> Result<(), String> {
         check_gowin_cls_legality(db, &packed.netlist, cell_to_bel)?;
-        check_gowin_slice_legality(db, &packed.netlist, cell_to_bel)
+        check_gowin_slice_legality(db, &packed.netlist, cell_to_bel)?;
+        check_gowin_dsp_legality(db, &packed.netlist, cell_to_bel)
     }
     fn check_move_legality(
         &self,
@@ -1687,6 +1823,7 @@ impl Arch for GowinArch {
         for (x, y) in touched {
             let mut slices = [SliceOcc::default(); 8];
             let mut cls_dffs: [Option<CellId>; 4] = [None; 4];
+            let mut dsp_mask: u8 = 0;
             for &bid in tile_bels.tile_bels(x, y) {
                 let Some(cid) = bel_to_cell[bid.0 as usize] else {
                     continue;
@@ -1694,6 +1831,14 @@ impl Arch for GowinArch {
                 let (Some(kind), Some(z)) = (db.bel_kind(bid), db.bel_z(bid)) else {
                     continue;
                 };
+                let dm = dsp_subblock_mask(kind, z);
+                if dm != 0 {
+                    if (dsp_mask & dm) != 0 {
+                        return Err(format!("overlapping DSP primitive on tile X{x}Y{y}"));
+                    }
+                    dsp_mask |= dm;
+                    continue;
+                }
                 match kind {
                     "LUT4" => {
                         let si = (z / 2) as usize;
@@ -2287,6 +2432,173 @@ fn pack_pll_cell(nl: &mut Netlist, cell: CellId) -> Result<(), PackError> {
     Ok(())
 }
 
+/// Pack a Gowin internal oscillator (`OSC`/`OSCZ`/`OSCH`/`OSCF`/`OSCW`/`OSCO`/`OSCA`):
+/// normalize `FREQ_DIV` to a binary string and reject odd divisors (required by `gowin_pack`).
+fn pack_osc_cell(nl: &mut Netlist, cell: CellId) -> Result<(), PackError> {
+    let cell_name = nl.cells[cell.0 as usize].hier_name.clone();
+    let kind = nl.interner.resolve(nl.cells[cell.0 as usize].kind).to_owned();
+    if let Some(raw) = nl.cells[cell.0 as usize].params.get("FREQ_DIV").cloned() {
+        let is_bin = !raw.is_empty() && raw.bytes().all(|b| b == b'0' || b == b'1');
+        let val = if is_bin {
+            u64::from_str_radix(&raw, 2).ok()
+        } else {
+            raw.parse::<u64>().ok()
+        }
+        .ok_or_else(|| {
+            PackError::Failed(format!(
+                "{kind} `{cell_name}` has malformed FREQ_DIV `{raw}`"
+            ))
+        })?;
+        if val == 0 || val % 2 != 0 {
+            return Err(PackError::Failed(format!(
+                "{kind} `{cell_name}` FREQ_DIV={val} must be a positive even integer"
+            )));
+        }
+        if !is_bin {
+            nl.cells[cell.0 as usize]
+                .params
+                .insert("FREQ_DIV".into(), format!("{val:032b}"));
+        }
+    }
+    Ok(())
+}
+
+/// Record `NET_{port}` (`VCC`/`GND`/`NET`/empty) on a DSP cell, matching nextpnr
+/// `GowinPacker::pass_net_type` for `gowin_pack`.
+fn set_dsp_net_type_attr(nl: &mut Netlist, consts: &ConstNets, cell: CellId, port: &str) {
+    let tag = match port_net(nl, cell, port) {
+        Some(n) if consts.is_vcc(Some(n)) => "VCC",
+        Some(n) if consts.is_gnd(Some(n)) => "GND",
+        Some(_) => "NET",
+        None => "",
+    };
+    nl.cells[cell.0 as usize]
+        .attrs
+        .insert(format!("NET_{port}"), tag.into());
+}
+
+/// Disconnect all ports on `cell` whose name starts with any prefix in `prefixes`.
+fn disconnect_port_prefixes(nl: &mut Netlist, cell: CellId, prefixes: &[&str]) {
+    let to_drop: Vec<String> = nl.cells[cell.0 as usize]
+        .ports
+        .iter()
+        .filter_map(|p| {
+            let name = nl.interner.resolve(p.port);
+            prefixes.iter().any(|pfx| name.starts_with(pfx)).then(|| name.to_owned())
+        })
+        .collect();
+    for name in to_drop {
+        disconnect_port(nl, cell, &name);
+    }
+}
+
+/// Map `CLK`/`CE`/`RESET` onto DSP BEL channel 0 (`CLK0`/`CE0`/`RESET0`) and record
+/// the channel index attributes required by `gowin_pack`.
+fn bind_dsp_control_channel0(nl: &mut Netlist, cell: CellId) {
+    let zero_32 = format!("{:032b}", 0u32);
+    for (src, dst) in [("CLK", "CLK0"), ("CE", "CE0"), ("RESET", "RESET0")] {
+        if rename_cell_port(nl, cell, src, dst) || port_net(nl, cell, dst).is_some() {
+            nl.cells[cell.0 as usize]
+                .attrs
+                .insert(src.into(), zero_32.clone());
+        }
+    }
+}
+
+/// Pack a Gowin DSP cell (`MULT9X9`, `MULT18X18`, `MULTALU18X18`) onto its Apycula
+/// BEL pinout and set the attributes/parameters required by `gowin_pack`.
+fn pack_dsp_cell(
+    nl: &mut Netlist,
+    consts: &mut ConstNets,
+    cell: CellId,
+) -> Result<(), PackError> {
+    let kind = nl.interner.resolve(nl.cells[cell.0 as usize].kind).to_owned();
+    let cell_name = nl.cells[cell.0 as usize].hier_name.clone();
+    match kind.as_str() {
+        "MULT9X9" | "MULT18X18" => {
+            set_dsp_net_type_attr(nl, consts, cell, "ASEL");
+            set_dsp_net_type_attr(nl, consts, cell, "BSEL");
+            strip_port_brackets(nl, cell);
+            bind_dsp_control_channel0(nl, cell);
+            // Cascade shift buses (`SIA`/`SIB`/`SOA`/`SOB`) are internal DSP wires not in BEL portmaps.
+            disconnect_port_prefixes(nl, cell, &["SIA", "SIB", "SOA", "SOB"]);
+            Ok(())
+        }
+        "MULTALU18X18" => {
+            let mode = {
+                let params = &mut nl.cells[cell.0 as usize].params;
+                let val = if let Some(raw) = params.get("MULTALU18X18_MODE") {
+                    parse_int_param(raw).ok_or_else(|| {
+                        PackError::Failed(format!(
+                            "MULTALU18X18 `{cell_name}` has malformed MULTALU18X18_MODE `{raw}`"
+                        ))
+                    })?
+                } else {
+                    0
+                };
+                if val > 2 {
+                    return Err(PackError::Failed(format!(
+                        "MULTALU18X18 `{cell_name}` MULTALU18X18_MODE={val} must be 0, 1, or 2"
+                    )));
+                }
+                params.insert("MULTALU18X18_MODE".into(), format!("{val:032b}"));
+                val
+            };
+            let ab_sfx = if mode == 2 { '0' } else { '1' };
+            for i in 0..18 {
+                if !rename_cell_port(nl, cell, &format!("A[{i}]"), &format!("A{i}{ab_sfx}")) {
+                    rename_cell_port(nl, cell, &format!("A{i}"), &format!("A{i}{ab_sfx}"));
+                }
+                if !rename_cell_port(nl, cell, &format!("B[{i}]"), &format!("B{i}{ab_sfx}")) {
+                    rename_cell_port(nl, cell, &format!("B{i}"), &format!("B{i}{ab_sfx}"));
+                }
+            }
+            strip_port_brackets(nl, cell);
+            match mode {
+                0 => {
+                    for i in 0..54 {
+                        disconnect_port(nl, cell, &format!("D{i}"));
+                    }
+                }
+                1 => {
+                    for i in 0..54 {
+                        disconnect_port(nl, cell, &format!("C{i}"));
+                        disconnect_port(nl, cell, &format!("D{i}"));
+                    }
+                }
+                _ => {
+                    for i in 0..54 {
+                        disconnect_port(nl, cell, &format!("C{i}"));
+                    }
+                }
+            }
+            let gnd = consts.get_or_create(nl, false)?;
+            if mode != 2 {
+                rename_cell_port(nl, cell, "ASIGN", "ASIGN1");
+                rename_cell_port(nl, cell, "BSIGN", "BSIGN1");
+                rewire_port(nl, cell, "ASIGN0", PortDir::Input, gnd)?;
+                rewire_port(nl, cell, "BSIGN0", PortDir::Input, gnd)?;
+                disconnect_port(nl, cell, "DSIGN");
+            } else {
+                rename_cell_port(nl, cell, "ASIGN", "ASIGN0");
+                rename_cell_port(nl, cell, "BSIGN", "BSIGN0");
+                rewire_port(nl, cell, "ASIGN1", PortDir::Input, gnd)?;
+            }
+            set_dsp_net_type_attr(nl, consts, cell, "ACCLOAD");
+            if rename_cell_port(nl, cell, "ACCLOAD", "ACCLOAD0") {
+                copy_cell_port(nl, cell, "ACCLOAD0", "ACCLOAD1")?;
+            }
+            bind_dsp_control_channel0(nl, cell);
+            disconnect_port_prefixes(nl, cell, &["CASI", "CASO"]);
+            Ok(())
+        }
+        other => Err(PackError::UnsupportedPrimitive(
+            other.to_owned(),
+            "gowin".into(),
+        )),
+    }
+}
+
 impl Packer for GowinPacker<'_> {
     fn family(&self) -> &str {
         "gowin"
@@ -2318,6 +2630,8 @@ impl Packer for GowinPacker<'_> {
         let mut alu_cells: Vec<CellId> = Vec::new();
         let mut bsram_cells: Vec<CellId> = Vec::new();
         let mut pll_cells: Vec<CellId> = Vec::new();
+        let mut osc_cells: Vec<CellId> = Vec::new();
+        let mut dsp_cells: Vec<CellId> = Vec::new();
         let mut has_gsr = false;
 
         for ci in 0..packed_nl.cells.len() {
@@ -2336,10 +2650,13 @@ impl Packer for GowinPacker<'_> {
             }
             match kind.as_str() {
                 "LUT1" | "LUT2" | "LUT3" | "LUT4" => {}
+                "BUFG" => {}
                 k if gowin_mux_level(k).is_some() => {}
                 "ALU" => alu_cells.push(cell_id),
                 "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" => bsram_cells.push(cell_id),
                 "rPLL" | "PLLVR" => pll_cells.push(cell_id),
+                k if is_gowin_osc(k) => osc_cells.push(cell_id),
+                k if is_gowin_dsp(k) => dsp_cells.push(cell_id),
                 "GSR" => {
                     has_gsr = true;
                     if let Some(bel) = (0..self.device.num_bels())
@@ -2437,12 +2754,18 @@ impl Packer for GowinPacker<'_> {
             }
         }
 
-        // Pack BSRAM (`SP`/`SDP`) and `rPLL` cells (may create `$PACKER_VCC`/`$PACKER_GND`).
+        // Pack BSRAM (`SP`/`SDP`), `rPLL`, `OSC*`, and DSP cells (may create `$PACKER_VCC`/`$PACKER_GND`).
         for bsram in bsram_cells {
             pack_bsram_cell(&mut packed_nl, &mut consts, bsram, self.device.family_code())?;
         }
         for pll in pll_cells {
             pack_pll_cell(&mut packed_nl, pll)?;
+        }
+        for osc in osc_cells {
+            pack_osc_cell(&mut packed_nl, osc)?;
+        }
+        for dsp in dsp_cells {
+            pack_dsp_cell(&mut packed_nl, &mut consts, dsp)?;
         }
 
         // Wide-LUT `MUX2_LUT5..8` trees (rooted at the widest mux, LUT4 leaves).
@@ -2645,10 +2968,11 @@ impl BitstreamEmitter for GowinEmitter<'_> {
             ports_obj.insert(tp.name.clone(), json!({ "direction": dir, "bits": bits }));
         }
 
-        // Defense-in-depth: verify CLS shared-control legality before emitting JSON.
+        // Defense-in-depth: verify CLS, slice, and DSP legality before emitting JSON.
         let view: &dyn DeviceView = self.device;
         check_gowin_cls_legality(view, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
         check_gowin_slice_legality(view, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
+        check_gowin_dsp_legality(view, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
 
         let mut cells_obj = Map::new();
         for cell in &nl.cells {
@@ -4059,5 +4383,234 @@ mod tests {
         sdp_nl.cells[sdp.0 as usize].params.insert("BLK_SEL".into(), "000".into());
         sdp_nl.cells[sdp.0 as usize].params.insert("BIT_WIDTH_1".into(), "16".into());
         assert!(packer_2a.pack(&sdp_nl, &db_2a).unwrap_err().to_string().contains("asymmetric widths"));
+    }
+
+    #[test]
+    fn bufg_and_osc_pack_place_and_emit() {
+        use siloom_place::{AnalyticalPlacer, Placer};
+        let db = GowinDevice::from_gwdb(
+            "DEVICE GW1NS-4 P QFN48 C7/I6 2 2 9 6 1\n\
+             W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\n\
+             W 0 1 X0Y1/Q4\nW 0 1 X0Y1/D6\n\
+             W 1 0 X1Y0/BUFG0_I\nW 1 0 X1Y0/CLK0\n\
+             W 1 1 X1Y1/CLK0\nW 1 1 X1Y1/XD0\nW 1 1 X1Y1/Q0\n\
+             B 0 0 900 VCC VCC V=0\n\
+             B 0 0 901 GND GND G=1\n\
+             B 0 1 274 OSCZ OSCZ OSCOUT=2 OSCEN=3\n\
+             B 1 0 76 BUFG BUFG0 I=4 O=5\n\
+             B 1 1 0 LUT4 LUT0 F=7 I0=8\n\
+             B 1 1 1 DFF DFF0 CLK=6 D=7 Q=8\n\
+             P 5 6 1 0 SPINE0 CLK0\n",
+        )
+        .unwrap();
+        let cst = GowinCst::default();
+        let packer = GowinPacker {
+            device: &db,
+            cst: &cst,
+        };
+
+        assert_eq!(GowinArch.clock_buffer_ports("BUFG"), Some(("I", "O")));
+        assert!(GowinArch.bel_accepts_cell("BUFG", "BUFG"));
+        assert!(GowinArch.bel_accepts_cell("OSCZ", "OSCZ"));
+        assert!(!GowinArch.bel_accepts_cell("OSC", "OSCZ"));
+        assert_eq!(GowinArch.cell_delay("BUFG", "I", "O"), DelayPair::uniform(0));
+        assert_eq!(GowinArch.cell_delay("OSCZ", "", "OSCOUT"), DelayPair::uniform(0));
+
+        let mut nl = Netlist::new("osc_bufg");
+        let n_osc = nl.add_net("osc_raw");
+        let n_clk = nl.add_net("clk_g");
+        let n_q = nl.add_net("q");
+        let n_f = nl.add_net("f");
+
+        let osc = nl.add_cell("u_osc", "OSCZ");
+        nl.cells[osc.0 as usize]
+            .params
+            .insert("FREQ_DIV".into(), "96".into());
+        nl.connect(osc, "OSCOUT", PortDir::Output, n_osc).unwrap();
+        nl.connect_signal(osc, "OSCEN", PortDir::Input, Signal::Const(siloom_ir::ConstBit::One))
+            .unwrap();
+
+        let bufg = nl.add_cell("u_bufg", "BUFG");
+        nl.connect(bufg, "I", PortDir::Input, n_osc).unwrap();
+        nl.connect(bufg, "O", PortDir::Output, n_clk).unwrap();
+
+        let lut = nl.add_cell("u_lut", "LUT1");
+        nl.cells[lut.0 as usize].params.insert("INIT".into(), "01".into());
+        nl.connect(lut, "I0", PortDir::Input, n_q).unwrap();
+        nl.connect(lut, "F", PortDir::Output, n_f).unwrap();
+
+        let dff = nl.add_cell("u_dff", "DFF");
+        nl.connect(dff, "CLK", PortDir::Input, n_clk).unwrap();
+        nl.connect(dff, "D", PortDir::Input, n_f).unwrap();
+        nl.connect(dff, "Q", PortDir::Output, n_q).unwrap();
+
+        let packed = packer.pack(&nl, &db).unwrap();
+        let pnl = &packed.netlist;
+        let osc_id = cell_named(pnl, "u_osc");
+        let vcc = pnl.nets.iter().find(|n| n.hier_name == "$PACKER_VCC").unwrap().id;
+        assert_eq!(net_of(pnl, osc_id, "OSCEN"), Some(vcc));
+        assert_eq!(
+            pnl.cells[osc_id.0 as usize].params["FREQ_DIV"],
+            format!("{:032b}", 96u32)
+        );
+
+        let state = AnalyticalPlacer::default()
+            .place(&db, &GowinArch, &packed, 1)
+            .unwrap();
+        let pr = state.to_placed_routed();
+        let json = GowinEmitter { device: &db }
+            .emit_config(&db, &packed, &pr)
+            .unwrap();
+        let doc: Value = serde_json::from_str(&json).unwrap();
+        let cells = &doc["modules"]["osc_bufg"]["cells"];
+        assert_eq!(cells["u_osc"]["type"], "OSCZ");
+        assert_eq!(cells["u_osc"]["attributes"]["NEXTPNR_BEL"], "X0Y1/OSCZ");
+        assert_eq!(cells["u_bufg"]["type"], "BUFG");
+        assert_eq!(cells["u_bufg"]["attributes"]["NEXTPNR_BEL"], "X1Y0/BUFG0");
+
+        // Odd FREQ_DIV fails closed.
+        let mut bad_osc = nl.clone();
+        bad_osc.cells[osc.0 as usize]
+            .params
+            .insert("FREQ_DIV".into(), "15".into());
+        let err = packer.pack(&bad_osc, &db).unwrap_err().to_string();
+        assert!(err.contains("positive even integer"), "{err}");
+    }
+
+    #[test]
+    fn dsp_mult18x18_and_multalu18x18_pack_place_legality_and_emit() {
+        let db = GowinDevice::from_gwdb(
+            "DEVICE GW2A-18C P QFN88 C8/I7 2 2 28 7 0\n\
+             W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\n\
+             W 1 1 X1Y1/A0\nW 1 1 X1Y1/B0\nW 1 1 X1Y1/DOUT0\n\
+             W 1 1 X1Y1/ASEL\nW 1 1 X1Y1/BSEL\nW 1 1 X1Y1/ASIGN\nW 1 1 X1Y1/BSIGN\n\
+             W 1 1 X1Y1/CLK0\nW 1 1 X1Y1/CE0\nW 1 1 X1Y1/RESET0\n\
+             W 1 1 X1Y1/M9A0\nW 1 1 X1Y1/M9B0\nW 1 1 X1Y1/M9D0\n\
+             W 1 1 X1Y1/MA_A01\nW 1 1 X1Y1/MA_B01\nW 1 1 X1Y1/MA_C0\nW 1 1 X1Y1/MA_DOUT0\n\
+             W 1 1 X1Y1/MA_AS0\nW 1 1 X1Y1/MA_AS1\nW 1 1 X1Y1/MA_BS0\nW 1 1 X1Y1/MA_BS1\n\
+             W 1 1 X1Y1/MA_ACC0\nW 1 1 X1Y1/MA_ACC1\nW 1 1 X1Y1/MA_CLK0\nW 1 1 X1Y1/MA_CE0\nW 1 1 X1Y1/MA_RST0\n\
+             B 0 0 900 VCC VCC V=0\n\
+             B 0 0 901 GND GND G=1\n\
+             B 1 1 520 MULT18X18 MULT18X1800 A0=2 B0=3 DOUT0=4 ASEL=5 BSEL=6 ASIGN=7 BSIGN=8 CLK0=9 CE0=10 RESET0=11\n\
+             B 1 1 521 MULT9X9 MULT9X900 A0=12 B0=13 DOUT0=14\n\
+             B 1 1 525 MULT9X9 MULT9X902 A0=12 B0=13 DOUT0=14\n\
+             B 1 1 528 MULTALU18X18 MULTALU18X180 A01=15 B01=16 C0=17 DOUT0=18 ASIGN0=19 ASIGN1=20 BSIGN0=21 BSIGN1=22 ACCLOAD0=23 ACCLOAD1=24 CLK0=25 CE0=26 RESET0=27\n\
+             B 1 1 560 MULTALU18X18 MULTALU18X181 A01=15 B01=16 C0=17 DOUT0=18 ASIGN0=19 ASIGN1=20 BSIGN0=21 BSIGN1=22 ACCLOAD0=23 ACCLOAD1=24 CLK0=25 CE0=26 RESET0=27\n",
+        )
+        .unwrap();
+        let cst = GowinCst::default();
+        let packer = GowinPacker {
+            device: &db,
+            cst: &cst,
+        };
+
+        assert!(GowinArch.bel_accepts_cell("MULT18X18", "MULT18X18"));
+        assert!(GowinArch.bel_accepts_cell("MULT9X9", "MULT9X9"));
+        assert!(GowinArch.bel_accepts_cell("MULTALU18X18", "MULTALU18X18"));
+        assert!(GowinArch.is_clock_port("MULT18X18", "CLK0"));
+
+        let mut nl = Netlist::new("dsp_test");
+        let (a0, b0, d0, clk) = (
+            nl.add_net("a0"),
+            nl.add_net("b0"),
+            nl.add_net("d0"),
+            nl.add_net("clk"),
+        );
+        let (ma_c0, ma_d0) = (nl.add_net("ma_c0"), nl.add_net("ma_d0"));
+
+        let mult = nl.add_cell("u_mult", "MULT18X18");
+        nl.connect(mult, "A[0]", PortDir::Input, a0).unwrap();
+        nl.connect(mult, "B[0]", PortDir::Input, b0).unwrap();
+        nl.connect(mult, "DOUT[0]", PortDir::Output, d0).unwrap();
+        nl.connect(mult, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect_signal(mult, "CE", PortDir::Input, Signal::Const(siloom_ir::ConstBit::One))
+            .unwrap();
+        nl.connect_signal(mult, "RESET", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+        nl.connect_signal(mult, "ASEL", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+        nl.connect_signal(mult, "BSEL", PortDir::Input, Signal::Const(siloom_ir::ConstBit::One))
+            .unwrap();
+        nl.connect_signal(mult, "ASIGN", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+        nl.connect_signal(mult, "BSIGN", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+        nl.connect_signal(mult, "SIA[0]", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+
+        let malu = nl.add_cell("u_malu", "MULTALU18X18");
+        nl.cells[malu.0 as usize]
+            .params
+            .insert("MULTALU18X18_MODE".into(), "0".into());
+        nl.connect(malu, "A[0]", PortDir::Input, a0).unwrap();
+        nl.connect(malu, "B[0]", PortDir::Input, b0).unwrap();
+        nl.connect(malu, "C[0]", PortDir::Input, ma_c0).unwrap();
+        nl.connect_signal(malu, "D[0]", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+        nl.connect(malu, "DOUT[0]", PortDir::Output, ma_d0).unwrap();
+        nl.connect(malu, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect_signal(malu, "ACCLOAD", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+        nl.connect_signal(malu, "ASIGN", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+        nl.connect_signal(malu, "BSIGN", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero))
+            .unwrap();
+
+        let packed = packer.pack(&nl, &db).unwrap();
+        let pnl = &packed.netlist;
+        let vcc = pnl.nets.iter().find(|n| n.hier_name == "$PACKER_VCC").unwrap().id;
+        let gnd = pnl.nets.iter().find(|n| n.hier_name == "$PACKER_GND").unwrap().id;
+        let mult_id = cell_named(pnl, "u_mult");
+        let malu_id = cell_named(pnl, "u_malu");
+
+        assert_eq!(net_of(pnl, mult_id, "A0"), Some(a0));
+        assert_eq!(net_of(pnl, mult_id, "CLK0"), Some(clk));
+        assert_eq!(net_of(pnl, mult_id, "CE0"), Some(vcc));
+        assert_eq!(net_of(pnl, mult_id, "SIA0"), None);
+        assert_eq!(pnl.cells[mult_id.0 as usize].attrs["NET_ASEL"], "GND");
+        assert_eq!(pnl.cells[mult_id.0 as usize].attrs["NET_BSEL"], "VCC");
+        assert_eq!(pnl.cells[mult_id.0 as usize].attrs["CLK"], format!("{:032b}", 0u32));
+
+        assert_eq!(net_of(pnl, malu_id, "A01"), Some(a0));
+        assert_eq!(net_of(pnl, malu_id, "B01"), Some(b0));
+        assert_eq!(net_of(pnl, malu_id, "C0"), Some(ma_c0));
+        assert_eq!(net_of(pnl, malu_id, "D0"), None);
+        assert_eq!(net_of(pnl, malu_id, "ASIGN0"), Some(gnd));
+        assert_eq!(net_of(pnl, malu_id, "ACCLOAD0"), Some(gnd));
+        assert_eq!(net_of(pnl, malu_id, "ACCLOAD1"), Some(gnd));
+        assert_eq!(pnl.cells[malu_id.0 as usize].attrs["NET_ACCLOAD"], "GND");
+
+        // Overlapping DSP placement (MULT18X1800 + MULTALU18X180 in macro 0) is rejected.
+        let mut bad_pr = PlacedRouted::default();
+        for (&c, &b) in &packed.fixed_bels {
+            bad_pr.cell_to_bel.insert(c, b);
+        }
+        bad_pr.cell_to_bel.insert(mult_id, BelId(2)); // MULT18X1800 (macro 0)
+        bad_pr.cell_to_bel.insert(malu_id, BelId(5)); // MULTALU18X180 (macro 0)
+        let err = GowinArch
+            .check_placement_legality(&db, &packed, &bad_pr.cell_to_bel)
+            .unwrap_err();
+        assert!(err.contains("overlapping DSP"), "{err}");
+
+        // Non-overlapping placement (macro 0 MULT18X1800 + macro 1 MULTALU18X181) is legal and emits cleanly.
+        let mut pr = PlacedRouted::default();
+        for (&c, &b) in &packed.fixed_bels {
+            pr.cell_to_bel.insert(c, b);
+        }
+        pr.cell_to_bel.insert(mult_id, BelId(2)); // MULT18X1800
+        pr.cell_to_bel.insert(malu_id, BelId(6)); // MULTALU18X181
+        GowinArch
+            .check_placement_legality(&db, &packed, &pr.cell_to_bel)
+            .unwrap();
+
+        let json = GowinEmitter { device: &db }
+            .emit_config(&db, &packed, &pr)
+            .unwrap();
+        let doc: Value = serde_json::from_str(&json).unwrap();
+        let cells = &doc["modules"]["dsp_test"]["cells"];
+        assert_eq!(cells["u_mult"]["type"], "MULT18X18");
+        assert_eq!(cells["u_mult"]["attributes"]["NEXTPNR_BEL"], "X1Y1/MULT18X1800");
+        assert_eq!(cells["u_malu"]["type"], "MULTALU18X18");
+        assert_eq!(cells["u_malu"]["attributes"]["NEXTPNR_BEL"], "X1Y1/MULTALU18X181");
     }
 }

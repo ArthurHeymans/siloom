@@ -316,9 +316,9 @@ impl ChipDb {
                     let ny = y as i32 + dy;
                     if nx >= 0 && ny >= 0 && nx < width as i32 && ny < height as i32 {
                         let dst_tracks = tile_tracks[&(nx as u16, ny as u16)];
-                        for t in 0..TRACKS {
+                        for (t, &src_w) in src_tracks.iter().enumerate() {
                             let dt = (t + dir_idx) % TRACKS;
-                            add_pip(&mut db, src_tracks[t], dst_tracks[dt], 250);
+                            add_pip(&mut db, src_w, dst_tracks[dt], 250);
                         }
                     }
                 }
@@ -409,6 +409,16 @@ pub trait Arch: Send + Sync {
     /// input/clock buffer through which SDC clock constraints propagate.
     fn clock_buffer_ports(&self, _cell_kind: &str) -> Option<(&'static str, &'static str)> {
         None
+    }
+    /// If `cell_kind` derives a generated clock on an output port from an input clock port,
+    /// return `(in_port, out_port, mul, den)` pairs where `out_freq = in_freq * mul / den`
+    /// (so `out_period_ps = in_period_ps * den / mul`).
+    fn generated_clocks(
+        &self,
+        _cell_kind: &str,
+        _params: &BTreeMap<String, String>,
+    ) -> Vec<(&'static str, &'static str, u64, u64)> {
+        Vec::new()
     }
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair;
     /// Setup time required at capture pin `port` of `cell_kind` (default 0 ps).
@@ -624,14 +634,14 @@ pub fn archcheck(
         let bel_kind = db
             .bel_kind(bel_id)
             .ok_or(ArchCheckError::InvalidBel(bel_id))?;
-        if let Some(&expected) = packed.fixed_bels.get(&cell.id) {
-            if expected != bel_id {
-                return Err(ArchCheckError::FixedBelViolation {
-                    cell: cell.id,
-                    expected,
-                    actual: bel_id,
-                });
-            }
+        if let Some(&expected) = packed.fixed_bels.get(&cell.id)
+            && expected != bel_id
+        {
+            return Err(ArchCheckError::FixedBelViolation {
+                cell: cell.id,
+                expected,
+                actual: bel_id,
+            });
         }
         if let Some(&prev) = bel_owner.get(&bel_id) {
             return Err(ArchCheckError::BelConflict(bel_id, prev, cell.id));
@@ -664,13 +674,13 @@ pub fn archcheck(
         let rz = db
             .bel_z(root_bel)
             .ok_or(ArchCheckError::InvalidBel(root_bel))?;
-        if let Some(req_z) = cluster.require_root_z {
-            if rz != req_z {
-                return Err(ArchCheckError::ClusterViolation(format!(
-                    "cluster root {:?} at z={rz}, expected z={req_z}",
-                    cluster.root
-                )));
-            }
+        if let Some(req_z) = cluster.require_root_z
+            && rz != req_z
+        {
+            return Err(ArchCheckError::ClusterViolation(format!(
+                "cluster root {:?} at z={rz}, expected z={req_z}",
+                cluster.root
+            )));
         }
         for &(m_cell, dx, dy, dz) in &cluster.members {
             let m_bel = pr
@@ -732,10 +742,10 @@ pub fn archcheck(
         }
 
         for w in &used_wires {
-            if let Some(&other) = wire_owner.get(w) {
-                if other != net.id {
-                    return Err(ArchCheckError::WireOverlap(*w, other, net.id));
-                }
+            if let Some(&other) = wire_owner.get(w)
+                && other != net.id
+            {
+                return Err(ArchCheckError::WireOverlap(*w, other, net.id));
             }
             wire_owner.insert(*w, net.id);
         }

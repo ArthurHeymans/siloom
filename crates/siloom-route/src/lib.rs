@@ -4,8 +4,10 @@
 
 use siloom_ir::{CellId, NetId};
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PipId, PlacedRouted, WireId};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 
 const COST_SCALE: i64 = 1024;
@@ -129,6 +131,7 @@ struct Scratch {
     parent: Vec<(WireId, PipId)>,
     touched: Vec<WireId>,
     tree_stamp: Vec<u32>,
+    target_stamp: Vec<u32>,
     /// Accumulated PIP max delay (ps) from the net driver along the routed tree;
     /// valid only where `tree_stamp == stamp`.
     delay_from_drv: Vec<i64>,
@@ -143,6 +146,7 @@ impl Scratch {
             parent: vec![(WireId(0), PipId(0)); num_wires],
             touched: Vec::new(),
             tree_stamp: vec![0; num_wires],
+            target_stamp: vec![0; num_wires],
             delay_from_drv: vec![0; num_wires],
             stamp: 0,
             heap: BinaryHeap::new(),
@@ -247,6 +251,99 @@ fn heuristic_per_tile(db: &dyn DeviceView) -> i64 {
     }
 }
 
+/// Structural device fingerprint used to cache `heuristic_per_tile` across
+/// repeated `route` / `reroute_nets` calls without depending on memory addresses.
+#[derive(PartialEq, Eq)]
+struct DeviceFingerprint {
+    family: String,
+    part: String,
+    package: String,
+    speed_grade: String,
+    source_version: String,
+    width: u16,
+    height: u16,
+    num_bels: usize,
+    num_wires: usize,
+    num_pips: usize,
+    sample_hash: u64,
+}
+
+impl DeviceFingerprint {
+    fn of(db: &dyn DeviceView) -> Self {
+        let meta = db.meta();
+        let num_pips = db.num_pips();
+        let mut h = 0xcbf29ce484222325u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        const SAMPLES: usize = 16;
+        if num_pips > 0 {
+            for i in 0..SAMPLES {
+                let p = (i * (num_pips - 1)) / (SAMPLES - 1);
+                let pid = PipId(p as u32);
+                if let (Some(d), Some(src), Some(dst)) =
+                    (db.pip_delay(pid), db.pip_src(pid), db.pip_dst(pid))
+                {
+                    mix(&mut h, u64::from(src.0));
+                    mix(&mut h, u64::from(dst.0));
+                    mix(&mut h, d.max.0 as u64);
+                    if let (Some(sc), Some(dc)) = (db.wire_coord(src), db.wire_coord(dst)) {
+                        mix(
+                            &mut h,
+                            (u64::from(sc.x) << 48)
+                                | (u64::from(sc.y) << 32)
+                                | (u64::from(dc.x) << 16)
+                                | u64::from(dc.y),
+                        );
+                    }
+                }
+            }
+        }
+        Self {
+            family: meta.family.clone(),
+            part: meta.part.clone(),
+            package: meta.package.clone(),
+            speed_grade: meta.speed_grade.clone(),
+            source_version: meta.source_version.clone(),
+            width: meta.width,
+            height: meta.height,
+            num_bels: db.num_bels(),
+            num_wires: db.num_wires(),
+            num_pips,
+            sample_hash: h,
+        }
+    }
+}
+
+/// Cached [`heuristic_per_tile`] lookup so repeated `reroute_nets` / `route`
+/// calls on large devices do not rescan all PIPs.
+fn cached_heuristic_per_tile(db: &dyn DeviceView) -> i64 {
+    const MIN_PIPS_TO_CACHE: usize = 1024;
+    const MAX_CACHE_ENTRIES: usize = 16;
+    if db.num_pips() <= MIN_PIPS_TO_CACHE {
+        return heuristic_per_tile(db);
+    }
+    static CACHE: OnceLock<Mutex<Vec<(DeviceFingerprint, i64)>>> = OnceLock::new();
+    let fp = DeviceFingerprint::of(db);
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&(_, val)) = guard.iter().find(|(k, _)| *k == fp)
+    {
+        return val;
+    }
+    let val = heuristic_per_tile(db);
+    if let Ok(mut guard) = cache.lock()
+        && !guard.iter().any(|(k, _)| *k == fp)
+    {
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push((fp, val));
+    }
+    val
+}
+
 /// Delay-aware seed cost for tapping tree wire `tw` at accumulated driver
 /// delay `delay_ps`: `sink_crit * delay * COST_SCALE / CRITICALITY_SCALE`.
 fn tree_seed_cost(sink_crit: i64, delay_ps: i64) -> i64 {
@@ -256,6 +353,107 @@ fn tree_seed_cost(sink_crit: i64, delay_ps: i64) -> i64 {
     let g = i128::from(sink_crit) * i128::from(delay_ps) * i128::from(COST_SCALE)
         / i128::from(CRITICALITY_SCALE);
     i64::try_from(g).unwrap_or(i64::MAX)
+}
+
+/// Minimum number of remaining zero-criticality sinks before switching from
+/// per-sink A* to a single multi-target Prim/Dijkstra Steiner wave.
+const MULTI_TARGET_MIN_SINKS: usize = 4;
+
+/// Single-wave Prim/Dijkstra Steiner tree expansion for high-fanout
+/// zero-criticality sink groups. Deterministic (`(cost, WireId)` heap order)
+/// and exact for minimum-cost incremental tree attachment.
+#[allow(clippy::too_many_arguments)]
+fn route_zero_crit_wave(
+    db: &dyn DeviceView,
+    spec: &NetSpec,
+    cost: &CostModel<'_>,
+    s: &mut Scratch,
+    tree: &mut Vec<WireId>,
+    net_pips: &mut Vec<PipId>,
+    path: &mut Vec<(WireId, PipId)>,
+    stamp: u32,
+    targets: &[WireId],
+) -> bool {
+    let mut remaining = 0usize;
+    for &t in targets {
+        let tidx = t.0 as usize;
+        if s.tree_stamp[tidx] != stamp && s.target_stamp[tidx] != stamp {
+            s.target_stamp[tidx] = stamp;
+            remaining += 1;
+        }
+    }
+    if remaining == 0 {
+        return true;
+    }
+
+    s.reset_dist();
+    for &tw in tree.iter() {
+        if s.relax(tw, 0) {
+            s.heap.push((Reverse(0), Reverse(tw), 0));
+        }
+    }
+
+    while let Some((_, Reverse(u), g_u)) = s.heap.pop() {
+        if g_u > s.dist[u.0 as usize] {
+            continue;
+        }
+        if s.target_stamp[u.0 as usize] == stamp {
+            path.clear();
+            let mut cur = u;
+            while s.tree_stamp[cur.0 as usize] != stamp {
+                let (prev, pip_id) = s.parent[cur.0 as usize];
+                path.push((cur, pip_id));
+                cur = prev;
+            }
+            let mut acc = s.delay_from_drv[cur.0 as usize];
+            for &(w, pip_id) in path.iter().rev() {
+                let d = db.pip_delay(pip_id).map_or(1, |d| d.max.0.max(1) as i64);
+                acc = acc.saturating_add(d);
+                let widx = w.0 as usize;
+                s.delay_from_drv[widx] = acc;
+                s.tree_stamp[widx] = stamp;
+                if s.target_stamp[widx] == stamp {
+                    s.target_stamp[widx] = 0;
+                    remaining -= 1;
+                }
+                net_pips.push(pip_id);
+                tree.push(w);
+            }
+            if remaining == 0 {
+                return true;
+            }
+            for &(w, _) in path.iter() {
+                s.dist[w.0 as usize] = 0;
+                s.heap.push((Reverse(0), Reverse(w), 0));
+            }
+            continue;
+        }
+
+        let Some(downhill) = db.wire_downhill_pips(u) else {
+            continue;
+        };
+        for &pip_id in downhill {
+            let (Some(v), Some(delay)) = (db.pip_dst(pip_id), db.pip_delay(pip_id)) else {
+                continue;
+            };
+            if s.tree_stamp[v.0 as usize] == stamp {
+                continue;
+            }
+            let base = delay.max.0.max(1) as i64;
+            let cand = g_u.saturating_add(cost.step(v, base, spec.crit));
+            if s.relax(v, cand) {
+                s.parent[v.0 as usize] = (u, pip_id);
+                s.heap.push((Reverse(cand), Reverse(v), cand));
+            }
+        }
+    }
+
+    for &t in targets {
+        if s.target_stamp[t.0 as usize] == stamp {
+            s.target_stamp[t.0 as usize] = 0;
+        }
+    }
+    false
 }
 
 /// Route one net as a Steiner tree of A* searches (sinks in descending
@@ -272,6 +470,7 @@ fn route_net(
     s.stamp = s.stamp.wrapping_add(1);
     if s.stamp == 0 {
         s.tree_stamp.iter_mut().for_each(|t| *t = 0);
+        s.target_stamp.iter_mut().for_each(|t| *t = 0);
         s.stamp = 1;
     }
     let stamp = s.stamp;
@@ -281,7 +480,30 @@ fn route_net(
     let mut net_pips: Vec<PipId> = Vec::new();
     let mut path: Vec<(WireId, PipId)> = Vec::new();
 
-    for (&target, &sink_crit) in spec.sinks.iter().zip(&spec.sink_crit) {
+    for (idx, (&target, &sink_crit)) in spec.sinks.iter().zip(&spec.sink_crit).enumerate() {
+        if sink_crit == 0 {
+            let unreached = spec.sinks[idx..]
+                .iter()
+                .filter(|&&t| s.tree_stamp[t.0 as usize] != stamp)
+                .count();
+            if unreached >= MULTI_TARGET_MIN_SINKS {
+                if !route_zero_crit_wave(
+                    db,
+                    spec,
+                    cost,
+                    s,
+                    &mut tree,
+                    &mut net_pips,
+                    &mut path,
+                    stamp,
+                    &spec.sinks[idx..],
+                ) {
+                    s.reset_dist();
+                    return None;
+                }
+                break;
+            }
+        }
         if s.tree_stamp[target.0 as usize] == stamp {
             continue;
         }
@@ -377,18 +599,40 @@ fn net_used_wires(db: &dyn DeviceView, drv: WireId, pips: &[PipId]) -> Vec<WireI
 struct RouteState {
     present_use: Vec<u32>,
     history_fp: Vec<i64>,
+    overused: Vec<WireId>,
+    history_touched: Vec<WireId>,
     net_wires: BTreeMap<NetId, Vec<WireId>>,
     staged_pips: BTreeMap<NetId, Vec<PipId>>,
 }
 
 impl RouteState {
     fn new(num_wires: usize) -> Self {
+        Self::from_buffers(vec![0; num_wires], vec![0; num_wires])
+    }
+
+    fn from_buffers(present_use: Vec<u32>, history_fp: Vec<i64>) -> Self {
         Self {
-            present_use: vec![0; num_wires],
-            history_fp: vec![0; num_wires],
+            present_use,
+            history_fp,
+            overused: Vec::new(),
+            history_touched: Vec::new(),
             net_wires: BTreeMap::new(),
             staged_pips: BTreeMap::new(),
         }
+    }
+
+    /// Reset all touched entries back to zero and return the backing buffers
+    /// for reuse by subsequent [`PathFinderRouter::reroute_nets`] calls.
+    fn reset_and_into_buffers(mut self) -> (Vec<u32>, Vec<i64>) {
+        for ws in self.net_wires.values() {
+            for &w in ws {
+                self.present_use[w.0 as usize] = 0;
+            }
+        }
+        for w in self.history_touched {
+            self.history_fp[w.0 as usize] = 0;
+        }
+        (self.present_use, self.history_fp)
     }
 
     fn rip_up(&mut self, net: NetId) {
@@ -403,7 +647,11 @@ impl RouteState {
     fn commit(&mut self, db: &dyn DeviceView, spec: &NetSpec, pips: Vec<PipId>) {
         let used = net_used_wires(db, spec.drv, &pips);
         for &w in &used {
-            self.present_use[w.0 as usize] += 1;
+            let slot = &mut self.present_use[w.0 as usize];
+            *slot += 1;
+            if *slot == 2 {
+                self.overused.push(w);
+            }
         }
         self.net_wires.insert(spec.id, used);
         self.staged_pips.insert(spec.id, pips);
@@ -443,17 +691,34 @@ impl RouteState {
             .is_none_or(|ws| ws.iter().any(|w| self.present_use[w.0 as usize] > 1))
     }
 
-    /// Update history; return the number of over-used wires.
+    /// Update history for over-used wires only; return the number of over-used wires.
     fn update_history(&mut self) -> usize {
-        let mut congested = 0usize;
-        for (h, &occ) in self.history_fp.iter_mut().zip(&self.present_use) {
-            if occ > 1 {
-                congested += 1;
-                *h = h.saturating_add((COST_SCALE / 2) * i64::from(occ - 1));
+        self.overused.sort_unstable();
+        self.overused.dedup();
+        self.overused.retain(|&w| self.present_use[w.0 as usize] > 1);
+        for &w in &self.overused {
+            let idx = w.0 as usize;
+            let occ = self.present_use[idx];
+            let h = &mut self.history_fp[idx];
+            if *h == 0 {
+                self.history_touched.push(w);
             }
+            *h = h.saturating_add((COST_SCALE / 2) * i64::from(occ - 1));
         }
-        congested
+        self.overused.len()
     }
+}
+
+/// Reusable dense buffers for [`PathFinderRouter::reroute_nets`] so trial
+/// reroutes on large devices avoid allocating/zeroing full-device arrays.
+struct RerouteBuffers {
+    present_use: Vec<u32>,
+    history_fp: Vec<i64>,
+    scratch: Scratch,
+}
+
+thread_local! {
+    static REROUTE_BUFFERS: RefCell<Option<RerouteBuffers>> = const { RefCell::new(None) };
 }
 
 /// Deterministic PathFinder router using fixed-point integer costs and a
@@ -502,7 +767,7 @@ impl PathFinderRouter {
     ) -> Result<(), RouteError> {
         let mut nets = collect_nets(db, packed, pr, net_criticality, sink_criticality)?;
         nets.sort_by_key(route_order);
-        let h_per_tile = heuristic_per_tile(db);
+        let h_per_tile = cached_heuristic_per_tile(db);
         let mut st = RouteState::new(db.num_wires());
         let mut scratch = Scratch::new(db.num_wires());
 
@@ -554,9 +819,20 @@ impl PathFinderRouter {
         let mut nets = collect_nets(db, packed, pr, net_criticality, sink_criticality)?;
         nets.sort_by_key(route_order);
         let dirty_set: BTreeSet<NetId> = dirty_nets.iter().copied().collect();
-        let h_per_tile = heuristic_per_tile(db);
-        let mut st = RouteState::new(db.num_wires());
-        let mut scratch = Scratch::new(db.num_wires());
+        let h_per_tile = cached_heuristic_per_tile(db);
+        let num_wires = db.num_wires();
+        let (mut st, mut scratch) = REROUTE_BUFFERS.with(|cell| {
+            if let Some(bufs) = cell.borrow_mut().take()
+                && bufs.present_use.len() == num_wires
+            {
+                (
+                    RouteState::from_buffers(bufs.present_use, bufs.history_fp),
+                    bufs.scratch,
+                )
+            } else {
+                (RouteState::new(num_wires), Scratch::new(num_wires))
+            }
+        });
 
         for spec in &nets {
             if !dirty_set.contains(&spec.id)
@@ -567,25 +843,45 @@ impl PathFinderRouter {
         }
 
         let mut pres_fac_fp: i64 = COST_SCALE / 2;
+        let mut result: Result<(), RouteError> = Err(RouteError::Unroutable(
+            dirty_nets
+                .first()
+                .copied()
+                .or_else(|| nets.first().map(|s| s.id))
+                .unwrap_or(NetId(0)),
+            self.max_iters,
+        ));
         for iter in 0..self.max_iters {
+            let mut iter_err = None;
             for spec in &nets {
-                if st.needs_reroute(spec.id) {
-                    st.reroute(db, spec, pres_fac_fp, h_per_tile, &mut scratch, iter)?;
+                if st.needs_reroute(spec.id)
+                    && let Err(e) = st.reroute(db, spec, pres_fac_fp, h_per_tile, &mut scratch, iter)
+                {
+                    iter_err = Some(e);
+                    break;
                 }
             }
+            if let Some(e) = iter_err {
+                result = Err(e);
+                break;
+            }
             if st.update_history() == 0 {
-                pr.net_pips = st.staged_pips;
-                return Ok(());
+                pr.net_pips = std::mem::take(&mut st.staged_pips);
+                result = Ok(());
+                break;
             }
             pres_fac_fp = pres_fac_fp.saturating_mul(3) / 2;
         }
 
-        let bad = dirty_nets
-            .first()
-            .copied()
-            .or_else(|| nets.first().map(|s| s.id))
-            .unwrap_or(NetId(0));
-        Err(RouteError::Unroutable(bad, self.max_iters))
+        let (present_use, history_fp) = st.reset_and_into_buffers();
+        REROUTE_BUFFERS.with(|cell| {
+            *cell.borrow_mut() = Some(RerouteBuffers {
+                present_use,
+                history_fp,
+                scratch,
+            });
+        });
+        result
     }
 }
 
@@ -654,9 +950,11 @@ impl ParallelPathFinderRouter {
         let nets = collect_nets(db, packed, pr, net_criticality, sink_criticality)?;
         let first_net = nets.first().map(|s| s.id);
         let num_wires = db.num_wires();
-        let h_per_tile = heuristic_per_tile(db);
+        let h_per_tile = cached_heuristic_per_tile(db);
         let mut st = RouteState::new(num_wires);
         let mut scratch = Scratch::new(num_wires);
+        let mut quad_scratches: [Option<Scratch>; 4] = [None, None, None, None];
+        let mut quad_uses: [Vec<u32>; 4] = Default::default();
 
         let mid_x = db.meta().width / 2;
         let mid_y = db.meta().height / 2;
@@ -715,21 +1013,28 @@ impl ParallelPathFinderRouter {
                 quad_bins
                     .par_iter()
                     .zip(selected.par_iter())
-                    .map(|(bin, sel)| {
+                    .zip(quad_scratches.par_iter_mut())
+                    .zip(quad_uses.par_iter_mut())
+                    .map(|(((bin, sel), q_scratch), local_use)| {
                         let mut out = Vec::with_capacity(bin.len());
                         if !sel.contains(&true) {
                             return Ok(out);
                         }
-                        let mut local_use = pres_snap.clone();
-                        let mut local_scratch = Scratch::new(num_wires);
+                        if local_use.len() != num_wires {
+                            *local_use = pres_snap.clone();
+                        } else {
+                            local_use.copy_from_slice(pres_snap);
+                        }
+                        let local_scratch =
+                            q_scratch.get_or_insert_with(|| Scratch::new(num_wires));
                         for (spec, _) in bin.iter().zip(sel).filter(|(_, s)| **s) {
                             let cost = CostModel {
-                                present_use: &local_use,
+                                present_use: local_use,
                                 history_fp: hist_snap,
                                 pres_fac_fp,
                                 h_per_tile,
                             };
-                            let pips = route_net(db, spec, &cost, &mut local_scratch)
+                            let pips = route_net(db, spec, &cost, local_scratch)
                                 .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
                             for w in net_used_wires(db, spec.drv, &pips) {
                                 local_use[w.0 as usize] += 1;
@@ -1479,5 +1784,71 @@ mod tests {
                 .iter()
                 .any(|&pid| db.pip_dst(pid) == Some(i3_wire))
         );
+    }
+
+    #[test]
+    fn high_fanout_wave_is_legal_and_bit_exact_across_1_and_4_threads() {
+        let db = ChipDb::mock_grid(8, 8);
+        let arch = MockArch;
+        let mut nl = Netlist::new("high_fanout");
+        let drv = nl.add_cell("drv", "LUT4");
+        let net = nl.add_net("fanout");
+        nl.connect(drv, "F", PortDir::Output, net).unwrap();
+
+        let lut_at = |x: u16, y: u16, z: u16| -> BelId {
+            db.bels
+                .iter()
+                .find(|b| b.kind == "LUT4" && b.coord.x == x && b.coord.y == y && b.z == z)
+                .unwrap()
+                .id
+        };
+        let mut pr0 = PlacedRouted::default();
+        pr0.cell_to_bel.insert(drv, lut_at(0, 0, 0));
+
+        // 24 sinks spread across all 4 quadrants.
+        let mut idx = 0usize;
+        for y in (1..8).step_by(2) {
+            for x in (1..8).step_by(2) {
+                for z in 0..2u16 {
+                    if idx >= 24 {
+                        break;
+                    }
+                    let c = nl.add_cell(format!("s{idx}"), "LUT4");
+                    nl.connect(c, "I0", PortDir::Input, net).unwrap();
+                    pr0.cell_to_bel.insert(c, lut_at(x, y, z));
+                    idx += 1;
+                }
+            }
+        }
+        let packed = PackedDesign::from_netlist(nl);
+
+        let mut serial = pr0.clone();
+        PathFinderRouter::default()
+            .route(&db, &arch, &packed, &mut serial)
+            .unwrap();
+        archcheck(&db, &arch, &packed, &serial).unwrap();
+
+        let mut pr1 = pr0.clone();
+        ParallelPathFinderRouter {
+            max_iters: 32,
+            num_threads: 1,
+        }
+        .route(&db, &arch, &packed, &mut pr1)
+        .unwrap();
+        let mut pr4 = pr0.clone();
+        ParallelPathFinderRouter {
+            max_iters: 32,
+            num_threads: 4,
+        }
+        .route(&db, &arch, &packed, &mut pr4)
+        .unwrap();
+        archcheck(&db, &arch, &packed, &pr1).unwrap();
+        assert_eq!(pr1.net_pips, pr4.net_pips);
+        assert_eq!(pr1.net_pips, serial.net_pips);
+
+        // Verify cached heuristic matches direct computation on a >1024-PIP grid.
+        assert!(db.num_pips() > 1024);
+        assert_eq!(cached_heuristic_per_tile(&db), heuristic_per_tile(&db));
+        assert_eq!(cached_heuristic_per_tile(&db), heuristic_per_tile(&db));
     }
 }
