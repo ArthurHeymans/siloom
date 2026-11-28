@@ -17,19 +17,50 @@ pub(crate) struct PlacementTiming {
     reg_launch_ps: Vec<Option<i32>>,
     /// For each net driven by a combinational cell: `(in_net, in_cell_opt, cell_arc_ps)`.
     comb_fanin: Vec<Vec<(NetId, Option<CellId>, i32)>>,
-    /// For each net: `(sink_cell, is_reg_endpoint, setup_ps)`.
-    net_sinks: Vec<Vec<(CellId, bool, i32)>>,
+    /// For each net: `(sink_cell, is_reg_endpoint, setup_ps, clock_period_ps)`.
+    net_sinks: Vec<Vec<(CellId, bool, i32, Option<i32>)>>,
+    /// Maximum constrained clock period (ps) seen across endpoints, if any.
+    max_clock_period_ps: i32,
 }
 
 impl PlacementTiming {
-    pub fn new(arch: &dyn Arch, nl: &Netlist) -> Self {
+    pub fn with_clock_periods(
+        arch: &dyn Arch,
+        nl: &Netlist,
+        clock_periods: &BTreeMap<NetId, i32>,
+    ) -> Self {
         let num_nets = nl.nets.len();
         let mut net_drv_cell = vec![None; num_nets];
         let mut reg_launch_ps = vec![None; num_nets];
         let mut comb_fanin: Vec<Vec<(NetId, Option<CellId>, i32)>> = vec![Vec::new(); num_nets];
-        let mut net_sinks: Vec<Vec<(CellId, bool, i32)>> = vec![Vec::new(); num_nets];
+        let mut net_sinks: Vec<Vec<(CellId, bool, i32, Option<i32>)>> = vec![Vec::new(); num_nets];
         let mut indeg = vec![0u32; num_nets];
         let mut succs: Vec<Vec<NetId>> = vec![Vec::new(); num_nets];
+        let mut max_clock_period_ps = 0i32;
+
+        // Precompute each register cell's constrained clock period (if any).
+        let cell_clock_period: Vec<Option<i32>> = if clock_periods.is_empty() {
+            vec![None; nl.cells.len()]
+        } else {
+            nl.cells
+                .iter()
+                .map(|cell| {
+                    let kind = nl.interner.resolve(cell.kind);
+                    let mut best: Option<i32> = None;
+                    for p in &cell.ports {
+                        if p.dir == PortDir::Input
+                            && arch.is_clock_port(kind, nl.interner.resolve(p.port))
+                            && let Signal::Net(clk_nid) = p.signal
+                            && let Some(&per) = clock_periods.get(&clk_nid)
+                            && per > 0
+                        {
+                            best = Some(best.map_or(per, |b| b.min(per)));
+                        }
+                    }
+                    best
+                })
+                .collect()
+        };
 
         for net in &nl.nets {
             let ni = net.id.0 as usize;
@@ -71,7 +102,16 @@ impl PlacementTiming {
                 } else {
                     0
                 };
-                net_sinks[ni].push((u.cell, is_reg_ep, setup));
+                let period = if is_reg_ep {
+                    let p = cell_clock_period[u.cell.0 as usize];
+                    if let Some(pv) = p {
+                        max_clock_period_ps = max_clock_period_ps.max(pv);
+                    }
+                    p
+                } else {
+                    None
+                };
+                net_sinks[ni].push((u.cell, is_reg_ep, setup, period));
             }
         }
 
@@ -103,6 +143,7 @@ impl PlacementTiming {
             reg_launch_ps,
             comb_fanin,
             net_sinks,
+            max_clock_period_ps,
         }
     }
 
@@ -172,18 +213,25 @@ impl PlacementTiming {
             arr[ni] = best;
         }
 
-        // Find worst reg-to-reg path delay.
+        // Find worst reg-to-reg path delay and minimum slack across constrained
+        // clock domains so slower passing clocks never steal criticality from
+        // tighter failing clocks.
         let mut worst_reg = 0i32;
+        let mut min_constrained_slack = i32::MAX;
         for &nid in &self.topo_nets {
             let ni = nid.0 as usize;
             let Some(drv_arr) = arr[ni] else {
                 continue;
             };
             let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
-            for &(scell, is_reg_ep, setup) in &self.net_sinks[ni] {
+            for &(scell, is_reg_ep, setup, period_opt) in &self.net_sinks[ni] {
                 if is_reg_ep {
                     let w_ps = Self::est_wire_ps(dcoord, cell_coord(scell));
-                    worst_reg = worst_reg.max(drv_arr + w_ps + setup);
+                    let total = drv_arr + w_ps + setup;
+                    worst_reg = worst_reg.max(total);
+                    if let Some(per) = period_opt {
+                        min_constrained_slack = min_constrained_slack.min(per - total);
+                    }
                 }
             }
         }
@@ -197,10 +245,11 @@ impl PlacementTiming {
             let ni = nid.0 as usize;
             let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
             let mut r = req[ni];
-            for &(scell, is_reg_ep, setup) in &self.net_sinks[ni] {
+            for &(scell, is_reg_ep, setup, period_opt) in &self.net_sinks[ni] {
                 if is_reg_ep {
                     let w_ps = Self::est_wire_ps(dcoord, cell_coord(scell));
-                    r = r.min(worst_reg - setup - w_ps);
+                    let target_per = period_opt.unwrap_or(worst_reg);
+                    r = r.min(target_per - setup - w_ps);
                 }
             }
             req[ni] = r;
@@ -213,14 +262,19 @@ impl PlacementTiming {
             }
         }
 
-        let span = i64::from(worst_reg.max(1));
+        let slack_floor = if min_constrained_slack == i32::MAX {
+            0i64
+        } else {
+            i64::from(min_constrained_slack)
+        };
+        let span = i64::from(worst_reg.max(self.max_clock_period_ps).max(1));
         let mut out = BTreeMap::new();
         for i in 0..self.num_nets {
             if let Some(a) = arr[i]
                 && req[i] < i32::MAX
             {
-                let slack = i64::from(req[i] - a).max(0);
-                let crit = (((span - slack) * 1000) / span).clamp(0, 1000) as u32;
+                let rel_slack = (i64::from(req[i] - a) - slack_floor).max(0);
+                let crit = (((span - rel_slack) * 1000) / span).clamp(0, 1000) as u32;
                 if crit > 0 {
                     out.insert(NetId(i as u32), crit);
                 }

@@ -154,7 +154,8 @@ fn check_single_tile(
                 if si < 8 {
                     slices[si].ff = Some(cid);
                 }
-                let cls_idx = ((z / 2) / 2) as usize;
+                // On GW5A-25A/138C, DFF6/DFF7 share the CLK2/CE2/LSR2 control wires with DFF4/DFF5.
+                let cls_idx = ((z / 2) / 2).min(2) as usize;
                 if cls_idx < 4 {
                     if let Some(prev_cid) = cls_dffs[cls_idx] {
                         if dff_sig(nl, &nl.cells[prev_cid.0 as usize])

@@ -17,13 +17,55 @@ const COST_SCALE: i64 = 1024;
 pub const CRITICALITY_SCALE: u32 = 1000;
 /// Effective criticality cap so congestion is never ignored completely and
 /// PathFinder negotiation still converges for fully critical nets.
-const CRITICALITY_CAP: i64 = 990;
+const CRITICALITY_CAP: i64 = 980;
+/// Iteration-dependent criticality cap for full PathFinder routing.
+///
+/// Early iterations prioritize timing; later iterations progressively hand
+/// priority to congestion resolution so contested critical nets converge
+/// quickly instead of oscillating for dozens of iterations.
+#[inline]
+fn full_crit_cap(iter: usize) -> i64 {
+    match iter {
+        0 => CRITICALITY_CAP,
+        1 => 950,
+        2 => 900,
+        3 => 800,
+        _ => (800 - 150 * (iter as i64 - 3)).max(0),
+    }
+}
+
+/// Iteration-dependent criticality cap for bounded incremental repair.
+#[inline]
+fn incremental_crit_cap(iter: usize) -> i64 {
+    (900 - 180 * iter as i64).max(0)
+}
+
+/// Expanding per-net bounding-box margin by PathFinder iteration.
+///
+/// `route_net` automatically falls back to an unbounded search if the bounded
+/// search cannot connect a sink, so keeping a generous bbox on middle
+/// iterations avoids full-chip A* floods without sacrificing routability.
+#[inline]
+fn bb_margin_for_iter(iter: usize) -> Option<i32> {
+    match iter {
+        0 => Some(4),
+        1 => Some(8),
+        2 => Some(12),
+        3 => Some(16),
+        4..=6 => Some(24),
+        _ => None,
+    }
+}
 /// Maximum Manhattan span (tiles) considered a fabric PIP when computing the
 /// admissible fabric A* heuristic (excludes chip-spanning clock spines).
 const FABRIC_PIP_MAX_SPAN: i64 = 8;
-/// Maximum tree wires seeded per zero-criticality sink when a net's Steiner
-/// tree grows large, avoiding quadratic per-sink reseeding on high-fanout nets.
+/// Maximum tree wires seeded per sink when a net's Steiner tree grows large,
+/// avoiding quadratic per-sink reseeding on high-fanout nets.
 const MAX_ZERO_CRIT_SEEDS: usize = 32;
+/// Nets with more sinks than this tap their existing Steiner tree freely
+/// (`tree_seed_cost = 0`) like clock nets, avoiding chip-wide star-routing
+/// congestion and O(N^2) A* search on high-fanout reset/enable nets.
+const HIGH_FANOUT_FREE_TAP_SINKS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum RouteError {
@@ -353,6 +395,7 @@ struct CostModel<'a> {
     history_fp: &'a [i64],
     pres_fac_fp: i64,
     fabric_h_per_tile: i64,
+    crit_cap: i64,
 }
 
 impl CostModel<'_> {
@@ -366,12 +409,13 @@ impl CostModel<'_> {
             .saturating_mul(hist)
             .saturating_mul(pres)
             .saturating_div(COST_SCALE);
-        if crit == 0 {
+        let eff_crit = crit.min(self.crit_cap);
+        if eff_crit == 0 {
             return cong;
         }
         let s = i64::from(CRITICALITY_SCALE);
-        let mixed = (i128::from(crit) * i128::from(delay)
-            + i128::from(s - crit) * i128::from(cong))
+        let mixed = (i128::from(eff_crit) * i128::from(delay)
+            + i128::from(s - eff_crit) * i128::from(cong))
             / i128::from(s);
         i64::try_from(mixed).unwrap_or(i64::MAX)
     }
@@ -422,7 +466,7 @@ fn astar_to_target(
     let tc = graph.wire_coords[target.0 as usize];
     let (tx, ty) = (i32::from(tc.x), i32::from(tc.y));
 
-    if seed_all_tree || tree.len() <= MAX_ZERO_CRIT_SEEDS * 2 || sink_crit > 0 {
+    if seed_all_tree || tree.len() <= MAX_ZERO_CRIT_SEEDS * 2 {
         for &tw in tree {
             let g = tree_seed_cost(spec.is_clock, sink_crit, s.delay_from_drv[tw.0 as usize]);
             if s.relax(tw, g) {
@@ -436,27 +480,26 @@ fn astar_to_target(
             }
         }
     } else {
-        // High-fanout zero-criticality sink: seed driver + nearest `MAX_ZERO_CRIT_SEEDS`
-        // tree wires deterministically by `(manhattan, WireId)`.
-        let mut ranked: Vec<(u32, WireId)> = tree
+        // High-fanout sink: seed driver + top `MAX_ZERO_CRIT_SEEDS` tree wires
+        // deterministically by `(f, WireId)` so high-fanout nets avoid O(|T|)
+        // heap reseeding per sink while preserving timing-optimal tap selection.
+        let mut ranked: Vec<(i64, WireId, i64)> = tree
             .iter()
             .map(|&tw| {
-                let c = graph.wire_coords[tw.0 as usize];
-                let d = (i32::from(c.x) - tx).unsigned_abs() + (i32::from(c.y) - ty).unsigned_abs();
-                (d, tw)
-            })
-            .collect();
-        let k = MAX_ZERO_CRIT_SEEDS.min(ranked.len());
-        ranked.select_nth_unstable(k - 1);
-        for &(_, tw) in &ranked[..k] {
-            let g = tree_seed_cost(spec.is_clock, sink_crit, s.delay_from_drv[tw.0 as usize]);
-            if s.relax(tw, g) {
+                let g = tree_seed_cost(spec.is_clock, sink_crit, s.delay_from_drv[tw.0 as usize]);
                 let f = g.saturating_add(CostModel::heuristic(
                     h_per_tile,
                     graph.wire_coords[tw.0 as usize],
                     tx,
                     ty,
                 ));
+                (f, tw, g)
+            })
+            .collect();
+        let k = MAX_ZERO_CRIT_SEEDS.min(ranked.len());
+        ranked.select_nth_unstable_by_key(k - 1, |&(f, tw, _)| (f, tw));
+        for &(f, tw, g) in &ranked[..k] {
+            if s.relax(tw, g) {
                 s.heap.push((Reverse(f), Reverse(tw), g));
             }
         }
@@ -542,7 +585,12 @@ fn route_net(
     };
     for idx in 0..spec.sinks.len() {
         let target = spec.sinks[idx];
-        let sink_crit = spec.sink_crit[idx];
+        let raw_sink_crit = spec.sink_crit[idx];
+        let eff_sink_crit = if spec.sinks.len() > HIGH_FANOUT_FREE_TAP_SINKS {
+            0
+        } else {
+            raw_sink_crit.min(cost.crit_cap)
+        };
         let edge_crit = spec.edge_crit[idx];
         if s.tree_stamp[target.0 as usize] == stamp {
             continue;
@@ -550,17 +598,31 @@ fn route_net(
         // Weighted A*: `fabric_h_per_tile` is a conservative lower bound set by
         // span-8 wires (~40 ps/tile vs ~250 ps/tile actual), so mild inflation
         // keeps paths near-optimal while cutting search pops dramatically.
+        // Only genuinely critical sinks need the tighter heuristic; slack-rich
+        // and high-fanout sinks route at full speed.
         let h_per_tile = if spec.is_clock {
             cost.fabric_h_per_tile.saturating_mul(2)
-        } else if sink_crit == 0 {
-            cost.fabric_h_per_tile.saturating_mul(3)
-        } else {
+        } else if eff_sink_crit >= 800 {
             cost.fabric_h_per_tile.saturating_mul(3) / 2
+        } else if eff_sink_crit >= 500 {
+            cost.fabric_h_per_tile.saturating_mul(2)
+        } else {
+            cost.fabric_h_per_tile.saturating_mul(3)
         };
         let fallback_h = cost.fabric_h_per_tile.saturating_mul(2);
-        let restricted = bbox.is_some() || (tree.len() > MAX_ZERO_CRIT_SEEDS * 2 && sink_crit == 0);
+        let restricted = bbox.is_some() || tree.len() > MAX_ZERO_CRIT_SEEDS * 2;
         let found = astar_to_target(
-            graph, spec, cost, s, &tree, stamp, target, sink_crit, edge_crit, h_per_tile, bbox,
+            graph,
+            spec,
+            cost,
+            s,
+            &tree,
+            stamp,
+            target,
+            eff_sink_crit,
+            edge_crit,
+            h_per_tile,
+            bbox,
             false,
         ) || (restricted
             && astar_to_target(
@@ -571,7 +633,7 @@ fn route_net(
                 &tree,
                 stamp,
                 target,
-                sink_crit,
+                eff_sink_crit,
                 edge_crit,
                 fallback_h,
                 None,
@@ -682,12 +744,13 @@ impl RouteState {
         self.staged_pips.insert(spec.id, pips);
     }
 
-    fn cost(&self, graph: &FastRouterGraph<'_>, pres_fac_fp: i64) -> CostModel<'_> {
+    fn cost(&self, graph: &FastRouterGraph<'_>, pres_fac_fp: i64, crit_cap: i64) -> CostModel<'_> {
         CostModel {
             present_use: &self.present_use,
             history_fp: &self.history_fp,
             pres_fac_fp,
             fabric_h_per_tile: graph.fabric_h_per_tile,
+            crit_cap,
         }
     }
 
@@ -697,19 +760,20 @@ impl RouteState {
         graph: &FastRouterGraph<'_>,
         spec: &NetSpec,
         pres_fac_fp: i64,
+        crit_cap: i64,
         scratch: &mut Scratch,
         iter: usize,
     ) -> Result<(), RouteError> {
         self.rip_up(spec.id);
-        let bb_margin = match iter {
-            0 => Some(4),
-            1 => Some(8),
-            2 => Some(12),
-            3 => Some(16),
-            _ => None,
-        };
-        let pips = route_net(graph, spec, &self.cost(graph, pres_fac_fp), scratch, bb_margin)
-            .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
+        let bb_margin = bb_margin_for_iter(iter);
+        let pips = route_net(
+            graph,
+            spec,
+            &self.cost(graph, pres_fac_fp, crit_cap),
+            scratch,
+            bb_margin,
+        )
+        .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
         self.commit(graph, spec, pips);
         Ok(())
     }
@@ -868,10 +932,17 @@ impl RouterCtx {
         let mut pres_fac_fp: i64 = COST_SCALE / 2;
         let mut routed_count = 0usize;
         for iter in 0..max_iters {
+            let crit_cap = full_crit_cap(iter);
             for spec in nets {
                 if self.state.needs_reroute(spec.id) {
-                    self.state
-                        .reroute(graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
+                    self.state.reroute(
+                        graph,
+                        spec,
+                        pres_fac_fp,
+                        crit_cap,
+                        &mut self.scratch,
+                        iter,
+                    )?;
                     routed_count += 1;
                 }
             }
@@ -941,11 +1012,8 @@ impl RouterCtx {
         let mut routed_count = 0usize;
 
         for iter in 0..max_iters {
-            let bb_margin = match iter {
-                0 => Some(4),
-                1 => Some(8),
-                _ => None,
-            };
+            let bb_margin = bb_margin_for_iter(iter);
+            let crit_cap = full_crit_cap(iter);
             let selected: Vec<Vec<bool>> = quad_bins
                 .iter()
                 .map(|bin| bin.iter().map(|s| self.state.needs_reroute(s.id)).collect())
@@ -986,6 +1054,7 @@ impl RouterCtx {
                                 history_fp: hist_snap,
                                 pres_fac_fp,
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
+                                crit_cap,
                             };
                             let pips = route_net(graph, spec, &cost, local_scratch, bb_margin)
                                 .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
@@ -1025,6 +1094,7 @@ impl RouterCtx {
                                 history_fp: hist_snap,
                                 pres_fac_fp,
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
+                                crit_cap,
                             };
                             let pips = route_net(graph, spec, &cost, local_scratch, bb_margin)
                                 .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
@@ -1057,15 +1127,27 @@ impl RouterCtx {
                 .collect();
             conflicted.sort_by_key(|s| route_order(s));
             for spec in conflicted {
-                self.state
-                    .reroute(graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
+                self.state.reroute(
+                    graph,
+                    spec,
+                    pres_fac_fp,
+                    crit_cap,
+                    &mut self.scratch,
+                    iter,
+                )?;
                 routed_count += 1;
             }
 
             for spec in &crossing {
                 if self.state.needs_reroute(spec.id) {
-                    self.state
-                        .reroute(graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
+                    self.state.reroute(
+                        graph,
+                        spec,
+                        pres_fac_fp,
+                        crit_cap,
+                        &mut self.scratch,
+                        iter,
+                    )?;
                     routed_count += 1;
                 }
             }
@@ -1147,21 +1229,47 @@ impl RouterCtx {
         self.scratch.heap_pops = 0;
         self.scratch.edges_relaxed = 0;
 
+        // Protect high-fanout non-dirty nets (clocks, constants, global resets) from
+        // being bumped during bounded incremental repair: bumping a 3,000-sink net
+        // single-threaded would turn a millisecond repair into a full-chip reroute.
+        const PROTECTED_FANOUT: usize = 64;
         for spec in &nets {
             if !dirty_set.contains(&spec.id)
                 && let Some(existing_pips) = pr.net_pips.get(&spec.id)
             {
                 self.state.commit(&graph, spec, existing_pips.clone());
+                if spec.sinks.len() > PROTECTED_FANOUT
+                    && let Some(ws) = self.state.net_wires.get(&spec.id)
+                {
+                    for &w in ws {
+                        let idx = w.0 as usize;
+                        if self.state.history_fp[idx] == 0 {
+                            self.state.history_touched.push(w);
+                        }
+                        self.state.history_fp[idx] = self.state.history_fp[idx]
+                            .saturating_add(COST_SCALE * 256);
+                    }
+                }
             }
         }
 
-        let mut pres_fac_fp: i64 = COST_SCALE / 2;
+        // Start with a strong present-congestion penalty so incremental rip-up routes
+        // around already-committed (especially high-fanout/global) nets instead of
+        // triggering chip-wide rip-up cascades.
+        let mut pres_fac_fp: i64 = COST_SCALE * 8;
         let mut routed_count = 0usize;
         for iter in 0..max_iters {
+            let crit_cap = incremental_crit_cap(iter);
             for spec in &nets {
                 if self.state.needs_reroute(spec.id) {
-                    self.state
-                        .reroute(&graph, spec, pres_fac_fp, &mut self.scratch, iter)?;
+                    self.state.reroute(
+                        &graph,
+                        spec,
+                        pres_fac_fp,
+                        crit_cap,
+                        &mut self.scratch,
+                        iter,
+                    )?;
                     routed_count += 1;
                 }
             }
@@ -1175,7 +1283,7 @@ impl RouterCtx {
                 };
                 return Ok(());
             }
-            pres_fac_fp = pres_fac_fp.saturating_mul(3) / 2;
+            pres_fac_fp = pres_fac_fp.saturating_mul(2);
         }
 
         let bad = nets

@@ -12,7 +12,7 @@ use siloom_arch_ice40::{
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
-use siloom_physdb::{ChipDb, DeviceView, MockArch, archcheck};
+use siloom_physdb::{Arch, ChipDb, DeviceView, MockArch, archcheck};
 use siloom_place::{BaselinePlacer, Placer};
 use siloom_route::{PathFinderRouter, Router};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
@@ -135,6 +135,18 @@ struct GowinArgs {
     /// Auto-promote high-fanout clock nets onto dedicated `BUFG` global spines.
     #[arg(long)]
     auto_bufg: bool,
+    /// Release GW5A dual-purpose I2C pins as GPIO (`PINCFG.I2C`).
+    #[arg(long)]
+    i2c_as_gpio: bool,
+    /// Release GW5A dual-purpose SSPI pins as GPIO (`PINCFG.SSPI`).
+    #[arg(long)]
+    sspi_as_gpio: bool,
+    /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` instead of passthrough `LUT1`s.
+    #[arg(long)]
+    ff_d_from_sel: bool,
+    /// Print the N worst timing endpoints after STA (0 = off).
+    #[arg(long, default_value_t = 0)]
+    report_timing: usize,
     #[command(flatten)]
     common: CommonOptArgs,
 }
@@ -431,7 +443,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         }
         Some(ap) => {
             let raw = fs::read(&args.db)?;
-            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v7-iob-site-pins";
+            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v10-gw5a-sel-site";
             let digest = if is_apycula {
                 let mut key = Vec::with_capacity(
                     raw.len() + GOWIN_IMPORTER_REV.len() + family_code.len() + args.part.len() + 3,
@@ -494,7 +506,10 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
     if args.auto_bufg {
         siloom_arch_gowin::promote_global_clocks(device, &mut netlist)?;
     }
-    let cst = GowinCst::parse(&fs::read_to_string(&args.cst)?)?;
+    let mut cst = GowinCst::parse(&fs::read_to_string(&args.cst)?)?;
+    cst.i2c_as_gpio = args.i2c_as_gpio;
+    cst.sspi_as_gpio = args.sspi_as_gpio;
+    cst.ff_d_from_sel = args.ff_d_from_sel;
     let sdc = match &args.sdc {
         Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
         None => SdcConstraints::default(),
@@ -578,6 +593,98 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         t_pnr.as_millis(),
         t0.elapsed().as_millis()
     );
+    if args.report_timing > 0 {
+        let nl = &outcome.packed.netlist;
+        let mut worst: Vec<(i32, siloom_ir::CellId, &str)> = outcome
+            .report
+            .sink_arrival_max
+            .iter()
+            .filter_map(|((cid, port), &arr)| {
+                let cell = &nl.cells[cid.0 as usize];
+                let kind = nl.interner.resolve(cell.kind);
+                (arch.is_timing_endpoint(nl, cell)
+                    && !arch.is_io_endpoint(nl, cell)
+                    && !arch.is_clock_port(kind, port))
+                .then_some((arr.0, *cid, port.as_str()))
+            })
+            .collect();
+        worst.sort_by_key(|&(arr, cid, _)| (std::cmp::Reverse(arr), cid));
+        println!("siloom gowin top {} slowest endpoints:", args.report_timing.min(worst.len()));
+        for (idx, (arr, cid, port)) in worst.into_iter().take(args.report_timing).enumerate() {
+            let cell = &nl.cells[cid.0 as usize];
+            let kind = nl.interner.resolve(cell.kind);
+            let bel = outcome
+                .pr
+                .cell_to_bel
+                .get(&cid)
+                .and_then(|&b| view.bel_coord(b).map(|c| format!("X{}Y{}/{}", c.x, c.y, device.bel_name(b))))
+                .unwrap_or_else(|| "?".into());
+            println!("  arrival={}ps  {} ({kind}) .{port} @ {bel}", arr, cell.hier_name);
+            if idx == 0 {
+                // Backtrace the #1 slowest path using STA's per-pin arrivals.
+                let mut cur_cid = cid;
+                let mut cur_port = port.to_owned();
+                for _ in 0..40 {
+                    let cur_arr = outcome
+                        .report
+                        .sink_arrival_max
+                        .get(&(cur_cid, cur_port.clone()))
+                        .map_or(0, |d| d.0);
+                    let cur_cell = &nl.cells[cur_cid.0 as usize];
+                    let in_nid = cur_cell.ports.iter().find_map(|p| {
+                        (nl.interner.resolve(p.port) == cur_port)
+                            .then_some(p.signal)
+                            .and_then(|s| match s {
+                                siloom_ir::Signal::Net(n) => Some(n),
+                                _ => None,
+                            })
+                    });
+                    let Some(nid) = in_nid else { break };
+                    let drv_arr = outcome
+                        .report
+                        .driver_arrival_max
+                        .get(&nid)
+                        .map_or(0, |d| d.0);
+                    let wire_ps = cur_arr - drv_arr;
+                    let Some(drv) = &nl.nets[nid.0 as usize].driver else { break };
+                    let dcell = &nl.cells[drv.cell.0 as usize];
+                    let dkind = nl.interner.resolve(dcell.kind);
+                    let dport = nl.interner.resolve(drv.port);
+                    let dbel = outcome
+                        .pr
+                        .cell_to_bel
+                        .get(&drv.cell)
+                        .and_then(|&b| view.bel_coord(b).map(|c| format!("X{}Y{}/{}", c.x, c.y, device.bel_name(b))))
+                        .unwrap_or_else(|| "?".into());
+                    let pips = outcome.pr.net_pips.get(&nid).map_or(0, Vec::len);
+                    println!(
+                        "    <- arr={drv_arr}ps (+{wire_ps}ps wire, {pips}pips) {} ({dkind}) .{dport} @ {dbel}",
+                        dcell.hier_name
+                    );
+                    if arch.is_timing_endpoint(nl, dcell) {
+                        break;
+                    }
+                    let next = dcell
+                        .ports
+                        .iter()
+                        .filter(|p| p.dir == siloom_ir::PortDir::Input)
+                        .filter_map(|p| {
+                            let pname = nl.interner.resolve(p.port).to_owned();
+                            let a = outcome
+                                .report
+                                .sink_arrival_max
+                                .get(&(drv.cell, pname.clone()))
+                                .map(|d| d.0)?;
+                            Some((a, drv.cell, pname))
+                        })
+                        .max_by_key(|&(a, _, _)| a);
+                    let Some((_, nc, np)) = next else { break };
+                    cur_cid = nc;
+                    cur_port = np;
+                }
+            }
+        }
+    }
     Ok(())
 }
 

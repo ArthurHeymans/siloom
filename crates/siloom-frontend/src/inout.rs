@@ -11,6 +11,8 @@
 //! `siloom-frontend` then stitches the triple back into `IOBUF` cells and a single
 //! `PortDir::Inout` top-level port in [`siloom_ir::Netlist`].
 
+use std::collections::BTreeSet;
+
 pub const IN_SUFFIX: &str = "__siloom_in";
 pub const OUT_SUFFIX: &str = "__siloom_out";
 pub const OE_SUFFIX: &str = "__siloom_oe";
@@ -108,9 +110,69 @@ fn parse_inout_port_line(line: &str) -> Option<(&str, String, String, String)> {
     Some((indent, range, name, trailing))
 }
 
+/// Collect all `inout` port names declared in `src`.
+pub fn collect_inout_ports(src: &str) -> Vec<String> {
+    if !src.contains("inout") {
+        return Vec::new();
+    }
+    src.lines()
+        .filter_map(|line| parse_inout_port_line(line).map(|(_, _, name, _)| name))
+        .collect()
+}
+
+/// Parse a named port connection line `.child_port(arg)[,]` where `child_port`
+/// is a known rewritten `inout` port and `arg` is `p` or `p[slice]`.
+fn rewrite_inout_port_conn(
+    line: &str,
+    inout_ports: &[String],
+    child_inout_ports: &BTreeSet<String>,
+) -> Option<String> {
+    let code = line.split("//").next().unwrap_or(line).trim();
+    let rest = code.strip_prefix('.')?;
+    let cp_len = rest.bytes().take_while(|&b| is_ident_char(b)).count();
+    if cp_len == 0 {
+        return None;
+    }
+    let child_port = &rest[..cp_len];
+    if !child_inout_ports.contains(child_port) {
+        return None;
+    }
+    let after_cp = rest[cp_len..].trim_start();
+    let inside = after_cp.strip_prefix('(')?;
+    let close = inside.rfind(')')?;
+    let arg = inside[..close].trim();
+    let trailing = inside[close + 1..].trim();
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+
+    for p in inout_ports {
+        let is_target = arg == p.as_str()
+            || (arg.starts_with(p.as_str()) && arg[p.len()..].trim_start().starts_with('['));
+        if is_target {
+            let slice = &arg[p.len()..];
+            return Some(format!(
+                "{indent}.{child_port}{IN_SUFFIX}({p}{IN_SUFFIX}{slice}),\n\
+                 {indent}.{child_port}{OUT_SUFFIX}({p}{OUT_SUFFIX}{slice}),\n\
+                 {indent}.{child_port}{OE_SUFFIX}({p}{OE_SUFFIX}{slice}){trailing}"
+            ));
+        }
+    }
+    None
+}
+
 /// Rewrite `inout` ports and their `assign P[...] = cond ? data : 'bz;` drivers in `src`.
 /// Returns `None` if `src` has no `inout` ports.
 pub fn rewrite_inout_source(src: &str) -> Option<String> {
+    let local: BTreeSet<String> = collect_inout_ports(src).into_iter().collect();
+    rewrite_inout_source_with_children(src, &local)
+}
+
+/// Rewrite `inout` ports, tri-state assignments, and hierarchical `.child(parent)`
+/// pass-through connections to any port in `child_inout_ports`.
+pub fn rewrite_inout_source_with_children(
+    src: &str,
+    child_inout_ports: &BTreeSet<String>,
+) -> Option<String> {
     if !src.contains("inout") {
         return None;
     }
@@ -133,6 +195,11 @@ pub fn rewrite_inout_source(src: &str) -> Option<String> {
 
         if inout_ports.is_empty() {
             out_lines.push(line.to_owned());
+            continue;
+        }
+
+        if let Some(rw) = rewrite_inout_port_conn(line, &inout_ports, child_inout_ports) {
+            out_lines.push(rw);
             continue;
         }
 

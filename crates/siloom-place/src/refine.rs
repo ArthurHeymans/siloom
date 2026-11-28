@@ -5,8 +5,9 @@ use crate::{
     rng::{XorShift64, exp_neg_q8},
     timing::PlacementTiming,
 };
-use siloom_ir::CellId;
+use siloom_ir::{CellId, NetId};
 use siloom_physdb::{BelId, TileCoord};
+use std::collections::BTreeMap;
 
 pub(crate) struct RelocCtx<'a, 'db> {
     ctx: &'a PlacementCtx<'db>,
@@ -67,19 +68,32 @@ impl RelocCtx<'_, '_> {
         passes: usize,
         seed: u64,
         timing: Option<&PlacementTiming>,
+        ext_crits: &BTreeMap<NetId, u32>,
     ) -> Result<(), PlaceError> {
         let mut weights: Vec<u64> = self.nets.nets.iter().map(|n| n.weight).collect();
         let mut costs: Vec<_> = (0..self.nets.nets.len())
             .map(|n| self.net_cost(state, n, weights[n]))
             .collect();
         let mut trial = Trial::default();
-        self.anneal(state, &mut weights, &mut costs, &mut trial, moves_per_unit, seed, timing)?;
+        self.anneal(
+            state,
+            &mut weights,
+            &mut costs,
+            &mut trial,
+            moves_per_unit,
+            seed,
+            timing,
+            ext_crits,
+        )?;
         for _ in 0..passes {
             let relocated = self.relocate(state, &weights, &mut costs, &mut trial)?;
             let swapped = self.greedy_swaps(state, &weights, &mut costs, &mut trial)?;
             if !relocated && !swapped {
                 break;
             }
+        }
+        if let Some(pt) = timing {
+            self.tighten_critical(state, &mut weights, &mut costs, &mut trial, pt, ext_crits)?;
         }
         Ok(())
     }
@@ -270,6 +284,7 @@ impl RelocCtx<'_, '_> {
         moves_per_unit: usize,
         seed: u64,
         timing: Option<&PlacementTiming>,
+        ext_crits: &BTreeMap<NetId, u32>,
     ) -> Result<(), PlaceError> {
         const STAGES: usize = 24;
         const MAX_MOVES: usize = 300_000;
@@ -316,20 +331,14 @@ impl RelocCtx<'_, '_> {
                     state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);
                 }
                 let crits = pt.placement_criticality(state, &self.ctx.coords);
-                if !crits.is_empty() {
+                if !crits.is_empty() || !ext_crits.is_empty() {
                     for (ni, net) in self.nets.nets.iter().enumerate() {
-                        let c = u64::from(crits.get(&net.id).copied().unwrap_or(0));
-                        let base = if c >= 500 {
-                            1000 + (c * c) / 250
-                        } else {
-                            1000
-                        };
-                        let fanout_div = if net.pins.len() > 8 {
-                            ((net.pins.len() as u64 - 1).isqrt()).max(1)
-                        } else {
-                            1
-                        };
-                        weights[ni] = (base / fanout_div).max(100);
+                        let c = crits
+                            .get(&net.id)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(ext_crits.get(&net.id).copied().unwrap_or(0));
+                        weights[ni] = smooth_crit_weight(c, net.pins.len());
                         costs[ni] = self.net_cost(state, ni, weights[ni]);
                     }
                     total_cost = costs.iter().map(|&c| c as i64).sum();
@@ -484,6 +493,130 @@ impl RelocCtx<'_, '_> {
         Ok(improved)
     }
 
+    /// Targeted critical-path tightening: moves *or swaps* units on high-criticality
+    /// nets (`crit >= 800`) directly into the neighborhood of their criticality-weighted
+    /// median, refreshing in-placer timing between passes so dense regions don't block
+    /// critical cells from converging.
+    fn tighten_critical(
+        &self,
+        state: &mut PhysState,
+        weights: &mut [u64],
+        costs: &mut [u64],
+        trial: &mut Trial,
+        pt: &PlacementTiming,
+        ext_crits: &BTreeMap<NetId, u32>,
+    ) -> Result<(), PlaceError> {
+        const CRIT_MIN: u32 = 800;
+        const PASSES: usize = 3;
+        const MAX_CANDIDATES: usize = 48;
+
+        let (mut px, mut py) = (Vec::new(), Vec::new());
+        for _ in 0..PASSES {
+            let live = pt.placement_criticality(state, &self.ctx.coords);
+            if live.is_empty() && ext_crits.is_empty() {
+                break;
+            }
+            for (ni, net) in self.nets.nets.iter().enumerate() {
+                let c = live
+                    .get(&net.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(ext_crits.get(&net.id).copied().unwrap_or(0));
+                weights[ni] = smooth_crit_weight(c, net.pins.len());
+                costs[ni] = self.net_cost(state, ni, weights[ni]);
+            }
+
+            let mut crit_units: Vec<(u32, usize)> = self
+                .netted
+                .iter()
+                .filter_map(|&i| {
+                    let max_c = self.unit_nets[i]
+                        .iter()
+                        .map(|&ni| {
+                            let nid = self.nets.nets[ni].id;
+                            live.get(&nid)
+                                .copied()
+                                .unwrap_or(0)
+                                .max(ext_crits.get(&nid).copied().unwrap_or(0))
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    (max_c >= CRIT_MIN).then_some((max_c, i))
+                })
+                .collect();
+            if crit_units.is_empty() {
+                break;
+            }
+            crit_units.sort_unstable_by_key(|&(c, i)| (std::cmp::Reverse(c), i));
+
+            let mut improved = false;
+            for (_, i) in crit_units {
+                let unit = &self.ctx.units[i];
+                px.clear();
+                py.clear();
+                for &n in &self.unit_nets[i] {
+                    let net = &self.nets.nets[n];
+                    let w = weights[n];
+                    for &pin in &net.pins {
+                        if !unit.cells().any(|c| c == pin)
+                            && let Some(p) = self.coord(state, pin)
+                        {
+                            px.push((p.x, w));
+                            py.push((p.y, w));
+                        }
+                    }
+                }
+                if px.is_empty() {
+                    continue;
+                }
+                let target = TileCoord {
+                    x: weighted_median(&mut px),
+                    y: weighted_median(&mut py),
+                };
+                let mut scanned = 0usize;
+                let mut best: Option<(i64, BelId, Option<usize>)> = None;
+                for bel in self.nearby_bels(target, 4) {
+                    let partner = self.root_at(state, bel);
+                    let tried = if let Some(j) = partner {
+                        self.try_swap(state, trial, i, j)?
+                    } else {
+                        self.try_move(state, trial, i, bel)?
+                    };
+                    if !tried {
+                        continue;
+                    }
+                    scanned += 1;
+                    let delta = self.score_trial(state, trial, weights, costs);
+                    if delta < 0
+                        && best.is_none_or(|(d, _, _)| delta < d)
+                        && self.legal_trial(state, trial)
+                    {
+                        best = Some((delta, bel, partner));
+                    }
+                    state.rollback(&mut trial.journal);
+                    if scanned == MAX_CANDIDATES {
+                        break;
+                    }
+                }
+                if let Some((_, bel, partner)) = best {
+                    let applied = if let Some(j) = partner {
+                        self.try_swap(state, trial, i, j)?
+                    } else {
+                        self.try_move(state, trial, i, bel)?
+                    };
+                    debug_assert!(applied);
+                    self.score_trial(state, trial, weights, costs);
+                    self.accept_trial(trial, costs);
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn nearby_bels(&self, origin: TileCoord, radius: i32) -> impl Iterator<Item = BelId> + '_ {
         (0..=radius)
             .flat_map(move |r| {
@@ -501,6 +634,21 @@ impl RelocCtx<'_, '_> {
             })
             .flat_map(|(x, y)| self.ctx.tiles.tile_bels(x, y).iter().copied())
     }
+}
+
+/// Smooth, cliff-free criticality weight (`1.0x` at `c=0` up to `11x` at `c=1000`,
+/// attenuated by `1/sqrt(fanout)` for high-fanout nets). Avoiding step discontinuities
+/// prevents `c=805` nets from displacing `c=795` neighbors onto worse paths.
+#[inline]
+fn smooth_crit_weight(crit: u32, pin_count: usize) -> u64 {
+    let c = u64::from(crit.min(1000));
+    let base = 1000 + (c * c * c) / 100_000;
+    let fanout_div = if pin_count > 8 {
+        ((pin_count as u64 - 1).isqrt()).max(1)
+    } else {
+        1
+    };
+    (base / fanout_div).max(100)
 }
 
 fn weighted_median(points: &mut [(u16, u64)]) -> u16 {

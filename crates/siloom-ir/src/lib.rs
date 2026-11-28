@@ -538,6 +538,9 @@ impl Netlist {
 
         // 3. Register cells and wire connections.
         for (cell_name, ycell) in &module.cells {
+            if ycell.kind == "$scopeinfo" {
+                continue;
+            }
             let cid = nl.add_cell(cell_name.clone(), &ycell.kind);
             if let Some(src) = ycell.attributes.get("src").and_then(|v| v.as_str()) {
                 for sp in nl.provenance.parse_yosys_src(src) {

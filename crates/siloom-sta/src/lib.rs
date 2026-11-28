@@ -89,11 +89,46 @@ impl SdcConstraints {
                                     "create_clock {other}"
                                 )));
                             }
+                            other if other.starts_with('[') => {
+                                if target.is_some() {
+                                    return Err(SdcError::Malformed(line.to_owned()));
+                                }
+                                let mut expr = other.to_owned();
+                                while !expr.ends_with(']') {
+                                    i += 1;
+                                    let next = toks
+                                        .get(i)
+                                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                                    expr.push(' ');
+                                    expr.push_str(next);
+                                }
+                                let inner = expr
+                                    .strip_prefix('[')
+                                    .and_then(|s| s.strip_suffix(']'))
+                                    .unwrap_or("")
+                                    .trim();
+                                let parts: Vec<&str> = inner.split_whitespace().collect();
+                                if parts.len() != 2
+                                    || !matches!(parts[0], "get_nets" | "get_ports" | "get_pins")
+                                {
+                                    return Err(SdcError::Malformed(line.to_owned()));
+                                }
+                                let clean = parts[1]
+                                    .trim_matches(|c| matches!(c, '{' | '}' | '"'));
+                                if clean.is_empty() {
+                                    return Err(SdcError::Malformed(line.to_owned()));
+                                }
+                                target = Some(clean.to_owned());
+                            }
                             other => {
                                 if target.is_some() {
                                     return Err(SdcError::Malformed(line.to_owned()));
                                 }
-                                target = Some(other.to_owned());
+                                let clean = other.trim_matches(|c| matches!(c, '{' | '}' | '"'));
+                                if clean.is_empty() {
+                                    return Err(SdcError::Malformed(line.to_owned()));
+                                }
+                                target = Some(clean.to_owned());
                             }
                         }
                         i += 1;
@@ -306,141 +341,175 @@ impl StaEngine {
             max: DelayPs(best_max),
         }
     }
+}
 
+type ResolvedClocks = (
+    HashMap<NetId, (String, i32)>,
+    Vec<String>,
+    BTreeMap<String, i32>,
+);
+
+/// Resolve all SDC `create_clock` targets and propagate them through
+/// architecture-declared clock buffers and generated-clock primitives (PLLs).
+fn resolve_clocks_internal(
+    arch: &dyn Arch,
+    netlist: &Netlist,
+    sdc: &SdcConstraints,
+) -> ResolvedClocks {
+    // Resolve each SDC clock target to its net in the netlist:
+    // check top-level port names first (handles Yosys net aliases), then net hier_names.
+    let mut net_name_to_id: HashMap<String, NetId> = HashMap::new();
+    for n in &netlist.nets {
+        net_name_to_id.insert(n.hier_name.clone(), n.id);
+    }
+    for tp in &netlist.top_ports {
+        for (bit_idx, sig) in tp.bits.iter().enumerate() {
+            if let Signal::Net(nid) = *sig {
+                let pname = if tp.bits.len() == 1 {
+                    tp.name.clone()
+                } else {
+                    format!("{}[{bit_idx}]", tp.name)
+                };
+                net_name_to_id.insert(pname, nid);
+            }
+        }
+    }
+    let mut net_to_clock: HashMap<NetId, (String, i32)> = HashMap::new();
+    let mut unmatched_clocks = Vec::new();
+    for clk in sdc.clocks.values() {
+        if let Some(&nid) = net_name_to_id.get(clk.target.as_str()) {
+            net_to_clock
+                .entry(nid)
+                .and_modify(|(name, p)| {
+                    if clk.period_ps < *p {
+                        *name = clk.name.clone();
+                        *p = clk.period_ps;
+                    }
+                })
+                .or_insert_with(|| (clk.name.clone(), clk.period_ps));
+        } else {
+            unmatched_clocks.push(clk.target.clone());
+        }
+    }
+
+    // Propagate clock constraints through architecture-declared input/clock buffers
+    // and clock-generating cells (e.g. PLLs / dividers) via BFS worklist:
+    // - User SDC `create_clock` nets are never overwritten.
+    // - Each non-SDC net is visited at most once, so chains of any length propagate
+    //   completely regardless of cell order and cycles cannot shrink periods.
+    let sdc_clock_nets: HashSet<NetId> = net_to_clock.keys().copied().collect();
+    let mut derived_clocks: BTreeMap<String, i32> = BTreeMap::new();
+    let find_port_net = |cell: &siloom_ir::Cell, port_name: &str| -> Option<NetId> {
+        cell.ports.iter().find_map(|p| {
+            if netlist.interner.resolve(p.port) == port_name {
+                match p.signal {
+                    Signal::Net(n) => Some(n),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    };
+    // Pre-index clock-propagating edges: input_net -> Vec<(out_net, mul, den, is_generated)>.
+    let mut clk_edges: HashMap<NetId, Vec<(NetId, u64, u64, bool)>> = HashMap::new();
+    for cell in &netlist.cells {
+        let kind = netlist.interner.resolve(cell.kind);
+        if let Some((in_name, out_name)) = arch.clock_buffer_ports(kind)
+            && let (Some(in_n), Some(out_n)) =
+                (find_port_net(cell, in_name), find_port_net(cell, out_name))
+        {
+            clk_edges.entry(in_n).or_default().push((out_n, 1, 1, false));
+        }
+        for (in_name, out_name, mul, den) in arch.generated_clocks(kind, &cell.params) {
+            if mul == 0 || den == 0 {
+                continue;
+            }
+            if let (Some(in_n), Some(out_n)) =
+                (find_port_net(cell, in_name), find_port_net(cell, out_name))
+            {
+                clk_edges
+                    .entry(in_n)
+                    .or_default()
+                    .push((out_n, mul, den, true));
+            }
+        }
+    }
+    let mut worklist: VecDeque<NetId> = {
+        let mut seeds: Vec<NetId> = net_to_clock.keys().copied().collect();
+        seeds.sort_by_key(|n| n.0);
+        seeds.into()
+    };
+    let mut expanded: HashSet<NetId> = HashSet::new();
+    while let Some(in_n) = worklist.pop_front() {
+        if !expanded.insert(in_n) {
+            continue;
+        }
+        let Some((base_clk, per)) = net_to_clock.get(&in_n).cloned() else {
+            continue;
+        };
+        if per <= 0 {
+            continue;
+        }
+        let Some(edges) = clk_edges.get(&in_n) else {
+            continue;
+        };
+        for &(out_n, mul, den, is_gen) in edges {
+            // Never overwrite an explicit SDC clock root or revisit an already-expanded net.
+            if sdc_clock_nets.contains(&out_n) || expanded.contains(&out_n) {
+                continue;
+            }
+            let out_per = if is_gen {
+                ((per as u128).saturating_mul(den as u128) / (mul as u128))
+                    .clamp(1, i32::MAX as u128) as i32
+            } else {
+                per
+            };
+            let improves = net_to_clock
+                .get(&out_n)
+                .is_none_or(|(_, cur)| out_per < *cur);
+            if improves {
+                if is_gen {
+                    let out_net_name = &netlist.nets[out_n.0 as usize].hier_name;
+                    let derived_name = format!("{base_clk}->{out_net_name}");
+                    net_to_clock.insert(out_n, (derived_name.clone(), out_per));
+                    derived_clocks
+                        .entry(derived_name)
+                        .and_modify(|p| *p = (*p).min(out_per))
+                        .or_insert(out_per);
+                } else {
+                    net_to_clock.insert(out_n, (base_clk.clone(), out_per));
+                }
+                worklist.push_back(out_n);
+            }
+        }
+    }
+    (net_to_clock, unmatched_clocks, derived_clocks)
+}
+
+/// Resolve per-clock-net periods (ps) from SDC constraints and architecture
+/// clock buffers / generated clocks (e.g. PLLs), for multi-clock placement.
+pub fn resolve_clock_periods(
+    arch: &dyn Arch,
+    netlist: &Netlist,
+    sdc: &SdcConstraints,
+) -> BTreeMap<NetId, i32> {
+    let (net_to_clock, _, _) = resolve_clocks_internal(arch, netlist, sdc);
+    net_to_clock
+        .into_iter()
+        .map(|(nid, (_, per))| (nid, per))
+        .collect()
+}
+
+impl StaEngine {
     fn build_report(
         &self,
         arch: &dyn Arch,
         netlist: &Netlist,
         sdc: &SdcConstraints,
     ) -> TimingReport {
-        // Resolve each SDC clock target to its net in the netlist:
-        // check top-level port names first (handles Yosys net aliases), then net hier_names.
-        let mut net_name_to_id: HashMap<String, NetId> = HashMap::new();
-        for n in &netlist.nets {
-            net_name_to_id.insert(n.hier_name.clone(), n.id);
-        }
-        for tp in &netlist.top_ports {
-            for (bit_idx, sig) in tp.bits.iter().enumerate() {
-                if let Signal::Net(nid) = *sig {
-                    let pname = if tp.bits.len() == 1 {
-                        tp.name.clone()
-                    } else {
-                        format!("{}[{bit_idx}]", tp.name)
-                    };
-                    net_name_to_id.insert(pname, nid);
-                }
-            }
-        }
-        let mut net_to_clock: HashMap<NetId, (String, i32)> = HashMap::new();
-        let mut unmatched_clocks = Vec::new();
-        for clk in sdc.clocks.values() {
-            if let Some(&nid) = net_name_to_id.get(clk.target.as_str()) {
-                net_to_clock
-                    .entry(nid)
-                    .and_modify(|(name, p)| {
-                        if clk.period_ps < *p {
-                            *name = clk.name.clone();
-                            *p = clk.period_ps;
-                        }
-                    })
-                    .or_insert_with(|| (clk.name.clone(), clk.period_ps));
-            } else {
-                unmatched_clocks.push(clk.target.clone());
-            }
-        }
-
-        // Propagate clock constraints through architecture-declared input/clock buffers
-        // and clock-generating cells (e.g. PLLs / dividers) via BFS worklist:
-        // - User SDC `create_clock` nets are never overwritten.
-        // - Each non-SDC net is visited at most once, so chains of any length propagate
-        //   completely regardless of cell order and cycles cannot shrink periods.
-        let sdc_clock_nets: HashSet<NetId> = net_to_clock.keys().copied().collect();
-        let mut derived_clocks: BTreeMap<String, i32> = BTreeMap::new();
-        let find_port_net = |cell: &siloom_ir::Cell, port_name: &str| -> Option<NetId> {
-            cell.ports.iter().find_map(|p| {
-                if netlist.interner.resolve(p.port) == port_name {
-                    match p.signal {
-                        Signal::Net(n) => Some(n),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            })
-        };
-        // Pre-index clock-propagating edges: input_net -> Vec<(out_net, mul, den, is_generated)>.
-        let mut clk_edges: HashMap<NetId, Vec<(NetId, u64, u64, bool)>> = HashMap::new();
-        for cell in &netlist.cells {
-            let kind = netlist.interner.resolve(cell.kind);
-            if let Some((in_name, out_name)) = arch.clock_buffer_ports(kind)
-                && let (Some(in_n), Some(out_n)) =
-                    (find_port_net(cell, in_name), find_port_net(cell, out_name))
-            {
-                clk_edges.entry(in_n).or_default().push((out_n, 1, 1, false));
-            }
-            for (in_name, out_name, mul, den) in arch.generated_clocks(kind, &cell.params) {
-                if mul == 0 || den == 0 {
-                    continue;
-                }
-                if let (Some(in_n), Some(out_n)) =
-                    (find_port_net(cell, in_name), find_port_net(cell, out_name))
-                {
-                    clk_edges
-                        .entry(in_n)
-                        .or_default()
-                        .push((out_n, mul, den, true));
-                }
-            }
-        }
-        let mut worklist: VecDeque<NetId> = {
-            let mut seeds: Vec<NetId> = net_to_clock.keys().copied().collect();
-            seeds.sort_by_key(|n| n.0);
-            seeds.into()
-        };
-        let mut expanded: HashSet<NetId> = HashSet::new();
-        while let Some(in_n) = worklist.pop_front() {
-            if !expanded.insert(in_n) {
-                continue;
-            }
-            let Some((base_clk, per)) = net_to_clock.get(&in_n).cloned() else {
-                continue;
-            };
-            if per <= 0 {
-                continue;
-            }
-            let Some(edges) = clk_edges.get(&in_n) else {
-                continue;
-            };
-            for &(out_n, mul, den, is_gen) in edges {
-                // Never overwrite an explicit SDC clock root or revisit an already-expanded net.
-                if sdc_clock_nets.contains(&out_n) || expanded.contains(&out_n) {
-                    continue;
-                }
-                let out_per = if is_gen {
-                    ((per as u128).saturating_mul(den as u128) / (mul as u128))
-                        .clamp(1, i32::MAX as u128) as i32
-                } else {
-                    per
-                };
-                let improves = net_to_clock
-                    .get(&out_n)
-                    .is_none_or(|(_, cur)| out_per < *cur);
-                if improves {
-                    if is_gen {
-                        let out_net_name = &netlist.nets[out_n.0 as usize].hier_name;
-                        let derived_name = format!("{base_clk}->{out_net_name}");
-                        net_to_clock.insert(out_n, (derived_name.clone(), out_per));
-                        derived_clocks
-                            .entry(derived_name)
-                            .and_modify(|p| *p = (*p).min(out_per))
-                            .or_insert(out_per);
-                    } else {
-                        net_to_clock.insert(out_n, (base_clk.clone(), out_per));
-                    }
-                    worklist.push_back(out_n);
-                }
-            }
-        }
+        let (net_to_clock, unmatched_clocks, derived_clocks) =
+            resolve_clocks_internal(arch, netlist, sdc);
 
         // Compute topological net order (combinational DAG) and propagate whether
         // each net is launched from a register (non-I/O timing endpoint).
@@ -674,9 +743,9 @@ impl StaEngine {
         let slack_floor = if min_constrained_slack == i32::MAX {
             0i64
         } else {
-            i64::from(min_constrained_slack.max(0))
+            i64::from(min_constrained_slack)
         };
-        let norm_span = i64::from(ref_period.max(1));
+        let norm_span = i64::from(worst_reg_max.max(ref_period).max(1));
         for (key, &slack) in &sink_slack_ps {
             let rel_slack = i64::from(slack) - slack_floor;
             let crit = if rel_slack <= 0 {
@@ -1339,5 +1408,64 @@ mod tests {
         let mut sta = StaEngine::default();
         let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
         assert_eq!(rep.sink_criticality[&(d1, "D".into())], 1000);
+    }
+
+    #[test]
+    fn sdc_parses_tcl_get_nets_and_get_ports_targets() {
+        let sdc = SdcConstraints::parse_subset(
+            "create_clock -name clk -period 8.333 [get_nets {clk}]\n\
+             create_clock -name spi_clk -period 14.286 [get_ports {spi_clk_pin}]\n",
+        )
+        .unwrap();
+        assert_eq!(sdc.clocks["clk"].target, "clk");
+        assert_eq!(sdc.clocks["clk"].period_ps, 8333);
+        assert_eq!(sdc.clocks["spi_clk"].target, "spi_clk_pin");
+        assert_eq!(sdc.clocks["spi_clk"].period_ps, 14286);
+    }
+
+    #[test]
+    fn negative_slack_criticality_ranks_worst_path_above_less_negative_paths() {
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = MockArch;
+        let mut nl = Netlist::new("neg_slack_rank");
+        let clk = nl.add_net("clk");
+        let q0 = nl.add_net("q0");
+        let l1_out = nl.add_net("l1_out");
+        let l2_out = nl.add_net("l2_out");
+
+        let d0 = nl.add_cell("d0", "DFF");
+        let d_short = nl.add_cell("d_short", "DFF");
+        let d_long = nl.add_cell("d_long", "DFF");
+        let l1 = nl.add_cell("l1", "LUT4");
+        let l2 = nl.add_cell("l2", "LUT4");
+
+        nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d0, "Q", PortDir::Output, q0).unwrap();
+        // Short failing path: 1 LUT
+        nl.connect(l1, "I0", PortDir::Input, q0).unwrap();
+        nl.connect(l1, "F", PortDir::Output, l1_out).unwrap();
+        nl.connect(d_short, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d_short, "D", PortDir::Input, l1_out).unwrap();
+        // Longer failing path: 2 LUTs
+        nl.connect(l2, "I0", PortDir::Input, l1_out).unwrap();
+        nl.connect(l2, "F", PortDir::Output, l2_out).unwrap();
+        nl.connect(d_long, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d_long, "D", PortDir::Input, l2_out).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        // Tight period (0.1 ns = 100 ps) so both paths have negative slack.
+        let sdc = SdcConstraints::parse_subset("create_clock -period 0.1 clk").unwrap();
+        let mut sta = StaEngine::default();
+        let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+
+        assert!(rep.wns_ps < 0);
+        let c_long = rep.sink_criticality[&(d_long, "D".into())];
+        let c_short = rep.sink_criticality[&(d_short, "D".into())];
+        assert_eq!(c_long, 1000);
+        assert!(
+            c_short < c_long,
+            "less-negative path ({c_short}) must rank strictly below worst path ({c_long})"
+        );
     }
 }

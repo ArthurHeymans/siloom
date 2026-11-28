@@ -327,7 +327,7 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         let nets = SteeringNets::new(&MockArch, &packed.netlist, &BTreeMap::new());
         // No post-anneal refinement: only an SA swap can improve this fixture.
         RelocCtx::new(&ctx, &nets)
-            .run(&mut state, 64, 0, 3, None)
+            .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
             .unwrap();
         assert_eq!(state.hpwl(&db, &packed.netlist), 2);
         assert_eq!(state.cell_to_bel[a.0 as usize], Some(bel(1, 0)));
@@ -479,4 +479,60 @@ fn global_and_refinement_favor_a_critical_net_deterministically() {
         );
         assert_eq!(s.cell_to_bel, repeat.cell_to_bel);
     }
+}
+
+#[test]
+fn multi_clock_placement_timing_prioritizes_tighter_failing_domain() {
+    use siloom_ir::PortDir;
+    use siloom_physdb::{ChipDb, MockArch};
+
+    let db = ChipDb::mock_grid(4, 2);
+    let mut nl = Netlist::new("multi_clk");
+    let clk_fast = nl.add_net("clk_fast");
+    let clk_slow = nl.add_net("clk_slow");
+    let f_q = nl.add_net("f_q");
+    let f_l = nl.add_net("f_l");
+    let s_q = nl.add_net("s_q");
+    let s_l1 = nl.add_net("s_l1");
+    let s_l2 = nl.add_net("s_l2");
+
+    // Fast clock domain (period 1000 ps): 1 LUT path
+    let f0 = nl.add_cell("f0", "DFF");
+    let fl = nl.add_cell("fl", "LUT4");
+    let f1 = nl.add_cell("f1", "DFF");
+    nl.connect(f0, "CLK", PortDir::Input, clk_fast).unwrap();
+    nl.connect(f0, "Q", PortDir::Output, f_q).unwrap();
+    nl.connect(fl, "I0", PortDir::Input, f_q).unwrap();
+    nl.connect(fl, "F", PortDir::Output, f_l).unwrap();
+    nl.connect(f1, "CLK", PortDir::Input, clk_fast).unwrap();
+    nl.connect(f1, "D", PortDir::Input, f_l).unwrap();
+
+    // Slow clock domain (period 10000 ps): 2 LUT path (longer raw delay, but passing!)
+    let s0 = nl.add_cell("s0", "DFF");
+    let sl1 = nl.add_cell("sl1", "LUT4");
+    let sl2 = nl.add_cell("sl2", "LUT4");
+    let s1 = nl.add_cell("s1", "DFF");
+    nl.connect(s0, "CLK", PortDir::Input, clk_slow).unwrap();
+    nl.connect(s0, "Q", PortDir::Output, s_q).unwrap();
+    nl.connect(sl1, "I0", PortDir::Input, s_q).unwrap();
+    nl.connect(sl1, "F", PortDir::Output, s_l1).unwrap();
+    nl.connect(sl2, "I0", PortDir::Input, s_l1).unwrap();
+    nl.connect(sl2, "F", PortDir::Output, s_l2).unwrap();
+    nl.connect(s1, "CLK", PortDir::Input, clk_slow).unwrap();
+    nl.connect(s1, "D", PortDir::Input, s_l2).unwrap();
+
+    let packed = PackedDesign::from_netlist(nl);
+    let mut clock_periods = BTreeMap::new();
+    clock_periods.insert(clk_fast, 1000);
+    clock_periods.insert(clk_slow, 10000);
+
+    let state = AnalyticalPlacer::default()
+        .place_with_options(&db, &MockArch, &packed, 1, &BTreeMap::new(), &clock_periods)
+        .unwrap();
+    let crits = placement_net_criticality_with_clocks(&db, &MockArch, &packed, &state, &clock_periods);
+    assert_eq!(crits[&f_l], 1000, "tighter fast clock path must be crit=1000");
+    assert!(
+        crits.get(&s_l2).copied().unwrap_or(0) < crits[&f_l],
+        "passing slow clock path must rank below failing fast clock path"
+    );
 }

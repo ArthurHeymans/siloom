@@ -362,6 +362,9 @@ impl GowinDevice {
         let mut gsr_bel: Option<(usize, usize, String)> = None;
         let mut osc_bel: Option<(usize, usize, String)> = None;
         let mut bufg_bels: HashMap<(usize, usize), Vec<String>> = HashMap::new();
+        let mut plla_bels: HashMap<(usize, usize), BTreeMap<String, String>> = HashMap::new();
+        let mut pincfg_bels: HashMap<(usize, usize), BTreeMap<String, String>> = HashMap::new();
+        let mut hclk_pips: HashMap<(usize, usize), BTreeMap<String, Vec<String>>> = HashMap::new();
         if let Some(ef_map) = map_get(&root, "extra_func").and_then(Value::as_map) {
             for (k, v) in ef_map {
                 let Some(coord) = k.as_array() else { continue };
@@ -404,6 +407,56 @@ impl GowinDevice {
                         .collect();
                     if !wires.is_empty() {
                         bufg_bels.insert((ru, cu), wires);
+                    }
+                }
+                if let Some(pll_v) = map_get(v, "pll") {
+                    let mut pm = BTreeMap::new();
+                    for sub in ["inputs", "outputs"] {
+                        if let Some(m) = map_get(pll_v, sub).and_then(Value::as_map) {
+                            for (pk, pv) in m {
+                                if let (Some(pn), Some(wn)) = (pk.as_str(), pv.as_str()) {
+                                    pm.insert(pn.to_owned(), wn.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if !pm.is_empty() {
+                        plla_bels.insert((ru, cu), pm);
+                    }
+                }
+                if let Some(pc_ins) = map_get(v, "pincfg")
+                    .and_then(|p| map_get(p, "ins"))
+                    .and_then(Value::as_map)
+                {
+                    let mut pm = BTreeMap::new();
+                    for (pk, pv) in pc_ins {
+                        if let (Some(pn), Some(wn)) = (pk.as_str(), pv.as_str()) {
+                            pm.insert(pn.to_owned(), wn.to_owned());
+                        }
+                    }
+                    if !pm.is_empty() {
+                        pincfg_bels.insert((ru, cu), pm);
+                    }
+                }
+                if let Some(hp_map) = map_get(v, "hclk_pips").and_then(Value::as_map) {
+                    let mut out = BTreeMap::new();
+                    for (dk, dv) in hp_map {
+                        let Some(dst) = dk.as_str() else { continue };
+                        let mut srcs = Vec::new();
+                        if let Some(sm) = dv.as_map() {
+                            for (sk, _) in sm {
+                                if let Some(s) = sk.as_str() {
+                                    srcs.push(s.to_owned());
+                                }
+                            }
+                        }
+                        srcs.sort();
+                        if !srcs.is_empty() {
+                            out.insert(dst.to_owned(), srcs);
+                        }
+                    }
+                    if !out.is_empty() {
+                        hclk_pips.insert((ru, cu), out);
                     }
                 }
             }
@@ -756,6 +809,23 @@ impl GowinDevice {
                                     delay: DelayPair::uniform(0),
                                 });
                             }
+                            let sel_name = format!("SEL{idx}");
+                            if t.pips.contains_key(&sel_name) {
+                                let sel_w = get_wire(r, c, &sel_name);
+                                if sel_w != xd_w && seen_pips.insert((sel_w, xd_w)) {
+                                    pips.push(GowinPip {
+                                        src: sel_w,
+                                        dst: xd_w,
+                                        tile: TileCoord {
+                                            x: c as u16,
+                                            y: r as u16,
+                                        },
+                                        dst_local: format!("XD{idx}"),
+                                        src_local: sel_name,
+                                        delay: DelayPair::uniform(0),
+                                    });
+                                }
+                            }
                         }
                     } else if let Some(rest) = bname.strip_prefix("ALU") {
                         if let Ok(idx) = rest.parse::<u16>() {
@@ -854,6 +924,26 @@ impl GowinDevice {
                     }
                 }
 
+                // GW5A `PLLA` BEL from `extra_func[(r, c)]["pll"]`.
+                if let Some(pm) = plla_bels.get(&(r, c))
+                    && !disabled_plls.contains(&(r, c))
+                {
+                    let mut pins = BTreeMap::new();
+                    for (pn, wn) in pm {
+                        pins.insert(pn.clone(), get_wire(r, c, wn));
+                    }
+                    push_bel(c as u16, r as u16, crate::PLL_Z, "PLLA", "PLL", pins);
+                }
+
+                // GW5A `PINCFG` BEL from `extra_func[(r, c)]["pincfg"]`.
+                if let Some(pm) = pincfg_bels.get(&(r, c)) {
+                    let mut pins = BTreeMap::new();
+                    for (pn, wn) in pm {
+                        pins.insert(pn.clone(), get_wire(r, c, wn));
+                    }
+                    push_bel(c as u16, r as u16, crate::PINCFG_Z, "PINCFG", "PINCFG", pins);
+                }
+
                 // Wide-LUT muxes are not Apycula BELs: synthesize them once per logic
                 // tile (8 LUTs + ALUs), exactly as nextpnr `create_logic_tiletype`.
                 if t.bels.contains_key("ALU0") && (0..8).all(|i| t.bels.contains_key(&format!("LUT{i}"))) {
@@ -866,9 +956,18 @@ impl GowinDevice {
                     }
                 }
 
-                for pip_map in [&t.pips, &t.clock_pips] {
+                let bufg_gate_wires = bufg_bels.get(&(r, c));
+                for pip_map in [Some(&t.pips), Some(&t.clock_pips), hclk_pips.get(&(r, c))]
+                    .into_iter()
+                    .flatten()
+                {
                     for (dst_w, srcs) in pip_map {
                         if dst_w == "VCC" || dst_w == "VSS" {
+                            continue;
+                        }
+                        // Never allow fabric nets to bypass a `BUFG` clock-gate BEL:
+                        // entry into a clock-gate wire must go through its `BUFG{i}` BEL.
+                        if bufg_gate_wires.is_some_and(|ws| ws.iter().any(|w| w == dst_w)) {
                             continue;
                         }
                         let dst_id = get_wire(r, c, dst_w);

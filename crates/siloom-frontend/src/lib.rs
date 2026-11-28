@@ -129,6 +129,9 @@ where
         driver = driver.top(top);
     }
     let mut pass_args: Vec<String> = Vec::new();
+    let mut hdl_files: Vec<(String, String)> = Vec::new();
+    let mut child_inout_ports: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut all_text = String::new();
     for raw in args {
         let s = raw.as_ref();
@@ -142,12 +145,20 @@ where
                 .map_err(|e| FrontendError::Driver(format!("cannot read `{s}`: {e}")))?;
             all_text.push_str(&text);
             all_text.push('\n');
-            if let Some(rewritten) = inout::rewrite_inout_source(&text) {
-                driver = driver.add_source(s.to_owned(), rewritten);
-                continue;
-            }
+            child_inout_ports.extend(inout::collect_inout_ports(&text));
+            hdl_files.push((s.to_owned(), text));
+            continue;
         }
         pass_args.push(s.to_owned());
+    }
+    for (s, text) in hdl_files {
+        if let Some(rewritten) =
+            inout::rewrite_inout_source_with_children(&text, &child_inout_ports)
+        {
+            driver = driver.add_source(s, rewritten);
+        } else {
+            pass_args.push(s);
+        }
     }
     if !pass_args.is_empty() {
         driver

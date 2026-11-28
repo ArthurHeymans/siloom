@@ -859,8 +859,10 @@ pub const BUFG_Z: u16 = 76;
 pub const BSRAM_Z: u16 = 100;
 /// `z` of `OSC*` BELs (matches nextpnr `gowin_arch_gen.py` `OSC_Z = 274`).
 pub const OSC_Z: u16 = 274;
-/// `z` of `PLL` (`rPLL`/`PLLVR`) BELs (matches nextpnr `gowin_arch_gen.py` `PLL_Z = 275`).
+/// `z` of `PLL` (`rPLL`/`PLLVR`/`PLLA`) BELs (matches nextpnr `gowin_arch_gen.py` `PLL_Z = 275`).
 pub const PLL_Z: u16 = 275;
+/// `z` of GW5A `PINCFG` BEL.
+pub const PINCFG_Z: u16 = 903;
 /// Base `z` of DSP multiplier BELs (`MULT18X18_0_0_Z = 520` in nextpnr `gowin_arch_gen.py`).
 pub const DSP_BASE_Z: u16 = 520;
 
@@ -1542,14 +1544,23 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "SDP"
                 | "SDPB"
                 | "SDPX9B"
+                | "DP"
+                | "DPB"
+                | "DPX9B"
                 | "rPLL"
                 | "PLLVR"
+                | "PLLA"
+                | "PINCFG"
                 | "GSR"
         ) && !is_gowin_osc(kind.as_str())
             && !is_gowin_dsp(kind.as_str())
         {
             continue;
         }
+        let is_bsram = matches!(
+            kind.as_str(),
+            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B"
+        );
         for pi in 0..nl.cells[ci].ports.len() {
             let p = nl.cells[ci].ports[pi].clone();
             let Signal::Const(cb) = p.signal else {
@@ -1559,6 +1570,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
             let one = match (p.dir, cb) {
                 (PortDir::Input, siloom_ir::ConstBit::Zero) => false,
                 (PortDir::Input, siloom_ir::ConstBit::One) => true,
+                (PortDir::Input, siloom_ir::ConstBit::X) if is_bsram => false,
                 _ => {
                     return Err(PackError::Failed(format!(
                         "unsupported constant {cb:?} on {kind} `{}` port `{pname}`",
@@ -1623,8 +1635,12 @@ impl Arch for GowinArch {
                 | "SDP"
                 | "SDPB"
                 | "SDPX9B"
+                | "DP"
+                | "DPB"
+                | "DPX9B"
                 | "rPLL"
                 | "PLLVR"
+                | "PLLA"
         ) || is_gowin_dff(kind)
             || is_gowin_osc(kind)
             || (is_gowin_dsp(kind) && is_registered_dsp(cell))
@@ -1646,6 +1662,56 @@ impl Arch for GowinArch {
         cell_kind: &str,
         params: &BTreeMap<String, String>,
     ) -> Vec<(&'static str, &'static str, u64, u64)> {
+        if cell_kind == "PLLA" {
+            if let Some(fb) = params.get("CLKFB_SEL")
+                && !fb.eq_ignore_ascii_case("internal")
+            {
+                return Vec::new();
+            }
+            let parse_or_default = |k: &str, def: u64| -> Option<u64> {
+                match params.get(k) {
+                    Some(v) => parse_int_param(v),
+                    None => Some(def),
+                }
+            };
+            if parse_or_default("MDIV_FRAC_SEL", 0) != Some(0)
+                || parse_or_default("ODIV0_FRAC_SEL", 0) != Some(0)
+            {
+                return Vec::new();
+            }
+            let (Some(idiv), Some(mdiv)) = (
+                parse_or_default("IDIV_SEL", 1),
+                parse_or_default("MDIV_SEL", 1),
+            ) else {
+                return Vec::new();
+            };
+            if idiv == 0 || mdiv == 0 {
+                return Vec::new();
+            }
+            const OUT_PORTS: [&str; 7] = [
+                "CLKOUT0", "CLKOUT1", "CLKOUT2", "CLKOUT3", "CLKOUT4", "CLKOUT5", "CLKOUT6",
+            ];
+            let mut out = Vec::new();
+            for (i, &port) in OUT_PORTS.iter().enumerate() {
+                let en_key = format!("CLKOUT{i}_EN");
+                let enabled = match params.get(&en_key) {
+                    Some(v) => v.eq_ignore_ascii_case("true"),
+                    None => i == 0,
+                };
+                if !enabled {
+                    continue;
+                }
+                let odiv_key = format!("ODIV{i}_SEL");
+                let Some(odiv) = parse_or_default(&odiv_key, 8) else {
+                    continue;
+                };
+                if odiv == 0 {
+                    continue;
+                }
+                out.push(("CLKIN", port, mdiv, idiv.saturating_mul(odiv)));
+            }
+            return out;
+        }
         if !matches!(cell_kind, "rPLL" | "PLLVR") {
             return Vec::new();
         }
@@ -1759,12 +1825,14 @@ impl Arch for GowinArch {
                 min: DelayPs(700),
                 max: DelayPs(1000),
             },
-            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" => GowinTiming::pair(t.bram_clk_q),
+            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" => {
+                GowinTiming::pair(t.bram_clk_q)
+            }
             k if is_gowin_dsp(k) => DelayPair {
                 min: DelayPs(1200),
                 max: DelayPs(1800),
             },
-            "rPLL" | "PLLVR" | "GSR" | "BUFG" => DelayPair::uniform(0),
+            "rPLL" | "PLLVR" | "PLLA" | "PINCFG" | "GSR" | "BUFG" => DelayPair::uniform(0),
             k if is_gowin_osc(k) => DelayPair::uniform(0),
             _ => DelayPair::uniform(350),
         }
@@ -1774,11 +1842,14 @@ impl Arch for GowinArch {
             ("LUT4", "LUT1" | "LUT2" | "LUT3" | "LUT4") => true,
             ("DFF", k) if is_gowin_dff(k) => true,
             ("IOB", "IBUF" | "OBUF" | "IOBUF" | "TBUF") => true,
-            ("ALU", "ALU") | ("VCC", "VCC") | ("GND", "GND") | ("GSR", "GSR") | ("BUFG", "BUFG") => {
-                true
-            }
-            ("BSRAM", "SP" | "SDP") => true,
-            ("rPLL", "rPLL") | ("PLLVR", "PLLVR") => true,
+            ("ALU", "ALU")
+            | ("VCC", "VCC")
+            | ("GND", "GND")
+            | ("GSR", "GSR")
+            | ("BUFG", "BUFG")
+            | ("PINCFG", "PINCFG") => true,
+            ("BSRAM", "SP" | "SDP" | "DP") => true,
+            ("rPLL", "rPLL") | ("PLLVR", "PLLVR") | ("PLLA", "PLLA") => true,
             ("MULT9X9", "MULT9X9")
             | ("MULT18X18", "MULT18X18")
             | ("MULTALU18X18", "MULTALU18X18") => true,
@@ -2154,7 +2225,7 @@ fn reject_nonzero_blksel_pins(
     Ok(())
 }
 
-/// Pack a Gowin `SP` / `SPX9` / `SDP` / `SDPB` / `SDPX9B` cell onto the `BSRAM` BEL pinout.
+/// Pack a Gowin `SP` / `SPX9` / `SDP` / `SDPB` / `SDPX9B` / `DP` / `DPB` / `DPX9B` cell onto the `BSRAM` BEL pinout.
 fn pack_bsram_cell(
     nl: &mut Netlist,
     consts: &mut ConstNets,
@@ -2164,11 +2235,6 @@ fn pack_bsram_cell(
     let kind = nl.interner.resolve(nl.cells[cell.0 as usize].kind).to_owned();
     let cell_name = nl.cells[cell.0 as usize].hier_name.clone();
     // Fail closed on families requiring chip-specific BSRAM logic workarounds not yet implemented.
-    if family_code.starts_with("GW5A") {
-        return Err(PackError::Failed(format!(
-            "BSRAM `{cell_name}` ({kind}) is not yet supported on {family_code} (NEED_SDP_FIX/NEED_BSRAM_RESET_FIX)"
-        )));
-    }
     if matches!(family_code, "GW1N-1" | "GW1N-4" | "GW1N-9" | "GW2A-18") {
         return Err(PackError::Failed(format!(
             "BSRAM `{cell_name}` ({kind}) is not yet supported on {family_code} (NEED_SP_FIX)"
@@ -2176,6 +2242,7 @@ fn pack_bsram_cell(
     }
     let needs_outreg_fix = matches!(family_code, "GW1N-9C" | "GW2A-18C");
     let lacks_single_sp32 = matches!(family_code, "GW1N-9C" | "GW1NS-4" | "GW1NS-4C");
+    let is_gw5a = family_code.starts_with("GW5A");
 
     match kind.as_str() {
         "SP" | "SPX9" => {
@@ -2300,12 +2367,128 @@ fn pack_bsram_cell(
             if port_net(nl, cell, "OCEB").is_none() {
                 copy_cell_port(nl, cell, "OCE", "OCEB")?;
             }
+            if port_net(nl, cell, "RESETB").is_none() {
+                rename_cell_port(nl, cell, "RESET", "RESETB");
+            }
             let vcc = consts.get_or_create(nl, true)?;
             let gnd = consts.get_or_create(nl, false)?;
             if port_net(nl, cell, "WREA").is_none() {
                 rewire_port(nl, cell, "WREA", PortDir::Input, vcc)?;
             }
             let wide_b = bw1 == 32 || bw1 == 36;
+            if is_gw5a && wide_b {
+                // GW5A `NEED_SDP_FIX`: split 32/36-bit SDP into two 16/18-bit SDPs (`<name>` + `<name>_AUX`).
+                let half_bw = bw1 / 2;
+                let half_bw_bin = format!("{half_bw:032b}");
+                nl.cells[cell.0 as usize]
+                    .params
+                    .insert("BIT_WIDTH_0".into(), half_bw_bin.clone());
+                nl.cells[cell.0 as usize]
+                    .params
+                    .insert("BIT_WIDTH_1".into(), half_bw_bin);
+
+                let aux = nl.add_cell(format!("{cell_name}_AUX"), "SDP");
+                let main_params = nl.cells[cell.0 as usize].params.clone();
+                let main_subtype = nl.cells[cell.0 as usize]
+                    .attrs
+                    .get("BSRAM_SUBTYPE")
+                    .cloned()
+                    .unwrap_or_default();
+                nl.cells[aux.0 as usize]
+                    .attrs
+                    .insert("BSRAM_SUBTYPE".into(), main_subtype);
+                nl.cells[aux.0 as usize]
+                    .attrs
+                    .insert("AUX".into(), "00000000000000000000000000000001".into());
+                for (k, v) in &main_params {
+                    if !k.starts_with("INIT_RAM_") {
+                        nl.cells[aux.0 as usize].params.insert(k.clone(), v.clone());
+                    }
+                }
+                // Handle INIT_RAM_* if any non-zero bits exist (fail closed if non-zero init needs interleaving,
+                // or drop all-zero INIT_RAM_* rows which are redundant).
+                let init_keys: Vec<String> = nl.cells[cell.0 as usize]
+                    .params
+                    .keys()
+                    .filter(|k| k.starts_with("INIT_RAM_"))
+                    .cloned()
+                    .collect();
+                for k in init_keys {
+                    let v = nl.cells[cell.0 as usize].params.remove(&k).unwrap_or_default();
+                    if v.bytes().any(|b| b == b'1') {
+                        return Err(PackError::Failed(format!(
+                            "BSRAM `{cell_name}` ({kind} BIT_WIDTH={bw1}) non-zero `{k}` splitting not yet implemented on {family_code}"
+                        )));
+                    }
+                }
+
+                // Shared control signals for aux.
+                for pname in [
+                    "CLKA", "CLKB", "CEA", "CEB", "OCE", "OCEB", "RESETB",
+                    "BLKSELA[0]", "BLKSELA[1]", "BLKSELA[2]",
+                    "BLKSELB[0]", "BLKSELB[1]", "BLKSELB[2]",
+                ] {
+                    if let Some(n) = port_net(nl, cell, pname) {
+                        rewire_port(nl, aux, pname, PortDir::Input, n)?;
+                    }
+                }
+                rewire_port(nl, cell, "WREB", PortDir::Input, gnd)?;
+                rewire_port(nl, aux, "WREA", PortDir::Input, vcc)?;
+                rewire_port(nl, aux, "WREB", PortDir::Input, gnd)?;
+
+                // Byte enables & address lines:
+                // Main: ADA0..1 = orig ADA[0..1], ADA2..4 = GND, ADB0..4 = GND, ADA5..13/ADB5..13 unchanged.
+                // Aux:  ADA0..1 = orig ADA[2..3], ADA2..3 = GND, ADA4 = VCC, ADB0..3 = GND, ADB4 = VCC, ADA5..13/ADB5..13 copied.
+                let ada2 = port_net(nl, cell, "ADA[2]").unwrap_or(gnd);
+                let ada3 = port_net(nl, cell, "ADA[3]").unwrap_or(gnd);
+                rewire_port(nl, aux, "ADA0", PortDir::Input, ada2)?;
+                rewire_port(nl, aux, "ADA1", PortDir::Input, ada3)?;
+                for i in 2..=4 {
+                    rewire_port(nl, cell, &format!("ADA[{i}]"), PortDir::Input, gnd)?;
+                }
+                rewire_port(nl, aux, "ADA2", PortDir::Input, gnd)?;
+                rewire_port(nl, aux, "ADA3", PortDir::Input, gnd)?;
+                rewire_port(nl, aux, "ADA4", PortDir::Input, vcc)?;
+                for i in 0..=4 {
+                    rewire_port(nl, cell, &format!("ADB[{i}]"), PortDir::Input, gnd)?;
+                }
+                for i in 0..=3 {
+                    rewire_port(nl, aux, &format!("ADB{i}"), PortDir::Input, gnd)?;
+                }
+                rewire_port(nl, aux, "ADB4", PortDir::Input, vcc)?;
+                for i in 5..14 {
+                    if let Some(n) = port_net(nl, cell, &format!("ADA[{i}]")) {
+                        rewire_port(nl, aux, &format!("ADA{i}"), PortDir::Input, n)?;
+                    }
+                    if let Some(n) = port_net(nl, cell, &format!("ADB[{i}]")) {
+                        rewire_port(nl, aux, &format!("ADB{i}"), PortDir::Input, n)?;
+                    }
+                }
+
+                // Move upper half of DI/DO to aux, then rename both halves for 16/18-bit mode.
+                let half = half_bw as usize;
+                for i in 0..half {
+                    let src_di = format!("DI[{}]", i + half);
+                    if let Some(n) = port_net(nl, cell, &src_di) {
+                        disconnect_port(nl, cell, &src_di);
+                        rewire_port(nl, aux, &format!("DI[{i}]"), PortDir::Input, n)?;
+                    }
+                    let src_do = format!("DO[{}]", i + half);
+                    if let Some(n) = port_net(nl, cell, &src_do) {
+                        disconnect_port(nl, cell, &src_do);
+                        rewire_port(nl, aux, &format!("DO[{i}]"), PortDir::Output, n)?;
+                    }
+                }
+                bsram_rename_ports(nl, cell, half_bw, "DI", 0);
+                bsram_rename_ports(nl, cell, half_bw, "DO", 18);
+                bsram_rename_ports(nl, aux, half_bw, "DI", 0);
+                bsram_rename_ports(nl, aux, half_bw, "DO", 18);
+                strip_port_brackets(nl, cell);
+                strip_port_brackets(nl, aux);
+                nl.cells[cell.0 as usize].kind = nl.interner.intern("SDP");
+                return Ok(());
+            }
+
             if port_net(nl, cell, "WREB").is_none() {
                 rewire_port(
                     nl,
@@ -2319,6 +2502,50 @@ fn pack_bsram_cell(
             bsram_rename_ports(nl, cell, bw1, "DI", 0);
             strip_port_brackets(nl, cell);
             nl.cells[cell.0 as usize].kind = nl.interner.intern("SDP");
+            Ok(())
+        }
+        "DP" | "DPB" | "DPX9B" => {
+            let is_x9 = kind == "DPX9B";
+            let default_bw = if is_x9 { 18 } else { 16 };
+            nl.cells[cell.0 as usize]
+                .attrs
+                .insert("BSRAM_SUBTYPE".into(), if is_x9 { "X9" } else { "" }.into());
+            let bw0 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_0", default_bw, 32)?;
+            let bw1 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_1", default_bw, 32)?;
+            let blk0 = ensure_bsram_bin_param(nl, cell, "BLK_SEL_0", 0, 3)?;
+            let blk1 = ensure_bsram_bin_param(nl, cell, "BLK_SEL_1", 0, 3)?;
+            let rm0 = ensure_bsram_bin_param(nl, cell, "READ_MODE0", 0, 1)?;
+            let rm1 = ensure_bsram_bin_param(nl, cell, "READ_MODE1", 0, 1)?;
+            ensure_bsram_bin_param(nl, cell, "WRITE_MODE0", 0, 32)?;
+            ensure_bsram_bin_param(nl, cell, "WRITE_MODE1", 0, 32)?;
+            nl.cells[cell.0 as usize]
+                .params
+                .entry("RESET_MODE".into())
+                .or_insert_with(|| "SYNC".into());
+
+            if bw0 >= 32 || bw1 >= 32 {
+                return Err(PackError::Failed(format!(
+                    "BSRAM `{cell_name}` ({kind}) unsupported DP width BIT_WIDTH_0={bw0} BIT_WIDTH_1={bw1}"
+                )));
+            }
+            if needs_outreg_fix && ((rm0 == 1 && bw0 < 16) || (rm1 == 1 && bw1 < 16)) {
+                return Err(PackError::Failed(format!(
+                    "BSRAM `{cell_name}` ({kind}) requires NEED_BSRAM_OUTREG_FIX on {family_code}"
+                )));
+            }
+            if blk0 != 0 || blk1 != 0 {
+                return Err(PackError::Failed(format!(
+                    "BSRAM `{cell_name}` ({kind} BLK_SEL_0={blk0} BLK_SEL_1={blk1}) requires NEED_BLKSEL_FIX"
+                )));
+            }
+            reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSELA", "BLKSELB"])?;
+
+            bsram_rename_ports(nl, cell, bw0, "DIA", 0);
+            bsram_rename_ports(nl, cell, bw0, "DOA", 0);
+            bsram_rename_ports(nl, cell, bw1, "DIB", 0);
+            bsram_rename_ports(nl, cell, bw1, "DOB", 0);
+            strip_port_brackets(nl, cell);
+            nl.cells[cell.0 as usize].kind = nl.interner.intern("DP");
             Ok(())
         }
         other => Err(PackError::UnsupportedPrimitive(
@@ -2572,6 +2799,7 @@ impl Packer for GowinPacker<'_> {
         let mut osc_cells: Vec<CellId> = Vec::new();
         let mut dsp_cells: Vec<CellId> = Vec::new();
         let mut has_gsr = false;
+        let mut has_pincfg = false;
 
         for ci in 0..packed_nl.cells.len() {
             let cell = &packed_nl.cells[ci];
@@ -2592,10 +2820,21 @@ impl Packer for GowinPacker<'_> {
                 "BUFG" => {}
                 k if gowin_mux_level(k).is_some() => {}
                 "ALU" => alu_cells.push(cell_id),
-                "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" => bsram_cells.push(cell_id),
-                "rPLL" | "PLLVR" => pll_cells.push(cell_id),
+                "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" => {
+                    bsram_cells.push(cell_id)
+                }
+                "rPLL" | "PLLVR" | "PLLA" => pll_cells.push(cell_id),
                 k if is_gowin_osc(k) => osc_cells.push(cell_id),
                 k if is_gowin_dsp(k) => dsp_cells.push(cell_id),
+                "PINCFG" => {
+                    has_pincfg = true;
+                    if let Some(bel) = (0..self.device.num_bels())
+                        .map(|i| BelId(i as u32))
+                        .find(|&b| self.device.bel_kind(b) == Some("PINCFG"))
+                    {
+                        fixed_bels.insert(cell_id, bel);
+                    }
+                }
                 "GSR" => {
                     has_gsr = true;
                     if let Some(bel) = (0..self.device.num_bels())
@@ -2736,6 +2975,41 @@ impl Packer for GowinPacker<'_> {
             fixed_bels.insert(gsr_cell, gsr_bel);
         }
 
+        // GW5A requires a placed & routed PINCFG cell: all UNK*_VCC pins must be
+        // tied to VCC, and I2C/SSPI are tied to VCC + marked in params when released as GPIO.
+        if !has_pincfg
+            && let Some(pincfg_bel) = (0..self.device.num_bels())
+                .map(|i| BelId(i as u32))
+                .find(|&b| self.device.bel_kind(b) == Some("PINCFG"))
+        {
+            let vcc = consts.get_or_create(&mut packed_nl, true)?;
+            let pincfg_cell = packed_nl.add_cell("PINCFG", "PINCFG");
+            for unk in ["UNK0_VCC", "UNK1_VCC", "UNK2_VCC", "UNK3_VCC", "UNK4_VCC"] {
+                if self.device.bel_pin_wire(pincfg_bel, unk).is_some() {
+                    packed_nl
+                        .connect(pincfg_cell, unk, PortDir::Input, vcc)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                }
+            }
+            if self.cst.i2c_as_gpio && self.device.bel_pin_wire(pincfg_bel, "I2C").is_some() {
+                packed_nl
+                    .connect(pincfg_cell, "I2C", PortDir::Input, vcc)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                packed_nl.cells[pincfg_cell.0 as usize]
+                    .params
+                    .insert("I2C".into(), "00000000000000000000000000000001".into());
+            }
+            if self.cst.sspi_as_gpio && self.device.bel_pin_wire(pincfg_bel, "SSPI").is_some() {
+                packed_nl
+                    .connect(pincfg_cell, "SSPI", PortDir::Input, vcc)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                packed_nl.cells[pincfg_cell.0 as usize]
+                    .params
+                    .insert("SSPI".into(), "00000000000000000000000000000001".into());
+            }
+            fixed_bels.insert(pincfg_cell, pincfg_bel);
+        }
+
         for (kind, net) in [("VCC", consts.vcc), ("GND", consts.gnd)] {
             let drv = net.and_then(|n| packed_nl.nets[n.0 as usize].driver.as_ref());
             if let Some(drv) = drv
@@ -2829,6 +3103,9 @@ impl Packer for GowinPacker<'_> {
             let root_lut = if let Some(lut_id) = direct_lut {
                 paired_luts.insert(lut_id);
                 lut_id
+            } else if self.cst.ff_d_from_sel {
+                // Leave DFF unpaired so the router uses the tile-local `SEL{i} -> XD{i}` bypass.
+                continue;
             } else {
                 // Insert pass-through LUT1 (`F = I0`, INIT = "10").
                 let pass_lut = packed_nl.add_cell(format!("{dff_name}$pass_lut"), "LUT1");
@@ -4650,5 +4927,185 @@ mod tests {
         assert_eq!(cells["u_mult"]["attributes"]["NEXTPNR_BEL"], "X1Y1/MULT18X1800");
         assert_eq!(cells["u_malu"]["type"], "MULTALU18X18");
         assert_eq!(cells["u_malu"]["attributes"]["NEXTPNR_BEL"], "X1Y1/MULTALU18X181");
+    }
+
+    #[test]
+    fn gw5a_plla_pincfg_dp_and_sdp36_split_pack_and_emit() {
+        let db = GowinDevice::from_gwdb(
+            "DEVICE GW5A-25A GW5A-LV25MG121NC1/I0 MBGA121N C1/I0 4 4 20 7 0\n\
+             W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\n\
+             W 1 1 X1Y1/CLKIN\nW 1 1 X1Y1/CLKOUT0\nW 1 1 X1Y1/LOCK\nW 1 1 X1Y1/PSSEL0\n\
+             W 2 2 X2Y2/UNK0\nW 2 2 X2Y2/I2C\nW 2 2 X2Y2/SSPI\n\
+             W 3 1 X3Y1/CLKA\nW 3 1 X3Y1/CLKB\nW 3 1 X3Y1/ADA0\nW 3 1 X3Y1/ADB0\nW 3 1 X3Y1/DI0\nW 3 1 X3Y1/DO18\nW 3 1 X3Y1/DIA0\nW 3 1 X3Y1/DOA0\nW 3 1 X3Y1/DIB0\nW 3 1 X3Y1/DOB0\nW 3 1 X3Y1/RESETB\n\
+             B 0 0 900 VCC VCC V=0\n\
+             B 0 0 901 GND GND G=1\n\
+             B 1 1 275 PLLA PLL CLKIN=2 CLKOUT0=3 LOCK=4 PSSEL0=5\n\
+             B 2 2 903 PINCFG PINCFG UNK0_VCC=6 I2C=7 SSPI=8\n\
+             B 3 1 100 BSRAM BSRAM CLKA=9 CLKB=10 ADA0=11 ADB0=12 DI0=13 DO18=14 DIA0=15 DOA0=16 DIB0=17 DOB0=18 RESETB=19\n\
+             B 3 2 100 BSRAM BSRAM CLKA=9 CLKB=10 ADA0=11 ADB0=12 DI0=13 DO18=14 DIA0=15 DOA0=16 DIB0=17 DOB0=18 RESETB=19\n\
+             B 3 3 100 BSRAM BSRAM CLKA=9 CLKB=10 ADA0=11 ADB0=12 DI0=13 DO18=14 DIA0=15 DOA0=16 DIB0=17 DOB0=18 RESETB=19\n",
+        )
+        .unwrap();
+        let mut cst = GowinCst::default();
+        cst.i2c_as_gpio = true;
+        cst.sspi_as_gpio = true;
+        let packer = GowinPacker { device: &db, cst: &cst };
+
+        let mut nl = Netlist::new("gw5a_top");
+        let clkin = nl.add_net("clkin");
+        let clkout = nl.add_net("clkout");
+        let lock = nl.add_net("lock");
+        let pll = nl.add_cell("u_pll", "PLLA");
+        nl.cells[pll.0 as usize].params.insert("IDIV_SEL".into(), format!("{:032b}", 1u32));
+        nl.cells[pll.0 as usize].params.insert("MDIV_SEL".into(), format!("{:032b}", 24u32));
+        nl.cells[pll.0 as usize].params.insert("ODIV0_SEL".into(), format!("{:032b}", 10u32));
+        nl.cells[pll.0 as usize].params.insert("CLKOUT0_EN".into(), "TRUE".into());
+        nl.connect(pll, "CLKIN", PortDir::Input, clkin).unwrap();
+        nl.connect(pll, "CLKOUT0", PortDir::Output, clkout).unwrap();
+        nl.connect(pll, "LOCK", PortDir::Output, lock).unwrap();
+        nl.connect_signal(pll, "PSSEL[0]", PortDir::Input, Signal::Const(siloom_ir::ConstBit::Zero)).unwrap();
+
+        // Derived clock ratio for PLLA: 50 * 24 / (1 * 10) = 120 MHz -> (24, 10).
+        let derived = GowinArch::default().generated_clocks("PLLA", &nl.cells[pll.0 as usize].params);
+        assert_eq!(derived, vec![("CLKIN", "CLKOUT0", 24, 10)]);
+
+        // DPX9B (9-bit dual-port BSRAM).
+        let dp = nl.add_cell("u_dp", "DPX9B");
+        nl.cells[dp.0 as usize].params.insert("BIT_WIDTH_0".into(), "9".into());
+        nl.cells[dp.0 as usize].params.insert("BIT_WIDTH_1".into(), "9".into());
+        nl.connect(dp, "CLKA", PortDir::Input, clkout).unwrap();
+        nl.connect(dp, "CLKB", PortDir::Input, clkout).unwrap();
+        let dia0 = nl.add_net("dia0");
+        let doa0 = nl.add_net("doa0");
+        nl.connect(dp, "DIA[0]", PortDir::Input, dia0).unwrap();
+        nl.connect(dp, "DOA[0]", PortDir::Output, doa0).unwrap();
+
+        // 36-bit SDPX9B on GW5A must split into two 18-bit SDPs (`u_sdp` + `u_sdp_AUX`).
+        let sdp = nl.add_cell("u_sdp", "SDPX9B");
+        nl.cells[sdp.0 as usize].params.insert("BIT_WIDTH_0".into(), "36".into());
+        nl.cells[sdp.0 as usize].params.insert("BIT_WIDTH_1".into(), "36".into());
+        let rst = nl.add_net("rst");
+        let di0 = nl.add_net("di0");
+        let di18 = nl.add_net("di18");
+        let do0 = nl.add_net("do0");
+        let do18 = nl.add_net("do18");
+        nl.connect(sdp, "CLKA", PortDir::Input, clkout).unwrap();
+        nl.connect(sdp, "CLKB", PortDir::Input, clkout).unwrap();
+        nl.connect(sdp, "RESET", PortDir::Input, rst).unwrap();
+        nl.connect(sdp, "DI[0]", PortDir::Input, di0).unwrap();
+        nl.connect(sdp, "DI[18]", PortDir::Input, di18).unwrap();
+        nl.connect(sdp, "DO[0]", PortDir::Output, do0).unwrap();
+        nl.connect(sdp, "DO[18]", PortDir::Output, do18).unwrap();
+
+        let packed = packer.pack(&nl, &db).unwrap();
+        let pnl = &packed.netlist;
+        let vcc = pnl.nets.iter().find(|n| n.hier_name == "$PACKER_VCC").unwrap().id;
+        let gnd = pnl.nets.iter().find(|n| n.hier_name == "$PACKER_GND").unwrap().id;
+
+        let pincfg_id = cell_named(pnl, "PINCFG");
+        assert_eq!(net_of(pnl, pincfg_id, "UNK0_VCC"), Some(vcc));
+        assert_eq!(net_of(pnl, pincfg_id, "I2C"), Some(vcc));
+        assert_eq!(net_of(pnl, pincfg_id, "SSPI"), Some(vcc));
+        assert_eq!(pnl.cells[pincfg_id.0 as usize].params["I2C"], "00000000000000000000000000000001");
+        assert_eq!(pnl.cells[pincfg_id.0 as usize].params["SSPI"], "00000000000000000000000000000001");
+
+        let dp_id = cell_named(pnl, "u_dp");
+        assert_eq!(pnl.interner.resolve(pnl.cells[dp_id.0 as usize].kind), "DP");
+        assert_eq!(pnl.cells[dp_id.0 as usize].attrs["BSRAM_SUBTYPE"], "X9");
+
+        let sdp_id = cell_named(pnl, "u_sdp");
+        let aux_id = cell_named(pnl, "u_sdp_AUX");
+        assert_eq!(pnl.interner.resolve(pnl.cells[sdp_id.0 as usize].kind), "SDP");
+        assert_eq!(pnl.interner.resolve(pnl.cells[aux_id.0 as usize].kind), "SDP");
+        assert_eq!(pnl.cells[sdp_id.0 as usize].params["BIT_WIDTH_0"], format!("{:032b}", 18u32));
+        assert_eq!(pnl.cells[aux_id.0 as usize].params["BIT_WIDTH_0"], format!("{:032b}", 18u32));
+        assert_eq!(pnl.cells[aux_id.0 as usize].attrs["AUX"], "00000000000000000000000000000001");
+        assert_eq!(net_of(pnl, sdp_id, "RESETB"), Some(rst));
+        assert_eq!(net_of(pnl, aux_id, "RESETB"), Some(rst));
+        assert_eq!(net_of(pnl, sdp_id, "ADA4"), Some(gnd));
+        assert_eq!(net_of(pnl, aux_id, "ADA4"), Some(vcc));
+        assert_eq!(net_of(pnl, sdp_id, "DI0"), Some(di0));
+        assert_eq!(net_of(pnl, aux_id, "DI0"), Some(di18));
+        assert_eq!(net_of(pnl, sdp_id, "DO18"), Some(do0));
+        assert_eq!(net_of(pnl, aux_id, "DO18"), Some(do18));
+
+        let mut pr = PlacedRouted::default();
+        for (&c, &b) in &packed.fixed_bels {
+            pr.cell_to_bel.insert(c, b);
+        }
+        pr.cell_to_bel.insert(cell_named(pnl, "u_pll"), BelId(2));
+        pr.cell_to_bel.insert(dp_id, BelId(4));
+        pr.cell_to_bel.insert(sdp_id, BelId(5));
+        pr.cell_to_bel.insert(aux_id, BelId(6));
+        let json = GowinEmitter { device: &db }.emit_config(&db, &packed, &pr).unwrap();
+        let doc: Value = serde_json::from_str(&json).unwrap();
+        let cells = &doc["modules"]["gw5a_top"]["cells"];
+        assert_eq!(cells["u_pll"]["type"], "PLLA");
+        assert_eq!(cells["u_pll"]["attributes"]["NEXTPNR_BEL"], "X1Y1/PLL");
+        assert_eq!(cells["PINCFG"]["attributes"]["NEXTPNR_BEL"], "X2Y2/PINCFG");
+        assert_eq!(cells["u_dp"]["type"], "DP");
+        assert_eq!(cells["u_sdp_AUX"]["type"], "SDP");
+    }
+
+    #[test]
+    fn ff_d_from_sel_leaves_unpaired_dff_standalone_without_pass_lut() {
+        let db = GowinDevice::from_gwdb(
+            "DEVICE GW1N-9C P QFN88P C6/I5 2 2 6 3 1\n\
+             W 0 0 X0Y0/I\nW 0 0 X0Y0/O\nW 1 1 X1Y1/F0\nW 1 1 X1Y1/XD0\nW 1 1 X1Y1/Q0\nW 1 1 X1Y1/CLK0\n\
+             B 0 0 0 IOB IOBA I=0 O=1\n\
+             B 1 1 0 LUT4 LUT0 F=2\n\
+             B 1 1 1 DFF DFF0 D=3 Q=4 CLK=5\n\
+             PIN 52 0 0 IOBA\n\
+             P 2 3 1 1 XD0 F0\n",
+        )
+        .unwrap();
+        let mut nl = Netlist::new("sel_test");
+        let clk = nl.add_net("clk");
+        let d_in = nl.add_net("d_in");
+        let q1 = nl.add_net("q1");
+        let q2 = nl.add_net("q2");
+
+        let ff1 = nl.add_cell("ff1", "DFF");
+        let ff2 = nl.add_cell("ff2", "DFF");
+        nl.connect(ff1, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(ff1, "D", PortDir::Input, d_in).unwrap();
+        nl.connect(ff1, "Q", PortDir::Output, q1).unwrap();
+        nl.connect(ff2, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(ff2, "D", PortDir::Input, q1).unwrap();
+        nl.connect(ff2, "Q", PortDir::Output, q2).unwrap();
+
+        let default_cst = GowinCst::default();
+        let default_packed = GowinPacker {
+            device: &db,
+            cst: &default_cst,
+        }
+        .pack(&nl, &db)
+        .unwrap();
+        let default_pass_luts = default_packed
+            .netlist
+            .cells
+            .iter()
+            .filter(|c| c.hier_name.contains("$pass_lut"))
+            .count();
+        assert_eq!(default_pass_luts, 2);
+
+        let sel_cst = GowinCst {
+            ff_d_from_sel: true,
+            ..GowinCst::default()
+        };
+        let sel_packed = GowinPacker {
+            device: &db,
+            cst: &sel_cst,
+        }
+        .pack(&nl, &db)
+        .unwrap();
+        let sel_pass_luts = sel_packed
+            .netlist
+            .cells
+            .iter()
+            .filter(|c| c.hier_name.contains("$pass_lut"))
+            .count();
+        assert_eq!(sel_pass_luts, 0);
+        assert!(sel_packed.clusters.is_empty());
     }
 }

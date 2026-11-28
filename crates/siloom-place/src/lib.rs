@@ -78,8 +78,23 @@ impl AnalyticalPlacer {
         seed: u64,
         net_weights: &BTreeMap<NetId, u32>,
     ) -> Result<PhysState, PlaceError> {
+        self.place_with_options(db, arch, packed, seed, net_weights, &BTreeMap::new())
+    }
+
+    /// Place with optional per-net criticalities (`0..=1000`) and per-clock-net
+    /// periods (ps) so multi-clock designs focus in-placer timing and targeted
+    /// critical-path tightening on the tightest/failing clock domain.
+    pub fn place_with_options(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        seed: u64,
+        net_weights: &BTreeMap<NetId, u32>,
+        clock_periods: &BTreeMap<NetId, i32>,
+    ) -> Result<PhysState, PlaceError> {
         let ctx = PlacementCtx::new(db, arch, packed);
-        let pt = timing::PlacementTiming::new(arch, &packed.netlist);
+        let pt = timing::PlacementTiming::with_clock_periods(arch, &packed.netlist, clock_periods);
         let nets = global::SteeringNets::new(arch, &packed.netlist, net_weights);
         let positions = global::relax(
             &ctx,
@@ -93,7 +108,8 @@ impl AnalyticalPlacer {
             self.anneal_moves_per_unit,
             self.refine_passes,
             seed,
-            net_weights.is_empty().then_some(&pt),
+            Some(&pt),
+            net_weights,
         )?;
         Ok(state)
     }
@@ -110,10 +126,22 @@ pub fn placement_net_criticality(
     packed: &PackedDesign,
     state: &PhysState,
 ) -> BTreeMap<NetId, u32> {
+    placement_net_criticality_with_clocks(db, arch, packed, state, &BTreeMap::new())
+}
+
+/// Multi-clock-aware variant of [`placement_net_criticality`].
+pub fn placement_net_criticality_with_clocks(
+    db: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: &PackedDesign,
+    state: &PhysState,
+    clock_periods: &BTreeMap<NetId, i32>,
+) -> BTreeMap<NetId, u32> {
     let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
         .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
         .collect();
-    timing::PlacementTiming::new(arch, &packed.netlist).placement_criticality(state, &coords)
+    timing::PlacementTiming::with_clock_periods(arch, &packed.netlist, clock_periods)
+        .placement_criticality(state, &coords)
 }
 
 impl Placer for AnalyticalPlacer {

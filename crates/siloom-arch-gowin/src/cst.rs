@@ -11,6 +11,13 @@ pub struct GowinCst {
     pub port_attrs: BTreeMap<String, BTreeMap<String, String>>,
     /// Per-net/port `CLOCK_LOC` target (e.g. `BUFG`, `LOCAL_CLOCK`).
     pub clock_locs: BTreeMap<String, String>,
+    /// Release GW5A dual-purpose I2C pins as GPIO (`PINCFG.I2C`).
+    pub i2c_as_gpio: bool,
+    /// Release GW5A dual-purpose SSPI pins as GPIO (`PINCFG.SSPI`).
+    pub sspi_as_gpio: bool,
+    /// Route unpaired DFF `D` inputs directly through `SEL{i} -> XD{i}` instead of
+    /// inserting passthrough `LUT1`s (requires Apycula `ff_d_from_sel` support).
+    pub ff_d_from_sel: bool,
 }
 
 impl GowinCst {

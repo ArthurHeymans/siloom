@@ -4,7 +4,7 @@ use clap::ValueEnum;
 use siloom_ir::{NetId, Netlist};
 use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted, archcheck};
-use siloom_place::{AnalyticalPlacer, Placer};
+use siloom_place::{AnalyticalPlacer, placement_net_criticality_with_clocks};
 use siloom_route::{RouteStats, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use siloom_synth::{
@@ -259,20 +259,33 @@ pub fn place_route_and_refine(
     let mut timings = StageTimings::default();
 
     let mut best_packed = packed_base.clone();
+    let clock_periods = siloom_sta::resolve_clock_periods(arch, &best_packed.netlist, sdc);
 
     let t_place = Instant::now();
-    let state = placer.place(view, arch, &best_packed, 1)?;
+    let state = placer.place_with_options(
+        view,
+        arch,
+        &best_packed,
+        1,
+        &BTreeMap::new(),
+        &clock_periods,
+    )?;
     let mut best_pr = state.to_placed_routed();
     let mut best_hpwl = state.hpwl(view, &best_packed.netlist);
     timings.place_ms = t_place.elapsed().as_millis();
 
     let t_route = Instant::now();
+    let init_crit: BTreeMap<NetId, u32> =
+        placement_net_criticality_with_clocks(view, arch, &best_packed, &state, &clock_periods)
+            .into_iter()
+            .filter(|&(_, c)| c >= 850)
+            .collect();
     router_ctx.route_with_sink_criticality(
         view,
         arch,
         &best_packed,
         &mut best_pr,
-        &BTreeMap::new(),
+        &init_crit,
         &BTreeMap::new(),
         32,
         parallel,
@@ -340,27 +353,31 @@ pub fn place_route_and_refine(
         });
     }
 
-    // Effort::High: full TD reroute + closed-loop TD re-placement + routed-aware pin swap.
-    let (mut best_report, mut td_passes) = full_timing_refine(
-        view,
-        arch,
-        &best_packed,
-        &mut best_pr,
-        &mut router_ctx,
-        &mut sta,
-        sdc,
-        initial,
-        1,
-        parallel,
-    )?;
+    // Effort::High: fast incremental TD repair + closed-loop TD re-placement +
+    // full TD reroute + routed-aware pin swap.
+    let (mut best_report, mut td_passes) = if initial.wns_ps < 0 {
+        incremental_timing_repair(
+            view,
+            arch,
+            &best_packed,
+            &mut best_pr,
+            &mut router_ctx,
+            &mut sta,
+            sdc,
+            initial,
+        )?
+    } else {
+        (initial, 0)
+    };
 
     if best_report.worst_reg_period_ps > 0 && !best_report.net_criticality.is_empty() {
-        match placer.place_with_net_weights(
+        match placer.place_with_options(
             view,
             arch,
             &packed_base,
             1,
             &best_report.net_criticality,
+            &clock_periods,
         ) {
             Ok(cand_state) => {
                 let cand_packed = packed_base;

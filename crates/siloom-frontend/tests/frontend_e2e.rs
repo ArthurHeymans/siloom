@@ -350,3 +350,99 @@ fn gowin_extracts_dffe_dffre_and_sweeps_dead_registers() {
     assert_eq!(count("DFFE"), 4, "expected 4 DFFEs");
     assert_eq!(count("DFF"), 0, "dead_reg should be swept");
 }
+
+#[test]
+fn gowin_plla_stub_and_hierarchical_inout_passthrough() {
+    let sv = r#"
+        module child_io(
+            input wire clk,
+            input wire oe,
+            input wire [1:0] tx,
+            output reg [1:0] rx,
+            inout wire [1:0] dq_io
+        );
+            assign dq_io = oe ? tx : 2'bzz;
+            always @(posedge clk) begin
+                rx <= dq_io;
+            end
+        endmodule
+
+        module top(
+            input wire clkin,
+            input wire oe,
+            input wire [1:0] tx,
+            output wire [1:0] rx,
+            inout wire [1:0] pad_dq
+        );
+            wire clk_out;
+            wire lock;
+            PLLA #(
+                .FCLKIN("50"),
+                .IDIV_SEL(1),
+                .MDIV_SEL(12),
+                .ODIV0_SEL(5),
+                .CLKOUT0_EN("TRUE")
+            ) u_pll (
+                .CLKIN(clkin),
+                .CLKFB(1'b0),
+                .RESET(1'b0),
+                .PLLPWD(1'b0),
+                .RESET_I(1'b0),
+                .RESET_O(1'b0),
+                .PSSEL(3'b0),
+                .PSDIR(1'b0),
+                .PSPULSE(1'b0),
+                .SSCPOL(1'b0),
+                .SSCON(1'b0),
+                .SSCMDSEL(7'b0),
+                .SSCMDSEL_FRAC(3'b0),
+                .MDCLK(1'b0),
+                .MDOPC(2'b0),
+                .MDAINC(1'b0),
+                .MDWDI(8'b0),
+                .CLKOUT0(clk_out),
+                .CLKOUT1(),
+                .CLKOUT2(),
+                .CLKOUT3(),
+                .CLKOUT4(),
+                .CLKOUT5(),
+                .CLKOUT6(),
+                .CLKFBOUT(),
+                .MDRDO(),
+                .LOCK(lock)
+            );
+            child_io u_child (
+                .clk(clk_out),
+                .oe(oe & lock),
+                .tx(tx),
+                .rx(rx),
+                .dq_io(pad_dq)
+            );
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        iobuf_kind: Some("IOBUF".into()),
+        use_gowin_alu: true,
+        black_box_stubs: siloom_frontend::gowin_stubs::gowin_primitive_stub_list()
+            .iter()
+            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
+            .collect(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate PLLA + hier inout");
+    let count = |kind: &str| {
+        nl.cells
+            .iter()
+            .filter(|c| nl.interner.resolve(c.kind) == kind)
+            .count()
+    };
+    assert_eq!(count("PLLA"), 1);
+    assert_eq!(count("IOBUF"), 2);
+    assert!(
+        nl.top_ports
+            .iter()
+            .any(|p| p.name == "pad_dq" && p.dir == siloom_ir::PortDir::Inout && p.bits.len() == 2)
+    );
+}
