@@ -2,7 +2,7 @@
 //! [`UndoJournal`], CPU/GPU solver seam traits, and a deterministic baseline placer.
 
 use siloom_ir::{CellId, Netlist};
-use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, PlacedRouted};
+use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, PlacedRouted, TileBelIndex};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -441,6 +441,7 @@ struct RelocCtx<'a> {
     cell_nets: &'a [Vec<usize>],
     bels_by_loc: &'a std::collections::HashMap<(u16, u16, u16), Vec<BelId>>,
     bels_by_tile: &'a std::collections::HashMap<(u16, u16), Vec<BelId>>,
+    tile_bels: &'a TileBelIndex,
 }
 
 impl RelocCtx<'_> {
@@ -594,27 +595,25 @@ impl RelocCtx<'_> {
                     state.rollback(&mut j);
                     continue;
                 }
-                let old: Vec<(CellId, Option<BelId>)> = assign
-                    .iter()
-                    .map(|&(c, _)| (c, partial_map.get(&c).copied()))
-                    .collect();
-                for &(c, b) in &assign {
-                    partial_map.insert(c, b);
-                }
+                let moved_cells: Vec<CellId> = assign.iter().map(|&(c, _)| c).collect();
                 if self
                     .arch
-                    .check_placement_legality(self.db, self.packed, partial_map)
+                    .check_move_legality(
+                        self.db,
+                        self.packed,
+                        &state.cell_to_bel,
+                        &state.bel_to_cell,
+                        self.tile_bels,
+                        &moved_cells,
+                    )
                     .is_ok()
                 {
+                    for &(c, b) in &assign {
+                        partial_map.insert(c, b);
+                    }
                     accepted += 1;
                 } else {
                     state.rollback(&mut j);
-                    for (c, ob) in old {
-                        match ob {
-                            Some(b) => partial_map.insert(c, b),
-                            None => partial_map.remove(&c),
-                        };
-                    }
                 }
             }
             if temp_q8 == 0 {
@@ -740,30 +739,38 @@ impl RelocCtx<'_> {
                 }
                 scored.sort_by_key(|(after, b, _)| (*after, *b));
                 for (_, _, assign) in scored {
-                    let old: Vec<(CellId, Option<BelId>)> = assign
-                        .iter()
-                        .map(|&(c, _)| (c, partial_map.get(&c).copied()))
-                        .collect();
+                    let mut j = UndoJournal::default();
+                    let mut placed_ok = true;
                     for &(c, b) in &assign {
-                        partial_map.insert(c, b);
+                        if state.place_cell(c, b, Some(&mut j)).is_err() {
+                            placed_ok = false;
+                            break;
+                        }
                     }
+                    if !placed_ok {
+                        state.rollback(&mut j);
+                        continue;
+                    }
+                    let moved_cells: Vec<CellId> = assign.iter().map(|&(c, _)| c).collect();
                     if self
                         .arch
-                        .check_placement_legality(self.db, self.packed, partial_map)
+                        .check_move_legality(
+                            self.db,
+                            self.packed,
+                            &state.cell_to_bel,
+                            &state.bel_to_cell,
+                            self.tile_bels,
+                            &moved_cells,
+                        )
                         .is_ok()
                     {
                         for &(c, b) in &assign {
-                            state.place_cell(c, b, None)?;
+                            partial_map.insert(c, b);
                         }
                         improved = true;
                         break;
                     }
-                    for (c, ob) in old {
-                        match ob {
-                            Some(b) => partial_map.insert(c, b),
-                            None => partial_map.remove(&c),
-                        };
-                    }
+                    state.rollback(&mut j);
                 }
             }
             if !improved {
@@ -1172,6 +1179,7 @@ impl Placer for AnalyticalPlacer {
                 bels_by_tile.entry((c.x, c.y)).or_default().push(bid);
             }
         }
+        let tile_bels = TileBelIndex::build(db);
         let ctx = RelocCtx {
             db,
             arch,
@@ -1179,6 +1187,7 @@ impl Placer for AnalyticalPlacer {
             cell_nets: &cell_nets,
             bels_by_loc: &bels_by_loc,
             bels_by_tile: &bels_by_tile,
+            tile_bels: &tile_bels,
         };
         ctx.anneal(
             &mut state,

@@ -14,7 +14,7 @@ use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, EmitError, PackError, Packer};
 use siloom_physdb::{
     Arch, BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PackedDesign, PipId, PlacedRouted,
-    RelativeCluster, TileCoord, WireId,
+    RelativeCluster, TileBelIndex, TileCoord, WireId,
 };
 use siloom_archive::LoadedArchive;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1376,40 +1376,56 @@ impl Arch for GowinArch {
         let kind = netlist.interner.resolve(cell.kind);
         matches!(kind, "IBUF" | "OBUF") || is_gowin_dff(kind)
     }
+    fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        matches!(netlist.interner.resolve(cell.kind), "IBUF" | "OBUF")
+    }
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
         port == "CLK"
     }
     fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
         matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
     }
+    fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
+        if is_gowin_dff(cell_kind) && port == "D" {
+            // Apycula GW1N-9C C6/I5 `di_clksetpos` max corner (400 ps).
+            DelayPs(400)
+        } else {
+            DelayPs(0)
+        }
+    }
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
+        // Real Apycula GW1N-9C C6/I5 silicon arc delays (min / max corner, ps).
         match cell_kind {
-            "LUT1" | "LUT2" | "LUT3" | "LUT4" => DelayPair {
-                min: DelayPs(250),
-                max: DelayPs(380),
+            "LUT1" | "LUT2" | "LUT3" | "LUT4" => match in_port {
+                "I0" => DelayPair { min: DelayPs(726), max: DelayPs(1032) },
+                "I1" => DelayPair { min: DelayPs(724), max: DelayPs(1099) },
+                "I2" => DelayPair { min: DelayPs(556), max: DelayPs(822) },
+                "I3" => DelayPair { min: DelayPs(372), max: DelayPs(626) },
+                _ => DelayPair { min: DelayPs(556), max: DelayPs(1032) },
             },
-            // Dedicated carry hop (CIN -> COUT) is much faster than the LUT path.
-            "ALU" if in_port == "CIN" && out_port == "COUT" => DelayPair {
-                min: DelayPs(30),
-                max: DelayPs(50),
-            },
-            "ALU" => DelayPair {
-                min: DelayPs(250),
-                max: DelayPs(400),
+            "ALU" => match (in_port, out_port) {
+                ("CIN", "COUT") => DelayPair { min: DelayPs(31), max: DelayPs(57) },
+                ("CIN", "SUM") => DelayPair { min: DelayPs(426), max: DelayPs(563) },
+                ("I0", "COUT") => DelayPair { min: DelayPs(595), max: DelayPs(958) },
+                ("I1", "COUT") => DelayPair { min: DelayPs(674), max: DelayPs(1045) },
+                ("I3", "COUT") => DelayPair { min: DelayPs(302), max: DelayPs(550) },
+                ("I0", "SUM") => DelayPair { min: DelayPs(702), max: DelayPs(994) },
+                ("I1", "SUM") => DelayPair { min: DelayPs(517), max: DelayPs(728) },
+                ("I3", "SUM") => DelayPair { min: DelayPs(394), max: DelayPs(701) },
+                _ => DelayPair { min: DelayPs(517), max: DelayPs(728) },
             },
             "VCC" | "GND" => DelayPair::uniform(0),
-            // Dedicated wide-LUT mux: data hop (`I0/I1 -> O`) is fast, select is a LUT-like path.
             k if gowin_mux_level(k).is_some() && in_port == "S0" => DelayPair {
                 min: DelayPs(220),
                 max: DelayPs(330),
             },
             k if gowin_mux_level(k).is_some() => DelayPair {
-                min: DelayPs(80),
-                max: DelayPs(140),
+                min: DelayPs(100),
+                max: DelayPs(150),
             },
             k if is_gowin_dff(k) => DelayPair {
-                min: DelayPs(200),
-                max: DelayPs(350),
+                min: DelayPs(333),
+                max: DelayPs(458),
             },
             "IBUF" | "OBUF" => DelayPair {
                 min: DelayPs(700),
@@ -1436,6 +1452,132 @@ impl Arch for GowinArch {
     ) -> Result<(), String> {
         check_gowin_cls_legality(db, &packed.netlist, cell_to_bel)?;
         check_gowin_slice_legality(db, &packed.netlist, cell_to_bel)
+    }
+    fn check_move_legality(
+        &self,
+        db: &dyn DeviceView,
+        packed: &PackedDesign,
+        cell_to_bel: &[Option<BelId>],
+        bel_to_cell: &[Option<CellId>],
+        tile_bels: &TileBelIndex,
+        moved: &[CellId],
+    ) -> Result<(), String> {
+        let nl = &packed.netlist;
+        // Deduplicate touched tiles on the stack (typically 1-4 tiles).
+        let mut touched: Vec<(u16, u16)> = Vec::with_capacity(moved.len().min(8));
+        for &cid in moved {
+            if let Some(bid) = cell_to_bel[cid.0 as usize] {
+                if let Some(coord) = db.bel_coord(bid) {
+                    let t = (coord.x, coord.y);
+                    if !touched.contains(&t) {
+                        touched.push(t);
+                    }
+                }
+                // Check ALU carry continuity for moved ALUs (and their immediate successor).
+                if db.bel_kind(bid) == Some("ALU") {
+                    if let Some(cin) = port_net(nl, cid, "CIN") {
+                        if let Some(drv) = net_driven_by(nl, cin, "ALU", "COUT") {
+                            if let Some(drv_bel) = cell_to_bel[drv.0 as usize] {
+                                let w_cin = db.bel_pin_wire(bid, "CIN");
+                                if w_cin.is_none() || w_cin != db.bel_pin_wire(drv_bel, "COUT") {
+                                    return Err("ALU CIN carry discontinuity".into());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cout) = port_net(nl, cid, "COUT") {
+                        for u in &nl.nets[cout.0 as usize].users {
+                            if nl.interner.resolve(nl.cells[u.cell.0 as usize].kind) == "ALU"
+                                && nl.interner.resolve(u.port) == "CIN"
+                            {
+                                if let Some(u_bel) = cell_to_bel[u.cell.0 as usize] {
+                                    let w_cout = db.bel_pin_wire(bid, "COUT");
+                                    if w_cout.is_none() || w_cout != db.bel_pin_wire(u_bel, "CIN") {
+                                        return Err("ALU COUT carry discontinuity".into());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // O(1) per-tile check: inspect only the <=28 BELs on each touched tile.
+        for (x, y) in touched {
+            let mut slices = [SliceOcc::default(); 8];
+            let mut cls_dffs: [Option<CellId>; 3] = [None; 3];
+            for &bid in tile_bels.tile_bels(x, y) {
+                let Some(cid) = bel_to_cell[bid.0 as usize] else {
+                    continue;
+                };
+                let (Some(kind), Some(z)) = (db.bel_kind(bid), db.bel_z(bid)) else {
+                    continue;
+                };
+                match kind {
+                    "LUT4" => {
+                        let si = (z / 2) as usize;
+                        if si < 8 {
+                            slices[si].lut = Some(cid);
+                        }
+                    }
+                    "DFF" => {
+                        let si = (z / 2) as usize;
+                        if si < 8 {
+                            slices[si].ff = Some(cid);
+                        }
+                        let cls_idx = ((z / 2) / 2) as usize;
+                        if cls_idx < 3 {
+                            if let Some(prev_cid) = cls_dffs[cls_idx] {
+                                if dff_sig(nl, &nl.cells[prev_cid.0 as usize])
+                                    != dff_sig(nl, &nl.cells[cid.0 as usize])
+                                {
+                                    return Err(format!(
+                                        "incompatible DFFs in Gowin CLS X{x}Y{y}/CLS{cls_idx}"
+                                    ));
+                                }
+                            } else {
+                                cls_dffs[cls_idx] = Some(cid);
+                            }
+                        }
+                    }
+                    "ALU" if z >= ALU0_Z => {
+                        let si = (z - ALU0_Z) as usize;
+                        if si < 8 {
+                            slices[si].alu = Some(cid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for i in 0..8 {
+                let occ = slices[i];
+                if occ.alu.is_some() && occ.lut.is_some() {
+                    return Err(format!("ALU and LUT share Gowin slice X{x}Y{y}/{i}"));
+                }
+                if occ.alu.is_some() {
+                    let adj = slices[i ^ 1];
+                    if adj.lut.is_some() {
+                        return Err(format!("LUT in ALU-mode CLS X{x}Y{y}/{}", i ^ 1));
+                    }
+                    if adj.ff.is_some() && adj.alu.is_none() {
+                        return Err(format!("DFF without ALU in ALU-mode CLS X{x}Y{y}/{}", i ^ 1));
+                    }
+                }
+                if let Some(ff) = occ.ff {
+                    let d = port_net(nl, ff, "D");
+                    let (src, src_port) = match (occ.alu, occ.lut) {
+                        (Some(alu), _) => (alu, "SUM"),
+                        (None, Some(lut)) => (lut, "F"),
+                        (None, None) => continue,
+                    };
+                    if d.is_none() || d != port_net(nl, src, src_port) {
+                        return Err(format!("DFF at X{x}Y{y}/DFF{i} not fed by its slice"));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

@@ -929,6 +929,9 @@ impl Arch for Ice40Arch {
         kind == "SB_IO"
             || (kind == "ICESTORM_LC" && cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1"))
     }
+    fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        netlist.interner.resolve(cell.kind) == "SB_IO"
+    }
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
         matches!(port, "CLK" | "C")
     }

@@ -326,6 +326,58 @@ impl GowinDevice {
             }
         }
 
+        // 4b. Parse real silicon wire timing tables (`wire_delay` + `timing[speed]["wire"]`).
+        let mut wire_class: HashMap<String, String> = HashMap::new();
+        if let Some(wd) = map_get(&root, "wire_delay").and_then(Value::as_map) {
+            for (k, v) in wd {
+                if let (Some(w), Some(cls)) = (k.as_str(), v.as_str()) {
+                    wire_class.insert(w.to_owned(), cls.to_owned());
+                }
+            }
+        }
+        let mut class_delay: HashMap<String, DelayPair> = HashMap::new();
+        if let Some(wire_tbl) = map_get(&root, "timing")
+            .and_then(|t| map_get(t, &speed).or_else(|| map_get(t, "C6/I5")))
+            .and_then(|sg| map_get(sg, "wire"))
+            .and_then(Value::as_map)
+        {
+            for (k, v) in wire_tbl {
+                if let (Some(cls), Some(arr)) = (k.as_str(), v.as_array()) {
+                    let nums: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
+                    if nums.len() >= 4 {
+                        let min_ps = (nums[0].min(nums[1]) * 1000.0).round().max(0.0) as i32;
+                        let max_ps = (nums[2].max(nums[3]) * 1000.0).round().max(0.0) as i32;
+                        class_delay.insert(
+                            cls.to_owned(),
+                            DelayPair {
+                                min: DelayPs(min_ps),
+                                max: DelayPs(max_ps),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let pip_delay_for = |src_w: &str| -> DelayPair {
+            if let Some(cls) = wire_class.get(src_w) {
+                if let Some(&dp) = class_delay.get(cls) {
+                    return dp;
+                }
+            }
+            // Fallback for wires without an explicit class (e.g. clock spine / local).
+            if src_w.starts_with("X0") || src_w.starts_with('F') || src_w.starts_with('Q') {
+                class_delay.get("X0").copied().unwrap_or(DelayPair {
+                    min: DelayPs(229),
+                    max: DelayPs(327),
+                })
+            } else {
+                DelayPair {
+                    min: DelayPs(200),
+                    max: DelayPs(300),
+                }
+            }
+        };
+
         // 5. Parse `tiles` (only bels.portmap, pips, clock_pips)
         let tiles_val = map_get(&root, "tiles").ok_or_else(|| db_err("missing `tiles`"))?;
         let mut tiles: HashMap<i64, ParsedTile> = HashMap::new();
@@ -548,10 +600,7 @@ impl GowinDevice {
                                     },
                                     dst_local: format!("XD{idx}"),
                                     src_local: format!("F{idx}"),
-                                    delay: DelayPair {
-                                        min: DelayPs(200),
-                                        max: DelayPs(300),
-                                    },
+                                    delay: DelayPair::uniform(0),
                                 });
                             }
                         }
@@ -611,10 +660,7 @@ impl GowinDevice {
                                     },
                                     dst_local: dst_w.clone(),
                                     src_local: src_w.clone(),
-                                    delay: DelayPair {
-                                        min: DelayPs(200),
-                                        max: DelayPs(300),
-                                    },
+                                    delay: pip_delay_for(src_w),
                                 });
                             }
                         }

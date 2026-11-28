@@ -329,11 +329,80 @@ impl ChipDb {
     }
 }
 
+/// Compact CSR spatial index mapping each tile `(x, y)` to the slice of `BelId`s
+/// located on that tile, enabling O(1) affected-tile legality checks during placement.
+#[derive(Debug, Clone)]
+pub struct TileBelIndex {
+    width: usize,
+    height: usize,
+    offsets: Vec<u32>,
+    bels: Vec<BelId>,
+}
+
+impl TileBelIndex {
+    pub fn build(db: &dyn DeviceView) -> Self {
+        let width = db.meta().width as usize;
+        let height = db.meta().height as usize;
+        let ntiles = width.saturating_mul(height);
+        let mut counts = vec![0u32; ntiles];
+        for idx in 0..db.num_bels() {
+            if let Some(c) = db.bel_coord(BelId(idx as u32)) {
+                let ti = (c.y as usize) * width + (c.x as usize);
+                if ti < ntiles {
+                    counts[ti] += 1;
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity(ntiles + 1);
+        let mut acc = 0u32;
+        offsets.push(0);
+        for &cnt in &counts {
+            acc += cnt;
+            offsets.push(acc);
+        }
+        let mut bels = vec![BelId(0); acc as usize];
+        let mut cursors = offsets[..ntiles].to_vec();
+        for idx in 0..db.num_bels() {
+            let bid = BelId(idx as u32);
+            if let Some(c) = db.bel_coord(bid) {
+                let ti = (c.y as usize) * width + (c.x as usize);
+                if ti < ntiles {
+                    let pos = cursors[ti] as usize;
+                    bels[pos] = bid;
+                    cursors[ti] += 1;
+                }
+            }
+        }
+        Self {
+            width,
+            height,
+            offsets,
+            bels,
+        }
+    }
+
+    #[inline]
+    pub fn tile_bels(&self, x: u16, y: u16) -> &[BelId] {
+        let (xu, yu) = (x as usize, y as usize);
+        if xu >= self.width || yu >= self.height {
+            return &[];
+        }
+        let ti = yu * self.width + xu;
+        let start = self.offsets[ti] as usize;
+        let end = self.offsets[ti + 1] as usize;
+        &self.bels[start..end]
+    }
+}
+
 /// Architecture-specific timing & legality hooks implemented per FPGA family.
 pub trait Arch: Send + Sync {
     fn name(&self) -> &str;
     /// Whether `cell` is a sequential/endpoint boundary (launch/capture).
     fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool;
+    /// Whether `cell` is a primary I/O pad endpoint (separated from reg-to-reg clock Fmax).
+    fn is_io_endpoint(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {
+        false
+    }
     /// Whether `port` on `cell_kind` is a clock pin (not a data capture endpoint).
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool;
     /// Optional `(input_port, output_port)` pair if `cell_kind` is a pure
@@ -342,10 +411,13 @@ pub trait Arch: Send + Sync {
         None
     }
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair;
+    /// Setup time required at capture pin `port` of `cell_kind` (default 0 ps).
+    fn setup_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {
+        DelayPs(0)
+    }
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool;
     /// Optional architecture-specific placement legality check (e.g. shared
-    /// tile clock/CEN/SR control sets). Checked both during placement and by
-    /// independent [`archcheck`].
+    /// tile clock/CEN/SR control sets). Checked by independent [`archcheck`].
     fn check_placement_legality(
         &self,
         _db: &dyn DeviceView,
@@ -353,6 +425,26 @@ pub trait Arch: Send + Sync {
         _cell_to_bel: &BTreeMap<CellId, BelId>,
     ) -> Result<(), String> {
         Ok(())
+    }
+    /// O(1) incremental legality check for a set of newly placed or moved cells.
+    /// Defaults to building a map and calling [`Self::check_placement_legality`];
+    /// architecture implementations should override this to inspect only the
+    /// tiles touched by `moved`.
+    fn check_move_legality(
+        &self,
+        db: &dyn DeviceView,
+        packed: &PackedDesign,
+        cell_to_bel: &[Option<BelId>],
+        _bel_to_cell: &[Option<CellId>],
+        _tile_bels: &TileBelIndex,
+        _moved: &[CellId],
+    ) -> Result<(), String> {
+        let map: BTreeMap<CellId, BelId> = cell_to_bel
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.map(|bid| (CellId(i as u32), bid)))
+            .collect();
+        self.check_placement_legality(db, packed, &map)
     }
 }
 
@@ -367,6 +459,10 @@ impl Arch for MockArch {
 
     fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         matches!(netlist.interner.resolve(cell.kind), "DFF" | "IOB")
+    }
+
+    fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        netlist.interner.resolve(cell.kind) == "IOB"
     }
 
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {

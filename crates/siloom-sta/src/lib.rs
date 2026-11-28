@@ -129,8 +129,11 @@ pub struct TimingReport {
     pub wns_ps: i32,
     /// Worst Hold Slack, in picoseconds.
     pub whs_ps: i32,
-    /// Estimated Fmax in MHz (derived from worst endpoint arrival).
+    /// Estimated Fmax in MHz (reg-to-reg worst clock domain when sequential
+    /// paths exist, otherwise overall worst path).
     pub fmax_mhz: u32,
+    /// Reg-to-reg Fmax in MHz excluding primary I/O endpoints (0 if no reg-to-reg paths).
+    pub reg_to_reg_fmax_mhz: u32,
     /// Number of data capture endpoints lacking a matching clock constraint.
     pub unconstrained_endpoints: usize,
     /// SDC clock targets that matched no net in the netlist.
@@ -141,6 +144,12 @@ pub struct TimingReport {
     pub sink_arrival_max: BTreeMap<SinkPinKey, DelayPs>,
     /// Arrival time at each sink pin (min corner, ps).
     pub sink_arrival_min: BTreeMap<SinkPinKey, DelayPs>,
+    /// Setup slack at each sink pin (ps), computed via backward required-time propagation.
+    pub sink_slack_ps: BTreeMap<SinkPinKey, i32>,
+    /// Fixed-point timing criticality (`0..=1000`, 1000 = most critical) per sink pin.
+    pub sink_criticality: BTreeMap<SinkPinKey, u32>,
+    /// Fixed-point timing criticality (`0..=1000`) per net (max over its sinks).
+    pub net_criticality: BTreeMap<NetId, u32>,
 }
 
 /// Shared timing engine interface queried by mapping, placement, and routing.
@@ -380,15 +389,20 @@ impl StaEngine {
         }
 
         let mut worst_path_max = 0i32;
+        let mut worst_reg_max = 0i32;
         let mut worst_path_min = i32::MAX;
         let mut worst_slack = i32::MAX;
         let mut unconstrained = 0usize;
+
+        // Track endpoint required times for backward slack & criticality propagation.
+        let mut endpoint_sinks: Vec<(SinkPinKey, Option<i32>, i32)> = Vec::new();
 
         for cell in &netlist.cells {
             let kind = netlist.interner.resolve(cell.kind);
             if !arch.is_timing_endpoint(netlist, cell) {
                 continue;
             }
+            let is_io = arch.is_io_endpoint(netlist, cell);
             // Find the clock net connected to this endpoint cell (if any).
             let mut cell_clk_net: Option<NetId> = None;
             for p in &cell.ports {
@@ -414,13 +428,19 @@ impl StaEngine {
                         let key = (cell.id, pname.to_owned());
                         let arr_max = self.sink_arrival_max.get(&key).map_or(0, |d| d.0);
                         let arr_min = self.sink_arrival_min.get(&key).map_or(0, |d| d.0);
-                        worst_path_max = worst_path_max.max(arr_max);
+                        let setup = arch.setup_time(kind, pname).0;
+                        let eff_max = arr_max + setup;
+                        worst_path_max = worst_path_max.max(eff_max);
+                        if !is_io {
+                            worst_reg_max = worst_reg_max.max(eff_max);
+                        }
                         worst_path_min = worst_path_min.min(arr_min);
                         if let Some(period) = cell_period {
-                            worst_slack = worst_slack.min(period - arr_max);
+                            worst_slack = worst_slack.min(period - eff_max);
                         } else {
                             unconstrained += 1;
                         }
+                        endpoint_sinks.push((key, cell_period, setup));
                     }
                 }
             }
@@ -435,21 +455,138 @@ impl StaEngine {
             worst_slack
         };
         let whs_ps = worst_path_min;
-        let fmax_mhz = if worst_path_max > 0 {
+        let reg_to_reg_fmax_mhz = if worst_reg_max > 0 {
+            (1_000_000i64 / worst_reg_max as i64) as u32
+        } else {
+            0
+        };
+        let fmax_mhz = if reg_to_reg_fmax_mhz > 0 {
+            reg_to_reg_fmax_mhz
+        } else if worst_path_max > 0 {
             (1_000_000i64 / worst_path_max as i64) as u32
         } else {
             0
         };
 
+        // Backward required-time pass over combinational cones to compute per-sink slack
+        // and fixed-point criticality (0..=1000).
+        let ref_period = if worst_reg_max > 0 {
+            worst_reg_max
+        } else {
+            worst_path_max.max(1)
+        };
+        let mut sink_req: BTreeMap<SinkPinKey, i32> = BTreeMap::new();
+        for (key, cell_period, setup) in &endpoint_sinks {
+            let target = cell_period.unwrap_or(ref_period);
+            let req = target - *setup;
+            sink_req
+                .entry(key.clone())
+                .and_modify(|r| *r = (*r).min(req))
+                .or_insert(req);
+        }
+
+        // Iterative reverse relaxation (converges in <= combinational depth passes; DAG is already verified acyclic).
+        let mut net_req: Vec<Option<i32>> = vec![None; netlist.nets.len()];
+        for _ in 0..=netlist.nets.len().min(256) {
+            let mut changed = false;
+            for net in &netlist.nets {
+                let drv_arr = self.driver_arrival_max.get(&net.id).map_or(0, |d| d.0);
+                let mut best_req = i32::MAX;
+                for u in &net.users {
+                    let pname = netlist.interner.resolve(u.port);
+                    let key = (u.cell, pname.to_owned());
+                    if let Some(&sreq) = sink_req.get(&key) {
+                        let sarr = self.sink_arrival_max.get(&key).map_or(drv_arr, |d| d.0);
+                        let wire_d = (sarr - drv_arr).max(0);
+                        best_req = best_req.min(sreq - wire_d);
+                    }
+                }
+                if best_req < i32::MAX {
+                    let prev = net_req[net.id.0 as usize];
+                    if prev.map_or(true, |p| best_req < p) {
+                        net_req[net.id.0 as usize] = Some(best_req);
+                        changed = true;
+                        if let Some(drv) = &net.driver {
+                            let dcell = &netlist.cells[drv.cell.0 as usize];
+                            if !arch.is_timing_endpoint(netlist, dcell) {
+                                let dkind = netlist.interner.resolve(dcell.kind);
+                                let out_port = netlist.interner.resolve(drv.port);
+                                for p in &dcell.ports {
+                                    if p.dir == PortDir::Input {
+                                        if let Signal::Net(_) = p.signal {
+                                            let in_port = netlist.interner.resolve(p.port);
+                                            let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
+                                            let ireq = best_req - cd;
+                                            let ikey = (dcell.id, in_port.to_owned());
+                                            match sink_req.get_mut(&ikey) {
+                                                Some(r) if ireq < *r => {
+                                                    *r = ireq;
+                                                    changed = true;
+                                                }
+                                                None => {
+                                                    sink_req.insert(ikey, ireq);
+                                                    changed = true;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut sink_slack_ps: BTreeMap<SinkPinKey, i32> = BTreeMap::new();
+        let mut sink_criticality: BTreeMap<SinkPinKey, u32> = BTreeMap::new();
+        let max_clock_period = net_to_period.values().copied().max().unwrap_or(0);
+        let norm_span = max_clock_period.max(ref_period).max(1) as i64;
+        for (key, &req) in &sink_req {
+            let arr = self.sink_arrival_max.get(key).map_or(0, |d| d.0);
+            let slack = req - arr;
+            sink_slack_ps.insert(key.clone(), slack);
+            let crit = if slack <= 0 {
+                1000
+            } else if slack as i64 >= norm_span {
+                0
+            } else {
+                (((norm_span - slack as i64) * 1000) / norm_span).clamp(0, 1000) as u32
+            };
+            sink_criticality.insert(key.clone(), crit);
+        }
+
+        let mut net_criticality: BTreeMap<NetId, u32> = BTreeMap::new();
+        for net in &netlist.nets {
+            let mut max_c = 0u32;
+            for u in &net.users {
+                let key = (u.cell, netlist.interner.resolve(u.port).to_owned());
+                if let Some(&c) = sink_criticality.get(&key) {
+                    max_c = max_c.max(c);
+                }
+            }
+            if max_c > 0 {
+                net_criticality.insert(net.id, max_c);
+            }
+        }
+
         TimingReport {
             wns_ps,
             whs_ps,
             fmax_mhz,
+            reg_to_reg_fmax_mhz,
             unconstrained_endpoints: unconstrained,
             unmatched_clocks,
             driver_arrival_max: self.driver_arrival_max.clone(),
             sink_arrival_max: self.sink_arrival_max.clone(),
             sink_arrival_min: self.sink_arrival_min.clone(),
+            sink_slack_ps,
+            sink_criticality,
+            net_criticality,
         }
     }
 }
@@ -843,5 +980,8 @@ mod tests {
         assert!(rep.unmatched_clocks.is_empty());
         assert_eq!(rep.unconstrained_endpoints, 0);
         assert!(rep.wns_ps > 0 && rep.wns_ps < 10_000);
+        assert!(rep.reg_to_reg_fmax_mhz > 0);
+        assert!(rep.sink_slack_ps.contains_key(&(d1, "D".into())));
+        assert!(rep.net_criticality.contains_key(&n_q));
     }
 }
