@@ -3,12 +3,14 @@
 use crate::GowinError;
 use std::collections::{BTreeMap, HashMap};
 
-/// Strict Gowin `.cst` constraint parser (`IO_LOC` and `IO_PORT`).
+/// Strict Gowin `.cst` constraint parser (`IO_LOC`, `IO_PORT`, and `CLOCK_LOC`).
 #[derive(Debug, Default, Clone)]
 pub struct GowinCst {
     pub port_to_pin: BTreeMap<String, String>,
     /// Per-port `IO_PORT` electrical attributes (uppercased `KEY -> VALUE`, e.g. `IO_TYPE -> LVCMOS33`).
     pub port_attrs: BTreeMap<String, BTreeMap<String, String>>,
+    /// Per-net/port `CLOCK_LOC` target (e.g. `BUFG`, `LOCAL_CLOCK`).
+    pub clock_locs: BTreeMap<String, String>,
 }
 
 impl GowinCst {
@@ -103,11 +105,30 @@ impl GowinCst {
                         }
                     }
                 }
+                "CLOCK_LOC" => {
+                    if toks.len() < 3 {
+                        return Err(GowinError::CstParse {
+                            line: line_no,
+                            msg: format!(
+                                "expected `CLOCK_LOC \"<net>\" <target>;`, got `{line}`"
+                            ),
+                        });
+                    }
+                    let net = toks[1].trim_matches('"').to_owned();
+                    let target = toks[2].trim_matches('"').to_ascii_uppercase();
+                    if net.is_empty() || target.is_empty() {
+                        return Err(GowinError::CstParse {
+                            line: line_no,
+                            msg: format!("empty net or target in `{line}`"),
+                        });
+                    }
+                    out.clock_locs.insert(net, target);
+                }
                 _ => {
                     return Err(GowinError::CstParse {
                         line: line_no,
                         msg: format!(
-                            "expected `IO_LOC` or `IO_PORT` constraint, got `{line}`"
+                            "expected `IO_LOC`, `IO_PORT`, or `CLOCK_LOC` constraint, got `{line}`"
                         ),
                     });
                 }

@@ -175,3 +175,89 @@ fn custom_tech_library_and_fail_closed_diagnostics() {
     let err = elaborate_sv_source("bad.sv", async_sv, &FrontendOptions::default()).unwrap_err();
     assert!(matches!(err, FrontendError::Unsupported(_)), "got {err:?}");
 }
+
+#[test]
+fn gowin_blackbox_rpll_inout_iobuf_and_async_negedge_dffs() {
+    let sv = r#"
+        module top(
+            input wire clk_in,
+            input wire rst_hi,
+            input wire oe,
+            input wire [1:0] d_out,
+            output wire [1:0] q_out,
+            inout wire [1:0] dq
+        );
+            wire clk_fast, locked;
+            rPLL #(
+                .FCLKIN("27"),
+                .IDIV_SEL(8),
+                .FBDIV_SEL(43),
+                .ODIV_SEL(4),
+                .DYN_IDIV_SEL("false"),
+                .DEVICE("GW2AR-18C")
+            ) u_pll (
+                .CLKIN(clk_in),
+                .CLKFB(1'b0),
+                .RESET(1'b0),
+                .RESET_P(1'b0),
+                .FBDSEL(6'b0),
+                .IDSEL(6'b0),
+                .ODSEL(6'b0),
+                .PSDA(4'b0),
+                .DUTYDA(4'b0),
+                .FDLY(4'b0),
+                .CLKOUT(clk_fast),
+                .LOCK(locked),
+                .CLKOUTP(),
+                .CLKOUTD(),
+                .CLKOUTD3()
+            );
+            assign dq[0] = oe ? d_out[0] : 1'bz;
+            assign dq[1] = oe ? d_out[1] : 1'bz;
+            reg r0, r1;
+            always @(posedge clk_fast or posedge rst_hi) begin
+                if (rst_hi) r0 <= 1'b0;
+                else r0 <= dq[0];
+            end
+            always @(negedge clk_fast) begin
+                r1 <= dq[1] & locked;
+            end
+            assign q_out = {r1, r0};
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        iobuf_kind: Some("IOBUF".into()),
+        use_gowin_alu: true,
+        black_box_stubs: siloom_frontend::gowin_stubs::gowin_primitive_stub_list()
+            .iter()
+            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
+            .collect(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate gowin features");
+    let count = |kind: &str| {
+        nl.cells
+            .iter()
+            .filter(|c| nl.interner.resolve(c.kind) == kind)
+            .count()
+    };
+    assert_eq!(count("rPLL"), 1);
+    assert_eq!(count("IOBUF"), 2);
+    assert_eq!(count("DFFC"), 1);
+    assert_eq!(count("DFFN"), 1);
+    let pll = nl
+        .cells
+        .iter()
+        .find(|c| nl.interner.resolve(c.kind) == "rPLL")
+        .unwrap();
+    assert_eq!(pll.params["FCLKIN"], "27");
+    assert_eq!(pll.params["DEVICE"], "GW2AR-18C");
+    assert_eq!(pll.params["DYN_IDIV_SEL"], "false");
+    assert!(
+        nl.top_ports
+            .iter()
+            .any(|p| p.name == "dq" && p.dir == siloom_ir::PortDir::Inout && p.bits.len() == 2)
+    );
+}

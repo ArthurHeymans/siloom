@@ -930,6 +930,11 @@ impl GowinDevice {
                 pin_to_bel.insert(pin_num, bid);
             }
         }
+        // Also index raw IOB site names (`IOL3A`, `IOR11B`, ...) so internal
+        // wire-bonded interfaces (e.g. GW2AR-18C SDRAM) can constrain by site name.
+        for (loc_name, bid) in io_loc_map {
+            pin_to_bel.entry(loc_name).or_insert(bid);
+        }
 
         Ok(Self {
             meta: DeviceMeta {

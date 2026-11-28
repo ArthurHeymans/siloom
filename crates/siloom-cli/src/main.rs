@@ -431,7 +431,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         }
         Some(ap) => {
             let raw = fs::read(&args.db)?;
-            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v6-timing-quad";
+            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v7-iob-site-pins";
             let digest = if is_apycula {
                 let mut key = Vec::with_capacity(
                     raw.len() + GOWIN_IMPORTER_REV.len() + family_code.len() + args.part.len() + 3,
@@ -476,7 +476,13 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
             lib: gowin_lib.clone(),
             top: args.top.clone(),
             io_buffers: Some(("IBUF".into(), "OBUF".into())),
+            iobuf_kind: Some("IOBUF".into()),
+            blast_memories_up_to: 256,
             use_gowin_alu: true,
+            black_box_stubs: siloom_frontend::gowin_stubs::gowin_primitive_stub_list()
+                .iter()
+                .map(|&(n, s)| (n.to_owned(), s.to_owned()))
+                .collect(),
             ..siloom_frontend::FrontendOptions::default()
         };
         fe_opts.single_unit = true;

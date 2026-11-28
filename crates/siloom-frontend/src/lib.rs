@@ -6,11 +6,16 @@
 //! targeting any [`siloom_synth::TechLibrary`] (ready for [`siloom_synth::AigLutMapper`] and
 //! [`siloom_synth::ConeEquivOracle`]).
 
-use std::path::PathBuf;
+pub mod gowin_stubs;
+mod inout;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
 use siloom_synth::TechLibrary;
 use svlang::netlist::{Edge, LowerConfig, LowerOutcome, NetOp, Netlist as SvNetlist, ValueId, ValueKind};
+use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir as SvPortDir, SymbolId, SymbolKind};
 use svlang::{BitState, Compilation, Driver, Severity};
 use thiserror::Error;
 
@@ -45,11 +50,16 @@ pub struct FrontendOptions {
     /// Optional `(ibuf_kind, obuf_kind)` cell kinds inserted on top-level input/output ports
     /// (e.g., `Some(("IBUF".into(), "OBUF".into()))` for architectures that require explicit IO cells).
     pub io_buffers: Option<(String, String)>,
+    /// Optional `IOBUF` cell kind inserted for top-level `inout` tri-state ports.
+    pub iobuf_kind: Option<String>,
     /// Maximum memory depth (words) to blast into registers before failing closed.
     pub blast_memories_up_to: usize,
     /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to Gowin `ALU` carry chains
-    /// instead of LUT4 ripple carry.
+    /// and support Gowin `DFFN`/`DFFC`/`DFFP`/`DFFNC`/`DFFNP` flip-flop primitives.
     pub use_gowin_alu: bool,
+    /// Optional `(module_name, verilog_stub)` vendor primitive stubs; only stubs
+    /// referenced by the design are injected and preserved as black-box cells.
+    pub black_box_stubs: Vec<(String, String)>,
 }
 
 impl Default for FrontendOptions {
@@ -61,8 +71,10 @@ impl Default for FrontendOptions {
             defines: vec![("SYNTHESIS".into(), None)],
             include_dirs: Vec::new(),
             io_buffers: None,
+            iobuf_kind: None,
             blast_memories_up_to: 64,
             use_gowin_alu: false,
+            black_box_stubs: Vec::new(),
         }
     }
 }
@@ -83,7 +95,14 @@ pub fn elaborate_sv_source(
     if let Some(ref top) = opts.top {
         driver = driver.top(top);
     }
-    driver = driver.add_source(name, src);
+    let effective = inout::rewrite_inout_source(src);
+    let body = effective.as_deref().unwrap_or(src);
+    driver = driver.add_source(name, body);
+    for (mod_name, stub_src) in &opts.black_box_stubs {
+        if body.contains(mod_name.as_str()) {
+            driver = driver.add_source(format!("$stub_{mod_name}.v"), stub_src.clone());
+        }
+    }
     let comp = driver
         .compile()
         .map_err(|e| FrontendError::Driver(e.to_string()))?;
@@ -107,9 +126,37 @@ where
     if let Some(ref top) = opts.top {
         driver = driver.top(top);
     }
-    driver
-        .add_args(args)
-        .map_err(|e| FrontendError::Driver(e.to_string()))?;
+    let mut pass_args: Vec<String> = Vec::new();
+    let mut all_text = String::new();
+    for raw in args {
+        let s = raw.as_ref();
+        let p = Path::new(s);
+        let is_hdl = matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("v" | "sv" | "vh" | "svh")
+        );
+        if is_hdl && p.is_file() {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| FrontendError::Driver(format!("cannot read `{s}`: {e}")))?;
+            all_text.push_str(&text);
+            all_text.push('\n');
+            if let Some(rewritten) = inout::rewrite_inout_source(&text) {
+                driver = driver.add_source(s.to_owned(), rewritten);
+                continue;
+            }
+        }
+        pass_args.push(s.to_owned());
+    }
+    if !pass_args.is_empty() {
+        driver
+            .add_args(&pass_args)
+            .map_err(|e| FrontendError::Driver(e.to_string()))?;
+    }
+    for (mod_name, stub_src) in &opts.black_box_stubs {
+        if all_text.contains(mod_name.as_str()) {
+            driver = driver.add_source(format!("$stub_{mod_name}.v"), stub_src.clone());
+        }
+    }
     let comp = driver
         .compile()
         .map_err(|e| FrontendError::Driver(e.to_string()))?;
@@ -117,7 +164,7 @@ where
 }
 
 fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netlist, FrontendError> {
-    let (diags, _elab) = comp.check();
+    let (diags, elab) = comp.check();
     let errs: Vec<String> = diags
         .iter()
         .filter(|d| d.severity == Severity::Error)
@@ -126,9 +173,23 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
     if !errs.is_empty() {
         return Err(FrontendError::Compile(errs.join("\n")));
     }
+    let stub_names: HashSet<&str> = opts
+        .black_box_stubs
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    let mut active_blackboxes: Vec<String> = Vec::new();
+    for inst in &elab.design.instances {
+        if stub_names.contains(inst.definition.as_str())
+            && !active_blackboxes.contains(&inst.definition)
+        {
+            active_blackboxes.push(inst.definition.clone());
+        }
+    }
     let cfg = LowerConfig {
         top: opts.top.clone(),
         blast_memories_up_to: Some(opts.blast_memories_up_to),
+        black_box_modules: active_blackboxes.clone(),
         ..LowerConfig::default()
     };
     let sv_nl = match comp.lower_netlist(&cfg) {
@@ -150,11 +211,67 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
             return Err(FrontendError::Lower(msg));
         }
     };
-    lower_sv_netlist(&sv_nl, opts)
+    lower_sv_netlist_with_elab(&sv_nl, Some(&elab.design), &active_blackboxes, opts)
 }
 
 /// Bit-blast a word-level [`svlang::Netlist`] into a technology-mapped [`siloom_ir::Netlist`].
 pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlist, FrontendError> {
+    lower_sv_netlist_with_elab(sv, None, &[], opts)
+}
+/// Format an elaborated `svlang` parameter [`CVal`] as either a printable ASCII
+/// string (matching Verilog string literals like `"27"`, `"false"`, `"0000"`) or
+/// a binary bit-string (matching Yosys/Gowin parameter encoding).
+fn format_sv_param(cval: &svlang::CVal) -> String {
+    let w = cval.w;
+    if w >= 8 && w.is_multiple_of(8) {
+        let nbytes = (w / 8) as usize;
+        let mut bytes = Vec::with_capacity(nbytes);
+        let mut all_printable = true;
+        for byte_idx in (0..nbytes).rev() {
+            let mut b = 0u8;
+            for bit in 0..8 {
+                let idx = (byte_idx * 8 + bit) as u32;
+                match cval.bit_state(idx) {
+                    BitState::One => b |= 1 << bit,
+                    BitState::Zero => {}
+                    _ => {
+                        all_printable = false;
+                        break;
+                    }
+                }
+            }
+            if !all_printable || !(0x20..=0x7e).contains(&b) {
+                all_printable = false;
+                break;
+            }
+            bytes.push(b);
+        }
+        if all_printable
+            && !bytes.is_empty()
+            && bytes[0] != 0
+            && let Ok(s) = String::from_utf8(bytes)
+        {
+            return s;
+        }
+    }
+    let mut bits = String::with_capacity(w as usize);
+    for i in (0..w).rev() {
+        bits.push(match cval.bit_state(i) {
+            BitState::One => '1',
+            BitState::Zero => '0',
+            BitState::X => 'x',
+            BitState::Z => 'z',
+        });
+    }
+    bits
+}
+
+fn lower_sv_netlist_with_elab(
+    sv: &SvNetlist,
+    elab: Option<&ElaboratedDesign>,
+    active_blackboxes: &[String],
+    opts: &FrontendOptions,
+) -> Result<Netlist, FrontendError> {
     if !sv.memories.is_empty() {
         return Err(FrontendError::Unsupported(format!(
             "unblasted memory array `{}` ({}x{}) is not yet supported in bit-blasting",
@@ -163,10 +280,92 @@ pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlis
     }
     let mut b = Blaster::new(&sv.top, &opts.lib, opts.use_gowin_alu)?;
 
+    // 0. Identify synthetic top-level `inout` triples (`P__siloom_{in,out,oe}`)
+    //    rewritten by `inout::rewrite_inout_source`.
+    let out_by_name: HashMap<&str, usize> = sv
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.name.as_str(), i))
+        .collect();
+    let mut inout_bases: HashSet<String> = HashSet::new();
+    for inp in &sv.inputs {
+        if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX) {
+            let out_name = format!("{base}{}", inout::OUT_SUFFIX);
+            let oe_name = format!("{base}{}", inout::OE_SUFFIX);
+            if let (Some(&oi), Some(&ei)) =
+                (out_by_name.get(out_name.as_str()), out_by_name.get(oe_name.as_str()))
+                && sv.outputs[oi].width == inp.width
+                && sv.outputs[ei].width == inp.width
+            {
+                inout_bases.insert(base.to_owned());
+            }
+        }
+    }
+
+    // 0b. Pre-allocate nets for black-box instance output ports so `ValueKind::Undriven`
+    //     for those outputs resolves to the cell's output nets instead of erroring.
+    let sym_to_val: HashMap<SymbolId, ValueId> = sv.symbol_values.iter().copied().collect();
+    let bb_set: HashSet<&str> = active_blackboxes.iter().map(String::as_str).collect();
+    let mut bb_insts: Vec<&svlang::semantic::elab_ir::Instance> = Vec::new();
+    let mut bb_output_bits: HashMap<ValueId, Vec<Signal>> = HashMap::new();
+    if let Some(design) = elab {
+        for inst in &design.instances {
+            if !bb_set.contains(inst.definition.as_str()) {
+                continue;
+            }
+            bb_insts.push(inst);
+            for &sym_id in &inst.ports {
+                let sym = design.symbol(sym_id);
+                if matches!(sym.kind, SymbolKind::Port { dir: SvPortDir::Output, .. })
+                    && let Some(&vid) = sym_to_val.get(&sym_id)
+                {
+                    let w = sv.values[vid.0 as usize].width as usize;
+                    let mut nets = Vec::with_capacity(w);
+                    for i in 0..w {
+                        let nname = if w == 1 {
+                            format!("{}.{}", inst.path, sym.name)
+                        } else {
+                            format!("{}.{}[{i}]", inst.path, sym.name)
+                        };
+                        let nid = b.nl.add_net(nname);
+                        if matches!(inst.definition.as_str(), "rPLL" | "PLLVR")
+                            && sym.name.starts_with("CLKOUT")
+                        {
+                            b.nl.nets[nid.0 as usize].is_clock = true;
+                        }
+                        nets.push(Signal::Net(nid));
+                    }
+                    bb_output_bits.insert(vid, nets);
+                }
+            }
+        }
+    }
+
     // 1. Pre-allocate top-level input port nets (and optional IBUF cells).
     let mut input_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.inputs.len());
+    let mut inout_in_nets: HashMap<String, Vec<NetId>> = HashMap::new();
     for inp in &sv.inputs {
         let w = inp.width as usize;
+        if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX)
+            && inout_bases.contains(base)
+        {
+            let mut fab_nets = Vec::with_capacity(w);
+            let mut fab_sigs = Vec::with_capacity(w);
+            for i in 0..w {
+                let pname = if w == 1 {
+                    format!("{base}$iobuf_o")
+                } else {
+                    format!("{base}[{i}]$iobuf_o")
+                };
+                let n = b.nl.add_net(pname);
+                fab_nets.push(n);
+                fab_sigs.push(Signal::Net(n));
+            }
+            inout_in_nets.insert(base.to_owned(), fab_nets);
+            input_bits.push(fab_sigs);
+            continue;
+        }
         let mut pad_bits = Vec::with_capacity(w);
         let mut fab_bits = Vec::with_capacity(w);
         for i in 0..w {
@@ -204,7 +403,7 @@ pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlis
                 st.name
             )));
         }
-        if st.async_reset.is_some() {
+        if st.async_reset.is_some() && !opts.use_gowin_alu {
             return Err(FrontendError::Unsupported(format!(
                 "asynchronous reset on `{}` is not yet supported in generic lowering",
                 st.name
@@ -216,7 +415,7 @@ pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlis
                 st.name
             )));
         };
-        if clk.edge != Edge::Posedge {
+        if clk.edge != Edge::Posedge && !opts.use_gowin_alu {
             return Err(FrontendError::Unsupported(format!(
                 "negedge clock on `{}` is not yet supported in generic lowering",
                 st.name
@@ -237,15 +436,15 @@ pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlis
 
     // 3. Lower every value node in topological order.
     let mut val_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.values.len());
-    for v in &sv.values {
+    for (vi, v) in sv.values.iter().enumerate() {
+        let vid = ValueId(vi as u32);
         let bits = match &v.kind {
             ValueKind::Input(idx) => input_bits[*idx].clone(),
             ValueKind::Const(cval) => (0..v.width)
                 .map(|i| match cval.bit_state(i) {
-                    BitState::Zero => Signal::Const(ConstBit::Zero),
                     BitState::One => Signal::Const(ConstBit::One),
-                    BitState::X => Signal::Const(ConstBit::X),
-                    BitState::Z => Signal::Const(ConstBit::Z),
+                    // 2-state FPGA synthesis lowers X/Z don't-care constants to 0.
+                    BitState::Zero | BitState::X | BitState::Z => Signal::Const(ConstBit::Zero),
                 })
                 .collect(),
             ValueKind::StateOut(sid) => state_q[sid.0 as usize].clone(),
@@ -261,11 +460,15 @@ pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlis
                 ));
             }
             ValueKind::Undriven(idx) => {
-                let u = &sv.undriven[*idx];
-                return Err(FrontendError::Unsupported(format!(
-                    "undriven signal `{}`[{}:{}] ({:?})",
-                    u.signal, u.hi, u.lo, u.free
-                )));
+                if let Some(bb_nets) = bb_output_bits.get(&vid) {
+                    bb_nets.clone()
+                } else {
+                    let u = &sv.undriven[*idx];
+                    return Err(FrontendError::Unsupported(format!(
+                        "undriven signal `{}`[{}:{}] ({:?})",
+                        u.signal, u.hi, u.lo, u.free
+                    )));
+                }
             }
         };
         debug_assert_eq!(bits.len(), v.width as usize);
@@ -279,8 +482,24 @@ pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlis
         if let Signal::Net(cn) = clk_sig {
             b.nl.nets[cn.0 as usize].is_clock = true;
         }
+        let negedge = clk_spec.edge == Edge::Negedge;
         let next_bits = &val_bits[st.next.0 as usize];
         let q_bits = &state_q[si];
+
+        let async_rst = match st.async_reset {
+            Some(ar) => {
+                let raw_rst = val_bits[ar.signal.0 as usize][0];
+                let rst_hi = if ar.active_high {
+                    raw_rst
+                } else {
+                    b.not1(raw_rst)?
+                };
+                let rst_net = b.ensure_net(rst_hi)?;
+                Some((Signal::Net(rst_net), ar.value))
+            }
+            None => None,
+        };
+
         for i in 0..st.width as usize {
             let d_sig = next_bits[i];
             let q_sig = q_bits[i];
@@ -289,12 +508,96 @@ pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlis
             } else {
                 format!("{}_{i}$dff", st.name)
             };
-            b.emit_dff(&cell_name, clk_sig, d_sig, q_sig)?;
+            if let Some((rst_sig, val_id)) = async_rst {
+                let rst_val = val_bits[val_id.0 as usize][i];
+                let is_one = match rst_val {
+                    Signal::Const(ConstBit::One) => true,
+                    Signal::Const(ConstBit::Zero | ConstBit::X | ConstBit::Z) => false,
+                    Signal::Net(_) => {
+                        return Err(FrontendError::Unsupported(format!(
+                            "non-constant asynchronous reset value on `{}`[{i}]",
+                            st.name
+                        )));
+                    }
+                };
+                let (kind, rst_port) = match (negedge, is_one) {
+                    (false, false) => ("DFFC", "CLEAR"),
+                    (false, true) => ("DFFP", "PRESET"),
+                    (true, false) => ("DFFNC", "CLEAR"),
+                    (true, true) => ("DFFNP", "PRESET"),
+                };
+                let cid = b.nl.add_cell(&cell_name, kind);
+                let d_net = b.ensure_net(d_sig)?;
+                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+                b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
+                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+            } else if negedge {
+                let cid = b.nl.add_cell(&cell_name, "DFFN");
+                let d_net = b.ensure_net(d_sig)?;
+                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+            } else {
+                b.emit_dff(&cell_name, clk_sig, d_sig, q_sig)?;
+            }
         }
     }
 
-    // 5. Connect top-level output ports (and optional OBUF cells).
+    // 4b. Emit black-box primitive instances (e.g. `rPLL`, `BUFG`, `OSC*`, `GSR`).
+    if let Some(design) = elab {
+        for inst in bb_insts {
+            let cid = b.nl.add_cell(inst.path.clone(), &inst.definition);
+            for (pname, cval_opt) in &inst.params {
+                if let Some(cv) = cval_opt {
+                    b.nl.cells[cid.0 as usize]
+                        .params
+                        .insert(pname.clone(), format_sv_param(cv));
+                }
+            }
+            for &sym_id in &inst.ports {
+                let sym = design.symbol(sym_id);
+                let SymbolKind::Port { dir, .. } = sym.kind else {
+                    continue;
+                };
+                let Some(&vid) = sym_to_val.get(&sym_id) else {
+                    continue;
+                };
+                let bits = &val_bits[vid.0 as usize];
+                let w = bits.len();
+                let pdir = match dir {
+                    SvPortDir::Output => PortDir::Output,
+                    SvPortDir::Inout => PortDir::Inout,
+                    _ => PortDir::Input,
+                };
+                for (i, &sig) in bits.iter().enumerate() {
+                    let port_name = if w == 1 {
+                        sym.name.clone()
+                    } else {
+                        format!("{}[{i}]", sym.name)
+                    };
+                    b.connect(cid, &port_name, pdir, sig)?;
+                }
+            }
+        }
+    }
+
+    // 5. Connect top-level output ports (and optional OBUF cells) + stitch `inout` IOBUFs.
+    let mut inout_out_sigs: HashMap<String, Vec<Signal>> = HashMap::new();
+    let mut inout_oe_sigs: HashMap<String, Vec<Signal>> = HashMap::new();
     for out in &sv.outputs {
+        if let Some(base) = out.name.strip_suffix(inout::OUT_SUFFIX)
+            && inout_bases.contains(base)
+        {
+            inout_out_sigs.insert(base.to_owned(), val_bits[out.value.0 as usize].clone());
+            continue;
+        }
+        if let Some(base) = out.name.strip_suffix(inout::OE_SUFFIX)
+            && inout_bases.contains(base)
+        {
+            inout_oe_sigs.insert(base.to_owned(), val_bits[out.value.0 as usize].clone());
+            continue;
+        }
         let w = out.width as usize;
         let src_bits = &val_bits[out.value.0 as usize];
         let mut pad_bits = Vec::with_capacity(w);
@@ -319,6 +622,39 @@ pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlis
         b.nl.top_ports.push(TopPort {
             name: out.name.clone(),
             dir: PortDir::Output,
+            bits: pad_bits,
+        });
+    }
+
+    let mut sorted_inouts: Vec<String> = inout_bases.into_iter().collect();
+    sorted_inouts.sort();
+    for base in sorted_inouts {
+        let in_nets = &inout_in_nets[&base];
+        let out_sigs = &inout_out_sigs[&base];
+        let oe_sigs = &inout_oe_sigs[&base];
+        let w = in_nets.len();
+        let iobuf_kind = opts.iobuf_kind.as_deref().unwrap_or("IOBUF");
+        let mut pad_bits = Vec::with_capacity(w);
+        for i in 0..w {
+            let pname = if w == 1 {
+                base.clone()
+            } else {
+                format!("{base}[{i}]")
+            };
+            let pad_net = b.nl.add_net(pname.clone());
+            let cid = b.nl.add_cell(format!("{pname}$iobuf_cell"), iobuf_kind);
+            let i_net = b.ensure_net(out_sigs[i])?;
+            let oen_sig = b.not1(oe_sigs[i])?;
+            let oen_net = b.ensure_net(oen_sig)?;
+            b.connect(cid, "I", PortDir::Input, Signal::Net(i_net))?;
+            b.connect(cid, "OEN", PortDir::Input, Signal::Net(oen_net))?;
+            b.connect(cid, "O", PortDir::Output, Signal::Net(in_nets[i]))?;
+            b.connect(cid, "IO", PortDir::Inout, Signal::Net(pad_net))?;
+            pad_bits.push(Signal::Net(pad_net));
+        }
+        b.nl.top_ports.push(TopPort {
+            name: base,
+            dir: PortDir::Inout,
             bits: pad_bits,
         });
     }
@@ -563,7 +899,7 @@ impl<'a> Blaster<'a> {
         b: &[Signal],
         mut carry: Signal,
     ) -> Result<(Vec<Signal>, Signal), FrontendError> {
-        if self.use_gowin_alu && (4..=64).contains(&a.len()) {
+        if self.use_gowin_alu && (4..=24).contains(&a.len()) {
             return self.gowin_alu_chain(a, b, carry, "0");
         }
         let mut out = Vec::with_capacity(a.len());
@@ -580,7 +916,7 @@ impl<'a> Blaster<'a> {
         a: &[Signal],
         b: &[Signal],
     ) -> Result<(Vec<Signal>, Signal), FrontendError> {
-        if self.use_gowin_alu && (4..=64).contains(&a.len()) {
+        if self.use_gowin_alu && (4..=24).contains(&a.len()) {
             return self.gowin_alu_chain(a, b, Signal::Const(ConstBit::One), "1");
         }
         let nb: Vec<Signal> = b

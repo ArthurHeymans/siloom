@@ -3901,8 +3901,14 @@ mod tests {
         .to_string();
         assert!(err.contains("duplicate IO_PORT key"), "{err}");
 
+        // CLOCK_LOC is accepted (with or without trailing semicolon).
+        let clk_cst = GowinCst::parse("CLOCK_LOC \"clk\" BUFG\nCLOCK_LOC \"spi_clk\" LOCAL_CLOCK;")
+            .unwrap();
+        assert_eq!(clk_cst.clock_locs["clk"], "BUFG");
+        assert_eq!(clk_cst.clock_locs["spi_clk"], "LOCAL_CLOCK");
+
         // Unknown statement or malformed KV fails closed.
-        assert!(GowinCst::parse("CLOCK_LOC \"clk\" BUFG;").is_err());
+        assert!(GowinCst::parse("INS_LOC \"u0\" R1C1;").is_err());
         assert!(GowinCst::parse("IO_PORT \"a\" BADTOKEN;").is_err());
         assert!(GowinCst::parse("IO_PORT \"a\" KEY=;").is_err());
     }
