@@ -1,0 +1,665 @@
+//! Gowin FPGA architecture support (Track B smoke: `GW1N-9C` / Tang Nano 9K):
+//! - Strict `.gwdb` device graph parser (exported from Apycula) implementing [`DeviceView`].
+//! - Strict `.cst` constraint parser (`IO_LOC "port" pin;`).
+//! - `GowinArch`, `GowinPacker` (`LUT1..4`, `IBUF`, `OBUF`), and `GowinEmitter`
+//!   emitting `gowin_pack`-compatible PNR JSON (`NEXTPNR_BEL` + `ROUTING`).
+
+use serde_json::{Map, Value, json};
+use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
+use siloom_pack::{BitstreamEmitter, EmitError, PackError, Packer};
+use siloom_physdb::{
+    Arch, BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PackedDesign, PipId, PlacedRouted,
+    TileCoord, WireId,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum GowinError {
+    #[error("malformed gwdb line {line}: {msg}")]
+    DbParse { line: usize, msg: String },
+    #[error("CST parse error on line {line}: {msg}")]
+    CstParse { line: usize, msg: String },
+    #[error("pin `{pin}` not found in package `{pkg}`")]
+    UnknownPin { pin: String, pkg: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct GowinBel {
+    pub id: BelId,
+    pub kind: String,
+    pub name: String, // e.g. "LUT0", "IOBA"
+    pub coord: TileCoord,
+    pub z: u16,
+    pub pins: BTreeMap<String, WireId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GowinPip {
+    pub src: WireId,
+    pub dst: WireId,
+    pub tile: TileCoord,
+    pub dst_local: String,
+    pub src_local: String,
+    pub delay: DelayPair,
+}
+
+#[derive(Debug, Clone)]
+pub struct GowinDevice {
+    pub meta: DeviceMeta,
+    pub family_code: String,
+    pub bels: Vec<GowinBel>,
+    pub bel_by_loc_name: HashMap<(u16, u16, String), BelId>,
+    pub pin_to_bel: HashMap<String, BelId>,
+    pub wire_coords: Vec<TileCoord>,
+    pub wire_names: Vec<String>,
+    pub wire_downhill: Vec<Vec<PipId>>,
+    pub pips: Vec<GowinPip>,
+}
+
+impl GowinDevice {
+    pub fn from_gwdb(src: &str) -> Result<Self, GowinError> {
+        let mut family_code = String::new();
+        let mut part = String::new();
+        let mut package = String::new();
+        let mut width: u16 = 0;
+        let mut height: u16 = 0;
+
+        let mut wire_coords: Vec<TileCoord> = Vec::new();
+        let mut wire_names: Vec<String> = Vec::new();
+        let mut wire_downhill: Vec<Vec<PipId>> = Vec::new();
+        let mut bels: Vec<GowinBel> = Vec::new();
+        let mut bel_by_loc_name: HashMap<(u16, u16, String), BelId> = HashMap::new();
+        let mut pin_to_bel: HashMap<String, BelId> = HashMap::new();
+        let mut pips: Vec<GowinPip> = Vec::new();
+
+        for (idx, raw) in src.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            match toks[0] {
+                "DEVICE" => {
+                    if toks.len() != 9 {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: "expected DEVICE <fam> <part> <pkg> <w> <h> <nw> <nb> <np>".into(),
+                        });
+                    }
+                    family_code = toks[1].to_owned();
+                    part = toks[2].to_owned();
+                    package = toks[3].to_owned();
+                    width = toks[4].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad width".into(),
+                    })?;
+                    height = toks[5].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad height".into(),
+                    })?;
+                    let nw: usize = toks[6].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad num_wires".into(),
+                    })?;
+                    wire_coords.reserve(nw);
+                    wire_names.reserve(nw);
+                    wire_downhill.reserve(nw);
+                }
+                "W" => {
+                    if toks.len() != 4 {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: "expected W <x> <y> <name>".into(),
+                        });
+                    }
+                    let x: u16 = toks[1].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad wire x".into(),
+                    })?;
+                    let y: u16 = toks[2].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad wire y".into(),
+                    })?;
+                    wire_coords.push(TileCoord { x, y });
+                    wire_names.push(toks[3].to_owned());
+                    wire_downhill.push(Vec::new());
+                }
+                "B" => {
+                    if toks.len() < 6 {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: "expected B <x> <y> <z> <kind> <name> [pin=wid...]".into(),
+                        });
+                    }
+                    let x: u16 = toks[1].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad bel x".into(),
+                    })?;
+                    let y: u16 = toks[2].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad bel y".into(),
+                    })?;
+                    let z: u16 = toks[3].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad bel z".into(),
+                    })?;
+                    let kind = toks[4].to_owned();
+                    let name = toks[5].to_owned();
+                    let mut pins = BTreeMap::new();
+                    for &pt in &toks[6..] {
+                        let (pn, ws) = pt.split_once('=').ok_or_else(|| GowinError::DbParse {
+                            line: line_no,
+                            msg: format!("bad pin spec `{pt}`"),
+                        })?;
+                        let wid: u32 = ws.parse().map_err(|_| GowinError::DbParse {
+                            line: line_no,
+                            msg: format!("bad wire id `{ws}`"),
+                        })?;
+                        pins.insert(pn.to_owned(), WireId(wid));
+                    }
+                    let id = BelId(bels.len() as u32);
+                    bel_by_loc_name.insert((x, y, name.clone()), id);
+                    bels.push(GowinBel {
+                        id,
+                        kind,
+                        name,
+                        coord: TileCoord { x, y },
+                        z,
+                        pins,
+                    });
+                }
+                "PIN" => {
+                    if toks.len() != 5 {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: "expected PIN <num> <x> <y> <bel_name>".into(),
+                        });
+                    }
+                    let pin = toks[1].to_owned();
+                    let x: u16 = toks[2].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad pin x".into(),
+                    })?;
+                    let y: u16 = toks[3].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad pin y".into(),
+                    })?;
+                    let bname = toks[4].to_owned();
+                    let &bid = bel_by_loc_name.get(&(x, y, bname.clone())).ok_or_else(|| {
+                        GowinError::DbParse {
+                            line: line_no,
+                            msg: format!("PIN `{pin}` references unknown BEL X{x}Y{y}/{bname}"),
+                        }
+                    })?;
+                    pin_to_bel.insert(pin, bid);
+                }
+                "P" => {
+                    if toks.len() != 7 {
+                        return Err(GowinError::DbParse {
+                            line: line_no,
+                            msg: "expected P <src> <dst> <x> <y> <dst_local> <src_local>".into(),
+                        });
+                    }
+                    let src = WireId(toks[1].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad pip src".into(),
+                    })?);
+                    let dst = WireId(toks[2].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad pip dst".into(),
+                    })?);
+                    let x: u16 = toks[3].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad pip x".into(),
+                    })?;
+                    let y: u16 = toks[4].parse().map_err(|_| GowinError::DbParse {
+                        line: line_no,
+                        msg: "bad pip y".into(),
+                    })?;
+                    let pid = PipId(pips.len() as u32);
+                    pips.push(GowinPip {
+                        src,
+                        dst,
+                        tile: TileCoord { x, y },
+                        dst_local: toks[5].to_owned(),
+                        src_local: toks[6].to_owned(),
+                        delay: DelayPair {
+                            min: DelayPs(200),
+                            max: DelayPs(300),
+                        },
+                    });
+                    wire_downhill[src.0 as usize].push(pid);
+                }
+                other => {
+                    return Err(GowinError::DbParse {
+                        line: line_no,
+                        msg: format!("unexpected gwdb record `{other}`"),
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            meta: DeviceMeta {
+                family: "gowin".into(),
+                part,
+                package,
+                speed_grade: "C6/I5".into(),
+                source_version: format!("apycula-{family_code}"),
+                width,
+                height,
+            },
+            family_code,
+            bels,
+            bel_by_loc_name,
+            pin_to_bel,
+            wire_coords,
+            wire_names,
+            wire_downhill,
+            pips,
+        })
+    }
+
+    pub fn pin_bel(&self, pin: &str) -> Result<BelId, GowinError> {
+        self.pin_to_bel
+            .get(pin)
+            .copied()
+            .ok_or_else(|| GowinError::UnknownPin {
+                pin: pin.to_owned(),
+                pkg: self.meta.package.clone(),
+            })
+    }
+}
+
+impl DeviceView for GowinDevice {
+    fn meta(&self) -> &DeviceMeta {
+        &self.meta
+    }
+    fn num_bels(&self) -> usize {
+        self.bels.len()
+    }
+    fn num_wires(&self) -> usize {
+        self.wire_coords.len()
+    }
+    fn num_pips(&self) -> usize {
+        self.pips.len()
+    }
+    fn bel_kind(&self, bel: BelId) -> Option<&str> {
+        self.bels.get(bel.0 as usize).map(|b| b.kind.as_str())
+    }
+    fn bel_coord(&self, bel: BelId) -> Option<TileCoord> {
+        self.bels.get(bel.0 as usize).map(|b| b.coord)
+    }
+    fn bel_z(&self, bel: BelId) -> Option<u16> {
+        self.bels.get(bel.0 as usize).map(|b| b.z)
+    }
+    fn bel_pin_wire(&self, bel: BelId, pin: &str) -> Option<WireId> {
+        self.bels
+            .get(bel.0 as usize)
+            .and_then(|b| b.pins.get(pin).copied())
+    }
+    fn wire_coord(&self, wire: WireId) -> Option<TileCoord> {
+        self.wire_coords.get(wire.0 as usize).copied()
+    }
+    fn wire_downhill_pips(&self, wire: WireId) -> Option<&[PipId]> {
+        self.wire_downhill.get(wire.0 as usize).map(Vec::as_slice)
+    }
+    fn pip_src(&self, pip: PipId) -> Option<WireId> {
+        self.pips.get(pip.0 as usize).map(|p| p.src)
+    }
+    fn pip_dst(&self, pip: PipId) -> Option<WireId> {
+        self.pips.get(pip.0 as usize).map(|p| p.dst)
+    }
+    fn pip_delay(&self, pip: PipId) -> Option<DelayPair> {
+        self.pips.get(pip.0 as usize).map(|p| p.delay)
+    }
+}
+
+/// Strict Gowin `.cst` constraint parser (`IO_LOC "port" pin;`).
+#[derive(Debug, Default, Clone)]
+pub struct GowinCst {
+    pub port_to_pin: BTreeMap<String, String>,
+}
+
+impl GowinCst {
+    pub fn parse(src: &str) -> Result<Self, GowinError> {
+        let mut out = Self::default();
+        let mut used_pins: HashMap<String, String> = HashMap::new();
+        for (idx, raw) in src.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            if line.is_empty() {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks[0] != "IO_LOC" || toks.len() != 3 {
+                return Err(GowinError::CstParse {
+                    line: line_no,
+                    msg: format!("expected `IO_LOC \"<port>\" <pin>;`, got `{line}`"),
+                });
+            }
+            let port = toks[1].trim_matches('"').to_owned();
+            let pin = toks[2].trim_matches('"').to_owned();
+            if out.port_to_pin.contains_key(&port) {
+                return Err(GowinError::CstParse {
+                    line: line_no,
+                    msg: format!("duplicate IO_LOC for port `{port}`"),
+                });
+            }
+            if let Some(prev) = used_pins.get(&pin) {
+                return Err(GowinError::CstParse {
+                    line: line_no,
+                    msg: format!("duplicate IO_LOC for pin `{pin}` (already `{prev}`)"),
+                });
+            }
+            used_pins.insert(pin.clone(), port.clone());
+            out.port_to_pin.insert(port, pin);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct GowinArch;
+
+impl Arch for GowinArch {
+    fn name(&self) -> &str {
+        "gowin"
+    }
+    fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        matches!(netlist.interner.resolve(cell.kind), "IBUF" | "OBUF" | "DFF")
+    }
+    fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
+        port == "CLK"
+    }
+    fn cell_delay(&self, cell_kind: &str, _in_port: &str, _out_port: &str) -> DelayPair {
+        match cell_kind {
+            "LUT1" | "LUT2" | "LUT3" | "LUT4" => DelayPair {
+                min: DelayPs(250),
+                max: DelayPs(380),
+            },
+            "IBUF" | "OBUF" => DelayPair {
+                min: DelayPs(700),
+                max: DelayPs(1000),
+            },
+            _ => DelayPair::uniform(350),
+        }
+    }
+    fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
+        match (bel_kind, cell_kind) {
+            ("LUT4", "LUT1" | "LUT2" | "LUT3" | "LUT4") => true,
+            ("IOB", "IBUF" | "OBUF") => true,
+            _ => false,
+        }
+    }
+}
+
+/// Gate-1 Gowin smoke packer (`LUT1..4`, `IBUF`, `OBUF` locked via `.cst`).
+pub struct GowinPacker<'a> {
+    pub device: &'a GowinDevice,
+    pub cst: &'a GowinCst,
+}
+
+impl Packer for GowinPacker<'_> {
+    fn family(&self) -> &str {
+        "gowin"
+    }
+
+    fn pack(&self, netlist: &Netlist, _db: &dyn DeviceView) -> Result<PackedDesign, PackError> {
+        let mut packed_nl = netlist.clone();
+        let mut fixed_bels: BTreeMap<CellId, BelId> = BTreeMap::new();
+        let mut matched_cst: HashSet<String> = HashSet::new();
+
+        // Map top-port net -> top-port name for matching IBUF/OBUF to CST IO_LOC.
+        let mut port_net_to_name: HashMap<NetId, String> = HashMap::new();
+        for tp in &netlist.top_ports {
+            for (bit_idx, sig) in tp.bits.iter().enumerate() {
+                if let Signal::Net(nid) = *sig {
+                    let pname = if tp.bits.len() == 1 {
+                        tp.name.clone()
+                    } else {
+                        format!("{}[{bit_idx}]", tp.name)
+                    };
+                    port_net_to_name.insert(nid, pname);
+                }
+            }
+        }
+
+        for cell in &mut packed_nl.cells {
+            let kind = netlist.interner.resolve(cell.kind);
+            match kind {
+                "LUT1" | "LUT2" | "LUT3" | "LUT4" => {}
+                "IBUF" | "OBUF" => {
+                    // Find the top-level port net attached to IBUF.I or OBUF.O, and strip the
+                    // external pad port so the router only routes the fabric-side net!
+                    let pad_port = if kind == "IBUF" { "I" } else { "O" };
+                    let pad_net = cell
+                        .ports
+                        .iter()
+                        .find(|p| netlist.interner.resolve(p.port) == pad_port)
+                        .and_then(|p| match p.signal {
+                            Signal::Net(n) => Some(n),
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            PackError::Failed(format!(
+                                "{kind} `{}` missing pad net on port `{pad_port}`",
+                                cell.hier_name
+                            ))
+                        })?;
+                    let port_name = port_net_to_name.get(&pad_net).ok_or_else(|| {
+                        PackError::Failed(format!(
+                            "{kind} `{}` pad net {:?} is not a top-level port",
+                            cell.hier_name, pad_net
+                        ))
+                    })?;
+                    let pin = self.cst.port_to_pin.get(port_name).ok_or_else(|| {
+                        PackError::Failed(format!("missing CST IO_LOC for port `{port_name}`"))
+                    })?;
+                    matched_cst.insert(port_name.clone());
+                    let bel = self
+                        .device
+                        .pin_bel(pin)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    fixed_bels.insert(cell.id, bel);
+
+                    // Clear driver/users on the external pad net so archcheck/router ignore it.
+                    packed_nl.nets[pad_net.0 as usize].driver = None;
+                    packed_nl.nets[pad_net.0 as usize].users.clear();
+                }
+                other => {
+                    return Err(PackError::UnsupportedPrimitive(
+                        other.to_owned(),
+                        "gowin".into(),
+                    ));
+                }
+            }
+        }
+
+        for cst_port in self.cst.port_to_pin.keys() {
+            if !matched_cst.contains(cst_port) {
+                return Err(PackError::Failed(format!(
+                    "CST IO_LOC references unknown port `{cst_port}`"
+                )));
+            }
+        }
+
+        let mut pd = PackedDesign::from_netlist(packed_nl);
+        pd.fixed_bels = fixed_bels;
+        Ok(pd)
+    }
+}
+
+/// Emits `gowin_pack`-compatible PNR JSON (`NEXTPNR_BEL` + `ROUTING`).
+pub struct GowinEmitter<'a> {
+    pub device: &'a GowinDevice,
+}
+
+impl BitstreamEmitter for GowinEmitter<'_> {
+    fn emit_config(
+        &self,
+        _db: &dyn DeviceView,
+        packed: &PackedDesign,
+        pr: &PlacedRouted,
+    ) -> Result<String, EmitError> {
+        let nl = &packed.netlist;
+
+        let mut ports_obj = Map::new();
+        for tp in &nl.top_ports {
+            let dir = match tp.dir {
+                PortDir::Input => "input",
+                PortDir::Output => "output",
+                PortDir::Inout => "inout",
+            };
+            let bits: Vec<Value> = tp
+                .bits
+                .iter()
+                .map(|s| match s {
+                    Signal::Net(n) => json!(n.0 + 2),
+                    Signal::Const(c) => json!(format!("{c:?}")),
+                })
+                .collect();
+            ports_obj.insert(tp.name.clone(), json!({ "direction": dir, "bits": bits }));
+        }
+
+        let mut cells_obj = Map::new();
+        for cell in &nl.cells {
+            let &bel_id = pr
+                .cell_to_bel
+                .get(&cell.id)
+                .ok_or_else(|| EmitError::Failed(format!("unplaced cell {:?}", cell.id)))?;
+            let bel = &self.device.bels[bel_id.0 as usize];
+            let kind = nl.interner.resolve(cell.kind);
+            let bel_str = format!("X{}Y{}/{}", bel.coord.x, bel.coord.y, bel.name);
+
+            let mut attrs = Map::new();
+            attrs.insert("NEXTPNR_BEL".into(), json!(bel_str));
+            attrs.insert(
+                "BEL_STRENGTH".into(),
+                json!("00000000000000000000000000000001"),
+            );
+            let mut params = Map::new();
+            for (k, v) in &cell.params {
+                params.insert(k.clone(), json!(v));
+            }
+            if matches!(kind, "IBUF" | "OBUF") {
+                params.insert("NET_I".into(), json!("NET"));
+                params.insert("NET_O".into(), json!("NET"));
+            }
+
+            let mut pdirs = Map::new();
+            let mut conns = Map::new();
+            for p in &cell.ports {
+                let pname = nl.interner.resolve(p.port);
+                let dir = match p.dir {
+                    PortDir::Input => "input",
+                    PortDir::Output => "output",
+                    PortDir::Inout => "inout",
+                };
+                let bval = match p.signal {
+                    Signal::Net(n) => json!(n.0 + 2),
+                    Signal::Const(siloom_ir::ConstBit::Zero) => json!("0"),
+                    Signal::Const(siloom_ir::ConstBit::One) => json!("1"),
+                    Signal::Const(siloom_ir::ConstBit::X) => json!("x"),
+                    Signal::Const(siloom_ir::ConstBit::Z) => json!("z"),
+                };
+                pdirs.insert(pname.to_owned(), json!(dir));
+                conns.insert(pname.to_owned(), json!([bval]));
+            }
+
+            cells_obj.insert(
+                cell.hier_name.clone(),
+                json!({
+                    "type": kind,
+                    "parameters": params,
+                    "attributes": attrs,
+                    "port_directions": pdirs,
+                    "connections": conns,
+                }),
+            );
+        }
+
+        let mut netnames_obj = Map::new();
+        for net in &nl.nets {
+            let mut attrs = Map::new();
+            if let Some(pips) = pr.net_pips.get(&net.id) {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(drv) = &net.driver {
+                    if let Some(&drv_bel) = pr.cell_to_bel.get(&drv.cell) {
+                        let drv_port = nl.interner.resolve(drv.port);
+                        if let Some(drv_wire) = self.device.bel_pin_wire(drv_bel, drv_port) {
+                            parts.push(format!("{};;1", self.device.wire_names[drv_wire.0 as usize]));
+                        }
+                    }
+                }
+                for &pip_id in pips {
+                    let pip = &self.device.pips[pip_id.0 as usize];
+                    let dst_name = &self.device.wire_names[pip.dst.0 as usize];
+                    let pip_name = format!(
+                        "X{}Y{}/{}/{}",
+                        pip.tile.x, pip.tile.y, pip.dst_local, pip.src_local
+                    );
+                    parts.push(format!("{dst_name};{pip_name};1"));
+                }
+                attrs.insert("ROUTING".into(), json!(parts.join(";")));
+            } else {
+                attrs.insert("ROUTING".into(), json!(""));
+            }
+            netnames_obj.insert(
+                net.hier_name.clone(),
+                json!({
+                    "bits": [net.id.0 + 2],
+                    "attributes": attrs,
+                }),
+            );
+        }
+
+        // gowin_pack requires $PACKER_GND and $PACKER_VCC netnames to exist.
+        netnames_obj
+            .entry("$PACKER_GND")
+            .or_insert_with(|| json!({ "bits": [0], "attributes": { "ROUTING": "" } }));
+        netnames_obj
+            .entry("$PACKER_VCC")
+            .or_insert_with(|| json!({ "bits": [1], "attributes": { "ROUTING": "" } }));
+
+        let doc = json!({
+            "creator": "siloom",
+            "modules": {
+                nl.top_module.clone(): {
+                    "attributes": { "top": "00000000000000000000000000000001" },
+                    "settings": {
+                        "packer.arch": "himbaechel/gowin",
+                        "packer.chipdb": self.device.family_code,
+                        "packer.partno": self.device.meta.part,
+                    },
+                    "ports": ports_obj,
+                    "cells": cells_obj,
+                    "netnames": netnames_obj,
+                }
+            }
+        });
+
+        serde_json::to_string_pretty(&doc).map_err(|e| EmitError::Failed(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cst_parser_accepts_io_loc_and_rejects_duplicates() {
+        let cst = GowinCst::parse("IO_LOC \"a\" 3;\nIO_LOC \"y\" 10; // comment").unwrap();
+        assert_eq!(cst.port_to_pin["a"], "3");
+        assert_eq!(cst.port_to_pin["y"], "10");
+        assert!(GowinCst::parse("IO_LOC \"a\" 3;\nIO_LOC \"b\" 3;").is_err());
+    }
+}

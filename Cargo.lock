@@ -76,6 +76,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "siloom-arch-gowin"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "siloom-ir",
+ "siloom-pack",
+ "siloom-physdb",
+ "thiserror",
+]
+
+[[package]]
 name = "siloom-arch-ice40"
 version = "0.1.0"
 dependencies = [
@@ -89,6 +101,7 @@ dependencies = [
 name = "siloom-cli"
 version = "0.1.0"
 dependencies = [
+ "siloom-arch-gowin",
  "siloom-arch-ice40",
  "siloom-ir",
  "siloom-pack",

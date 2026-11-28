@@ -1,5 +1,7 @@
 /target
 benchmarks/**/*.asc
 benchmarks/**/*.bin
+benchmarks/**/*.fs
+benchmarks/**/*.gwdb
 benchmarks/**/*.json
 benchmarks/**/*_decompiled.v

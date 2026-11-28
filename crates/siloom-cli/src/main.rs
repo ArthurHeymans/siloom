@@ -1,3 +1,4 @@
+use siloom_arch_gowin::{GowinArch, GowinCst, GowinDevice, GowinEmitter, GowinPacker};
 use siloom_arch_ice40::{Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf};
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
@@ -149,13 +150,90 @@ fn run_ice40(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut db_path = None;
+    let mut json_path = None;
+    let mut cst_path = None;
+    let mut pnr_json_path = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                i += 1;
+                db_path = args.get(i).cloned();
+            }
+            "--json" => {
+                i += 1;
+                json_path = args.get(i).cloned();
+            }
+            "--cst" => {
+                i += 1;
+                cst_path = args.get(i).cloned();
+            }
+            "--pnr-json" => {
+                i += 1;
+                pnr_json_path = args.get(i).cloned();
+            }
+            other => return Err(format!("unknown gowin option `{other}`").into()),
+        }
+        i += 1;
+    }
+
+    let db_path = db_path.ok_or("missing --db <path>")?;
+    let json_path = json_path.ok_or("missing --json <path>")?;
+    let cst_path = cst_path.ok_or("missing --cst <path>")?;
+    let pnr_json_path = pnr_json_path.ok_or("missing --pnr-json <path>")?;
+
+    let t0 = Instant::now();
+    let device = GowinDevice::from_gwdb(&fs::read_to_string(&db_path)?)?;
+    let t_db = t0.elapsed();
+
+    let netlist = Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?;
+    let cst = GowinCst::parse(&fs::read_to_string(&cst_path)?)?;
+
+    let arch = GowinArch;
+    let packer = GowinPacker {
+        device: &device,
+        cst: &cst,
+    };
+    let packed = packer.pack(&netlist, &device)?;
+    let state = BaselinePlacer.place(&device, &arch, &packed, 1)?;
+    let mut pr = state.to_placed_routed();
+    PathFinderRouter::default().route(&device, &arch, &packed, &mut pr)?;
+    archcheck(&device, &arch, &packed, &pr)?;
+
+    let sdc = SdcConstraints::default();
+    let mut sta = StaEngine::default();
+    let report = sta.full_analyze(&device, &arch, &packed, &pr, &sdc)?;
+
+    let emitter = GowinEmitter { device: &device };
+    let out_json = emitter.emit_config(&device, &packed, &pr)?;
+    fs::write(&pnr_json_path, out_json)?;
+
+    println!(
+        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} fmax={}MHz db_load={}ms total={}ms",
+        device.meta.part,
+        device.meta.package,
+        packed.netlist.cells.len(),
+        packed.netlist.nets.len(),
+        pr.net_pips.values().map(Vec::len).sum::<usize>(),
+        state.hpwl(&device, &packed.netlist),
+        report.fmax_mhz,
+        t_db.as_millis(),
+        t0.elapsed().as_millis()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("mock") => run_mock(),
         Some("ice40") => run_ice40(&args[1..]),
+        Some("gowin") => run_gowin(&args[1..]),
         Some(other) => {
-            Err(format!("unknown subcommand `{other}` (expected `mock` or `ice40`)").into())
+            Err(format!("unknown subcommand `{other}` (expected `mock`, `ice40`, or `gowin`)").into())
         }
     }
 }

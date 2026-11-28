@@ -9,6 +9,7 @@ members = [
     "crates/siloom-route",
     "crates/siloom-synth",
     "crates/siloom-arch-ice40",
+    "crates/siloom-arch-gowin",
     "crates/siloom-cli",
     "xtask",
 ]
@@ -31,3 +32,4 @@ siloom-place = { path = "crates/siloom-place" }
 siloom-route = { path = "crates/siloom-route" }
 siloom-synth = { path = "crates/siloom-synth" }
 siloom-arch-ice40 = { path = "crates/siloom-arch-ice40" }
+siloom-arch-gowin = { path = "crates/siloom-arch-gowin" }
