@@ -9,7 +9,7 @@ use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, EmitError, PackError, Packer};
 use siloom_physdb::{
     Arch, BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PackedDesign, PipId, PlacedRouted,
-    TileCoord, WireId,
+    RelativeCluster, TileCoord, WireId,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
@@ -470,6 +470,32 @@ impl GowinCst {
     }
 }
 
+pub fn is_gowin_dff(kind: &str) -> bool {
+    matches!(
+        kind,
+        "DFF"
+            | "DFFE"
+            | "DFFR"
+            | "DFFRE"
+            | "DFFS"
+            | "DFFSE"
+            | "DFFC"
+            | "DFFCE"
+            | "DFFP"
+            | "DFFPE"
+            | "DFFN"
+            | "DFFNE"
+            | "DFFNR"
+            | "DFFNRE"
+            | "DFFNS"
+            | "DFFNSE"
+            | "DFFNC"
+            | "DFFNCE"
+            | "DFFNP"
+            | "DFFNPE"
+    )
+}
+
 #[derive(Debug, Default)]
 pub struct GowinArch;
 
@@ -478,7 +504,8 @@ impl Arch for GowinArch {
         "gowin"
     }
     fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        matches!(netlist.interner.resolve(cell.kind), "IBUF" | "OBUF" | "DFF")
+        let kind = netlist.interner.resolve(cell.kind);
+        matches!(kind, "IBUF" | "OBUF") || is_gowin_dff(kind)
     }
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
         port == "CLK"
@@ -488,6 +515,10 @@ impl Arch for GowinArch {
             "LUT1" | "LUT2" | "LUT3" | "LUT4" => DelayPair {
                 min: DelayPs(250),
                 max: DelayPs(380),
+            },
+            k if is_gowin_dff(k) => DelayPair {
+                min: DelayPs(200),
+                max: DelayPs(350),
             },
             "IBUF" | "OBUF" => DelayPair {
                 min: DelayPs(700),
@@ -499,13 +530,14 @@ impl Arch for GowinArch {
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
         match (bel_kind, cell_kind) {
             ("LUT4", "LUT1" | "LUT2" | "LUT3" | "LUT4") => true,
+            ("DFF", k) if is_gowin_dff(k) => true,
             ("IOB", "IBUF" | "OBUF") => true,
             _ => false,
         }
     }
 }
 
-/// Gate-1 Gowin smoke packer (`LUT1..4`, `IBUF`, `OBUF` locked via `.cst`).
+/// Gate-1 Gowin packer (`LUT1..4`, `DFF*` with `LUT+DFF` slice pairing, `IBUF`, `OBUF`).
 pub struct GowinPacker<'a> {
     pub device: &'a GowinDevice,
     pub cst: &'a GowinCst,
@@ -519,6 +551,7 @@ impl Packer for GowinPacker<'_> {
     fn pack(&self, netlist: &Netlist, _db: &dyn DeviceView) -> Result<PackedDesign, PackError> {
         let mut packed_nl = netlist.clone();
         let mut fixed_bels: BTreeMap<CellId, BelId> = BTreeMap::new();
+        let mut clusters: Vec<RelativeCluster> = Vec::new();
         let mut matched_cst: HashSet<String> = HashSet::new();
 
         // Map top-port net -> (top-port name, direction) for matching IBUF/OBUF to CST IO_LOC.
@@ -536,6 +569,8 @@ impl Packer for GowinPacker<'_> {
             }
         }
 
+        let mut dff_cells: Vec<CellId> = Vec::new();
+
         for cell in &mut packed_nl.cells {
             let kind = netlist.interner.resolve(cell.kind);
             // Fail closed on constant inputs until $PACKER_GND/$PACKER_VCC routing or folding is implemented.
@@ -550,6 +585,9 @@ impl Packer for GowinPacker<'_> {
             }
             match kind {
                 "LUT1" | "LUT2" | "LUT3" | "LUT4" => {}
+                k if is_gowin_dff(k) => {
+                    dff_cells.push(cell.id);
+                }
                 "IBUF" | "OBUF" => {
                     let pad_port = if kind == "IBUF" { "I" } else { "O" };
                     let pad_net = cell
@@ -622,6 +660,93 @@ impl Packer for GowinPacker<'_> {
             }
         }
 
+        // Pair every DFF with its driving LUT at (dx=0, dy=0, dz=+1) so `F{i} -> XD{i}`
+        // connects directly in silicon. Insert a pass-through LUT1 (`INIT="10"`) when
+        // `DFF.D` is not driven by an unpaired LUT1..4.
+        let mut paired_luts: HashSet<CellId> = HashSet::new();
+        for dff_id in dff_cells {
+            let (dff_name, d_net) = {
+                let dff = &packed_nl.cells[dff_id.0 as usize];
+                let d_net = dff
+                    .ports
+                    .iter()
+                    .find(|p| packed_nl.interner.resolve(p.port) == "D")
+                    .and_then(|p| match p.signal {
+                        Signal::Net(n) => Some(n),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        PackError::Failed(format!(
+                            "DFF `{}` missing net on port `D`",
+                            dff.hier_name
+                        ))
+                    })?;
+                (dff.hier_name.clone(), d_net)
+            };
+
+            let direct_lut = packed_nl.nets[d_net.0 as usize]
+                .driver
+                .as_ref()
+                .and_then(|drv| {
+                    let drv_cell = &packed_nl.cells[drv.cell.0 as usize];
+                    let dk = packed_nl.interner.resolve(drv_cell.kind);
+                    let dp = packed_nl.interner.resolve(drv.port);
+                    if matches!(dk, "LUT1" | "LUT2" | "LUT3" | "LUT4")
+                        && dp == "F"
+                        && !paired_luts.contains(&drv.cell)
+                    {
+                        Some(drv.cell)
+                    } else {
+                        None
+                    }
+                });
+
+            let root_lut = if let Some(lut_id) = direct_lut {
+                paired_luts.insert(lut_id);
+                lut_id
+            } else {
+                // Insert pass-through LUT1 (`F = I0`, INIT = "10").
+                let pass_lut = packed_nl.add_cell(format!("{dff_name}$pass_lut"), "LUT1");
+                packed_nl.cells[pass_lut.0 as usize]
+                    .params
+                    .insert("INIT".into(), "10".into());
+                let pass_net = packed_nl.add_net(format!("{dff_name}$pass_d"));
+
+                // Detach dff_id.D from d_net and reattach to pass_net.
+                let d_port_sym = packed_nl.interner.intern("D");
+                packed_nl.nets[d_net.0 as usize]
+                    .users
+                    .retain(|u| !(u.cell == dff_id && u.port == d_port_sym));
+                if let Some(p) = packed_nl.cells[dff_id.0 as usize]
+                    .ports
+                    .iter_mut()
+                    .find(|p| p.port == d_port_sym)
+                {
+                    p.signal = Signal::Net(pass_net);
+                }
+                packed_nl.nets[pass_net.0 as usize].users.push(siloom_ir::PinRef {
+                    cell: dff_id,
+                    port: d_port_sym,
+                });
+
+                packed_nl
+                    .connect(pass_lut, "I0", PortDir::Input, d_net)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                packed_nl
+                    .connect(pass_lut, "F", PortDir::Output, pass_net)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+
+                paired_luts.insert(pass_lut);
+                pass_lut
+            };
+
+            clusters.push(RelativeCluster {
+                root: root_lut,
+                members: vec![(dff_id, 0, 0, 1)],
+                require_root_z: None,
+            });
+        }
+
         for cst_port in self.cst.port_to_pin.keys() {
             if !matched_cst.contains(cst_port) {
                 return Err(PackError::Failed(format!(
@@ -632,6 +757,7 @@ impl Packer for GowinPacker<'_> {
 
         let mut pd = PackedDesign::from_netlist(packed_nl);
         pd.fixed_bels = fixed_bels;
+        pd.clusters = clusters;
         Ok(pd)
     }
 }
@@ -666,6 +792,53 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                 })
                 .collect();
             ports_obj.insert(tp.name.clone(), json!({ "direction": dir, "bits": bits }));
+        }
+
+        // Fail closed if two DFFs placed in the same Gowin CLS `(x, y, cls_idx)` have
+        // incompatible DFF kinds or different shared control nets (CLK / CE / LSR).
+        let mut cls_sig: HashMap<(u16, u16, u16), (String, Option<NetId>, Option<NetId>, Option<NetId>)> =
+            HashMap::new();
+        for cell in &nl.cells {
+            let kind = nl.interner.resolve(cell.kind);
+            if !is_gowin_dff(kind) {
+                continue;
+            }
+            let &bel_id = pr
+                .cell_to_bel
+                .get(&cell.id)
+                .ok_or_else(|| EmitError::Failed(format!("unplaced cell {:?}", cell.id)))?;
+            let bel = &self.device.bels[bel_id.0 as usize];
+            let cls_idx = (bel.z / 2) / 2;
+            let net_of = |names: &[&str]| -> Option<NetId> {
+                cell.ports.iter().find_map(|p| {
+                    let pn = nl.interner.resolve(p.port);
+                    if names.contains(&pn) {
+                        match p.signal {
+                            Signal::Net(n) => Some(n),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+            };
+            let sig = (
+                kind.to_owned(),
+                net_of(&["CLK"]),
+                net_of(&["CE"]),
+                net_of(&["SET", "RESET", "PRESET", "CLEAR"]),
+            );
+            let key = (bel.coord.x, bel.coord.y, cls_idx);
+            if let Some(prev) = cls_sig.get(&key) {
+                if prev != &sig {
+                    return Err(EmitError::Failed(format!(
+                        "incompatible DFFs in Gowin CLS X{}Y{}/CLS{}: {:?} vs {:?}",
+                        bel.coord.x, bel.coord.y, cls_idx, prev, sig
+                    )));
+                }
+            } else {
+                cls_sig.insert(key, sig);
+            }
         }
 
         let mut cells_obj = Map::new();
@@ -838,5 +1011,101 @@ mod tests {
         nl.connect(ibuf, "O", PortDir::Output, n_fab).unwrap();
         let err = packer.pack(&nl, &db).unwrap_err();
         assert!(err.to_string().contains("expected Input"));
+    }
+
+    #[test]
+    fn packer_pairs_lut_dff_and_inserts_passthrough_for_unpaired_dff() {
+        let db = GowinDevice::from_gwdb(
+            "DEVICE GW1N-9C P QFN88P C6/I5 2 2 6 3 1\n\
+             W 0 0 X0Y0/I\nW 0 0 X0Y0/O\nW 1 1 X1Y1/F0\nW 1 1 X1Y1/XD0\nW 1 1 X1Y1/Q0\nW 1 1 X1Y1/CLK0\n\
+             B 0 0 0 IOB IOBA I=0 O=1\n\
+             B 1 1 0 LUT4 LUT0 F=2\n\
+             B 1 1 1 DFF DFF0 D=3 Q=4 CLK=5\n\
+             PIN 52 0 0 IOBA\n\
+             P 2 3 1 1 XD0 F0\n",
+        )
+        .unwrap();
+        let cst = GowinCst::parse("IO_LOC \"clk\" 52;").unwrap();
+        let packer = GowinPacker {
+            device: &db,
+            cst: &cst,
+        };
+        let mut nl = Netlist::new("dff_pack_test");
+        let n_clk_pad = nl.add_net("clk");
+        let n_clk = nl.add_net("clk_i");
+        let n_f = nl.add_net("f");
+        let n_q0 = nl.add_net("q0");
+        let n_q1 = nl.add_net("q1");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "clk".into(),
+            dir: PortDir::Input,
+            bits: vec![Signal::Net(n_clk_pad)],
+        });
+        let ibuf = nl.add_cell("u_clk", "IBUF");
+        nl.connect(ibuf, "I", PortDir::Input, n_clk_pad).unwrap();
+        nl.connect(ibuf, "O", PortDir::Output, n_clk).unwrap();
+
+        let lut = nl.add_cell("u_lut", "LUT1");
+        nl.connect(lut, "I0", PortDir::Input, n_q0).unwrap();
+        nl.connect(lut, "F", PortDir::Output, n_f).unwrap();
+
+        // dff0 pairs directly with u_lut; dff1 also reads n_f so it must get a pass-through LUT1.
+        let dff0 = nl.add_cell("u_dff0", "DFF");
+        nl.connect(dff0, "CLK", PortDir::Input, n_clk).unwrap();
+        nl.connect(dff0, "D", PortDir::Input, n_f).unwrap();
+        nl.connect(dff0, "Q", PortDir::Output, n_q0).unwrap();
+
+        let dff1 = nl.add_cell("u_dff1", "DFF");
+        nl.connect(dff1, "CLK", PortDir::Input, n_clk).unwrap();
+        nl.connect(dff1, "D", PortDir::Input, n_f).unwrap();
+        nl.connect(dff1, "Q", PortDir::Output, n_q1).unwrap();
+
+        let packed = packer.pack(&nl, &db).unwrap();
+        assert_eq!(packed.clusters.len(), 2);
+        assert_eq!(packed.clusters[0].root, lut);
+        assert_eq!(packed.clusters[0].members, vec![(dff0, 0, 0, 1)]);
+        // Second cluster has a newly synthesized LUT1 root with INIT="10".
+        let pass_root = packed.clusters[1].root;
+        assert_ne!(pass_root, lut);
+        assert_eq!(packed.netlist.interner.resolve(packed.netlist.cells[pass_root.0 as usize].kind), "LUT1");
+        assert_eq!(packed.netlist.cells[pass_root.0 as usize].params.get("INIT").map(String::as_str), Some("10"));
+        assert_eq!(packed.clusters[1].members, vec![(dff1, 0, 0, 1)]);
+    }
+
+    #[test]
+    fn emitter_rejects_incompatible_dffs_in_same_cls() {
+        let db = GowinDevice::from_gwdb(
+            "DEVICE GW1N-9C P QFN88P C6/I5 2 2 6 2 0\n\
+             W 1 1 X1Y1/XD0\nW 1 1 X1Y1/Q0\nW 1 1 X1Y1/CLK0\n\
+             W 1 1 X1Y1/XD1\nW 1 1 X1Y1/Q1\nW 1 1 X1Y1/LSR0\n\
+             B 1 1 1 DFF DFF0 D=0 Q=1 CLK=2\n\
+             B 1 1 3 DFF DFF1 D=3 Q=4 CLK=2 RESET=5\n",
+        )
+        .unwrap();
+        let mut nl = Netlist::new("bad_cls");
+        let clk = nl.add_net("clk");
+        let d0 = nl.add_net("d0");
+        let q0 = nl.add_net("q0");
+        let d1 = nl.add_net("d1");
+        let q1 = nl.add_net("q1");
+        let rst = nl.add_net("rst");
+        let c0 = nl.add_cell("u0", "DFF");
+        nl.connect(c0, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(c0, "D", PortDir::Input, d0).unwrap();
+        nl.connect(c0, "Q", PortDir::Output, q0).unwrap();
+        let c1 = nl.add_cell("u1", "DFFR");
+        nl.connect(c1, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(c1, "RESET", PortDir::Input, rst).unwrap();
+        nl.connect(c1, "D", PortDir::Input, d1).unwrap();
+        nl.connect(c1, "Q", PortDir::Output, q1).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let mut pr = PlacedRouted::default();
+        pr.cell_to_bel.insert(c0, BelId(0));
+        pr.cell_to_bel.insert(c1, BelId(1));
+
+        let emitter = GowinEmitter { device: &db };
+        let err = emitter.emit_config(&db, &packed, &pr).unwrap_err();
+        assert!(err.to_string().contains("incompatible DFFs"));
     }
 }

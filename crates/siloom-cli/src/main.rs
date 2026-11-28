@@ -155,6 +155,7 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut db_path = None;
     let mut json_path = None;
     let mut cst_path = None;
+    let mut sdc_path = None;
     let mut pnr_json_path = None;
 
     let mut i = 0;
@@ -171,6 +172,10 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--cst" => {
                 i += 1;
                 cst_path = args.get(i).cloned();
+            }
+            "--sdc" => {
+                i += 1;
+                sdc_path = args.get(i).cloned();
             }
             "--pnr-json" => {
                 i += 1;
@@ -192,6 +197,10 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let netlist = Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?;
     let cst = GowinCst::parse(&fs::read_to_string(&cst_path)?)?;
+    let sdc = match sdc_path {
+        Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
+        None => SdcConstraints::default(),
+    };
 
     let arch = GowinArch;
     let packer = GowinPacker {
@@ -204,7 +213,6 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     ParallelPathFinderRouter::default().route(&device, &arch, &packed, &mut pr)?;
     archcheck(&device, &arch, &packed, &pr)?;
 
-    let sdc = SdcConstraints::default();
     let mut sta = StaEngine::default();
     let report = sta.full_analyze(&device, &arch, &packed, &pr, &sdc)?;
 
@@ -213,14 +221,17 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&pnr_json_path, out_json)?;
 
     println!(
-        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} unconstrained={} db_load={}ms total={}ms",
+        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz unconstrained={} unmatched_clocks={:?} db_load={}ms total={}ms",
         device.meta.part,
         device.meta.package,
         packed.netlist.cells.len(),
         packed.netlist.nets.len(),
         pr.net_pips.values().map(Vec::len).sum::<usize>(),
         state.hpwl(&device, &packed.netlist),
+        report.wns_ps,
+        report.fmax_mhz,
         report.unconstrained_endpoints,
+        report.unmatched_clocks,
         t_db.as_millis(),
         t0.elapsed().as_millis()
     );

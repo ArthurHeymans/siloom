@@ -330,6 +330,58 @@ impl StaEngine {
             }
         }
 
+        // Propagate clock constraints through pure input/clock buffers (e.g., IBUF, BUFG, SB_GB).
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for cell in &netlist.cells {
+                let kind = netlist.interner.resolve(cell.kind);
+                let (in_name, out_name) = match kind {
+                    "IBUF" | "BUFG" | "BUF" => ("I", "O"),
+                    "SB_GB" => ("USER_SIGNAL_TO_GLOBAL_BUFFER", "GLOBAL_BUFFER_OUTPUT"),
+                    "SB_GB_IO" => ("PACKAGE_PIN", "GLOBAL_BUFFER_OUTPUT"),
+                    _ => continue,
+                };
+                let in_net = cell.ports.iter().find_map(|p| {
+                    if netlist.interner.resolve(p.port) == in_name {
+                        match p.signal {
+                            Signal::Net(n) => Some(n),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                let out_net = cell.ports.iter().find_map(|p| {
+                    if netlist.interner.resolve(p.port) == out_name {
+                        match p.signal {
+                            Signal::Net(n) => Some(n),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if let (Some(in_n), Some(out_n)) = (in_net, out_net) {
+                    if let Some(&per) = net_to_period.get(&in_n) {
+                        let entry = net_to_period.entry(out_n);
+                        match entry {
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert(per);
+                                changed = true;
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut o) => {
+                                if per < *o.get() {
+                                    *o.get_mut() = per;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut worst_path_max = 0i32;
         let mut worst_path_min = i32::MAX;
         let mut worst_slack = i32::MAX;
@@ -759,5 +811,40 @@ mod tests {
         let mut fresh2 = StaEngine::default();
         let full_inc = fresh2.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
         assert_eq!(inc_inc, full_inc);
+    }
+
+    #[test]
+    fn clock_propagates_through_ibuf_to_dff_endpoints() {
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = MockArch;
+        let mut nl = Netlist::new("ibuf_clk");
+        let n_pad = nl.add_net("clk");
+        let n_clk = nl.add_net("clk_buf");
+        let n_q = nl.add_net("q");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "clk".into(),
+            dir: PortDir::Input,
+            bits: vec![Signal::Net(n_pad)],
+        });
+        let ibuf = nl.add_cell("u_ibuf", "IBUF");
+        nl.connect(ibuf, "I", PortDir::Input, n_pad).unwrap();
+        nl.connect(ibuf, "O", PortDir::Output, n_clk).unwrap();
+
+        let d0 = nl.add_cell("u_d0", "DFF");
+        nl.connect(d0, "CLK", PortDir::Input, n_clk).unwrap();
+        nl.connect(d0, "Q", PortDir::Output, n_q).unwrap();
+
+        let d1 = nl.add_cell("u_d1", "DFF");
+        nl.connect(d1, "CLK", PortDir::Input, n_clk).unwrap();
+        nl.connect(d1, "D", PortDir::Input, n_q).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+        let mut sta = StaEngine::default();
+        let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+        assert!(rep.unmatched_clocks.is_empty());
+        assert_eq!(rep.unconstrained_endpoints, 0);
+        assert!(rep.wns_ps > 0 && rep.wns_ps < 10_000);
     }
 }
