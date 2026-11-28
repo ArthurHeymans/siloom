@@ -8,9 +8,11 @@ use thiserror::Error;
 mod cone;
 mod equiv;
 mod mapper;
+mod phys;
 
 pub use equiv::ConeEquivOracle;
 pub use mapper::AigLutMapper;
+pub use phys::PhysicalPinSwapper;
 
 #[cfg(test)]
 mod tests;

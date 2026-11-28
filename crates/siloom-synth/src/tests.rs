@@ -51,6 +51,295 @@ fn lut_depth(nl: &Netlist, output: NetId) -> usize {
         .unwrap_or(0)
 }
 
+mod physical {
+    use super::*;
+    use siloom_physdb::{
+        Arch, BelId, ChipDb, DelayPair, MockArch, PackedDesign, PipId, PlacedRouted,
+    };
+    use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+
+    struct AsymmetricArch;
+
+    impl Arch for AsymmetricArch {
+        fn name(&self) -> &str {
+            "asymmetric-test"
+        }
+        fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
+            MockArch.is_timing_endpoint(nl, cell)
+        }
+        fn is_clock_port(&self, kind: &str, port: &str) -> bool {
+            MockArch.is_clock_port(kind, port)
+        }
+        fn cell_delay(&self, kind: &str, input: &str, _output: &str) -> DelayPair {
+            DelayPair::uniform(match (kind, input) {
+                ("DFF", "CLK") => 400,
+                (_, "I0") => 250,
+                (_, "I1") => 50,
+                _ => 100,
+            })
+        }
+        fn bel_accepts_cell(&self, bel_kind: &str, kind: &str) -> bool {
+            (bel_kind == "LUT4" && matches!(kind, "LUT2" | "LUT3" | "LUT4" | "SB_LUT4"))
+                || bel_kind == kind
+        }
+    }
+
+    struct Fixture {
+        db: ChipDb,
+        packed: PackedDesign,
+        pr: PlacedRouted,
+        sdc: SdcConstraints,
+        lut: CellId,
+        init_key: &'static str,
+        late: NetId,
+        early: NetId,
+        output: NetId,
+    }
+
+    fn fixture(kind: &str, n: usize, init: u16, tied_path: bool) -> Fixture {
+        let (mut nl, x) = design(n);
+        let clk = nl.add_net("clk");
+        port(&mut nl, "clk", PortDir::Input, &[clk]);
+        let late = nl.add_net("late");
+        let src = nl.add_cell("launch", "DFF");
+        nl.connect(src, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(src, "D", PortDir::Input, x[0]).unwrap();
+        nl.connect(src, "Q", PortDir::Output, late).unwrap();
+        let lut = nl.add_cell("swap_me", kind);
+        let output = nl.add_net("lut_out");
+        let (init_key, output_pin) = if kind == "SB_LUT4" {
+            ("LUT_INIT", "O")
+        } else {
+            ("INIT", "F")
+        };
+        nl.cells[lut.0 as usize]
+            .params
+            .insert(init_key.into(), format!("0x{init:x}"));
+        for (i, net) in std::iter::once(late)
+            .chain(x[1..].iter().copied())
+            .enumerate()
+        {
+            nl.connect(lut, &format!("I{i}"), PortDir::Input, net)
+                .unwrap();
+        }
+        nl.connect(lut, output_pin, PortDir::Output, output)
+            .unwrap();
+        let sink = nl.add_cell("capture", "DFF");
+        let q = nl.add_net("out");
+        nl.connect(sink, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(sink, "D", PortDir::Input, output).unwrap();
+        nl.connect(sink, "Q", PortDir::Output, q).unwrap();
+        port(&mut nl, "y", PortDir::Output, &[q]);
+        let mut db = ChipDb::mock_grid(2, 1);
+        let i1_wire = db.bels[0].pins["I1"];
+        db.bels[0].pins.insert("ALT_I1".into(), i1_wire);
+        let sink_bel = db
+            .bels
+            .iter()
+            .find(|b| b.kind == "DFF" && b.coord.x == 1)
+            .unwrap()
+            .id;
+        let mut pr = PlacedRouted::default();
+        pr.cell_to_bel
+            .extend([(lut, BelId(0)), (src, BelId(2)), (sink, sink_bel)]);
+        if tied_path {
+            // This equally late LUT cannot improve by swapping: both pins
+            // are driven by the late net. A local win is not a global win.
+            let (tied, out) = super::lut(&mut nl, "tied", &[late, late], "1000");
+            port(&mut nl, "tied", PortDir::Output, &[out]);
+            pr.cell_to_bel.insert(tied, BelId(1));
+        }
+        let mut packed = PackedDesign::from_netlist(nl);
+        packed.pin_map.insert((lut, "I1".into()), "ALT_I1".into());
+        if kind == "SB_LUT4" {
+            packed.pin_map.insert((lut, "O".into()), "F".into());
+        }
+        let sdc = SdcConstraints::parse_subset("create_clock -period 0.6 clk").unwrap();
+        Fixture {
+            db,
+            packed,
+            pr,
+            sdc,
+            lut,
+            init_key,
+            late,
+            early: x[1],
+            output,
+        }
+    }
+
+    #[test]
+    fn swaps_asymmetric_pins_and_preserves_truth_tables() {
+        for (kind, n, init, expected) in [
+            ("LUT2", 2, 0x2, 0x4),
+            ("LUT3", 3, 0x62, 0x64),
+            ("LUT4", 4, 0xb319, 0xd519),
+            ("SB_LUT4", 4, 0xb319, 0xd519),
+        ] {
+            let Fixture {
+                db,
+                mut packed,
+                pr,
+                sdc,
+                lut,
+                init_key,
+                late,
+                early,
+                output,
+            } = fixture(kind, n, init, false);
+            let original = packed.netlist.clone();
+            let pin_map = packed.pin_map.clone();
+            let mut sta = StaEngine::default();
+            let before = sta
+                .full_analyze(&db, &AsymmetricArch, &packed, &pr, &sdc)
+                .unwrap();
+            assert_eq!(
+                PhysicalPinSwapper
+                    .run(&db, &AsymmetricArch, &mut packed, &pr, &sdc, &mut sta)
+                    .unwrap(),
+                1,
+                "{kind}"
+            );
+            let after = sta
+                .incremental_update(&db, &AsymmetricArch, &packed, &pr, &sdc, &[])
+                .unwrap();
+            let independently_checked = StaEngine::default()
+                .full_analyze(&db, &AsymmetricArch, &packed, &pr, &sdc)
+                .unwrap();
+            assert_eq!(after, independently_checked);
+            assert_eq!((before.wns_ps, after.wns_ps), (-50, 150));
+            assert_eq!(
+                (
+                    before.driver_arrival_max[&output].0,
+                    after.driver_arrival_max[&output].0
+                ),
+                (650, 450)
+            );
+            let nl = &packed.netlist;
+            let cell = &nl.cells[lut.0 as usize];
+            assert_eq!(
+                cell.params[init_key],
+                format!("{expected:0width$b}", width = 1 << n)
+            );
+            assert_eq!(cell.ports[0].signal, Signal::Net(early));
+            assert_eq!(cell.ports[1].signal, Signal::Net(late));
+            for (net, pin) in [(early, "I0"), (late, "I1")] {
+                let user = nl.nets[net.0 as usize]
+                    .users
+                    .iter()
+                    .find(|u| u.cell == lut)
+                    .unwrap();
+                assert_eq!(nl.interner.resolve(user.port), pin);
+            }
+            assert_eq!(packed.pin_map, pin_map);
+            assert_eq!(compare(&original, nl), EquivalenceResult::Verified);
+        }
+    }
+
+    #[test]
+    fn non_improving_swap_restores_design_and_sta_cache() {
+        let Fixture {
+            db,
+            mut packed,
+            pr,
+            sdc,
+            ..
+        } = fixture("LUT4", 4, 0xb319, true);
+        let original = packed.clone();
+        let mut sta = StaEngine::default();
+        let before = sta
+            .full_analyze(&db, &AsymmetricArch, &packed, &pr, &sdc)
+            .unwrap();
+        assert_eq!(
+            PhysicalPinSwapper
+                .run(&db, &AsymmetricArch, &mut packed, &pr, &sdc, &mut sta)
+                .unwrap(),
+            0
+        );
+        let after = sta
+            .incremental_update(&db, &AsymmetricArch, &packed, &pr, &sdc, &[])
+            .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(original.netlist.cells, packed.netlist.cells);
+        assert_eq!(original.netlist.nets, packed.netlist.nets);
+        assert_eq!(original.pin_map, packed.pin_map);
+    }
+
+    #[test]
+    fn rejects_routed_design_without_mutation() {
+        let Fixture {
+            db,
+            mut packed,
+            mut pr,
+            sdc,
+            late,
+            ..
+        } = fixture("LUT2", 2, 0x2, false);
+        pr.net_pips.insert(late, vec![PipId(0)]);
+        let original = packed.clone();
+        let err = PhysicalPinSwapper
+            .run(
+                &db,
+                &AsymmetricArch,
+                &mut packed,
+                &pr,
+                &sdc,
+                &mut StaEngine::default(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("unrouted"));
+        assert_eq!(original.netlist.cells, packed.netlist.cells);
+        assert_eq!(original.netlist.nets, packed.netlist.nets);
+    }
+}
+
+#[test]
+fn mapper_absorbs_the_late_input_into_the_output_lut() {
+    use std::collections::BTreeMap;
+
+    fn arrival(nl: &Netlist, net: NetId, late: NetId) -> i32 {
+        match &nl.nets[net.0 as usize].driver {
+            None => {
+                if net == late {
+                    900
+                } else {
+                    0
+                }
+            }
+            Some(driver) => {
+                100 + nl.cells[driver.cell.0 as usize]
+                    .ports
+                    .iter()
+                    .filter_map(|pin| match (pin.dir, pin.signal) {
+                        (PortDir::Input, Signal::Net(n)) => Some(arrival(nl, n, late)),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            }
+        }
+    }
+
+    let (mut orig, x) = design(5);
+    let (_, ab) = lut(&mut orig, "ab", &x[..2], "1000");
+    let (_, cde) = lut(&mut orig, "cde", &x[2..], "10000000");
+    let (_, y) = lut(&mut orig, "out", &[ab, cde], "1000");
+    port(&mut orig, "y", PortDir::Output, &[y]);
+    let mut depth = orig.clone();
+    AigLutMapper.run(&mut depth).unwrap();
+    // By symmetry there are several depth- and area-equivalent covers. Mark
+    // a primary input that the deterministic unit-depth cover puts two LUTs away.
+    let late = *x.iter().find(|&&n| arrival(&depth, y, n) == 1100).unwrap();
+    let mut timing = orig.clone();
+    AigLutMapper
+        .map_with_arrivals(&mut timing, &BTreeMap::from([(late, 900)]), 100)
+        .unwrap();
+    assert_eq!(arrival(&timing, y, late), 1000);
+    assert_eq!(lut_depth(&timing, y), 2);
+    assert_eq!(timing.cells.len(), 2);
+    assert_eq!(compare(&orig, &timing), EquivalenceResult::Verified);
+}
+
 #[test]
 fn aig_strashes_folds_and_sweeps() {
     let mut aig = Aig::default();

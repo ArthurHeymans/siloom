@@ -10,6 +10,10 @@ use siloom_physdb::{ChipDb, DeviceView, MockArch, archcheck};
 use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
 use siloom_route::{ParallelPathFinderRouter, PathFinderRouter, Router};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_synth::{
+    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
+    PhysicalPinSwapper,
+};
 use std::fs;
 use std::time::Instant;
 
@@ -108,6 +112,61 @@ fn take_value(args: &[String], i: &mut usize, flag: &str) -> CliResult<String> {
         .ok_or_else(|| format!("missing value for `{flag}`").into())
 }
 
+#[derive(Default)]
+struct OptFlags {
+    enabled: bool,
+    verify: bool,
+}
+
+impl OptFlags {
+    fn parse(&mut self, flag: &str) -> bool {
+        match flag {
+            "--opt" => self.enabled = true,
+            "--verify-opt" => {
+                self.enabled = true;
+                self.verify = true;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn optimize(&self, mut netlist: Netlist) -> CliResult<Netlist> {
+        if !self.enabled {
+            return Ok(netlist);
+        }
+        let lut_count = |nl: &Netlist| {
+            nl.cells
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        nl.interner.resolve(c.kind),
+                        "LUT1" | "LUT2" | "LUT3" | "LUT4" | "SB_LUT4"
+                    )
+                })
+                .count()
+        };
+        let before = lut_count(&netlist);
+        let original = self.verify.then(|| netlist.clone());
+        AigLutMapper.run(&mut netlist)?;
+        if let Some(original) = original {
+            match ConeEquivOracle::default().check_combinational(&original, &netlist) {
+                EquivalenceResult::Verified => {
+                    println!("siloom: LUT optimization equivalence verified")
+                }
+                EquivalenceResult::NotVerified(reason) => {
+                    return Err(format!("LUT optimization could not be verified: {reason}").into());
+                }
+                EquivalenceResult::Counterexample(details) => {
+                    return Err(format!("LUT optimization changed behavior: {details}").into());
+                }
+            }
+        }
+        println!("siloom: LUT count {before} → {}", lut_count(&netlist));
+        Ok(netlist)
+    }
+}
+
 fn run_ice40(args: &[String]) -> CliResult<()> {
     let mut chipdb_path = None;
     let mut json_path = None;
@@ -116,6 +175,7 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
     let mut asc_path = None;
     let mut archive_path: Option<String> = None;
     let mut package = "sg48".to_owned();
+    let mut opt = OptFlags::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -128,6 +188,7 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
             "--asc" => asc_path = Some(take_value(args, &mut i, flag)?),
             "--archive" => archive_path = Some(take_value(args, &mut i, flag)?),
             "--package" => package = take_value(args, &mut i, flag)?,
+            flag if opt.parse(flag) => {}
             other => return Err(format!("unknown ice40 option `{other}`").into()),
         }
         i += 1;
@@ -180,7 +241,7 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
     };
 
     let json_txt = fs::read_to_string(&json_path)?;
-    let netlist = Netlist::from_yosys_json(&json_txt, None)?;
+    let netlist = opt.optimize(Netlist::from_yosys_json(&json_txt, None)?)?;
     let pcf = Ice40Pcf::parse(&fs::read_to_string(&pcf_path)?)?;
     let sdc = match sdc_path {
         Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
@@ -193,13 +254,16 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
         device: &device,
         pcf: &pcf,
     };
-    let packed = packer.pack(&netlist, view)?;
+    let mut packed = packer.pack(&netlist, view)?;
     let state = AnalyticalPlacer::default().place(view, &arch, &packed, 1)?;
     let mut pr = state.to_placed_routed();
+    let mut sta = StaEngine::default();
+    if opt.enabled {
+        PhysicalPinSwapper.run(view, &arch, &mut packed, &pr, &sdc, &mut sta)?;
+    }
     ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
     archcheck(view, &arch, &packed, &pr)?;
 
-    let mut sta = StaEngine::default();
     let report = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
 
     let emitter = Ice40Emitter { device: &device };
@@ -250,6 +314,7 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let mut sdc_path = None;
     let mut pnr_json_path = None;
     let mut archive_path: Option<String> = None;
+    let mut opt = OptFlags::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -263,6 +328,7 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
             "--sdc" => sdc_path = Some(take_value(args, &mut i, flag)?),
             "--pnr-json" => pnr_json_path = Some(take_value(args, &mut i, flag)?),
             "--archive" => archive_path = Some(take_value(args, &mut i, flag)?),
+            flag if opt.parse(flag) => {}
             other => return Err(format!("unknown gowin option `{other}`").into()),
         }
         i += 1;
@@ -348,7 +414,10 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let view: &dyn DeviceView = device;
     let t_db = t0.elapsed();
 
-    let netlist = Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?;
+    let netlist = opt.optimize(Netlist::from_yosys_json(
+        &fs::read_to_string(&json_path)?,
+        None,
+    )?)?;
     let cst = GowinCst::parse(&fs::read_to_string(&cst_path)?)?;
     let sdc = match sdc_path {
         Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
@@ -358,13 +427,16 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let t_pnr = Instant::now();
     let arch = GowinArch;
     let packer = GowinPacker { device, cst: &cst };
-    let packed = packer.pack(&netlist, view)?;
+    let mut packed = packer.pack(&netlist, view)?;
     let state = AnalyticalPlacer::default().place(view, &arch, &packed, 1)?;
     let mut pr = state.to_placed_routed();
+    let mut sta = StaEngine::default();
+    if opt.enabled {
+        PhysicalPinSwapper.run(view, &arch, &mut packed, &pr, &sdc, &mut sta)?;
+    }
     ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
     archcheck(view, &arch, &packed, &pr)?;
 
-    let mut sta = StaEngine::default();
     let report = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
 
     let emitter = GowinEmitter { device };
@@ -448,6 +520,26 @@ fn run_archive_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         loaded.upstream_digest()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_opt_implies_optimization_and_rejects_unmodeled_cells() {
+        let mut flags = OptFlags::default();
+        assert!(flags.parse("--verify-opt"));
+        assert!(flags.enabled);
+        let mut nl = Netlist::new("unmodeled_design");
+        nl.add_cell("opaque", "UNMODELED_PRIMITIVE");
+        let err = flags.optimize(nl).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("LUT optimization could not be verified")
+        );
+        assert!(err.to_string().contains("UNMODELED_PRIMITIVE"));
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 thiserror.workspace = true
 siloom-ir.workspace = true
+siloom-physdb.workspace = true
+siloom-sta.workspace = true

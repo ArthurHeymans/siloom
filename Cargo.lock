@@ -438,6 +438,7 @@ dependencies = [
  "siloom-place",
  "siloom-route",
  "siloom-sta",
+ "siloom-synth",
 ]
 
 [[package]]
@@ -501,6 +502,8 @@ name = "siloom-synth"
 version = "0.1.0"
 dependencies = [
  "siloom-ir",
+ "siloom-physdb",
+ "siloom-sta",
  "thiserror",
 ]
 

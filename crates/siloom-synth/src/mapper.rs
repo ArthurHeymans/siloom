@@ -3,7 +3,7 @@ use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, truth_mask};
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, ProvenanceTable, Signal, SpanId};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Depth-first, four-input cut mapper for LUT-only regions. Non-LUT cells
+/// Four-input cut mapper for LUT-only regions. Non-LUT cells
 /// delimit regions; their pins are not rewritten.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AigLutMapper;
@@ -14,7 +14,24 @@ impl LogicPass for AigLutMapper {
     }
 
     fn run(&self, netlist: &mut Netlist) -> Result<(), SynthError> {
-        if let Some(mapped) = map(netlist).map_err(SynthError::Failed)? {
+        self.map_with_arrivals(netlist, &BTreeMap::new(), 1)
+    }
+}
+
+impl AigLutMapper {
+    /// Map using a uniform LUT delay and max-corner boundary input arrivals.
+    /// Missing boundary arrivals default to zero. Arrivals of remapped LUT
+    /// outputs are recomputed, not taken from the original netlist.
+    pub fn map_with_arrivals(
+        &self,
+        netlist: &mut Netlist,
+        arrivals_ps: &BTreeMap<NetId, i32>,
+        lut_delay_ps: i32,
+    ) -> Result<(), SynthError> {
+        if lut_delay_ps < 0 {
+            return Err(SynthError::Failed("LUT delay must be nonnegative".into()));
+        }
+        if let Some(mapped) = map(netlist, arrivals_ps, lut_delay_ps).map_err(SynthError::Failed)? {
             *netlist = mapped;
         }
         Ok(())
@@ -32,7 +49,11 @@ fn is_keep_attr(cell: &siloom_ir::Cell) -> bool {
     })
 }
 
-fn map(nl: &Netlist) -> Result<Option<Netlist>, String> {
+fn map(
+    nl: &Netlist,
+    arrivals_ps: &BTreeMap<NetId, i32>,
+    lut_delay_ps: i32,
+) -> Result<Option<Netlist>, String> {
     let mut gates = Vec::new();
     let mut formats = Vec::new();
     let mut cells = Vec::new();
@@ -111,7 +132,8 @@ fn map(nl: &Netlist) -> Result<Option<Netlist>, String> {
             families[new.node_index()] = origins[old];
         }
     }
-    emit_cover(&mut out, &aig, &roots, &families)?;
+    let cover = best_cuts(&aig, arrivals_ps, lut_delay_ps);
+    emit_cover(&mut out, &aig, &roots, &families, &cover)?;
     Ok(Some(out.nl))
 }
 
@@ -120,9 +142,8 @@ fn emit_cover(
     aig: &Aig,
     roots: &[(NetId, CellId, LutFamily)],
     families: &[LutFamily],
+    cover: &[Option<Cut>],
 ) -> Result<(), String> {
-    let cover = best_cuts(aig);
-
     // A positive AND already emitted at a boundary can also implement a
     // shared internal cover node. Boundary aliases and inverted outputs still
     // get their own drivers, so no fixed cell or external port is rewired.
@@ -187,11 +208,11 @@ fn emit_cover(
 struct Cut {
     leaves: Vec<usize>,
     table: u16,
-    depth: u32,
     area_flow: f64,
 }
 
-fn best_cuts(aig: &Aig) -> Vec<Option<Cut>> {
+fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -> Vec<Option<Cut>> {
+    let mut arrivals = vec![0i64; aig.nodes().len()];
     let mut cuts: Vec<Vec<Vec<usize>>> = Vec::with_capacity(aig.nodes().len());
     let mut choices: Vec<Vec<Cut>> = Vec::with_capacity(aig.nodes().len());
     let mut fanout = vec![0; aig.nodes().len()];
@@ -214,35 +235,35 @@ fn best_cuts(aig: &Aig) -> Vec<Option<Cut>> {
                     }
                 }
             }
-            let mut min_depth = u32::MAX;
+            let mut min_arrival = i64::MAX;
             let mut candidates = Vec::new();
             for leaves in &merged {
                 let lits: Vec<_> = leaves.iter().map(|&j| AigLit((j as u32) << 1)).collect();
                 let table = aig.truth_table(AigLit((i as u32) << 1), &lits).unwrap();
                 let (leaves, table) = reduce_support(leaves.clone(), table);
-                let mut depth = 1;
+                let arrival = leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0)
+                    + i64::from(lut_delay_ps);
                 // Fractional area counts a mapped LUT once across an estimate
                 // of its fanouts, rather than charging for a whole copy per sink.
                 let mut area_flow = 1.0;
                 for &j in &leaves {
                     if let Some(cut) = choices[j].first() {
-                        depth = depth.max(1 + cut.depth);
                         area_flow += cut.area_flow / f64::from(fanout[j].max(1));
                     }
                 }
-                if depth < min_depth {
+                if arrival < min_arrival {
                     candidates.clear();
-                    min_depth = depth;
+                    min_arrival = arrival;
                 }
-                if depth == min_depth {
+                if arrival == min_arrival {
                     candidates.push(Cut {
                         leaves,
                         table,
-                        depth,
                         area_flow,
                     });
                 }
             }
+            arrivals[i] = min_arrival;
             let mut merged: Vec<_> = merged.into_iter().collect();
             merged.push(vec![i]); // Unit cut for fanouts, never for this LUT.
             cuts.push(merged);
@@ -254,6 +275,9 @@ fn best_cuts(aig: &Aig) -> Vec<Option<Cut>> {
             candidates.dedup_by(|a, b| a.leaves == b.leaves && a.table == b.table);
             choices.push(candidates);
         } else {
+            if let AigNode::Pi(net) = *node {
+                arrivals[i] = i64::from(arrivals_ps.get(&NetId(net)).copied().unwrap_or(0));
+            }
             cuts.push(vec![if i == 0 { vec![] } else { vec![i] }]);
             choices.push(Vec::new());
         }
@@ -266,7 +290,7 @@ fn best_cuts(aig: &Aig) -> Vec<Option<Cut>> {
         .collect()
 }
 
-/// Refine the depth-optimal cover using the exact marginal number of LUTs,
+/// Refine the arrival-optimal cover using the exact marginal number of LUTs,
 /// including fanout sharing and boundary drivers. This is local area recovery,
 /// not a claim of global minimum area on a reconvergent multi-output DAG.
 fn recover_area(aig: &Aig, choices: &[Vec<Cut>]) -> Vec<usize> {

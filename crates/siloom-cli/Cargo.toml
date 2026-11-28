@@ -16,5 +16,6 @@ siloom-pack.workspace = true
 siloom-place.workspace = true
 siloom-route.workspace = true
 siloom-sta.workspace = true
+siloom-synth.workspace = true
 siloom-arch-ice40.workspace = true
 siloom-arch-gowin.workspace = true
