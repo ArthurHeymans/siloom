@@ -1,0 +1,11 @@
+[package]
+name = "siloom-arch-ice40"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+siloom-ir.workspace = true
+siloom-physdb.workspace = true
+siloom-pack.workspace = true

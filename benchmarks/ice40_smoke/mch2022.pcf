@@ -1,0 +1,4 @@
+# MCH2022 iCE40UP5K-SG48 smoke pins (RP2040 UART / SPI spare pins)
+set_io a 6
+set_io b 9
+set_io y 10

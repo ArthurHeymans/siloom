@@ -1,0 +1,18 @@
+[package]
+name = "siloom-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "siloom"
+path = "src/main.rs"
+
+[dependencies]
+siloom-ir.workspace = true
+siloom-physdb.workspace = true
+siloom-pack.workspace = true
+siloom-place.workspace = true
+siloom-route.workspace = true
+siloom-sta.workspace = true
+siloom-arch-ice40.workspace = true

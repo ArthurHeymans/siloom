@@ -1,0 +1,61 @@
+//! Per-family packing traits (`Packer`), configuration/bitstream emission
+//! (`BitstreamEmitter`), and a mock packer for the Gate-0 synthetic grid.
+
+use siloom_ir::Netlist;
+use siloom_physdb::{DeviceView, PackedDesign, PlacedRouted};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum PackError {
+    #[error("unsupported primitive cell kind `{0}` for target family `{1}`")]
+    UnsupportedPrimitive(String, String),
+    #[error("packing failed: {0}")]
+    Failed(String),
+}
+
+#[derive(Debug, Error)]
+pub enum EmitError {
+    #[error("bitstream/config emission failed: {0}")]
+    Failed(String),
+}
+
+/// Family-specific packer transforming a techmapped [`Netlist`] into a typed
+/// [`PackedDesign`] with clusters, fixed BEL locks, and pin bindings.
+pub trait Packer: Send + Sync {
+    fn family(&self) -> &str;
+    fn pack(&self, netlist: &Netlist, db: &dyn DeviceView) -> Result<PackedDesign, PackError>;
+}
+
+/// Family-specific textual/binary configuration emitter (e.g. IceStorm `.asc`
+/// for `icepack`, or Apicula JSON/FASM for `gowin_pack`).
+pub trait BitstreamEmitter: Send + Sync {
+    fn emit_config(
+        &self,
+        db: &dyn DeviceView,
+        packed: &PackedDesign,
+        pr: &PlacedRouted,
+    ) -> Result<String, EmitError>;
+}
+
+/// Mock packer that validates every cell kind exists in the mock `DeviceView`.
+#[derive(Debug, Default)]
+pub struct MockPacker;
+
+impl Packer for MockPacker {
+    fn family(&self) -> &str {
+        "mock"
+    }
+
+    fn pack(&self, netlist: &Netlist, _db: &dyn DeviceView) -> Result<PackedDesign, PackError> {
+        for cell in &netlist.cells {
+            let kind = netlist.interner.resolve(cell.kind);
+            if !matches!(kind, "LUT4" | "DFF" | "IOB") {
+                return Err(PackError::UnsupportedPrimitive(
+                    kind.to_owned(),
+                    self.family().to_owned(),
+                ));
+            }
+        }
+        Ok(PackedDesign::from_netlist(netlist.clone()))
+    }
+}

@@ -1,0 +1,5 @@
+/target
+benchmarks/**/*.asc
+benchmarks/**/*.bin
+benchmarks/**/*.json
+benchmarks/**/*_decompiled.v

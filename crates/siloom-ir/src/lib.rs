@@ -1,0 +1,639 @@
+//! Typed intermediate representations, interned symbols, stable hierarchical
+//! identities, many-to-many source provenance, and lossless Yosys JSON import.
+
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use thiserror::Error;
+
+/// Interned string symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct SymId(pub u32);
+
+/// Source file identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct FileId(pub u32);
+
+/// Source span identifier inside [`ProvenanceTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct SpanId(pub u32);
+
+/// Dense per-revision cell handle. Not stable across re-synthesis; use
+/// [`Cell::hier_name`] for cross-revision identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct CellId(pub u32);
+
+/// Dense per-revision net handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct NetId(pub u32);
+
+/// Source code span in an HDL file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SourceSpan {
+    pub file: FileId,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+/// Deterministic string interner that rebuilds its reverse index on deserialization.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct StringInterner {
+    strings: Vec<String>,
+    #[serde(skip)]
+    lookup: HashMap<String, SymId>,
+}
+
+impl<'de> Deserialize<'de> for StringInterner {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            strings: Vec<String>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mut lookup = HashMap::with_capacity(raw.strings.len());
+        for (idx, s) in raw.strings.iter().enumerate() {
+            lookup.insert(s.clone(), SymId(idx as u32));
+        }
+        Ok(Self {
+            strings: raw.strings,
+            lookup,
+        })
+    }
+}
+
+impl StringInterner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn intern(&mut self, s: &str) -> SymId {
+        if let Some(&id) = self.lookup.get(s) {
+            return id;
+        }
+        let id = SymId(self.strings.len() as u32);
+        self.strings.push(s.to_owned());
+        self.lookup.insert(s.to_owned(), id);
+        id
+    }
+
+    pub fn get(&self, s: &str) -> Option<SymId> {
+        self.lookup.get(s).copied()
+    }
+
+    pub fn resolve(&self, id: SymId) -> &str {
+        &self.strings[id.0 as usize]
+    }
+}
+
+/// Many-to-many provenance side-table mapping netlist objects to HDL spans.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct ProvenanceTable {
+    files: Vec<String>,
+    #[serde(skip)]
+    file_lookup: HashMap<String, FileId>,
+    spans: Vec<SourceSpan>,
+    cell_spans: BTreeMap<CellId, Vec<SpanId>>,
+    net_spans: BTreeMap<NetId, Vec<SpanId>>,
+}
+
+impl<'de> Deserialize<'de> for ProvenanceTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            files: Vec<String>,
+            spans: Vec<SourceSpan>,
+            cell_spans: BTreeMap<CellId, Vec<SpanId>>,
+            net_spans: BTreeMap<NetId, Vec<SpanId>>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mut file_lookup = HashMap::with_capacity(raw.files.len());
+        for (idx, f) in raw.files.iter().enumerate() {
+            file_lookup.insert(f.clone(), FileId(idx as u32));
+        }
+        Ok(Self {
+            files: raw.files,
+            file_lookup,
+            spans: raw.spans,
+            cell_spans: raw.cell_spans,
+            net_spans: raw.net_spans,
+        })
+    }
+}
+
+impl ProvenanceTable {
+    pub fn intern_file(&mut self, path: &str) -> FileId {
+        if let Some(&id) = self.file_lookup.get(path) {
+            return id;
+        }
+        let id = FileId(self.files.len() as u32);
+        self.files.push(path.to_owned());
+        self.file_lookup.insert(path.to_owned(), id);
+        id
+    }
+
+    pub fn add_span(&mut self, span: SourceSpan) -> SpanId {
+        let id = SpanId(self.spans.len() as u32);
+        self.spans.push(span);
+        id
+    }
+
+    pub fn attach_cell_span(&mut self, cell: CellId, span: SpanId) {
+        let entry = self.cell_spans.entry(cell).or_default();
+        if !entry.contains(&span) {
+            entry.push(span);
+        }
+    }
+
+    pub fn attach_net_span(&mut self, net: NetId, span: SpanId) {
+        let entry = self.net_spans.entry(net).or_default();
+        if !entry.contains(&span) {
+            entry.push(span);
+        }
+    }
+
+    pub fn cell_spans(&self, cell: CellId) -> &[SpanId] {
+        self.cell_spans.get(&cell).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn net_spans(&self, net: NetId) -> &[SpanId] {
+        self.net_spans.get(&net).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn span(&self, id: SpanId) -> &SourceSpan {
+        &self.spans[id.0 as usize]
+    }
+
+    pub fn file_path(&self, id: FileId) -> &str {
+        &self.files[id.0 as usize]
+    }
+
+    /// Parse a Yosys `src` attribute like `"top.v:12.3-12.18|alu.v:4.1-4.9"`.
+    pub fn parse_yosys_src(&mut self, src: &str) -> Vec<SpanId> {
+        let mut out = Vec::new();
+        for part in src.split('|') {
+            let Some((file_part, loc_part)) = part.rsplit_once(':') else {
+                continue;
+            };
+            let (start_s, end_s) = loc_part.split_once('-').unwrap_or((loc_part, loc_part));
+            let parse_lc = |s: &str| -> (u32, u32) {
+                if let Some((l, c)) = s.split_once('.') {
+                    (l.parse().unwrap_or(0), c.parse().unwrap_or(0))
+                } else {
+                    (s.parse().unwrap_or(0), 0)
+                }
+            };
+            let (start_line, start_col) = parse_lc(start_s);
+            let (end_line, end_col) = parse_lc(end_s);
+            let file = self.intern_file(file_part);
+            out.push(self.add_span(SourceSpan {
+                file,
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+            }));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PortDir {
+    Input,
+    Output,
+    Inout,
+}
+
+/// 4-state constant literal bit from Yosys JSON (`"0"`, `"1"`, `"x"`, `"z"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConstBit {
+    Zero,
+    One,
+    X,
+    Z,
+}
+
+/// Signal attached to a cell pin or top-level module port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Signal {
+    Net(NetId),
+    Const(ConstBit),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopPort {
+    pub name: String,
+    pub dir: PortDir,
+    pub bits: Vec<Signal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortConn {
+    pub port: SymId,
+    pub dir: PortDir,
+    pub signal: Signal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinRef {
+    pub cell: CellId,
+    pub port: SymId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cell {
+    pub id: CellId,
+    /// Stable hierarchical name (persists across incremental revisions).
+    pub hier_name: String,
+    pub kind: SymId,
+    pub ports: Vec<PortConn>,
+    pub params: BTreeMap<String, String>,
+    pub attrs: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Net {
+    pub id: NetId,
+    pub hier_name: String,
+    pub driver: Option<PinRef>,
+    pub users: Vec<PinRef>,
+    pub is_clock: bool,
+}
+
+/// Tech-mapped logical netlist consumed by packing, STA, and PnR.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Netlist {
+    pub top_module: String,
+    pub revision: u64,
+    pub interner: StringInterner,
+    pub provenance: ProvenanceTable,
+    pub top_ports: Vec<TopPort>,
+    pub cells: Vec<Cell>,
+    pub nets: Vec<Net>,
+}
+
+#[derive(Debug, Error)]
+pub enum IrError {
+    #[error("failed to parse Yosys JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Yosys JSON contains no modules")]
+    NoModules,
+    #[error("ambiguous top module (multiple modules without `top` attribute; specify `top` explicitly)")]
+    AmbiguousTop,
+    #[error("top module `{0}` not found in Yosys JSON")]
+    MissingTop(String),
+    #[error("unsupported Yosys bit value: {0}")]
+    InvalidBit(String),
+    #[error("unsupported port direction `{0}`")]
+    InvalidPortDir(String),
+    #[error("net {net:?} already has driver {existing:?}; refusing to overwrite with {new:?}")]
+    DuplicateDriver {
+        net: NetId,
+        existing: PinRef,
+        new: PinRef,
+    },
+}
+
+fn json_scalar_to_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_port_dir(s: &str) -> Result<PortDir, IrError> {
+    match s {
+        "input" => Ok(PortDir::Input),
+        "output" => Ok(PortDir::Output),
+        "inout" => Ok(PortDir::Inout),
+        other => Err(IrError::InvalidPortDir(other.to_owned())),
+    }
+}
+
+impl Netlist {
+    pub fn new(top_module: impl Into<String>) -> Self {
+        Self {
+            top_module: top_module.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn add_net(&mut self, hier_name: impl Into<String>) -> NetId {
+        let id = NetId(self.nets.len() as u32);
+        self.nets.push(Net {
+            id,
+            hier_name: hier_name.into(),
+            driver: None,
+            users: Vec::new(),
+            is_clock: false,
+        });
+        id
+    }
+
+    pub fn add_cell(&mut self, hier_name: impl Into<String>, kind: &str) -> CellId {
+        let kind_sym = self.interner.intern(kind);
+        let id = CellId(self.cells.len() as u32);
+        self.cells.push(Cell {
+            id,
+            hier_name: hier_name.into(),
+            kind: kind_sym,
+            ports: Vec::new(),
+            params: BTreeMap::new(),
+            attrs: BTreeMap::new(),
+        });
+        id
+    }
+
+    pub fn connect_signal(
+        &mut self,
+        cell: CellId,
+        port: &str,
+        dir: PortDir,
+        signal: Signal,
+    ) -> Result<(), IrError> {
+        let port_sym = self.interner.intern(port);
+        if let Signal::Net(net) = signal {
+            let pin = PinRef {
+                cell,
+                port: port_sym,
+            };
+            let n = &mut self.nets[net.0 as usize];
+            match dir {
+                PortDir::Output => {
+                    if let Some(existing) = &n.driver {
+                        return Err(IrError::DuplicateDriver {
+                            net,
+                            existing: existing.clone(),
+                            new: pin,
+                        });
+                    }
+                    n.driver = Some(pin);
+                }
+                PortDir::Input | PortDir::Inout => n.users.push(pin),
+            }
+        }
+        self.cells[cell.0 as usize].ports.push(PortConn {
+            port: port_sym,
+            dir,
+            signal,
+        });
+        Ok(())
+    }
+
+    pub fn connect(
+        &mut self,
+        cell: CellId,
+        port: &str,
+        dir: PortDir,
+        net: NetId,
+    ) -> Result<(), IrError> {
+        self.connect_signal(cell, port, dir, Signal::Net(net))
+    }
+
+    /// Import a flat/top-level Yosys JSON netlist, preserving top ports,
+    /// constant literal bits, unquoted parameters, and `src` spans.
+    pub fn from_yosys_json(json: &str, top: Option<&str>) -> Result<Self, IrError> {
+        #[derive(Deserialize)]
+        struct YosysFile {
+            modules: BTreeMap<String, YosysModule>,
+        }
+        #[derive(Deserialize)]
+        struct YosysModule {
+            #[serde(default)]
+            attributes: BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            ports: BTreeMap<String, YosysPort>,
+            #[serde(default)]
+            cells: BTreeMap<String, YosysCell>,
+            #[serde(default)]
+            netnames: BTreeMap<String, YosysNetName>,
+        }
+        #[derive(Deserialize)]
+        struct YosysPort {
+            direction: String,
+            bits: Vec<serde_json::Value>,
+        }
+        #[derive(Deserialize)]
+        struct YosysCell {
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(default)]
+            parameters: BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            attributes: BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            port_directions: BTreeMap<String, String>,
+            #[serde(default)]
+            connections: BTreeMap<String, Vec<serde_json::Value>>,
+        }
+        #[derive(Deserialize)]
+        struct YosysNetName {
+            #[serde(default)]
+            bits: Vec<serde_json::Value>,
+            #[serde(default)]
+            attributes: BTreeMap<String, serde_json::Value>,
+        }
+
+        let parsed: YosysFile = serde_json::from_str(json)?;
+        let (mod_name, module) = match top {
+            Some(name) => parsed
+                .modules
+                .get_key_value(name)
+                .ok_or_else(|| IrError::MissingTop(name.to_owned()))?,
+            None => {
+                if parsed.modules.is_empty() {
+                    return Err(IrError::NoModules);
+                } else if parsed.modules.len() == 1 {
+                    parsed.modules.iter().next().unwrap()
+                } else {
+                    let flagged: Vec<_> = parsed
+                        .modules
+                        .iter()
+                        .filter(|(_, m)| {
+                            m.attributes
+                                .get("top")
+                                .map(json_scalar_to_string)
+                                .is_some_and(|v| v.contains('1'))
+                        })
+                        .collect();
+                    if flagged.len() == 1 {
+                        flagged[0]
+                    } else {
+                        return Err(IrError::AmbiguousTop);
+                    }
+                }
+            }
+        };
+
+        let mut nl = Netlist::new(mod_name.clone());
+        let mut bit_to_net: HashMap<u64, NetId> = HashMap::new();
+
+        let resolve_bit =
+            |bit_val: &serde_json::Value,
+             nl: &mut Netlist,
+             bit_to_net: &mut HashMap<u64, NetId>|
+             -> Result<Signal, IrError> {
+                if let Some(num) = bit_val.as_u64() {
+                    let nid = *bit_to_net
+                        .entry(num)
+                        .or_insert_with(|| nl.add_net(format!("$bit_{num}")));
+                    Ok(Signal::Net(nid))
+                } else if let Some(s) = bit_val.as_str() {
+                    match s {
+                        "0" => Ok(Signal::Const(ConstBit::Zero)),
+                        "1" => Ok(Signal::Const(ConstBit::One)),
+                        "x" | "X" => Ok(Signal::Const(ConstBit::X)),
+                        "z" | "Z" => Ok(Signal::Const(ConstBit::Z)),
+                        other => Err(IrError::InvalidBit(other.to_owned())),
+                    }
+                } else {
+                    Err(IrError::InvalidBit(bit_val.to_string()))
+                }
+            };
+
+        // 1. Register named nets first for readable names & provenance.
+        for (net_name, info) in &module.netnames {
+            let spans = info
+                .attributes
+                .get("src")
+                .and_then(|v| v.as_str())
+                .map(|s| nl.provenance.parse_yosys_src(s))
+                .unwrap_or_default();
+            for (bit_idx, bit_val) in info.bits.iter().enumerate() {
+                if let Some(bit_num) = bit_val.as_u64() {
+                    let net_id = *bit_to_net.entry(bit_num).or_insert_with(|| {
+                        let name = if info.bits.len() == 1 {
+                            net_name.clone()
+                        } else {
+                            format!("{net_name}[{bit_idx}]")
+                        };
+                        nl.add_net(name)
+                    });
+                    for &sp in &spans {
+                        nl.provenance.attach_net_span(net_id, sp);
+                    }
+                }
+            }
+        }
+
+        // 2. Register top-level module ports.
+        for (port_name, yp) in &module.ports {
+            let dir = parse_port_dir(&yp.direction)?;
+            let mut bits = Vec::with_capacity(yp.bits.len());
+            for bv in &yp.bits {
+                bits.push(resolve_bit(bv, &mut nl, &mut bit_to_net)?);
+            }
+            nl.top_ports.push(TopPort {
+                name: port_name.clone(),
+                dir,
+                bits,
+            });
+        }
+
+        // 3. Register cells and wire connections.
+        for (cell_name, ycell) in &module.cells {
+            let cid = nl.add_cell(cell_name.clone(), &ycell.kind);
+            if let Some(src) = ycell.attributes.get("src").and_then(|v| v.as_str()) {
+                for sp in nl.provenance.parse_yosys_src(src) {
+                    nl.provenance.attach_cell_span(cid, sp);
+                }
+            }
+            for (k, v) in &ycell.parameters {
+                nl.cells[cid.0 as usize]
+                    .params
+                    .insert(k.clone(), json_scalar_to_string(v));
+            }
+            for (k, v) in &ycell.attributes {
+                nl.cells[cid.0 as usize]
+                    .attrs
+                    .insert(k.clone(), json_scalar_to_string(v));
+            }
+            for (port_name, bits) in &ycell.connections {
+                let dir_str = ycell
+                    .port_directions
+                    .get(port_name)
+                    .ok_or_else(|| IrError::InvalidPortDir(format!("missing for {port_name}")))?;
+                let dir = parse_port_dir(dir_str)?;
+                for (bit_idx, bit_val) in bits.iter().enumerate() {
+                    let sig = resolve_bit(bit_val, &mut nl, &mut bit_to_net)?;
+                    let p_name = if bits.len() == 1 {
+                        port_name.clone()
+                    } else {
+                        format!("{port_name}[{bit_idx}]")
+                    };
+                    nl.connect_signal(cid, &p_name, dir, sig)?;
+                }
+            }
+        }
+
+        Ok(nl)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_yosys_json_losslessly_and_round_trips_serde() {
+        let json = r#"{
+          "modules": {
+            "sub": {},
+            "top": {
+              "attributes": { "top": "00000000000000000000000000000001" },
+              "ports": {
+                "a": { "direction": "input", "bits": [2] },
+                "y": { "direction": "output", "bits": [3] }
+              },
+              "netnames": {
+                "a": { "bits": [2], "attributes": { "src": "top.v:2.10-2.11" } },
+                "y": { "bits": [3], "attributes": { "src": "top.v:3.10-3.11" } }
+              },
+              "cells": {
+                "u_lut": {
+                  "type": "LUT4",
+                  "parameters": { "INIT": "1010101010101010" },
+                  "attributes": { "src": "top.v:5.5-5.20" },
+                  "port_directions": { "I0": "input", "I1": "input", "F": "output" },
+                  "connections": { "I0": [2], "I1": ["1"], "F": [3] }
+                }
+              }
+            }
+          }
+        }"#;
+
+        let nl = Netlist::from_yosys_json(json, None).unwrap();
+        assert_eq!(nl.top_module, "top");
+        assert_eq!(nl.top_ports.len(), 2);
+        assert_eq!(nl.cells[0].params["INIT"], "1010101010101010");
+        assert!(nl.cells[0]
+            .ports
+            .iter()
+            .any(|p| p.signal == Signal::Const(ConstBit::One)));
+
+        // Verify deserialized interner & provenance rebuild lookup maps without duplicate IDs.
+        let ser = serde_json::to_string(&nl).unwrap();
+        let mut de: Netlist = serde_json::from_str(&ser).unwrap();
+        let sym_before = de.cells[0].kind;
+        assert_eq!(de.interner.intern("LUT4"), sym_before);
+        let fid_before = de.provenance.span(de.provenance.cell_spans(CellId(0))[0]).file;
+        assert_eq!(de.provenance.intern_file("top.v"), fid_before);
+    }
+
+    #[test]
+    fn duplicate_driver_is_rejected() {
+        let mut nl = Netlist::new("dup");
+        let n = nl.add_net("n");
+        let c0 = nl.add_cell("c0", "LUT4");
+        let c1 = nl.add_cell("c1", "LUT4");
+        nl.connect(c0, "F", PortDir::Output, n).unwrap();
+        let err = nl.connect(c1, "F", PortDir::Output, n).unwrap_err();
+        assert!(matches!(err, IrError::DuplicateDriver { .. }));
+    }
+}

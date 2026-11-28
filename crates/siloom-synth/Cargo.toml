@@ -1,0 +1,9 @@
+[package]
+name = "siloom-synth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+siloom-ir.workspace = true

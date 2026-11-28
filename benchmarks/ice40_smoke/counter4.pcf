@@ -1,0 +1,6 @@
+# MCH2022 iCE40UP5K-SG48 clocked counter pins
+set_io clk    35
+set_io cnt[0] 6
+set_io cnt[1] 9
+set_io cnt[2] 10
+set_io cnt[3] 11
