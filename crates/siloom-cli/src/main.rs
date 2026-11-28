@@ -1,6 +1,6 @@
 use siloom_arch_gowin::{
-    GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter, GowinNamesArchive,
-    GowinPacker, gowin_tech_library,
+    GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
+    GowinNamesArchive, GowinPacker, gowin_tech_library,
 };
 use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
@@ -8,10 +8,10 @@ use siloom_arch_ice40::{
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
-use siloom_physdb::{ChipDb, DeviceView, MockArch, archcheck};
+use siloom_physdb::{Arch, ChipDb, DeviceView, MockArch, PackedDesign, PlacedRouted, archcheck};
 use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
 use siloom_route::{ParallelPathFinderRouter, PathFinderRouter, Router};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
     PhysicalPinSwapper, TechLibrary,
@@ -65,6 +65,60 @@ fn run_mock() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Maximum number of STA-driven reroute refinement passes.
+const TIMING_REFINE_PASSES: usize = 2;
+
+/// Whether `new` is at least as good as `old`: higher reg-to-reg Fmax wins,
+/// ties are broken by WNS (equal results are accepted).
+fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
+    (new.reg_to_reg_fmax_mhz, new.wns_ps) >= (old.reg_to_reg_fmax_mhz, old.wns_ps)
+}
+
+/// Timing-driven reroute refinement: reroute with the STA's per-net and
+/// per-sink criticality, keeping each legal result only if reg-to-reg Fmax /
+/// WNS does not regress. Returns the final report and the accepted pass count.
+fn timing_driven_refine(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: &PackedDesign,
+    pr: &mut PlacedRouted,
+    sta: &mut StaEngine,
+    sdc: &SdcConstraints,
+    mut report: TimingReport,
+) -> CliResult<(TimingReport, usize)> {
+    let router = ParallelPathFinderRouter::default();
+    let mut accepted = 0;
+    for _ in 0..TIMING_REFINE_PASSES {
+        if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
+            break;
+        }
+        let mut cand = pr.clone();
+        let routed = router.route_with_sink_criticality(
+            view,
+            arch,
+            packed,
+            &mut cand,
+            &report.net_criticality,
+            &report.sink_criticality,
+        );
+        if routed.is_err() || archcheck(view, arch, packed, &cand).is_err() {
+            break;
+        }
+        let cand_report = sta.full_analyze(view, arch, packed, &cand, sdc)?;
+        if !timing_not_worse(&cand_report, &report) {
+            break;
+        }
+        let unchanged = cand.net_pips == pr.net_pips;
+        *pr = cand;
+        report = cand_report;
+        accepted += 1;
+        if unchanged {
+            break;
+        }
+    }
+    Ok((report, accepted))
+}
 
 /// Outcome of resolving `--archive <path>` against the text DB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +283,10 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
                 Ok(a) => (Some(a), ArchiveUse::Hit),
                 Err(reason) => {
                     eprintln!("siloom ice40: rebuilding archive `{ap}` ({reason})");
-                    (Some(write_chip_archive(&device, digest, ap)?), ArchiveUse::Rebuilt)
+                    (
+                        Some(write_chip_archive(&device, digest, ap)?),
+                        ArchiveUse::Rebuilt,
+                    )
                 }
             }
         }
@@ -262,13 +319,22 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
     let mut pr = state.to_placed_routed();
     let mut sta = StaEngine::default();
     if opt.enabled {
-        PhysicalPinSwapper::with_library(ice40_tech_library())
-            .run(view, &arch, &mut packed, &pr, &sdc, &mut sta)?;
+        PhysicalPinSwapper::with_library(ice40_tech_library()).run(
+            view,
+            &arch,
+            &mut packed,
+            &pr,
+            &sdc,
+            &mut sta,
+        )?;
     }
     ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
     archcheck(view, &arch, &packed, &pr)?;
 
-    let report = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
+    let initial = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
+    let (initial_reg_fmax, initial_wns) = (initial.reg_to_reg_fmax_mhz, initial.wns_ps);
+    let (report, td_passes) =
+        timing_driven_refine(view, &arch, &packed, &mut pr, &mut sta, &sdc, initial)?;
 
     let emitter = Ice40Emitter { device: &device };
     let asc = emitter.emit_config(view, &packed, &pr)?;
@@ -276,7 +342,7 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
     let t_pnr = t_pnr.elapsed();
 
     println!(
-        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz unconstrained={} unmatched_clocks={:?} device={} text_db_load={}ms archive_load={}ms pnr={}ms total={}ms",
+        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} text_db_load={}ms archive_load={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         packed.netlist.cells.len(),
@@ -285,6 +351,10 @@ fn run_ice40(args: &[String]) -> CliResult<()> {
         state.hpwl(view, &packed.netlist),
         report.wns_ps,
         report.fmax_mhz,
+        report.reg_to_reg_fmax_mhz,
+        initial_reg_fmax,
+        initial_wns,
+        td_passes,
         report.unconstrained_endpoints,
         report.unmatched_clocks,
         archive_use,
@@ -436,13 +506,22 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let mut pr = state.to_placed_routed();
     let mut sta = StaEngine::default();
     if opt.enabled {
-        PhysicalPinSwapper::with_library(gowin_tech_library())
-            .run(view, &arch, &mut packed, &pr, &sdc, &mut sta)?;
+        PhysicalPinSwapper::with_library(gowin_tech_library()).run(
+            view,
+            &arch,
+            &mut packed,
+            &pr,
+            &sdc,
+            &mut sta,
+        )?;
     }
     ParallelPathFinderRouter::default().route(view, &arch, &packed, &mut pr)?;
     archcheck(view, &arch, &packed, &pr)?;
 
-    let report = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
+    let initial = sta.full_analyze(view, &arch, &packed, &pr, &sdc)?;
+    let (initial_reg_fmax, initial_wns) = (initial.reg_to_reg_fmax_mhz, initial.wns_ps);
+    let (report, td_passes) =
+        timing_driven_refine(view, &arch, &packed, &mut pr, &mut sta, &sdc, initial)?;
 
     let emitter = GowinEmitter { device };
     let out_json = emitter.emit_config(view, &packed, &pr)?;
@@ -450,7 +529,7 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let t_pnr = t_pnr.elapsed();
 
     println!(
-        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz unconstrained={} unmatched_clocks={:?} device={} db_load={}ms pnr={}ms total={}ms",
+        "siloom gowin OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?} device={} db_load={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         packed.netlist.cells.len(),
@@ -459,6 +538,10 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
         state.hpwl(view, &packed.netlist),
         report.wns_ps,
         report.fmax_mhz,
+        report.reg_to_reg_fmax_mhz,
+        initial_reg_fmax,
+        initial_wns,
+        td_passes,
         report.unconstrained_endpoints,
         report.unmatched_clocks,
         archive_use,
@@ -470,7 +553,10 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
 }
 
 fn run_archive_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let family = args.first().map(String::as_str).ok_or("expected ice40 or gowin")?;
+    let family = args
+        .first()
+        .map(String::as_str)
+        .ok_or("expected ice40 or gowin")?;
     let path = args.get(1).ok_or("expected <db_path>")?;
     let raw = fs::read(path)?;
     let digest = fnv1a_bytes(&raw);
@@ -527,6 +613,20 @@ fn run_archive_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("mock") => run_mock(),
+        Some("ice40") => run_ice40(&args[1..]),
+        Some("gowin") => run_gowin(&args[1..]),
+        Some("archive-bench") => run_archive_bench(&args[1..]),
+        Some(other) => Err(format!(
+            "unknown subcommand `{other}` (expected `mock`, `ice40`, `gowin`, or `archive-bench`)"
+        )
+        .into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,18 +645,38 @@ mod tests {
         );
         assert!(err.to_string().contains("UNMODELED_PRIMITIVE"));
     }
-}
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        None | Some("mock") => run_mock(),
-        Some("ice40") => run_ice40(&args[1..]),
-        Some("gowin") => run_gowin(&args[1..]),
-        Some("archive-bench") => run_archive_bench(&args[1..]),
-        Some(other) => Err(format!(
-            "unknown subcommand `{other}` (expected `mock`, `ice40`, `gowin`, or `archive-bench`)"
+    #[test]
+    fn timing_driven_refine_never_regresses_and_stays_legal() {
+        let db = ChipDb::mock_grid(6, 6);
+        let arch = MockArch;
+        let packed = MockPacker
+            .pack(&build_demo_netlist().unwrap(), &db)
+            .unwrap();
+        let state = BaselinePlacer.place(&db, &arch, &packed, 1).unwrap();
+        let mut pr = state.to_placed_routed();
+        ParallelPathFinderRouter::default()
+            .route(&db, &arch, &packed, &mut pr)
+            .unwrap();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 1.0 clk").unwrap();
+        let mut sta = StaEngine::default();
+        let initial = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+        let (report, passes) = timing_driven_refine(
+            &db,
+            &arch,
+            &packed,
+            &mut pr,
+            &mut sta,
+            &sdc,
+            initial.clone(),
         )
-        .into()),
+        .unwrap();
+        assert!(passes <= TIMING_REFINE_PASSES);
+        assert!(timing_not_worse(&report, &initial));
+        archcheck(&db, &arch, &packed, &pr).unwrap();
+        assert_eq!(
+            report,
+            sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap()
+        );
     }
 }

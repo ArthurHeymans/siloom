@@ -2,7 +2,7 @@
 //! explicit tie-breaking, optional fixed-point per-net timing criticality, and
 //! atomic publication on success).
 
-use siloom_ir::NetId;
+use siloom_ir::{CellId, NetId};
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PipId, PlacedRouted, WireId};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -37,12 +37,18 @@ pub trait Router: Send + Sync {
     ) -> Result<(), RouteError>;
 }
 
+/// Per-sink criticality key: `(sink cell, logical port name)` (matches the STA's `SinkPinKey`).
+pub type SinkCritKey = (CellId, String);
+
 /// One routable net: driver wire, sink wires, and effective criticality.
 #[derive(Debug, Clone)]
 struct NetSpec {
     id: NetId,
     drv: WireId,
+    /// Sink wires, sorted by descending sink criticality (ties keep pin order).
     sinks: Vec<WireId>,
+    /// Fixed-point sink criticality (`0..=CRITICALITY_SCALE`), parallel to `sinks`.
+    sink_crit: Vec<i64>,
     /// Effective fixed-point criticality in `0..=CRITICALITY_CAP`.
     crit: i64,
 }
@@ -53,11 +59,17 @@ fn route_order(a: &NetSpec) -> (Reverse<i64>, NetId) {
 }
 
 /// Collect routable nets in `NetId` order.
+///
+/// A net missing from `net_criticality` inherits the max of its sink
+/// criticalities. Sinks are ordered by descending sink criticality, ties broken
+/// by netlist pin order (a stable sort, so an empty `sink_criticality` keeps
+/// the plain netlist order).
 fn collect_nets(
     db: &dyn DeviceView,
     packed: &PackedDesign,
     pr: &PlacedRouted,
     net_criticality: &BTreeMap<NetId, u32>,
+    sink_criticality: &BTreeMap<SinkCritKey, u32>,
 ) -> Result<Vec<NetSpec>, RouteError> {
     let netlist = &packed.netlist;
     let mut out = Vec::new();
@@ -76,25 +88,37 @@ fn collect_nets(
                     net: net.id,
                     pin: drv_port.to_owned(),
                 })?;
-        let mut sinks = Vec::with_capacity(net.users.len());
+        let mut sinks: Vec<(i64, WireId)> = Vec::with_capacity(net.users.len());
         for u in &net.users {
             let u_bel = pr.cell_to_bel[&u.cell];
-            let u_port = packed.physical_pin(u.cell, netlist.interner.resolve(u.port));
+            let logical = netlist.interner.resolve(u.port);
+            let sc = if sink_criticality.is_empty() {
+                0
+            } else {
+                sink_criticality
+                    .get(&(u.cell, logical.to_owned()))
+                    .map_or(0, |&c| i64::from(c.min(CRITICALITY_SCALE)))
+            };
+            let u_port = packed.physical_pin(u.cell, logical);
             let u_wire = db
                 .bel_pin_wire(u_bel, u_port)
                 .ok_or_else(|| RouteError::MissingPin {
                     net: net.id,
                     pin: u_port.to_owned(),
                 })?;
-            sinks.push(u_wire);
+            sinks.push((sc, u_wire));
         }
-        let crit = net_criticality.get(&net.id).map_or(0, |&c| {
-            i64::from(c.min(CRITICALITY_SCALE)).min(CRITICALITY_CAP)
-        });
+        let max_sink = sinks.iter().map(|&(c, _)| c).max().unwrap_or(0);
+        let crit = net_criticality
+            .get(&net.id)
+            .map_or(max_sink, |&c| i64::from(c.min(CRITICALITY_SCALE)))
+            .min(CRITICALITY_CAP);
+        sinks.sort_by_key(|&(c, _)| Reverse(c));
         out.push(NetSpec {
             id: net.id,
             drv: drv_wire,
-            sinks,
+            sink_crit: sinks.iter().map(|&(c, _)| c).collect(),
+            sinks: sinks.into_iter().map(|(_, w)| w).collect(),
             crit,
         });
     }
@@ -108,6 +132,9 @@ struct Scratch {
     parent: Vec<(WireId, PipId)>,
     touched: Vec<WireId>,
     tree_stamp: Vec<u32>,
+    /// Accumulated PIP max delay (ps) from the net driver along the routed tree;
+    /// valid only where `tree_stamp == stamp`.
+    delay_from_drv: Vec<i64>,
     stamp: u32,
     heap: BinaryHeap<(Reverse<i64>, Reverse<WireId>, i64)>,
 }
@@ -119,6 +146,7 @@ impl Scratch {
             parent: vec![(WireId(0), PipId(0)); num_wires],
             touched: Vec::new(),
             tree_stamp: vec![0; num_wires],
+            delay_from_drv: vec![0; num_wires],
             stamp: 0,
             heap: BinaryHeap::new(),
         }
@@ -209,8 +237,22 @@ fn heuristic_per_tile(db: &dyn DeviceView) -> i64 {
     min_base * COST_SCALE / HEURISTIC_TILES_PER_HOP
 }
 
-/// Route one net as a Steiner tree of A* searches (sinks in netlist order,
-/// lowest `(f, WireId)` popped first so ties break deterministically).
+/// Delay-aware seed cost for tapping tree wire `tw` at accumulated driver
+/// delay `delay_ps`: `sink_crit * delay * COST_SCALE / CRITICALITY_SCALE`.
+fn tree_seed_cost(sink_crit: i64, delay_ps: i64) -> i64 {
+    if sink_crit <= 0 || delay_ps <= 0 {
+        return 0;
+    }
+    let g = i128::from(sink_crit) * i128::from(delay_ps) * i128::from(COST_SCALE)
+        / i128::from(CRITICALITY_SCALE);
+    i64::try_from(g).unwrap_or(i64::MAX)
+}
+
+/// Route one net as a Steiner tree of A* searches (sinks in descending
+/// sink-criticality order, lowest `(f, WireId)` popped first so ties break
+/// deterministically). Every existing tree wire is seeded with a cost
+/// proportional to its driver delay scaled by the sink's criticality, so
+/// critical sinks branch near the driver while slack-rich sinks reuse branches.
 fn route_net(
     db: &dyn DeviceView,
     spec: &NetSpec,
@@ -225,9 +267,11 @@ fn route_net(
     let stamp = s.stamp;
     let mut tree: Vec<WireId> = vec![spec.drv];
     s.tree_stamp[spec.drv.0 as usize] = stamp;
+    s.delay_from_drv[spec.drv.0 as usize] = 0;
     let mut net_pips: Vec<PipId> = Vec::new();
+    let mut path: Vec<(WireId, PipId)> = Vec::new();
 
-    for &target in &spec.sinks {
+    for (&target, &sink_crit) in spec.sinks.iter().zip(&spec.sink_crit) {
         if s.tree_stamp[target.0 as usize] == stamp {
             continue;
         }
@@ -236,9 +280,11 @@ fn route_net(
             .wire_coord(target)
             .map(|c| (i32::from(c.x), i32::from(c.y)));
         for &tw in &tree {
-            s.relax(tw, 0);
-            let h = cost.heuristic(db, tw, tcoord);
-            s.heap.push((Reverse(h), Reverse(tw), 0));
+            let g = tree_seed_cost(sink_crit, s.delay_from_drv[tw.0 as usize]);
+            if s.relax(tw, g) {
+                let f = g.saturating_add(cost.heuristic(db, tw, tcoord));
+                s.heap.push((Reverse(f), Reverse(tw), g));
+            }
         }
 
         let mut found = false;
@@ -272,13 +318,23 @@ fn route_net(
             return None;
         }
 
+        // Backtrack to the tree attach point, then stamp forward so every new
+        // wire records its accumulated delay from the driver.
+        path.clear();
         let mut cur = target;
         while s.tree_stamp[cur.0 as usize] != stamp {
             let (prev, pip_id) = s.parent[cur.0 as usize];
-            net_pips.push(pip_id);
-            s.tree_stamp[cur.0 as usize] = stamp;
-            tree.push(cur);
+            path.push((cur, pip_id));
             cur = prev;
+        }
+        let mut acc = s.delay_from_drv[cur.0 as usize];
+        for &(w, pip_id) in path.iter().rev() {
+            let d = db.pip_delay(pip_id).map_or(1, |d| d.max.0.max(1) as i64);
+            acc = acc.saturating_add(d);
+            s.delay_from_drv[w.0 as usize] = acc;
+            s.tree_stamp[w.0 as usize] = stamp;
+            net_pips.push(pip_id);
+            tree.push(w);
         }
     }
     s.reset_dist();
@@ -407,12 +463,29 @@ impl PathFinderRouter {
     pub fn route_with_criticality(
         &self,
         db: &dyn DeviceView,
-        _arch: &dyn Arch,
+        arch: &dyn Arch,
         packed: &PackedDesign,
         pr: &mut PlacedRouted,
         net_criticality: &BTreeMap<NetId, u32>,
     ) -> Result<(), RouteError> {
-        let mut nets = collect_nets(db, packed, pr, net_criticality)?;
+        self.route_with_sink_criticality(db, arch, packed, pr, net_criticality, &BTreeMap::new())
+    }
+
+    /// Timing-driven routing with per-sink criticality (`(cell, logical port)`
+    /// → `0..=1000`). Each net's sinks route in descending criticality order,
+    /// and existing Steiner-tree wires are seeded with
+    /// `sink_crit * delay_from_driver` so critical sinks branch near the
+    /// driver. Nets absent from `net_criticality` use their max sink criticality.
+    pub fn route_with_sink_criticality(
+        &self,
+        db: &dyn DeviceView,
+        _arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &mut PlacedRouted,
+        net_criticality: &BTreeMap<NetId, u32>,
+        sink_criticality: &BTreeMap<SinkCritKey, u32>,
+    ) -> Result<(), RouteError> {
+        let mut nets = collect_nets(db, packed, pr, net_criticality, sink_criticality)?;
         nets.sort_by_key(route_order);
         let h_per_tile = heuristic_per_tile(db);
         let mut st = RouteState::new(db.num_wires());
@@ -478,14 +551,29 @@ impl ParallelPathFinderRouter {
     pub fn route_with_criticality(
         &self,
         db: &dyn DeviceView,
-        _arch: &dyn Arch,
+        arch: &dyn Arch,
         packed: &PackedDesign,
         pr: &mut PlacedRouted,
         net_criticality: &BTreeMap<NetId, u32>,
     ) -> Result<(), RouteError> {
+        self.route_with_sink_criticality(db, arch, packed, pr, net_criticality, &BTreeMap::new())
+    }
+
+    /// Timing-driven parallel routing with per-sink criticality (see
+    /// [`PathFinderRouter::route_with_sink_criticality`]); bit-exact across
+    /// thread counts.
+    pub fn route_with_sink_criticality(
+        &self,
+        db: &dyn DeviceView,
+        _arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &mut PlacedRouted,
+        net_criticality: &BTreeMap<NetId, u32>,
+        sink_criticality: &BTreeMap<SinkCritKey, u32>,
+    ) -> Result<(), RouteError> {
         use rayon::prelude::*;
 
-        let nets = collect_nets(db, packed, pr, net_criticality)?;
+        let nets = collect_nets(db, packed, pr, net_criticality, sink_criticality)?;
         let first_net = nets.first().map(|s| s.id);
         let num_wires = db.num_wires();
         let h_per_tile = heuristic_per_tile(db);
@@ -1028,5 +1116,195 @@ mod tests {
         }
         assert!(results.windows(2).all(|w| w[0] == w[1]));
         assert_eq!(results[0].len(), nets.len());
+
+        // Per-sink criticality: also bit-exact across thread counts and serial.
+        let mut sink_crit: BTreeMap<SinkCritKey, u32> = BTreeMap::new();
+        for (i, net) in packed.netlist.nets.iter().enumerate() {
+            for (j, u) in net.users.iter().enumerate() {
+                let port = packed.netlist.interner.resolve(u.port).to_owned();
+                sink_crit.insert((u.cell, port), [0, 1000, 400, 999, 50][(i + 3 * j) % 5]);
+            }
+        }
+        let mut serial = pr0.clone();
+        PathFinderRouter::default()
+            .route_with_sink_criticality(&db, &arch, &packed, &mut serial, &crit, &sink_crit)
+            .unwrap();
+        archcheck(&db, &arch, &packed, &serial).unwrap();
+        let mut results = Vec::new();
+        for threads in [1, 4, 1, 4] {
+            let mut pr = pr0.clone();
+            ParallelPathFinderRouter {
+                max_iters: 32,
+                num_threads: threads,
+            }
+            .route_with_sink_criticality(&db, &arch, &packed, &mut pr, &BTreeMap::new(), &sink_crit)
+            .unwrap();
+            archcheck(&db, &arch, &packed, &pr).unwrap();
+            results.push(pr.net_pips);
+        }
+        assert!(results.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(results[0].len(), nets.len());
+    }
+
+    /// Net `n` drives `far` (only reachable via a 4-PIP meandering branch
+    /// `d→b0→b1→b2→b3→far`) and `s2`, reachable either by 1 PIP from the branch
+    /// end `b3` or by 2 PIPs from the driver (`d→x→s2`).
+    /// Returns `(db, packed, pr, far_cell, s2_cell, b3, x)`.
+    fn meandering_branch() -> (
+        ChipDb,
+        PackedDesign,
+        PlacedRouted,
+        CellId,
+        CellId,
+        WireId,
+        WireId,
+    ) {
+        use siloom_physdb::{BelInfo, DelayPair, DeviceMeta, PipInfo, TileCoord, WireInfo};
+        let mut db = ChipDb {
+            meta: DeviceMeta {
+                family: "tree".into(),
+                part: "TREE".into(),
+                package: "V".into(),
+                speed_grade: "1".into(),
+                source_version: "test".into(),
+                width: 2,
+                height: 2,
+            },
+            bels: Vec::new(),
+            wires: Vec::new(),
+            pips: Vec::new(),
+        };
+        let add_w = |db: &mut ChipDb, name: &str| -> WireId {
+            let id = WireId(db.wires.len() as u32);
+            db.wires.push(WireInfo {
+                id,
+                name: name.into(),
+                coord: TileCoord { x: 0, y: 0 },
+                uphill: Vec::new(),
+                downhill: Vec::new(),
+            });
+            id
+        };
+        let add_p = |db: &mut ChipDb, src: WireId, dst: WireId| {
+            let id = PipId(db.pips.len() as u32);
+            db.pips.push(PipInfo {
+                id,
+                src,
+                dst,
+                delay: DelayPair::uniform(100),
+            });
+            db.wires[src.0 as usize].downhill.push(id);
+            db.wires[dst.0 as usize].uphill.push(id);
+        };
+        let add_bel = |db: &mut ChipDb, pin: &str, w: WireId| -> BelId {
+            let id = BelId(db.bels.len() as u32);
+            let mut pins = BTreeMap::new();
+            pins.insert(pin.into(), w);
+            db.bels.push(BelInfo {
+                id,
+                name: format!("B{}", id.0),
+                kind: "LUT4".into(),
+                coord: TileCoord { x: 0, y: 0 },
+                z: id.0 as u16,
+                pins,
+            });
+            id
+        };
+        let d = add_w(&mut db, "d");
+        let mut prev = d;
+        for j in 0..4 {
+            let w = add_w(&mut db, &format!("b{j}"));
+            add_p(&mut db, prev, w);
+            prev = w;
+        }
+        let b3 = prev;
+        let far = add_w(&mut db, "far");
+        let s2 = add_w(&mut db, "s2");
+        let x = add_w(&mut db, "x");
+        add_p(&mut db, b3, far);
+        add_p(&mut db, b3, s2);
+        add_p(&mut db, d, x);
+        add_p(&mut db, x, s2);
+
+        let mut nl = Netlist::new("tree");
+        let cd = nl.add_cell("drv", "LUT4");
+        let cf = nl.add_cell("far", "LUT4");
+        let cs = nl.add_cell("s2", "LUT4");
+        let n = nl.add_net("n");
+        nl.connect(cd, "F", PortDir::Output, n).unwrap();
+        nl.connect(cf, "I0", PortDir::Input, n).unwrap();
+        nl.connect(cs, "I0", PortDir::Input, n).unwrap();
+        let mut pr = PlacedRouted::default();
+        pr.cell_to_bel.insert(cd, add_bel(&mut db, "F", d));
+        pr.cell_to_bel.insert(cf, add_bel(&mut db, "I0", far));
+        pr.cell_to_bel.insert(cs, add_bel(&mut db, "I0", s2));
+        (db, PackedDesign::from_netlist(nl), pr, cf, cs, b3, x)
+    }
+
+    #[test]
+    fn critical_sink_branches_near_driver_instead_of_tapping_far_branch() {
+        let (db, packed, pr0, cf, cs, b3, x) = meandering_branch();
+        let net = packed.netlist.nets[0].id;
+        let s2_src = |pr: &PlacedRouted| -> WireId {
+            let s2 = db.bels[pr.cell_to_bel[&cs].0 as usize].pins["I0"];
+            pr.net_pips[&net]
+                .iter()
+                .find(|&&p| db.pip_dst(p) == Some(s2))
+                .and_then(|&p| db.pip_src(p))
+                .unwrap()
+        };
+        let route = |sink_crit: &BTreeMap<SinkCritKey, u32>, threads: usize| {
+            let mut serial = pr0.clone();
+            PathFinderRouter::default()
+                .route_with_sink_criticality(
+                    &db,
+                    &MockArch,
+                    &packed,
+                    &mut serial,
+                    &BTreeMap::new(),
+                    sink_crit,
+                )
+                .unwrap();
+            archcheck(&db, &MockArch, &packed, &serial).unwrap();
+            let mut par = pr0.clone();
+            ParallelPathFinderRouter {
+                max_iters: 32,
+                num_threads: threads,
+            }
+            .route_with_sink_criticality(
+                &db,
+                &MockArch,
+                &packed,
+                &mut par,
+                &BTreeMap::new(),
+                sink_crit,
+            )
+            .unwrap();
+            assert_eq!(par.net_pips, serial.net_pips, "threads={threads}");
+            serial
+        };
+
+        // Plain routing (and a 0-criticality s2) reuses the far branch end `b3`.
+        let mut plain = pr0.clone();
+        PathFinderRouter::default()
+            .route(&db, &MockArch, &packed, &mut plain)
+            .unwrap();
+        assert_eq!(s2_src(&plain), b3);
+        for threads in [1, 4] {
+            let slack_rich = BTreeMap::from([((cf, "I0".into()), 1000), ((cs, "I0".into()), 0)]);
+            let pr = route(&slack_rich, threads);
+            assert_eq!(s2_src(&pr), b3);
+            assert_eq!(pr.net_pips[&net].len(), 6);
+
+            // A fully critical s2 (tied with `far`, so routed second) branches at the driver.
+            let critical = BTreeMap::from([((cf, "I0".into()), 1000), ((cs, "I0".into()), 1000)]);
+            let pr = route(&critical, threads);
+            assert_eq!(s2_src(&pr), x);
+            assert_eq!(pr.net_pips[&net].len(), 7);
+
+            // A more critical s2 routes first and also takes the direct path.
+            let first = BTreeMap::from([((cf, "I0".into()), 10), ((cs, "I0".into()), 900)]);
+            assert_eq!(s2_src(&route(&first, threads)), x);
+        }
     }
 }
