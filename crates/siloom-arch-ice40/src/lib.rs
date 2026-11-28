@@ -397,7 +397,13 @@ impl Ice40Device {
             }
 
             match &mut sec {
-                Section::None | Section::Ignored => {}
+                Section::None => {
+                    return Err(Ice40Error::ChipDbParse {
+                        line: line_no,
+                        msg: format!("stray data outside section: `{line}`"),
+                    });
+                }
+                Section::Ignored => {}
                 Section::Pins(pkg) => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
                     if toks.len() != 4 {
@@ -417,7 +423,19 @@ impl Ice40Device {
                             msg: format!("pin z={z} out of range (expected 0..2)"),
                         });
                     }
-                    packages.get_mut(pkg).unwrap().insert(pin, (x, y, z));
+                    let pkg_map = packages.get_mut(pkg).unwrap();
+                    if let Some(&prev) = pkg_map.get(&pin) {
+                        if prev != (x, y, z) {
+                            return Err(Ice40Error::ChipDbParse {
+                                line: line_no,
+                                msg: format!(
+                                    "conflicting duplicate pin `{pin}` in package `{pkg}`: {:?} vs ({x},{y},{z})",
+                                    prev
+                                ),
+                            });
+                        }
+                    }
+                    pkg_map.insert(pin, (x, y, z));
                 }
                 Section::TileBits(kind) => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
@@ -1117,17 +1135,20 @@ impl Packer for Ice40Packer<'_> {
             .collect();
 
         if !carry_cells.is_empty() {
-            // Map `CO net -> SB_CARRY CellId` and `CI net -> SB_CARRY CellId`.
+            // Map `CO net -> SB_CARRY CellId` and `CI net -> Vec<SB_CARRY CellId>` (handles forks!).
             let mut co_driver: HashMap<NetId, CellId> = HashMap::new();
-            let mut ci_consumer: HashMap<NetId, CellId> = HashMap::new();
+            let mut ci_consumers: HashMap<NetId, Vec<CellId>> = HashMap::new();
             for &cid in &carry_cells {
                 let c = &netlist.cells[cid.0 as usize];
                 if let Some(Signal::Net(co)) = cell_port_signal(netlist, c, "CO") {
                     co_driver.insert(co, cid);
                 }
                 if let Some(Signal::Net(ci)) = cell_port_signal(netlist, c, "CI") {
-                    ci_consumer.insert(ci, cid);
+                    ci_consumers.entry(ci).or_default().push(cid);
                 }
+            }
+            for v in ci_consumers.values_mut() {
+                v.sort();
             }
 
             // Map `I3 net -> SB_LUT4 CellId` for carry-sum LUT fusion.
@@ -1140,11 +1161,29 @@ impl Packer for Ice40Packer<'_> {
                 }
             }
 
-            // Find chain heads (SB_CARRY whose CI is not driven by another SB_CARRY).
+            // Determine which SB_CARRY cells are chain heads:
+            // - Any SB_CARRY whose CI is not driven by another SB_CARRY, OR
+            // - Any secondary branch (index >= 1) of a forked CO -> CI fanout!
+            let mut primary_next: HashMap<CellId, CellId> = HashMap::new();
+            let mut forked_heads: HashSet<CellId> = HashSet::new();
+            for (&co_net, &drv_cid) in &co_driver {
+                if let Some(consumers) = ci_consumers.get(&co_net) {
+                    if let Some(&first) = consumers.first() {
+                        primary_next.insert(drv_cid, first);
+                    }
+                    for &branch in consumers.iter().skip(1) {
+                        forked_heads.insert(branch);
+                    }
+                }
+            }
+
             let mut heads: Vec<CellId> = carry_cells
                 .iter()
                 .copied()
                 .filter(|&cid| {
+                    if forked_heads.contains(&cid) {
+                        return true;
+                    }
                     let c = &netlist.cells[cid.0 as usize];
                     match cell_port_signal(netlist, c, "CI") {
                         Some(Signal::Net(ci)) => !co_driver.contains_key(&ci),
@@ -1155,7 +1194,6 @@ impl Packer for Ice40Packer<'_> {
             heads.sort();
 
             for head in heads {
-                // Walk the chain from head -> tail.
                 let mut chain = Vec::new();
                 let mut cur = Some(head);
                 while let Some(cid) = cur {
@@ -1163,20 +1201,18 @@ impl Packer for Ice40Packer<'_> {
                         return Err(PackError::Failed("cyclic SB_CARRY chain detected".into()));
                     }
                     chain.push(cid);
-                    let c = &netlist.cells[cid.0 as usize];
-                    cur = match cell_port_signal(netlist, c, "CO") {
-                        Some(Signal::Net(co)) => ci_consumer.get(&co).copied(),
-                        _ => None,
-                    };
+                    cur = primary_next.get(&cid).copied();
                 }
 
                 let mut chain_lcs: Vec<CellId> = Vec::new();
                 let head_ci = cell_port_signal(netlist, &netlist.cells[head.0 as usize], "CI")
                     .ok_or_else(|| PackError::Failed("SB_CARRY missing CI port".into()))?;
 
-                // If initial CI is a fabric net, insert a carry-entry LC at slot 0:
-                // CO = maj(I1, I2, 0) = maj(ci, ci, 0) = ci!
                 let mut initial_const_ci: Option<bool> = None;
+                // Track the dedicated COUT net from the previous LC in the chain so
+                // STA & archcheck see every inter-stage dedicated COUT -> I3 link.
+                let mut prev_ded_cout: Option<NetId> = None;
+
                 match head_ci {
                     Signal::Const(ConstBit::Zero) => initial_const_ci = Some(false),
                     Signal::Const(ConstBit::One) => initial_const_ci = Some(true),
@@ -1204,6 +1240,10 @@ impl Packer for Ice40Packer<'_> {
                             .map_err(|e| PackError::Failed(e.to_string()))?;
                         out.connect(entry_lc, "I2", PortDir::Input, ci_net)
                             .map_err(|e| PackError::Failed(e.to_string()))?;
+                        let entry_co = out.add_net(format!("$carry_entry_co_{}", head.0));
+                        out.connect(entry_lc, "COUT", PortDir::Output, entry_co)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        prev_ded_cout = Some(entry_co);
                         chain_lcs.push(entry_lc);
                     }
                 }
@@ -1222,7 +1262,6 @@ impl Packer for Ice40Packer<'_> {
                     };
                     last_co_net = co_net;
 
-                    // Check if a matching SB_LUT4 consumes this carry's CI on I3 with matching I1/I2.
                     let fused_lut: Option<CellId> = match ci_sig {
                         Some(Signal::Net(ci_n)) => lut_by_i3.get(&ci_n).and_then(|cands| {
                             cands.iter().copied().find(|&lcid| {
@@ -1252,13 +1291,15 @@ impl Packer for Ice40Packer<'_> {
                         }
                     }
 
-                    // Determine LUT_INIT (either from fused SB_LUT4 or 0x0000).
                     let mut lut_init: u16 = 0;
                     if let Some(lcid) = fused_lut {
                         consumed_cells.insert(lcid);
                         let lcell = &netlist.cells[lcid.0 as usize];
                         let raw_init = lcell.params.get("LUT_INIT").ok_or_else(|| {
-                            PackError::Failed(format!("SB_LUT4 `{}` missing LUT_INIT", lcell.hier_name))
+                            PackError::Failed(format!(
+                                "SB_LUT4 `{}` missing LUT_INIT",
+                                lcell.hier_name
+                            ))
                         })?;
                         lut_init = parse_exact_bin_param(raw_init, 16, "LUT_INIT")? as u16;
                         if let Some(sig_i0) = cell_port_signal(netlist, lcell, "I0") {
@@ -1281,15 +1322,20 @@ impl Packer for Ice40Packer<'_> {
                             out.connect(lc_cid, "O", PortDir::Output, o_net)
                                 .map_err(|e| PackError::Failed(e.to_string()))?;
                         }
-                        if let Some(Signal::Net(ci_n)) = ci_sig {
-                            // Dedicated lutff_{prev}/cout -> lutff_{cur}/in_3 PIP routes this!
+                        if let Some(ded_in) = prev_ded_cout {
+                            out.connect(lc_cid, "I3", PortDir::Input, ded_in)
+                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                        } else if let Some(Signal::Net(ci_n)) = ci_sig {
                             out.connect(lc_cid, "I3", PortDir::Input, ci_n)
                                 .map_err(|e| PackError::Failed(e.to_string()))?;
                         }
+                    } else if let Some(ded_in) = prev_ded_cout {
+                        // Even without a fused sum LUT, connect dedicated COUT -> I3 so
+                        // STA & archcheck observe the carry-chain timing arc explicitly!
+                        out.connect(lc_cid, "I3", PortDir::Input, ded_in)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
                     }
 
-                    // Wire I1 (carry.I0) and I2 (carry.I1); materialize constants because
-                    // carry logic directly reads physical I1/I2 wires (cannot fold into LUT_INIT).
                     for (port_name, sig) in [("I1", i0_sig), ("I2", i1_sig)] {
                         let nid = match sig {
                             Signal::Net(n) => n,
@@ -1310,15 +1356,59 @@ impl Packer for Ice40Packer<'_> {
                         .params
                         .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
 
+                    // Determine if this carry's CO has any fabric consumers (e.g. top-level output,
+                    // forked SB_CARRY, DFF, or non-next-stage LUT). If so at the tail, we'll insert
+                    // a carry-to-fabric pass-out LC (LUT_INIT = 0xFF00 -> O = I3).
+                    let is_last = step_idx + 1 == chain.len();
+                    let next_has_fabric_needs = if let Some(co_n) = co_net {
+                        let top_uses_co = netlist.top_ports.iter().any(|tp| {
+                            tp.dir == PortDir::Output
+                                && tp.bits.contains(&Signal::Net(co_n))
+                        });
+                        let fork_uses_co =
+                            ci_consumers.get(&co_n).is_some_and(|v| v.len() > 1);
+                        top_uses_co || fork_uses_co
+                    } else {
+                        false
+                    };
+
                     if let Some(co_n) = co_net {
-                        out.connect(lc_cid, "COUT", PortDir::Output, co_n)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        if is_last && next_has_fabric_needs {
+                            // Drive an internal dedicated COUT net into a pass-out LC at slot+1
+                            // whose fabric output `O` drives `co_n`.
+                            let ded_co = out.add_net(format!("$carry_ded_co_{}", carry_cid.0));
+                            out.connect(lc_cid, "COUT", PortDir::Output, ded_co)
+                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            prev_ded_cout = Some(ded_co);
+                            chain_lcs.push(lc_cid);
+
+                            let passout = out.add_cell(
+                                format!("$carry_passout_{}", carry_cid.0),
+                                "ICESTORM_LC",
+                            );
+                            // O = I3 -> 0xFF00
+                            out.cells[passout.0 as usize]
+                                .params
+                                .insert("LUT_INIT".into(), "1111111100000000".into());
+                            out.connect(passout, "I3", PortDir::Input, ded_co)
+                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            out.connect(passout, "O", PortDir::Output, co_n)
+                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            chain_lcs.push(passout);
+                            last_co_net = None;
+                            continue;
+                        } else {
+                            out.connect(lc_cid, "COUT", PortDir::Output, co_n)
+                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            prev_ded_cout = Some(co_n);
+                        }
+                    } else {
+                        prev_ded_cout = None;
                     }
                     chain_lcs.push(lc_cid);
                 }
 
-                // Append the final carry-sum SB_LUT4 consuming `last_co_net` on I3 (if any)
-                // directly above the last carry LC so `lutff_{last}/cout -> lutff_{last+1}/in_3` routes!
+                // Append final carry-sum SB_LUT4 consuming `last_co_net` on I3 (if any).
                 if let Some(co_n) = last_co_net {
                     if let Some(cands) = lut_by_i3.get(&co_n) {
                         if let Some(&tail_lcid) =
@@ -1374,7 +1464,6 @@ impl Packer for Ice40Packer<'_> {
                     }
                 }
 
-                // Emit RelativeCluster wrapping 8 LCs per logic tile vertically `(dx=0, dy=slot/8, dz=slot%8)`.
                 if !chain_lcs.is_empty() {
                     let root = chain_lcs[0];
                     let members = chain_lcs[1..]

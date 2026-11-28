@@ -242,7 +242,8 @@ impl Placer for BaselinePlacer {
             }
         }
 
-        // 2. Place relative placement clusters (e.g. carry chains) atomically.
+        // 2. Place relative placement clusters (e.g. carry chains) atomically,
+        //    honoring any fixed BEL locks on the root or members.
         for cluster in &packed.clusters {
             let root_kind = netlist
                 .interner
@@ -251,8 +252,15 @@ impl Placer for BaselinePlacer {
 
             'candidate: for idx in 0..db.num_bels() {
                 let root_bel = BelId(idx as u32);
-                if state.bel_to_cell[idx].is_some() {
-                    continue;
+                if let Some(&locked) = packed.fixed_bels.get(&cluster.root) {
+                    if locked != root_bel {
+                        continue;
+                    }
+                }
+                if let Some(occ) = state.bel_to_cell[idx] {
+                    if occ != cluster.root {
+                        continue;
+                    }
                 }
                 let Some(bk) = db.bel_kind(root_bel) else {
                     continue;
@@ -291,26 +299,40 @@ impl Placer for BaselinePlacer {
                     else {
                         continue 'candidate;
                     };
-                    if state.bel_to_cell[m_bel.0 as usize].is_some()
-                        || !used_in_cand.insert(m_bel)
-                    {
+                    if let Some(&locked) = packed.fixed_bels.get(&m_cell) {
+                        if locked != m_bel {
+                            continue 'candidate;
+                        }
+                    }
+                    if let Some(occ) = state.bel_to_cell[m_bel.0 as usize] {
+                        if occ != m_cell {
+                            continue 'candidate;
+                        }
+                    }
+                    if !used_in_cand.insert(m_bel) {
                         continue 'candidate;
                     }
                     assignments.push((m_cell, m_bel));
                 }
 
                 // Check architecture legality on the whole cluster.
+                let mut inserted_keys = Vec::new();
                 for &(c, b) in &assignments {
-                    partial_map.insert(c, b);
+                    if !partial_map.contains_key(&c) {
+                        partial_map.insert(c, b);
+                        inserted_keys.push(c);
+                    }
                 }
                 if arch.check_placement_legality(db, packed, &partial_map).is_ok() {
                     for &(c, b) in &assignments {
-                        state.place_cell(c, b, None)?;
+                        if state.cell_to_bel[c.0 as usize].is_none() {
+                            state.place_cell(c, b, None)?;
+                        }
                     }
                     placed_cluster = true;
                     break;
                 } else {
-                    for &(c, _) in &assignments {
+                    for c in inserted_keys {
                         partial_map.remove(&c);
                     }
                 }

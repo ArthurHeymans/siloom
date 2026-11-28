@@ -299,10 +299,23 @@ impl StaEngine {
         netlist: &Netlist,
         sdc: &SdcConstraints,
     ) -> TimingReport {
-        // Resolve each SDC clock target to its net in the netlist.
-        let mut net_name_to_id: HashMap<&str, NetId> = HashMap::new();
+        // Resolve each SDC clock target to its net in the netlist:
+        // check top-level port names first (handles Yosys net aliases), then net hier_names.
+        let mut net_name_to_id: HashMap<String, NetId> = HashMap::new();
         for n in &netlist.nets {
-            net_name_to_id.insert(n.hier_name.as_str(), n.id);
+            net_name_to_id.insert(n.hier_name.clone(), n.id);
+        }
+        for tp in &netlist.top_ports {
+            for (bit_idx, sig) in tp.bits.iter().enumerate() {
+                if let Signal::Net(nid) = *sig {
+                    let pname = if tp.bits.len() == 1 {
+                        tp.name.clone()
+                    } else {
+                        format!("{}[{bit_idx}]", tp.name)
+                    };
+                    net_name_to_id.insert(pname, nid);
+                }
+            }
         }
         let mut net_to_period: HashMap<NetId, i32> = HashMap::new();
         let mut unmatched_clocks = Vec::new();
@@ -560,6 +573,35 @@ mod tests {
         let mut sta = StaEngine::default();
         let err = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap_err();
         assert!(matches!(err, StaError::CombinationalLoop(_)));
+    }
+
+    #[test]
+    fn top_port_clock_resolves_even_when_net_has_internal_alias() {
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = MockArch;
+        let mut nl = Netlist::new("alias_clk");
+        let clk_net = nl.add_net("$clock_alias");
+        let d = nl.add_net("d");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "clk".into(),
+            dir: PortDir::Input,
+            bits: vec![Signal::Net(clk_net)],
+        });
+        let f0 = nl.add_cell("f0", "DFF");
+        let f1 = nl.add_cell("f1", "DFF");
+        nl.connect(f0, "CLK", PortDir::Input, clk_net).unwrap();
+        nl.connect(f0, "Q", PortDir::Output, d).unwrap();
+        nl.connect(f1, "CLK", PortDir::Input, clk_net).unwrap();
+        nl.connect(f1, "D", PortDir::Input, d).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+        let mut sta = StaEngine::default();
+        let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+        assert!(rep.unmatched_clocks.is_empty());
+        assert_eq!(rep.unconstrained_endpoints, 0);
+        assert_eq!(rep.wns_ps, 9800);
     }
 
     #[test]

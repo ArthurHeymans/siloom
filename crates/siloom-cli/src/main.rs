@@ -132,7 +132,7 @@ fn run_ice40(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&asc_path, asc)?;
 
     println!(
-        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz unconstrained={} db_load={}ms total={}ms",
+        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} wns={}ps fmax={}MHz unconstrained={} unmatched_clocks={:?} db_load={}ms total={}ms",
         device.meta.part,
         device.meta.package,
         packed.netlist.cells.len(),
@@ -142,6 +142,7 @@ fn run_ice40(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         report.wns_ps,
         report.fmax_mhz,
         report.unconstrained_endpoints,
+        report.unmatched_clocks,
         t_db.as_millis(),
         t0.elapsed().as_millis()
     );
