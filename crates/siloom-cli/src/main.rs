@@ -1,10 +1,11 @@
 use siloom_arch_gowin::{GowinArch, GowinCst, GowinDevice, GowinEmitter, GowinPacker};
 use siloom_arch_ice40::{Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf};
+use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
-use siloom_physdb::{ChipDb, MockArch, archcheck};
-use siloom_place::{BaselinePlacer, Placer};
-use siloom_route::{PathFinderRouter, Router};
+use siloom_physdb::{ChipDb, DeviceView, MockArch, archcheck};
+use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
+use siloom_route::{ParallelPathFinderRouter, PathFinderRouter, Router};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
 use std::fs;
 use std::time::Instant;
@@ -120,9 +121,9 @@ fn run_ice40(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         pcf: &pcf,
     };
     let packed = packer.pack(&netlist, &device)?;
-    let state = BaselinePlacer.place(&device, &arch, &packed, 1)?;
+    let state = AnalyticalPlacer::default().place(&device, &arch, &packed, 1)?;
     let mut pr = state.to_placed_routed();
-    PathFinderRouter::default().route(&device, &arch, &packed, &mut pr)?;
+    ParallelPathFinderRouter::default().route(&device, &arch, &packed, &mut pr)?;
     archcheck(&device, &arch, &packed, &pr)?;
 
     let mut sta = StaEngine::default();
@@ -198,9 +199,9 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         cst: &cst,
     };
     let packed = packer.pack(&netlist, &device)?;
-    let state = BaselinePlacer.place(&device, &arch, &packed, 1)?;
+    let state = AnalyticalPlacer::default().place(&device, &arch, &packed, 1)?;
     let mut pr = state.to_placed_routed();
-    PathFinderRouter::default().route(&device, &arch, &packed, &mut pr)?;
+    ParallelPathFinderRouter::default().route(&device, &arch, &packed, &mut pr)?;
     archcheck(&device, &arch, &packed, &pr)?;
 
     let sdc = SdcConstraints::default();
@@ -226,14 +227,74 @@ fn run_gowin(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn run_archive_bench(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let family = args.first().map(String::as_str).ok_or("expected ice40 or gowin")?;
+    let path = args.get(1).ok_or("expected <db_path>")?;
+    let raw = fs::read(path)?;
+    let digest = fnv1a_bytes(&raw);
+    let txt = String::from_utf8(raw)?;
+
+    let t_parse = Instant::now();
+    let (bytes, orig_bels, orig_wires, orig_pips) = match family {
+        "ice40" => {
+            let dev = Ice40Device::from_icestorm_chipdb(&txt, "sg48")?;
+            let parse_ms = t_parse.elapsed().as_millis();
+            let t_ser = Instant::now();
+            let arch = ChipArchive::from_device_view(&dev, digest);
+            let b = arch.to_bytes()?;
+            println!(
+                "archive-bench ice40: text_parse={}ms archive_build+ser={}ms archive_bytes={}KB",
+                parse_ms,
+                t_ser.elapsed().as_millis(),
+                b.len() / 1024
+            );
+            (b, dev.num_bels(), dev.num_wires(), dev.num_pips())
+        }
+        "gowin" => {
+            let dev = GowinDevice::from_gwdb(&txt)?;
+            let parse_ms = t_parse.elapsed().as_millis();
+            let t_ser = Instant::now();
+            let arch = ChipArchive::from_device_view(&dev, digest);
+            let b = arch.to_bytes()?;
+            println!(
+                "archive-bench gowin: text_parse={}ms archive_build+ser={}ms archive_bytes={}KB",
+                parse_ms,
+                t_ser.elapsed().as_millis(),
+                b.len() / 1024
+            );
+            (b, dev.num_bels(), dev.num_wires(), dev.num_pips())
+        }
+        other => return Err(format!("unknown family `{other}`").into()),
+    };
+
+    let t_load = Instant::now();
+    let loaded = LoadedArchive::from_bytes(&bytes)?;
+    let load_ms = t_load.elapsed().as_millis();
+    assert_eq!(loaded.num_bels(), orig_bels);
+    assert_eq!(loaded.num_wires(), orig_wires);
+    assert_eq!(loaded.num_pips(), orig_pips);
+    assert_eq!(loaded.upstream_digest(), digest);
+    println!(
+        "archive-bench {family}: validated_load={}ms bels={} wires={} pips={} digest={:016x}",
+        load_ms,
+        loaded.num_bels(),
+        loaded.num_wires(),
+        loaded.num_pips(),
+        loaded.upstream_digest()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("mock") => run_mock(),
         Some("ice40") => run_ice40(&args[1..]),
         Some("gowin") => run_gowin(&args[1..]),
-        Some(other) => {
-            Err(format!("unknown subcommand `{other}` (expected `mock`, `ice40`, or `gowin`)").into())
-        }
+        Some("archive-bench") => run_archive_bench(&args[1..]),
+        Some(other) => Err(format!(
+            "unknown subcommand `{other}` (expected `mock`, `ice40`, `gowin`, or `archive-bench`)"
+        )
+        .into()),
     }
 }

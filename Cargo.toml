@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/siloom-ir",
     "crates/siloom-physdb",
+    "crates/siloom-archive",
     "crates/siloom-sta",
     "crates/siloom-pack",
     "crates/siloom-place",
@@ -23,9 +24,12 @@ license = "Apache-2.0 OR MIT"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+rkyv = "0.8"
+rayon = "1"
 
 siloom-ir = { path = "crates/siloom-ir" }
 siloom-physdb = { path = "crates/siloom-physdb" }
+siloom-archive = { path = "crates/siloom-archive" }
 siloom-sta = { path = "crates/siloom-sta" }
 siloom-pack = { path = "crates/siloom-pack" }
 siloom-place = { path = "crates/siloom-place" }

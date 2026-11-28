@@ -71,6 +71,8 @@ pub trait DeviceView: Send + Sync {
     fn bel_coord(&self, bel: BelId) -> Option<TileCoord>;
     fn bel_z(&self, bel: BelId) -> Option<u16>;
     fn bel_pin_wire(&self, bel: BelId, pin: &str) -> Option<WireId>;
+    /// Enumerate all `(pin_name, wire_id)` pairs on `bel` (deterministic order).
+    fn bel_pins(&self, bel: BelId) -> Vec<(&str, WireId)>;
 
     fn wire_coord(&self, wire: WireId) -> Option<TileCoord>;
     fn wire_downhill_pips(&self, wire: WireId) -> Option<&[PipId]>;
@@ -142,6 +144,12 @@ impl DeviceView for ChipDb {
         self.bels
             .get(bel.0 as usize)
             .and_then(|b| b.pins.get(pin).copied())
+    }
+    fn bel_pins(&self, bel: BelId) -> Vec<(&str, WireId)> {
+        self.bels
+            .get(bel.0 as usize)
+            .map(|b| b.pins.iter().map(|(k, &v)| (k.as_str(), v)).collect())
+            .unwrap_or_default()
     }
     fn wire_coord(&self, wire: WireId) -> Option<TileCoord> {
         self.wires.get(wire.0 as usize).map(|w| w.coord)

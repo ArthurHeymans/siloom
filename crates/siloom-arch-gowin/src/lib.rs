@@ -397,6 +397,12 @@ impl DeviceView for GowinDevice {
             .get(bel.0 as usize)
             .and_then(|b| b.pins.get(pin).copied())
     }
+    fn bel_pins(&self, bel: BelId) -> Vec<(&str, WireId)> {
+        self.bels
+            .get(bel.0 as usize)
+            .map(|b| b.pins.iter().map(|(k, &v)| (k.as_str(), v)).collect())
+            .unwrap_or_default()
+    }
     fn wire_coord(&self, wire: WireId) -> Option<TileCoord> {
         self.wire_coords.get(wire.0 as usize).copied()
     }
