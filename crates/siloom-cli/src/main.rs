@@ -73,12 +73,10 @@ fn total_pips(pr: &PlacedRouted) -> usize {
     pr.net_pips.values().map(Vec::len).sum()
 }
 
-/// Whether `new` is at least as good as `old`: compares exact picosecond
-/// reg-to-reg period (lower is better) and WNS (higher is better), avoiding
-/// integer-MHz rounding ties.
+/// Whether `new` is at least as good as `old`: neither exact reg-to-reg period
+/// nor setup WNS may regress.
 fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
-    (std::cmp::Reverse(new.worst_reg_period_ps), new.wns_ps)
-        >= (std::cmp::Reverse(old.worst_reg_period_ps), old.wns_ps)
+    new.worst_reg_period_ps <= old.worst_reg_period_ps && new.wns_ps >= old.wns_ps
 }
 
 /// Whether a closed-loop timing-driven re-placement candidate strictly beats
@@ -213,16 +211,18 @@ fn place_route_and_refine(
         if let Ok(cand_pin_swaps) =
             pin_swapper.run(view, arch, &mut cand_packed, &cand_pr, sdc, &mut sta)
         {
-            let routed = router.route_with_sink_criticality(
+            // Use per-net criticality only (candidate pin swaps may differ from baseline).
+            let routed = router.route_with_criticality(
                 view,
                 arch,
                 &cand_packed,
                 &mut cand_pr,
                 &best_report.net_criticality,
-                &best_report.sink_criticality,
             );
-            if routed.is_ok() && archcheck(view, arch, &cand_packed, &cand_pr).is_ok() {
-                let cand_report = sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)?;
+            if routed.is_ok()
+                && archcheck(view, arch, &cand_packed, &cand_pr).is_ok()
+                && let Ok(cand_report) = sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
+            {
                 let cand_pips = total_pips(&cand_pr);
                 let best_pips = total_pips(&best_pr);
                 let cand_hpwl = cand_state.hpwl(view, &cand_packed.netlist);

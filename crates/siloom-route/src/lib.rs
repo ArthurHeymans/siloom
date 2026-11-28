@@ -15,9 +15,6 @@ pub const CRITICALITY_SCALE: u32 = 1000;
 /// Effective criticality cap so congestion is never ignored completely and
 /// PathFinder negotiation still converges for fully critical nets.
 const CRITICALITY_CAP: i64 = 990;
-/// The A* heuristic charges `min_pip_delay / HEURISTIC_TILES_PER_HOP` per tile
-/// of Manhattan distance (Gowin/iCE40 fabric wires span at most ~8 tiles).
-const HEURISTIC_TILES_PER_HOP: i64 = 4;
 
 #[derive(Debug, Error)]
 pub enum RouteError {
@@ -188,11 +185,8 @@ impl CostModel<'_> {
     ///
     /// `crit = 0` reproduces the pure negotiated-congestion cost exactly;
     /// higher criticality blends in the raw (congestion-free) delay term.
-    fn step(&self, v: WireId, base: i64, in_tree: bool, crit: i64) -> i64 {
+    fn step(&self, v: WireId, base: i64, crit: i64) -> i64 {
         let delay = base.saturating_mul(COST_SCALE);
-        if in_tree {
-            return delay;
-        }
         let occ = i64::from(self.present_use[v.0 as usize]);
         let hist = COST_SCALE + self.history_fp[v.0 as usize];
         let pres = COST_SCALE.saturating_add(self.pres_fac_fp.saturating_mul(occ));
@@ -223,33 +217,34 @@ impl CostModel<'_> {
     }
 }
 
-/// `min_intertile_pip_delay * COST_SCALE / HEURISTIC_TILES_PER_HOP` (deterministic, device-derived).
-/// Ignores zero-delay intra-slice PIPs (e.g. `F->XD`, `ISB`) so they never collapse the A* heuristic.
+/// Exact admissible A* lower bound on search cost per tile of Manhattan progress:
+/// `min` over all inter-tile PIPs of `(delay.max(1) * COST_SCALE) / manhattan(src, dst)`.
+/// Same-coordinate intra-tile PIPs (e.g. `F->XD`, `ISB`) make zero Manhattan progress
+/// and are excluded so they never collapse the heuristic.
 fn heuristic_per_tile(db: &dyn DeviceView) -> i64 {
-    let mut min_intertile = i64::MAX;
-    let mut min_nonzero = i64::MAX;
+    let mut min_per_tile = i64::MAX;
     for p in 0..db.num_pips() {
         let pid = PipId(p as u32);
-        let Some(d) = db.pip_delay(pid) else { continue };
-        let ms = d.max.0 as i64;
-        if ms <= 0 {
+        let (Some(d), Some(src), Some(dst)) = (db.pip_delay(pid), db.pip_src(pid), db.pip_dst(pid))
+        else {
+            continue;
+        };
+        let (Some(sc), Some(dc)) = (db.wire_coord(src), db.wire_coord(dst)) else {
+            continue;
+        };
+        let dist = i64::from((i32::from(sc.x) - i32::from(dc.x)).unsigned_abs())
+            + i64::from((i32::from(sc.y) - i32::from(dc.y)).unsigned_abs());
+        if dist == 0 {
             continue;
         }
-        min_nonzero = min_nonzero.min(ms);
-        if let (Some(src), Some(dst)) = (db.pip_src(pid), db.pip_dst(pid)) {
-            if db.wire_coord(src) != db.wire_coord(dst) {
-                min_intertile = min_intertile.min(ms);
-            }
-        }
+        let step_min = i64::from(d.max.0.max(1)).saturating_mul(COST_SCALE);
+        min_per_tile = min_per_tile.min(step_min / dist);
     }
-    let min_base = if min_intertile != i64::MAX {
-        min_intertile
-    } else if min_nonzero != i64::MAX {
-        min_nonzero
+    if min_per_tile == i64::MAX {
+        0
     } else {
-        return 0;
-    };
-    min_base * COST_SCALE / HEURISTIC_TILES_PER_HOP
+        min_per_tile
+    }
 }
 
 /// Delay-aware seed cost for tapping tree wire `tw` at accumulated driver
@@ -325,7 +320,7 @@ fn route_net(
                 if in_tree {
                     continue;
                 }
-                let cand = g_u.saturating_add(cost.step(v, base, false, spec.crit));
+                let cand = g_u.saturating_add(cost.step(v, base, spec.crit));
                 if s.relax(v, cand) {
                     s.parent[v.0 as usize] = (u, pip_id);
                     let f = cand.saturating_add(cost.heuristic(db, v, tcoord));

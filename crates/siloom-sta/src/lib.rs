@@ -418,26 +418,51 @@ impl StaEngine {
             }
         }
         let mut topo_nets = Vec::with_capacity(n_nets);
-        let mut reg_launched = vec![false; n_nets];
         while let Some(nid) = q.pop_front() {
             topo_nets.push(nid);
-            let net = &netlist.nets[nid.0 as usize];
-            if let Some(drv) = &net.driver {
-                let dcell = &netlist.cells[drv.cell.0 as usize];
-                if arch.is_timing_endpoint(netlist, dcell) && !arch.is_io_endpoint(netlist, dcell) {
-                    reg_launched[nid.0 as usize] = true;
-                }
-            }
-            let launched = reg_launched[nid.0 as usize];
             for &succ in &net_succs[nid.0 as usize] {
-                if launched {
-                    reg_launched[succ.0 as usize] = true;
-                }
                 indeg[succ.0 as usize] -= 1;
                 if indeg[succ.0 as usize] == 0 {
                     q.push_back(succ);
                 }
             }
+        }
+
+        // Propagate register-only maximum arrival forward along `topo_nets` so mixed
+        // reg+IO combinational cones never pollute `worst_reg_period_ps` with I/O delay.
+        let mut reg_drv_arr: Vec<Option<i32>> = vec![None; n_nets];
+        for &nid in &topo_nets {
+            let net = &netlist.nets[nid.0 as usize];
+            let Some(drv) = &net.driver else {
+                continue;
+            };
+            let dcell = &netlist.cells[drv.cell.0 as usize];
+            let dkind = netlist.interner.resolve(dcell.kind);
+            let out_port = netlist.interner.resolve(drv.port);
+            if arch.is_timing_endpoint(netlist, dcell) {
+                if !arch.is_io_endpoint(netlist, dcell) {
+                    reg_drv_arr[nid.0 as usize] = Some(arch.cell_delay(dkind, "CLK", out_port).max.0);
+                }
+                continue;
+            }
+            let mut best: Option<i32> = None;
+            for p in &dcell.ports {
+                if p.dir == PortDir::Input {
+                    if let Signal::Net(in_nid) = p.signal {
+                        if let Some(in_reg_drv) = reg_drv_arr[in_nid.0 as usize] {
+                            let in_port = netlist.interner.resolve(p.port);
+                            let key = (dcell.id, in_port.to_owned());
+                            let full_drv = self.driver_arrival_max.get(&in_nid).map_or(0, |d| d.0);
+                            let full_sink = self.sink_arrival_max.get(&key).map_or(full_drv, |d| d.0);
+                            let wire_d = (full_sink - full_drv).max(0);
+                            let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
+                            let cand = in_reg_drv + wire_d + cd;
+                            best = Some(best.map_or(cand, |b| b.max(cand)));
+                        }
+                    }
+                }
+            }
+            reg_drv_arr[nid.0 as usize] = best;
         }
 
         let mut worst_path_max = 0i32;
@@ -483,8 +508,12 @@ impl StaEngine {
                         let setup = arch.setup_time(kind, pname).0;
                         let eff_max = arr_max + setup;
                         worst_path_max = worst_path_max.max(eff_max);
-                        if !is_io && reg_launched[nid.0 as usize] {
-                            worst_reg_max = worst_reg_max.max(eff_max);
+                        if !is_io {
+                            if let Some(reg_drv) = reg_drv_arr[nid.0 as usize] {
+                                let full_drv = self.driver_arrival_max.get(&nid).map_or(0, |d| d.0);
+                                let wire_d = (arr_max - full_drv).max(0);
+                                worst_reg_max = worst_reg_max.max(reg_drv + wire_d + setup);
+                            }
                         }
                         worst_path_min = worst_path_min.min(arr_min);
                         if let Some(period) = cell_period {

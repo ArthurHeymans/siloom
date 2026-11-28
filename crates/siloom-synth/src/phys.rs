@@ -47,6 +47,10 @@ impl PhysicalLutRemapper {
 
     /// Remap critical LUT cones using physical arrival times from `report`.
     ///
+    /// Remaps critical LUT cones using real physical STA arrivals.
+    /// Note: remapping renumbers cells in `netlist`, so callers must re-pack and
+    /// re-place after an accepted remap.
+    ///
     /// Returns `Ok(true)` if the netlist changed, or `Ok(false)` if no
     /// critical LUTs needed remapping.
     pub fn remap_critical_cones(
@@ -63,34 +67,53 @@ impl PhysicalLutRemapper {
         let mut remappable = vec![false; netlist.cells.len()];
         let mut worklist = Vec::new();
 
+        // Defer strict `parse_lut` validation until a LUT actually enters the selected
+        // critical cone so unrelated non-critical LUTs cannot abort remapping.
         for cell in &netlist.cells {
             if is_keep_attr(cell) {
                 continue;
             }
-            if let Some((_, gate)) =
-                parse_lut(netlist, cell, &self.library).map_err(SynthError::Failed)?
-            {
-                let out_slot = lut_by_net
-                    .get_mut(gate.output.0 as usize)
-                    .ok_or_else(|| SynthError::Failed("invalid LUT output net".into()))?;
-                *out_slot = Some(cell.id);
-                lut_inputs[cell.id.0 as usize] = gate
-                    .inputs
-                    .iter()
-                    .filter_map(|sig| match *sig {
-                        Signal::Net(net) => Some(net),
+            let kind = netlist.interner.resolve(cell.kind);
+            let Some(spec_idx) = self.library.match_lut(kind, |port_name| {
+                cell.ports.iter().any(|p| {
+                    p.dir == PortDir::Output && netlist.interner.resolve(p.port) == port_name
+                })
+            }) else {
+                continue;
+            };
+            let out_port_name = self.library.luts[spec_idx].output_port;
+            let Some(out_net) = cell.ports.iter().find_map(|p| {
+                if p.dir == PortDir::Output && netlist.interner.resolve(p.port) == out_port_name {
+                    match p.signal {
+                        Signal::Net(n) => Some(n),
                         _ => None,
-                    })
-                    .collect();
-                let crit = report
-                    .net_criticality
-                    .get(&gate.output)
-                    .copied()
-                    .unwrap_or(0);
-                if crit >= self.criticality_threshold {
-                    remappable[cell.id.0 as usize] = true;
-                    worklist.push(cell.id);
+                    }
+                } else {
+                    None
                 }
+            }) else {
+                continue;
+            };
+            if let Some(out_slot) = lut_by_net.get_mut(out_net.0 as usize) {
+                *out_slot = Some(cell.id);
+            }
+            lut_inputs[cell.id.0 as usize] = cell
+                .ports
+                .iter()
+                .filter(|p| p.dir == PortDir::Input)
+                .filter_map(|p| match p.signal {
+                    Signal::Net(net) => Some(net),
+                    _ => None,
+                })
+                .collect();
+            let crit = report
+                .net_criticality
+                .get(&out_net)
+                .copied()
+                .unwrap_or(0);
+            if crit >= self.criticality_threshold {
+                remappable[cell.id.0 as usize] = true;
+                worklist.push(cell.id);
             }
         }
 
