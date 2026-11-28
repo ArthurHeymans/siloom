@@ -13,3 +13,5 @@ siloom-physdb.workspace = true
 siloom-pack.workspace = true
 rkyv.workspace = true
 siloom-archive.workspace = true
+lzma-rs.workspace = true
+rmpv.workspace = true

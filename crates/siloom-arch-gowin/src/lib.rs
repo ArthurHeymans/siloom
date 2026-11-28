@@ -7,6 +7,8 @@
 //! - [`GowinDb`]: device + vendor naming, implemented by the text-parsed
 //!   [`GowinDevice`] and the zero-copy `rkyv` [`GowinArchivedDevice`].
 
+mod apycula;
+
 use serde_json::{Map, Value, json};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, EmitError, PackError, Packer};

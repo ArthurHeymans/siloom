@@ -243,6 +243,8 @@ fn load_gowin_archive(path: &str, digest: u64) -> Result<GowinArchivedDevice, St
 
 fn run_gowin(args: &[String]) -> CliResult<()> {
     let mut db_path = None;
+    let mut part = "GW1NR-LV9QN88PC6/I5".to_owned();
+    let mut family = None;
     let mut json_path = None;
     let mut cst_path = None;
     let mut sdc_path = None;
@@ -254,6 +256,8 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
         let flag = args[i].as_str();
         match flag {
             "--db" => db_path = Some(take_value(args, &mut i, flag)?),
+            "--part" => part = take_value(args, &mut i, flag)?,
+            "--family" => family = Some(take_value(args, &mut i, flag)?),
             "--json" => json_path = Some(take_value(args, &mut i, flag)?),
             "--cst" => cst_path = Some(take_value(args, &mut i, flag)?),
             "--sdc" => sdc_path = Some(take_value(args, &mut i, flag)?),
@@ -269,17 +273,50 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
     let cst_path = cst_path.ok_or("missing --cst <path>")?;
     let pnr_json_path = pnr_json_path.ok_or("missing --pnr-json <path>")?;
 
+    let is_apycula = db_path.ends_with(".msgpack.xz");
+    let family_code = family.unwrap_or_else(|| {
+        std::path::Path::new(&db_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".msgpack.xz"))
+            .unwrap_or("GW1N-9C")
+            .to_owned()
+    });
+
+    let load_gowin_source = |raw: &[u8]| -> CliResult<GowinDevice> {
+        if is_apycula {
+            Ok(GowinDevice::from_apycula_msgpack_xz(
+                raw,
+                &family_code,
+                &part,
+                None,
+            )?)
+        } else {
+            Ok(GowinDevice::from_gwdb(std::str::from_utf8(raw)?)?)
+        }
+    };
+
     let t0 = Instant::now();
     let text_device;
     let archived_device;
     let (device, archive_use): (&dyn GowinDb, ArchiveUse) = match &archive_path {
         None => {
-            text_device = GowinDevice::from_gwdb(&fs::read_to_string(&db_path)?)?;
+            let raw = fs::read(&db_path)?;
+            text_device = load_gowin_source(&raw)?;
             (&text_device, ArchiveUse::TextOnly)
         }
         Some(ap) => {
             let raw = fs::read(&db_path)?;
-            let digest = fnv1a_bytes(&raw);
+            // Mix `part` into digest for `.msgpack.xz` so switching parts rebuilds cleanly.
+            let digest = if is_apycula {
+                let mut key = Vec::with_capacity(raw.len() + part.len() + 1);
+                key.extend_from_slice(&raw);
+                key.push(0);
+                key.extend_from_slice(part.as_bytes());
+                fnv1a_bytes(&key)
+            } else {
+                fnv1a_bytes(&raw)
+            };
             match load_gowin_archive(ap, digest) {
                 Ok(dev) => {
                     archived_device = dev;
@@ -287,7 +324,7 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
                 }
                 Err(reason) => {
                     eprintln!("siloom gowin: rebuilding archive `{ap}` ({reason})");
-                    let dev = GowinDevice::from_gwdb(std::str::from_utf8(&raw)?)?;
+                    let dev = load_gowin_source(&raw)?;
                     let view = write_chip_archive(&dev, digest, ap)?;
                     let names_bytes = GowinNamesArchive::from_device(&dev, digest)?.to_bytes()?;
                     fs::write(gowin_names_path(ap), &names_bytes)?;

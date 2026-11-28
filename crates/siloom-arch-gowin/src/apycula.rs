@@ -1,0 +1,605 @@
+//! Pure-Rust importer for Project Apicula Gowin chip databases (`*.msgpack.xz`).
+//!
+//! Reads Apycula's XZ-compressed MessagePack `Device` struct directly without
+//! Python or intermediate `.gwdb` files.
+
+use crate::{GowinBel, GowinDevice, GowinError, GowinPip};
+use rmpv::Value;
+use siloom_physdb::{BelId, DelayPair, DelayPs, DeviceMeta, PipId, TileCoord, WireId};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Cursor;
+
+struct UnionFind {
+    parent: HashMap<String, String>,
+}
+
+impl UnionFind {
+    fn new() -> Self {
+        Self {
+            parent: HashMap::new(),
+        }
+    }
+
+    fn find(&mut self, x: &str) -> String {
+        if !self.parent.contains_key(x) {
+            self.parent.insert(x.to_owned(), x.to_owned());
+            return x.to_owned();
+        }
+        let mut cur = x.to_owned();
+        let mut trail = Vec::new();
+        while let Some(p) = self.parent.get(&cur) {
+            if *p == cur {
+                break;
+            }
+            trail.push(cur.clone());
+            cur = p.clone();
+        }
+        for node in trail {
+            self.parent.insert(node, cur.clone());
+        }
+        cur
+    }
+
+    fn union(&mut self, a: &str, b: &str) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            if ra < rb {
+                self.parent.insert(rb, ra);
+            } else {
+                self.parent.insert(ra, rb);
+            }
+        }
+    }
+}
+
+fn db_err(msg: impl Into<String>) -> GowinError {
+    GowinError::DbParse {
+        line: 0,
+        msg: msg.into(),
+    }
+}
+
+fn map_get<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.as_map()?.iter().find_map(|(k, val)| {
+        if k.as_str() == Some(key) {
+            Some(val)
+        } else {
+            None
+        }
+    })
+}
+
+fn as_i64(v: &Value, ctx: &str) -> Result<i64, GowinError> {
+    v.as_i64()
+        .ok_or_else(|| db_err(format!("expected integer for {ctx}")))
+}
+
+fn as_str<'a>(v: &'a Value, ctx: &str) -> Result<&'a str, GowinError> {
+    v.as_str()
+        .ok_or_else(|| db_err(format!("expected string for {ctx}")))
+}
+
+/// Exact Rust port of `apycula.chipdb.wire2global` (1-based `row`, `col`).
+fn wire2global(row: i32, col: i32, rows: i32, cols: i32, wire: &str) -> String {
+    if wire == "VCC" || wire == "VSS" {
+        return wire.to_owned();
+    }
+    let bytes = wire.as_bytes();
+    if bytes.len() == 4 {
+        let dch = bytes[0] as char;
+        let d1 = bytes[1] as char;
+        let d2 = bytes[2] as char;
+        let seg = bytes[3] as char;
+        if matches!(dch, 'N' | 'E' | 'S' | 'W')
+            && matches!(d1, '1' | '2' | '8')
+            && d2.is_ascii_digit()
+            && seg.is_ascii_digit()
+        {
+            let seg_i = (seg as u8 - b'0') as i32;
+            let (dr, dc) = match dch {
+                'N' => (1, 0),
+                'E' => (0, -1),
+                'S' => (-1, 0),
+                'W' => (0, 1),
+                _ => unreachable!(),
+            };
+            let uturn = |d: char| match d {
+                'N' => 'S',
+                'S' => 'N',
+                'E' => 'W',
+                'W' => 'E',
+                _ => d,
+            };
+            let mut dir = dch;
+            let mut rootrow = row + dr * seg_i;
+            let mut rootcol = col + dc * seg_i;
+            if rootrow < 1 {
+                rootrow = 1 - rootrow;
+                dir = uturn(dir);
+            }
+            if rootcol < 1 {
+                rootcol = 1 - rootcol;
+                dir = uturn(dir);
+            }
+            if rootrow > rows {
+                rootrow = 2 * rows + 1 - rootrow;
+                dir = uturn(dir);
+            }
+            if rootcol > cols {
+                rootcol = 2 * cols + 1 - rootcol;
+                dir = uturn(dir);
+            }
+            return format!("R{rootrow}C{rootcol}_{dir}{d1}{d2}");
+        }
+    }
+    format!("R{row}C{col}_{wire}")
+}
+
+/// Exact Rust port of `apycula.chipdb.rc2tbrl_0` (0-based `row`, `col`).
+fn rc2tbrl_0(
+    corner_tiles_io: &HashMap<(usize, usize), String>,
+    rows: usize,
+    cols: usize,
+    row: usize,
+    col: usize,
+) -> Option<String> {
+    let edge = if let Some(e) = corner_tiles_io.get(&(row, col)) {
+        e.as_str()
+    } else if row == 0 {
+        "T"
+    } else if row + 1 == rows {
+        "B"
+    } else if col == 0 {
+        "L"
+    } else if col + 1 == cols {
+        "R"
+    } else {
+        return None;
+    };
+    let idx = if edge == "T" || edge == "B" {
+        col + 1
+    } else {
+        row + 1
+    };
+    Some(format!("IO{edge}{idx}"))
+}
+
+struct ParsedTile {
+    bels: BTreeMap<String, BTreeMap<String, String>>,
+    pips: BTreeMap<String, Vec<String>>,
+    clock_pips: BTreeMap<String, Vec<String>>,
+}
+
+impl GowinDevice {
+    /// Load a Gowin device directly from an Apycula `.msgpack.xz` file in pure Rust.
+    pub fn from_apycula_msgpack_xz(
+        xz_bytes: &[u8],
+        family_code: &str,
+        part: &str,
+        expected_package: Option<&str>,
+    ) -> Result<Self, GowinError> {
+        let mut decompressed = Vec::new();
+        lzma_rs::xz_decompress(&mut Cursor::new(xz_bytes), &mut decompressed)
+            .map_err(|e| db_err(format!("xz decompress failed: {e}")))?;
+
+        let root = rmpv::decode::read_value(&mut Cursor::new(&decompressed))
+            .map_err(|e| db_err(format!("msgpack decode failed: {e}")))?;
+
+        // 1. Parse `grid`: Vec<Vec<i64>>
+        let grid_val = map_get(&root, "grid").ok_or_else(|| db_err("missing `grid`"))?;
+        let grid_rows = grid_val
+            .as_array()
+            .ok_or_else(|| db_err("`grid` is not an array"))?;
+        let rows = grid_rows.len();
+        if rows == 0 {
+            return Err(db_err("empty `grid`"));
+        }
+        let mut grid: Vec<Vec<i64>> = Vec::with_capacity(rows);
+        let mut cols = 0usize;
+        for row_v in grid_rows {
+            let arr = row_v
+                .as_array()
+                .ok_or_else(|| db_err("`grid` row is not an array"))?;
+            if cols == 0 {
+                cols = arr.len();
+            } else if arr.len() != cols {
+                return Err(db_err("ragged `grid` rows"));
+            }
+            let mut r = Vec::with_capacity(cols);
+            for cell in arr {
+                r.push(as_i64(cell, "grid cell")?);
+            }
+            grid.push(r);
+        }
+        let width = u16::try_from(cols).map_err(|_| db_err("cols overflow u16"))?;
+        let height = u16::try_from(rows).map_err(|_| db_err("rows overflow u16"))?;
+
+        // 2. Resolve `(pkg, variant, speed)` from `packages[part]`
+        let pkgs_val = map_get(&root, "packages").ok_or_else(|| db_err("missing `packages`"))?;
+        let part_entry = map_get(pkgs_val, part)
+            .ok_or_else(|| db_err(format!("part `{part}` not found in {family_code} packages")))?;
+        let part_tup = part_entry
+            .as_array()
+            .ok_or_else(|| db_err("packages[part] is not a 3-tuple"))?;
+        if part_tup.len() != 3 {
+            return Err(db_err("packages[part] must have 3 elements"));
+        }
+        let pkg = as_str(&part_tup[0], "package")?.to_owned();
+        let variant = as_str(&part_tup[1], "variant")?.to_owned();
+        let speed = as_str(&part_tup[2], "speed")?.to_owned();
+        if let Some(exp) = expected_package {
+            if exp != pkg {
+                return Err(db_err(format!(
+                    "package mismatch for `{part}`: requested `{exp}`, db specifies `{pkg}`"
+                )));
+            }
+        }
+
+        // 3. Parse `pinout[variant][pkg]`
+        let pinout_val = map_get(&root, "pinout").ok_or_else(|| db_err("missing `pinout`"))?;
+        let var_pinout = map_get(pinout_val, &variant)
+            .ok_or_else(|| db_err(format!("variant `{variant}` missing in pinout")))?;
+        let pkg_pinout = map_get(var_pinout, &pkg)
+            .ok_or_else(|| db_err(format!("package `{pkg}` missing in pinout[{variant}]")))?;
+        let mut pin_table: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in pkg_pinout
+            .as_map()
+            .ok_or_else(|| db_err("pinout[variant][pkg] is not a map"))?
+        {
+            let pin_num = match k {
+                Value::String(s) => s
+                    .as_str()
+                    .ok_or_else(|| db_err("non-utf8 pin key"))?
+                    .to_owned(),
+                Value::Integer(n) => n.to_string(),
+                _ => return Err(db_err("unexpected pin key type")),
+            };
+            let arr = v
+                .as_array()
+                .ok_or_else(|| db_err("pinout entry is not a tuple"))?;
+            if arr.is_empty() {
+                return Err(db_err("empty pinout tuple"));
+            }
+            let loc_name = as_str(&arr[0], "pinout loc_name")?.to_owned();
+            pin_table.insert(pin_num, loc_name);
+        }
+
+        // 4. Parse `corner_tiles_io`
+        let mut corner_tiles_io: HashMap<(usize, usize), String> = HashMap::new();
+        if let Some(ct_val) = map_get(&root, "corner_tiles_io") {
+            if let Some(ct_map) = ct_val.as_map() {
+                for (k, v) in ct_map {
+                    if let (Some(coord), Some(edge)) = (k.as_array(), v.as_str()) {
+                        if coord.len() == 2 {
+                            if let (Some(r), Some(c)) = (coord[0].as_i64(), coord[1].as_i64()) {
+                                if r >= 0 && c >= 0 {
+                                    corner_tiles_io.insert((r as usize, c as usize), edge.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Parse `tiles` (only bels.portmap, pips, clock_pips)
+        let tiles_val = map_get(&root, "tiles").ok_or_else(|| db_err("missing `tiles`"))?;
+        let mut tiles: HashMap<i64, ParsedTile> = HashMap::new();
+        for (tk, tv) in tiles_val
+            .as_map()
+            .ok_or_else(|| db_err("`tiles` is not a map"))?
+        {
+            let ttyp = as_i64(tk, "tile type id")?;
+            let mut bels_map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+            if let Some(bels_v) = map_get(tv, "bels").and_then(Value::as_map) {
+                for (bk, bv) in bels_v {
+                    let bname = as_str(bk, "bel name")?.to_owned();
+                    let mut portmap = BTreeMap::new();
+                    if let Some(pm) = map_get(bv, "portmap").and_then(Value::as_map) {
+                        for (pk, pv) in pm {
+                            if let (Some(pn), Some(wn)) = (pk.as_str(), pv.as_str()) {
+                                portmap.insert(pn.to_owned(), wn.to_owned());
+                            }
+                        }
+                    }
+                    bels_map.insert(bname, portmap);
+                }
+            }
+            let parse_pip_map = |field: &str| -> Result<BTreeMap<String, Vec<String>>, GowinError> {
+                let mut out = BTreeMap::new();
+                if let Some(pm) = map_get(tv, field).and_then(Value::as_map) {
+                    for (dk, dv) in pm {
+                        let dst = as_str(dk, "pip dst")?.to_owned();
+                        let mut srcs = Vec::new();
+                        if let Some(sm) = dv.as_map() {
+                            for (sk, _) in sm {
+                                srcs.push(as_str(sk, "pip src")?.to_owned());
+                            }
+                        }
+                        srcs.sort();
+                        out.insert(dst, srcs);
+                    }
+                }
+                Ok(out)
+            };
+            let pips = parse_pip_map("pips")?;
+            let clock_pips = parse_pip_map("clock_pips")?;
+            tiles.insert(
+                ttyp,
+                ParsedTile {
+                    bels: bels_map,
+                    pips,
+                    clock_pips,
+                },
+            );
+        }
+
+        // 6. Build canonical node equivalence classes from `nodes` + `wire2global`
+        let mut uf = UnionFind::new();
+        if let Some(nodes_val) = map_get(&root, "nodes").and_then(Value::as_map) {
+            for (_nname, nval) in nodes_val {
+                let Some(ntup) = nval.as_array() else {
+                    continue;
+                };
+                if ntup.len() < 2 {
+                    continue;
+                }
+                let Some(members) = ntup[1].as_array() else {
+                    continue;
+                };
+                let mut first_key: Option<String> = None;
+                for m in members {
+                    let Some(marr) = m.as_array() else { continue };
+                    if marr.len() != 3 {
+                        continue;
+                    }
+                    let (Some(r), Some(c), Some(w)) =
+                        (marr[0].as_i64(), marr[1].as_i64(), marr[2].as_str())
+                    else {
+                        continue;
+                    };
+                    let key = wire2global(r as i32 + 1, c as i32 + 1, rows as i32, cols as i32, w);
+                    if let Some(ref fk) = first_key {
+                        uf.union(fk, &key);
+                    } else {
+                        uf.find(&key);
+                        first_key = Some(key);
+                    }
+                }
+            }
+        }
+
+        // Dedicated ALU carry-chain nodes (`COUT{i}`/`CIN{i+1}` and `X{x-1}/COUT5` -> `X{x}/CIN0`)
+        let is_logic = |r: usize, c: usize| -> bool {
+            c < cols
+                && tiles
+                    .get(&grid[r][c])
+                    .is_some_and(|t| t.bels.contains_key("ALU0"))
+        };
+        for r in 0..rows {
+            for c in 0..cols {
+                if !is_logic(r, c) {
+                    continue;
+                }
+                for i in 0..5 {
+                    let a = wire2global(
+                        r as i32 + 1,
+                        c as i32 + 1,
+                        rows as i32,
+                        cols as i32,
+                        &format!("COUT{i}"),
+                    );
+                    let b = wire2global(
+                        r as i32 + 1,
+                        c as i32 + 1,
+                        rows as i32,
+                        cols as i32,
+                        &format!("CIN{}", i + 1),
+                    );
+                    uf.union(&a, &b);
+                }
+                if c > 1 && is_logic(r, c - 1) {
+                    let a = wire2global(r as i32 + 1, c as i32, rows as i32, cols as i32, "COUT5");
+                    let b =
+                        wire2global(r as i32 + 1, c as i32 + 1, rows as i32, cols as i32, "CIN0");
+                    uf.union(&a, &b);
+                }
+            }
+        }
+
+        // 7. Materialize wires, BELs, PIPs, and package PINs
+        let mut node_id: HashMap<String, WireId> = HashMap::new();
+        let mut wire_coords: Vec<TileCoord> = Vec::new();
+        let mut wire_names: Vec<String> = Vec::new();
+
+        let mut get_wire = |row: usize, col: usize, wname: &str| -> WireId {
+            let gname = wire2global(row as i32 + 1, col as i32 + 1, rows as i32, cols as i32, wname);
+            let canon = uf.find(&gname);
+            if let Some(&wid) = node_id.get(&canon) {
+                return wid;
+            }
+            let wid = WireId(wire_coords.len() as u32);
+            node_id.insert(canon, wid);
+            wire_coords.push(TileCoord {
+                x: col as u16,
+                y: row as u16,
+            });
+            wire_names.push(format!("X{col}Y{row}/{wname}"));
+            wid
+        };
+
+        let mut bels: Vec<GowinBel> = Vec::new();
+        let mut bel_by_loc_name: HashMap<(u16, u16, String), BelId> = HashMap::new();
+        let mut pips: Vec<GowinPip> = Vec::new();
+        let mut io_loc_map: HashMap<String, BelId> = HashMap::new();
+
+        let mut push_bel = |x: u16, y: u16, z: u16, kind: &str, name: &str, pins: BTreeMap<String, WireId>| -> BelId {
+            let id = BelId(bels.len() as u32);
+            bel_by_loc_name.insert((x, y, name.to_owned()), id);
+            bels.push(GowinBel {
+                id,
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                coord: TileCoord { x, y },
+                z,
+                pins,
+            });
+            id
+        };
+
+        for r in 0..rows {
+            for c in 0..cols {
+                let Some(t) = tiles.get(&grid[r][c]) else {
+                    continue;
+                };
+                let tbrl = if t.bels.contains_key("IOBA") || t.bels.contains_key("IOBB") {
+                    rc2tbrl_0(&corner_tiles_io, rows, cols, r, c)
+                } else {
+                    None
+                };
+                let mut seen_pips: HashSet<(WireId, WireId)> = HashSet::new();
+
+                for (bname, portmap) in &t.bels {
+                    if let Some(rest) = bname.strip_prefix("LUT") {
+                        if let Ok(idx) = rest.parse::<u16>() {
+                            let mut pins = BTreeMap::new();
+                            for (pn, wn) in portmap {
+                                pins.insert(pn.clone(), get_wire(r, c, wn));
+                            }
+                            push_bel(c as u16, r as u16, idx * 2, "LUT4", bname, pins);
+                        }
+                    } else if let Some(rest) = bname.strip_prefix("DFF") {
+                        if let Ok(idx) = rest.parse::<u16>() {
+                            let cls_idx = if idx < 6 { idx / 2 } else { 2 };
+                            let xd_w = get_wire(r, c, &format!("XD{idx}"));
+                            let f_w = get_wire(r, c, &format!("F{idx}"));
+                            let q_w = get_wire(r, c, &format!("Q{idx}"));
+                            let clk_w = get_wire(r, c, &format!("CLK{cls_idx}"));
+                            let ce_w = get_wire(r, c, &format!("CE{cls_idx}"));
+                            let lsr_w = get_wire(r, c, &format!("LSR{cls_idx}"));
+                            let mut pins = BTreeMap::new();
+                            pins.insert("CE".into(), ce_w);
+                            pins.insert("CLEAR".into(), lsr_w);
+                            pins.insert("CLK".into(), clk_w);
+                            pins.insert("D".into(), xd_w);
+                            pins.insert("PRESET".into(), lsr_w);
+                            pins.insert("Q".into(), q_w);
+                            pins.insert("RESET".into(), lsr_w);
+                            pins.insert("SET".into(), lsr_w);
+                            push_bel(c as u16, r as u16, idx * 2 + 1, "DFF", bname, pins);
+                            if f_w != xd_w && seen_pips.insert((f_w, xd_w)) {
+                                pips.push(GowinPip {
+                                    src: f_w,
+                                    dst: xd_w,
+                                    tile: TileCoord {
+                                        x: c as u16,
+                                        y: r as u16,
+                                    },
+                                    dst_local: format!("XD{idx}"),
+                                    src_local: format!("F{idx}"),
+                                    delay: DelayPair {
+                                        min: DelayPs(200),
+                                        max: DelayPs(300),
+                                    },
+                                });
+                            }
+                        }
+                    } else if let Some(rest) = bname.strip_prefix("ALU") {
+                        if let Ok(idx) = rest.parse::<u16>() {
+                            let mut pins = BTreeMap::new();
+                            pins.insert("CIN".into(), get_wire(r, c, &format!("CIN{idx}")));
+                            pins.insert("COUT".into(), get_wire(r, c, &format!("COUT{idx}")));
+                            pins.insert("I0".into(), get_wire(r, c, &format!("A{idx}")));
+                            pins.insert("I1".into(), get_wire(r, c, &format!("B{idx}")));
+                            pins.insert("I2".into(), get_wire(r, c, &format!("C{idx}")));
+                            pins.insert("I3".into(), get_wire(r, c, &format!("D{idx}")));
+                            pins.insert("SUM".into(), get_wire(r, c, &format!("F{idx}")));
+                            push_bel(c as u16, r as u16, 30 + idx, "ALU", bname, pins);
+                        }
+                    } else if bname == "IOBA" || bname == "IOBB" {
+                        let z = if bname == "IOBA" { 0 } else { 1 };
+                        let mut pins = BTreeMap::new();
+                        for (pn, wn) in portmap {
+                            pins.insert(pn.clone(), get_wire(r, c, wn));
+                        }
+                        let bid = push_bel(c as u16, r as u16, z, "IOB", bname, pins);
+                        if let Some(ref base) = tbrl {
+                            let suffix = bname.chars().last().unwrap();
+                            io_loc_map.insert(format!("{base}{suffix}"), bid);
+                        }
+                    }
+                }
+
+                for pip_map in [&t.pips, &t.clock_pips] {
+                    for (dst_w, srcs) in pip_map {
+                        if dst_w == "VCC" || dst_w == "VSS" {
+                            continue;
+                        }
+                        let dst_id = get_wire(r, c, dst_w);
+                        for src_w in srcs {
+                            let src_id = get_wire(r, c, src_w);
+                            if src_id != dst_id && seen_pips.insert((src_id, dst_id)) {
+                                pips.push(GowinPip {
+                                    src: src_id,
+                                    dst: dst_id,
+                                    tile: TileCoord {
+                                        x: c as u16,
+                                        y: r as u16,
+                                    },
+                                    dst_local: dst_w.clone(),
+                                    src_local: src_w.clone(),
+                                    delay: DelayPair {
+                                        min: DelayPs(200),
+                                        max: DelayPs(300),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Global constant drivers (chip-wide `VCC`/`VSS` wires) at tile (0, 0).
+        let mut vcc_pins = BTreeMap::new();
+        vcc_pins.insert("V".into(), get_wire(0, 0, "VCC"));
+        push_bel(0, 0, 900, "VCC", "VCC", vcc_pins);
+        let mut gnd_pins = BTreeMap::new();
+        gnd_pins.insert("G".into(), get_wire(0, 0, "VSS"));
+        push_bel(0, 0, 901, "GND", "GND", gnd_pins);
+        drop(get_wire);
+
+        let mut wire_downhill: Vec<Vec<PipId>> = vec![Vec::new(); wire_coords.len()];
+        for (idx, pip) in pips.iter().enumerate() {
+            wire_downhill[pip.src.0 as usize].push(PipId(idx as u32));
+        }
+
+        let mut pin_to_bel: HashMap<String, BelId> = HashMap::new();
+        for (pin_num, loc_name) in pin_table {
+            if let Some(&bid) = io_loc_map.get(&loc_name) {
+                pin_to_bel.insert(pin_num, bid);
+            }
+        }
+
+        Ok(Self {
+            meta: DeviceMeta {
+                family: "gowin".into(),
+                part: part.to_owned(),
+                package: pkg,
+                speed_grade: speed,
+                source_version: format!("apycula-{family_code}"),
+                width,
+                height,
+            },
+            family_code: family_code.to_owned(),
+            bels,
+            bel_by_loc_name,
+            pin_to_bel,
+            wire_coords,
+            wire_names,
+            wire_downhill,
+            pips,
+        })
+    }
+}
