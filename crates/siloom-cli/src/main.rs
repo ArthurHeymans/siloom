@@ -709,7 +709,7 @@ fn run_gowin(args: &[String]) -> CliResult<()> {
             let raw = fs::read(&db_path)?;
             // Mix importer revision, `family_code`, and `part` into digest for `.msgpack.xz`
             // so importer timing upgrades or part/family switches invalidate stale archives.
-            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v2-c6i5-timing";
+            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v3-bsram-pll-gsr";
             let digest = if is_apycula {
                 let mut key = Vec::with_capacity(
                     raw.len() + GOWIN_IMPORTER_REV.len() + family_code.len() + part.len() + 3,
