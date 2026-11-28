@@ -527,7 +527,13 @@ impl PathFinderRouter {
 
     /// Rip up and reroute only `dirty_nets` (plus any nets that become
     /// congested with them during PathFinder negotiation), preserving all
-    /// other existing routes in `pr.net_pips`.
+    /// Selectively rip up and reroute only `dirty_nets` (plus any nets that become
+    /// congested with them during PathFinder negotiation), preserving all other
+    /// existing routes in `pr.net_pips`.
+    ///
+    /// **Precondition:** every net whose driver or sink wire changed must be listed
+    /// in `dirty_nets`, and all non-dirty routes already present in `pr.net_pips`
+    /// must be valid for the current placement/pin assignment.
     ///
     /// Atomic on failure: `pr.net_pips` is only updated when a 0-congestion
     /// route is found.

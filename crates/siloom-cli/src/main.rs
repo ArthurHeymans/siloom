@@ -338,9 +338,8 @@ fn maybe_phys_remap(
                 println!("siloom: physical LUT remapping equivalence verified");
             }
             EquivalenceResult::NotVerified(reason) => {
-                return Err(
-                    format!("physical LUT remapping could not be verified: {reason}").into(),
-                );
+                eprintln!("siloom: physical LUT remapping not verified ({reason}); keeping baseline");
+                return Ok(false);
             }
             EquivalenceResult::Counterexample(details) => {
                 return Err(format!("physical LUT remapping changed behavior: {details}").into());

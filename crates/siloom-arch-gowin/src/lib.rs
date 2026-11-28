@@ -1310,6 +1310,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "SDPX9B"
                 | "rPLL"
                 | "PLLVR"
+                | "GSR"
         ) {
             continue;
         }
@@ -2051,19 +2052,59 @@ fn bsram_rename_ports(
     }
 }
 
-/// Ensure a BSRAM integer parameter is stored as a binary string (as required by `gowin_pack`).
-fn ensure_bsram_bin_param(nl: &mut Netlist, cell: CellId, key: &str, default: u64, width: usize) -> u64 {
+/// Ensure a BSRAM integer parameter is stored as a fixed-width binary string (as required by
+/// `gowin_pack`), rejecting malformed or out-of-range values instead of silently defaulting.
+fn ensure_bsram_bin_param(
+    nl: &mut Netlist,
+    cell: CellId,
+    key: &str,
+    default: u64,
+    width: usize,
+) -> Result<u64, PackError> {
+    let cell_name = nl.cells[cell.0 as usize].hier_name.clone();
     let params = &mut nl.cells[cell.0 as usize].params;
-    if let Some(cur) = params.get(key) {
-        if let Some(val) = parse_int_param(cur) {
-            if !cur.chars().all(|c| c == '0' || c == '1') {
-                params.insert(key.into(), format!("{val:0width$b}"));
+    let val = if let Some(cur) = params.get(key) {
+        parse_int_param(cur).ok_or_else(|| {
+            PackError::Failed(format!(
+                "BSRAM `{cell_name}` has malformed parameter `{key}={cur}`"
+            ))
+        })?
+    } else {
+        default
+    };
+    if width < 64 && val >= (1u64 << width) {
+        return Err(PackError::Failed(format!(
+            "BSRAM `{cell_name}` parameter `{key}={val}` exceeds {width}-bit width"
+        )));
+    }
+    params.insert(key.into(), format!("{val:0width$b}"));
+    Ok(val)
+}
+
+/// Fail closed if any `BLKSEL*` pin on `cell` is driven by a non-GND net (`NEED_BLKSEL_FIX`).
+fn reject_nonzero_blksel_pins(
+    nl: &Netlist,
+    consts: &ConstNets,
+    cell: CellId,
+    prefixes: &[&str],
+) -> Result<(), PackError> {
+    let cell_name = &nl.cells[cell.0 as usize].hier_name;
+    for prefix in prefixes {
+        for i in 0..3 {
+            let p_bracket = format!("{prefix}[{i}]");
+            let p_flat = format!("{prefix}{i}");
+            for pname in [&p_bracket, &p_flat] {
+                if let Some(net) = port_net(nl, cell, pname)
+                    && !consts.is_gnd(Some(net))
+                {
+                    return Err(PackError::Failed(format!(
+                        "BSRAM `{cell_name}` uses dynamic/non-zero `{pname}` (NEED_BLKSEL_FIX not yet implemented)"
+                    )));
+                }
             }
-            return val;
         }
     }
-    params.insert(key.into(), format!("{default:0width$b}"));
-    default
+    Ok(())
 }
 
 /// Pack a Gowin `SP` / `SPX9` / `SDP` / `SDPB` / `SDPX9B` cell onto the `BSRAM` BEL pinout.
@@ -2071,8 +2112,24 @@ fn pack_bsram_cell(
     nl: &mut Netlist,
     consts: &mut ConstNets,
     cell: CellId,
+    family_code: &str,
 ) -> Result<(), PackError> {
     let kind = nl.interner.resolve(nl.cells[cell.0 as usize].kind).to_owned();
+    let cell_name = nl.cells[cell.0 as usize].hier_name.clone();
+    // Fail closed on families requiring chip-specific BSRAM logic workarounds not yet implemented.
+    if family_code.starts_with("GW5A") {
+        return Err(PackError::Failed(format!(
+            "BSRAM `{cell_name}` ({kind}) is not yet supported on {family_code} (NEED_SDP_FIX/NEED_BSRAM_RESET_FIX)"
+        )));
+    }
+    if matches!(family_code, "GW1N-1" | "GW1N-4" | "GW1N-9" | "GW2A-18") {
+        return Err(PackError::Failed(format!(
+            "BSRAM `{cell_name}` ({kind}) is not yet supported on {family_code} (NEED_SP_FIX)"
+        )));
+    }
+    let needs_outreg_fix = matches!(family_code, "GW1N-9C" | "GW2A-18C");
+    let lacks_single_sp32 = matches!(family_code, "GW1N-9C" | "GW1NS-4" | "GW1NS-4C");
+
     match kind.as_str() {
         "SP" | "SPX9" => {
             let is_x9 = kind == "SPX9";
@@ -2080,16 +2137,33 @@ fn pack_bsram_cell(
             nl.cells[cell.0 as usize]
                 .attrs
                 .insert("BSRAM_SUBTYPE".into(), if is_x9 { "X9" } else { "" }.into());
-            let bw = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH", default_bw, 32);
-            ensure_bsram_bin_param(nl, cell, "BLK_SEL", 0, 3);
-            ensure_bsram_bin_param(nl, cell, "READ_MODE", 0, 1);
-            ensure_bsram_bin_param(nl, cell, "WRITE_MODE", 0, 2);
+            let bw = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH", default_bw, 32)?;
+            let blk_sel = ensure_bsram_bin_param(nl, cell, "BLK_SEL", 0, 3)?;
+            let read_mode = ensure_bsram_bin_param(nl, cell, "READ_MODE", 0, 1)?;
+            ensure_bsram_bin_param(nl, cell, "WRITE_MODE", 0, 2)?;
             nl.cells[cell.0 as usize]
                 .params
                 .entry("RESET_MODE".into())
                 .or_insert_with(|| "SYNC".into());
 
             let wide = bw == 32 || bw == 36;
+            if wide && lacks_single_sp32 {
+                return Err(PackError::Failed(format!(
+                    "BSRAM `{cell_name}` ({kind} BIT_WIDTH={bw}) requires two-BSRAM splitting on {family_code}"
+                )));
+            }
+            if needs_outreg_fix && read_mode == 1 && bw < 16 {
+                return Err(PackError::Failed(format!(
+                    "BSRAM `{cell_name}` ({kind} READ_MODE=1 BIT_WIDTH={bw}) requires NEED_BSRAM_OUTREG_FIX on {family_code}"
+                )));
+            }
+            if blk_sel != 0 {
+                return Err(PackError::Failed(format!(
+                    "BSRAM `{cell_name}` ({kind} BLK_SEL={blk_sel}) requires NEED_BLKSEL_FIX"
+                )));
+            }
+            reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSEL"])?;
+
             for i in 0..3 {
                 rename_cell_port(nl, cell, &format!("BLKSEL[{i}]"), &format!("BLKSEL{i}"));
                 if wide {
@@ -2140,15 +2214,41 @@ fn pack_bsram_cell(
             nl.cells[cell.0 as usize]
                 .attrs
                 .insert("BSRAM_SUBTYPE".into(), if is_x9 { "X9" } else { "" }.into());
-            let bw0 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_0", default_bw, 32);
-            let bw1 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_1", default_bw, 32);
-            ensure_bsram_bin_param(nl, cell, "BLK_SEL_0", 0, 3);
-            ensure_bsram_bin_param(nl, cell, "BLK_SEL_1", 0, 3);
-            ensure_bsram_bin_param(nl, cell, "READ_MODE", 0, 1);
+            // Legacy `SDP` uses a single `BLK_SEL` parameter; translate it to `BLK_SEL_0`/`BLK_SEL_1`.
+            if kind == "SDP"
+                && let Some(legacy_blk) = nl.cells[cell.0 as usize].params.remove("BLK_SEL")
+            {
+                let p = &mut nl.cells[cell.0 as usize].params;
+                p.entry("BLK_SEL_0".into())
+                    .or_insert_with(|| legacy_blk.clone());
+                p.entry("BLK_SEL_1".into()).or_insert(legacy_blk);
+            }
+            let bw0 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_0", default_bw, 32)?;
+            let bw1 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_1", default_bw, 32)?;
+            let blk0 = ensure_bsram_bin_param(nl, cell, "BLK_SEL_0", 0, 3)?;
+            let blk1 = ensure_bsram_bin_param(nl, cell, "BLK_SEL_1", 0, 3)?;
+            let read_mode = ensure_bsram_bin_param(nl, cell, "READ_MODE", 0, 1)?;
             nl.cells[cell.0 as usize]
                 .params
                 .entry("RESET_MODE".into())
                 .or_insert_with(|| "SYNC".into());
+
+            if bw0 != bw1 {
+                return Err(PackError::Failed(format!(
+                    "BSRAM `{cell_name}` ({kind}) asymmetric widths BIT_WIDTH_0={bw0} != BIT_WIDTH_1={bw1} are not yet supported"
+                )));
+            }
+            if needs_outreg_fix && read_mode == 1 && bw1 < 16 {
+                return Err(PackError::Failed(format!(
+                    "BSRAM `{cell_name}` ({kind} READ_MODE=1 BIT_WIDTH_1={bw1}) requires NEED_BSRAM_OUTREG_FIX on {family_code}"
+                )));
+            }
+            if blk0 != 0 || blk1 != 0 {
+                return Err(PackError::Failed(format!(
+                    "BSRAM `{cell_name}` ({kind} BLK_SEL_0={blk0} BLK_SEL_1={blk1}) requires NEED_BLKSEL_FIX"
+                )));
+            }
+            reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSELA", "BLKSELB", "BLKSEL"])?;
 
             if port_net(nl, cell, "OCEB").is_none() {
                 copy_cell_port(nl, cell, "OCE", "OCEB")?;
@@ -2169,7 +2269,7 @@ fn pack_bsram_cell(
                 )?;
             }
             bsram_rename_ports(nl, cell, bw1, "DO", if wide_b { 0 } else { 18 });
-            bsram_rename_ports(nl, cell, bw0, "DI", 0);
+            bsram_rename_ports(nl, cell, bw1, "DI", 0);
             strip_port_brackets(nl, cell);
             nl.cells[cell.0 as usize].kind = nl.interner.intern("SDP");
             Ok(())
@@ -2339,7 +2439,7 @@ impl Packer for GowinPacker<'_> {
 
         // Pack BSRAM (`SP`/`SDP`) and `rPLL` cells (may create `$PACKER_VCC`/`$PACKER_GND`).
         for bsram in bsram_cells {
-            pack_bsram_cell(&mut packed_nl, &mut consts, bsram)?;
+            pack_bsram_cell(&mut packed_nl, &mut consts, bsram, self.device.family_code())?;
         }
         for pll in pll_cells {
             pack_pll_cell(&mut packed_nl, pll)?;
@@ -2354,23 +2454,22 @@ impl Packer for GowinPacker<'_> {
         // Gowin requires a placed & routed GSR cell (`GSRMODE = ACTIVE_LOW`): without GSR,
         // `gowin_pack` leaves GOE disabled; without routing `$PACKER_VCC` to `GSR.GSRI`, the
         // chip stays held in active-low global reset on real silicon.
-        if !has_gsr {
-            if let Some(gsr_bel) = (0..self.device.num_bels())
+        if !has_gsr
+            && let Some(gsr_bel) = (0..self.device.num_bels())
                 .map(|i| BelId(i as u32))
                 .find(|&b| self.device.bel_kind(b) == Some("GSR"))
-            {
-                let vcc = consts.get_or_create(&mut packed_nl, true)?;
-                let gsr_name = if packed_nl.cells.iter().any(|c| c.hier_name == "GSR") {
-                    "$PACKER_GSR"
-                } else {
-                    "GSR"
-                };
-                let gsr_cell = packed_nl.add_cell(gsr_name, "GSR");
-                packed_nl
-                    .connect(gsr_cell, "GSRI", PortDir::Input, vcc)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                fixed_bels.insert(gsr_cell, gsr_bel);
-            }
+        {
+            let vcc = consts.get_or_create(&mut packed_nl, true)?;
+            let gsr_name = if packed_nl.cells.iter().any(|c| c.hier_name == "GSR") {
+                "$PACKER_GSR"
+            } else {
+                "GSR"
+            };
+            let gsr_cell = packed_nl.add_cell(gsr_name, "GSR");
+            packed_nl
+                .connect(gsr_cell, "GSRI", PortDir::Input, vcc)
+                .map_err(|e| PackError::Failed(e.to_string()))?;
+            fixed_bels.insert(gsr_cell, gsr_bel);
         }
 
         for (kind, net) in [("VCC", consts.vcc), ("GND", consts.gnd)] {
@@ -3893,5 +3992,72 @@ mod tests {
         assert_eq!(cells["u_pll"]["attributes"]["NEXTPNR_BEL"], "X2Y2/PLL");
         assert!(cells["u_pll"]["connections"].get("FBDSEL0").is_some());
         assert_eq!(cells["GSR"]["type"], "GSR");
+    }
+
+    #[test]
+    fn bsram_fail_closed_checks_param_padding_and_explicit_gsr_literal() {
+        let make_db = |family: &str| {
+            GowinDevice::from_gwdb(&format!(
+                "DEVICE {family} P QFN88 C8/I7 2 2 5 4 0\n\
+                 W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\nW 0 0 X0Y0/C4\nW 1 1 X1Y1/CLK0\nW 1 1 X1Y1/DO0\n\
+                 B 0 0 900 VCC VCC V=0\n\
+                 B 0 0 901 GND GND G=1\n\
+                 B 0 0 902 GSR GSR GSRI=2\n\
+                 B 1 1 100 BSRAM BSRAM CLK=3 DO0=4\n"
+            ))
+            .unwrap()
+        };
+        let cst = GowinCst::default();
+
+        // 1. Explicit GSR(GSRI=1) lowers literal 1 to $PACKER_VCC and unpadded BLK_SEL="0" pads to "000".
+        let db_2a = make_db("GW2A-18C");
+        let packer_2a = GowinPacker { device: &db_2a, cst: &cst };
+        let mut nl = Netlist::new("gsr_and_pad");
+        let clk = nl.add_net("clk");
+        let gsr = nl.add_cell("u_gsr", "GSR");
+        nl.connect_signal(gsr, "GSRI", PortDir::Input, Signal::Const(siloom_ir::ConstBit::One))
+            .unwrap();
+        let sp = nl.add_cell("u_sp", "SP");
+        nl.cells[sp.0 as usize].params.insert("BIT_WIDTH".into(), "8".into());
+        nl.cells[sp.0 as usize].params.insert("BLK_SEL".into(), "0".into());
+        nl.connect(sp, "CLK", PortDir::Input, clk).unwrap();
+        let packed = packer_2a.pack(&nl, &db_2a).unwrap();
+        let pnl = &packed.netlist;
+        let vcc = pnl.nets.iter().find(|n| n.hier_name == "$PACKER_VCC").unwrap().id;
+        assert_eq!(net_of(pnl, cell_named(pnl, "u_gsr"), "GSRI"), Some(vcc));
+        assert_eq!(pnl.cells[cell_named(pnl, "u_sp").0 as usize].params["BLK_SEL"], "000");
+
+        // 2. Malformed BSRAM param fails closed.
+        let mut bad_param = nl.clone();
+        bad_param.cells[sp.0 as usize].params.insert("BLK_SEL".into(), "bogus".into());
+        assert!(packer_2a.pack(&bad_param, &db_2a).is_err());
+
+        // 3. GW2A-18C READ_MODE=1 with BIT_WIDTH=8 fails closed (NEED_BSRAM_OUTREG_FIX).
+        let mut outreg = nl.clone();
+        outreg.cells[sp.0 as usize].params.insert("READ_MODE".into(), "1".into());
+        assert!(packer_2a.pack(&outreg, &db_2a).unwrap_err().to_string().contains("NEED_BSRAM_OUTREG_FIX"));
+
+        // 4. GW1N-9C 32-bit SP fails closed (two-BSRAM splitting required).
+        let db_9c = make_db("GW1N-9C");
+        let packer_9c = GowinPacker { device: &db_9c, cst: &cst };
+        let mut sp32 = nl.clone();
+        sp32.cells[sp.0 as usize].params.insert("BIT_WIDTH".into(), "32".into());
+        assert!(packer_9c.pack(&sp32, &db_9c).unwrap_err().to_string().contains("two-BSRAM"));
+
+        // 5. GW1N-1 fails closed (NEED_SP_FIX).
+        let db_1 = make_db("GW1N-1");
+        let packer_1 = GowinPacker { device: &db_1, cst: &cst };
+        assert!(packer_1.pack(&nl, &db_1).unwrap_err().to_string().contains("NEED_SP_FIX"));
+
+        // 6. Legacy SDP with BLK_SEL="011" fails closed (instead of silently zeroing) and asymmetric SDP fails closed.
+        let mut sdp_nl = Netlist::new("sdp_checks");
+        let sdp = sdp_nl.add_cell("u_sdp", "SDP");
+        sdp_nl.cells[sdp.0 as usize].params.insert("BIT_WIDTH_0".into(), "8".into());
+        sdp_nl.cells[sdp.0 as usize].params.insert("BIT_WIDTH_1".into(), "8".into());
+        sdp_nl.cells[sdp.0 as usize].params.insert("BLK_SEL".into(), "011".into());
+        assert!(packer_2a.pack(&sdp_nl, &db_2a).unwrap_err().to_string().contains("NEED_BLKSEL_FIX"));
+        sdp_nl.cells[sdp.0 as usize].params.insert("BLK_SEL".into(), "000".into());
+        sdp_nl.cells[sdp.0 as usize].params.insert("BIT_WIDTH_1".into(), "16".into());
+        assert!(packer_2a.pack(&sdp_nl, &db_2a).unwrap_err().to_string().contains("asymmetric widths"));
     }
 }
