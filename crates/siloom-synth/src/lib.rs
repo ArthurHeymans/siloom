@@ -2,7 +2,18 @@
 //! equivalence oracle contract.
 
 use siloom_ir::Netlist;
+use std::collections::HashMap;
 use thiserror::Error;
+
+mod cone;
+mod equiv;
+mod mapper;
+
+pub use equiv::ConeEquivOracle;
+pub use mapper::AigLutMapper;
+
+#[cfg(test)]
+mod tests;
 
 /// Compact AIG literal: `(node_id << 1) | inverted_bit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,8 +47,11 @@ pub enum AigNode {
 /// Dense And-Inverter Graph for fast logic optimization and K-LUT mapping.
 #[derive(Debug, Clone)]
 pub struct Aig {
-    pub nodes: Vec<AigNode>,
+    nodes: Vec<AigNode>,
     pub pos: Vec<AigLit>,
+    // Used only for lookups. Node numbering follows insertion order.
+    strash: HashMap<(AigLit, AigLit), u32>,
+    pis: HashMap<u32, AigLit>,
 }
 
 impl Default for Aig {
@@ -45,32 +59,193 @@ impl Default for Aig {
         Self {
             nodes: vec![AigNode::Const0],
             pos: Vec::new(),
+            strash: HashMap::new(),
+            pis: HashMap::new(),
         }
     }
 }
 
 impl Aig {
+    pub fn nodes(&self) -> &[AigNode] {
+        &self.nodes
+    }
+
     pub fn add_pi(&mut self, idx: u32) -> AigLit {
-        let id = self.nodes.len() as u32;
+        if let Some(&lit) = self.pis.get(&idx) {
+            return lit;
+        }
+        let lit = AigLit((self.nodes.len() as u32) << 1);
         self.nodes.push(AigNode::Pi(idx));
+        self.pis.insert(idx, lit);
+        lit
+    }
+
+    pub fn add_and(&mut self, mut a: AigLit, mut b: AigLit) -> AigLit {
+        'fold: loop {
+            if a == AigLit::FALSE || b == AigLit::FALSE || a == b.inv() {
+                return AigLit::FALSE;
+            }
+            if a == AigLit::TRUE {
+                return b;
+            }
+            if b == AigLit::TRUE || a == b {
+                return a;
+            }
+            for (term, other) in [(a, b), (b, a)] {
+                if let AigNode::And(l, r) = self.nodes[term.node_index()] {
+                    for (child, sibling) in [(l, r), (r, l)] {
+                        if child == other.inv() {
+                            return if term.is_inverted() {
+                                other
+                            } else {
+                                AigLit::FALSE
+                            };
+                        }
+                        if child == other {
+                            if !term.is_inverted() {
+                                return term;
+                            }
+                            // other & !(other & sibling) == other & !sibling
+                            (a, b) = (other, sibling.inv());
+                            continue 'fold;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        let (l, r) = if a <= b { (a, b) } else { (b, a) };
+        if let Some(&id) = self.strash.get(&(l, r)) {
+            return AigLit(id << 1);
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(AigNode::And(l, r));
+        self.strash.insert((l, r), id);
         AigLit(id << 1)
     }
 
-    pub fn add_and(&mut self, a: AigLit, b: AigLit) -> AigLit {
-        if a == AigLit::FALSE || b == AigLit::FALSE || a == b.inv() {
-            return AigLit::FALSE;
+    /// Shannon decomposition, with `inputs[0]` the least-significant index
+    /// bit of `table`. Constant cofactors and equal branches collapse early.
+    pub fn add_lut(&mut self, inputs: &[AigLit], table: u16) -> AigLit {
+        assert!(inputs.len() <= 4);
+        let mask = truth_mask(inputs.len());
+        let table = table & mask;
+        if table == 0 || table == mask {
+            return if table == 0 {
+                AigLit::FALSE
+            } else {
+                AigLit::TRUE
+            };
         }
-        if a == AigLit::TRUE {
-            return b;
+        let (&select, rest) = inputs.split_last().unwrap();
+        let lo_table = table & truth_mask(rest.len());
+        let hi_table = table >> (1 << rest.len());
+        if select == AigLit::FALSE || hi_table == lo_table {
+            return self.add_lut(rest, lo_table);
         }
-        if b == AigLit::TRUE || a == b {
-            return a;
+        if select == AigLit::TRUE {
+            return self.add_lut(rest, hi_table);
         }
-        let (l, r) = if a.0 <= b.0 { (a, b) } else { (b, a) };
-        let id = self.nodes.len() as u32;
-        self.nodes.push(AigNode::And(l, r));
-        AigLit(id << 1)
+        let lo = self.add_lut(rest, lo_table);
+        let hi = self.add_lut(rest, hi_table);
+        if lo == hi {
+            return lo;
+        }
+        let left = self.add_and(select.inv(), lo);
+        let right = self.add_and(select, hi);
+        self.add_and(left.inv(), right.inv()).inv()
     }
+
+    /// Evaluate an output over up to four ordered cut leaves. A leaf may be
+    /// any positive AIG node, and is treated as an independent input. Returns
+    /// `None` if a reachable PI is not covered by the leaves.
+    pub fn truth_table(&self, output: AigLit, leaves: &[AigLit]) -> Option<u16> {
+        if leaves.len() > 4 || output.node_index() >= self.nodes.len() {
+            return None;
+        }
+        let mask = truth_mask(leaves.len());
+        let mut values = HashMap::from([(0, 0)]);
+        for (i, leaf) in leaves.iter().enumerate() {
+            if leaf.is_inverted()
+                || leaf.node_index() >= self.nodes.len()
+                || leaf.node_index() == 0
+                || values
+                    .insert(
+                        leaf.node_index(),
+                        [0xaaaa, 0xcccc, 0xf0f0, 0xff00][i] & mask,
+                    )
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        let mut stack = vec![(output.node_index(), false)];
+        while let Some((node, ready)) = stack.pop() {
+            if values.contains_key(&node) {
+                continue;
+            }
+            let AigNode::And(a, b) = self.nodes[node] else {
+                return None;
+            };
+            if ready {
+                let read = |lit: AigLit| {
+                    values[&lit.node_index()] ^ if lit.is_inverted() { mask } else { 0 }
+                };
+                values.insert(node, read(a) & read(b));
+            } else {
+                stack.extend([
+                    (node, true),
+                    (a.node_index(), false),
+                    (b.node_index(), false),
+                ]);
+            }
+        }
+        Some(values[&output.node_index()] ^ if output.is_inverted() { mask } else { 0 })
+    }
+
+    /// Compact to nodes reachable from `pos`. Old literals must be translated
+    /// through the returned (positive node) map, then have their phase reapplied.
+    pub fn sweep(&mut self) -> Vec<Option<AigLit>> {
+        let mut reachable = vec![false; self.nodes.len()];
+        self.mark_reachable(self.pos.iter().copied(), &mut reachable);
+        let mut remap = vec![None; self.nodes.len()];
+        remap[0] = Some(AigLit::FALSE);
+        let mut compact = Self::default();
+        for (i, node) in self.nodes.iter().enumerate().skip(1) {
+            if reachable[i] {
+                remap[i] = Some(match *node {
+                    AigNode::Pi(pi) => compact.add_pi(pi),
+                    AigNode::And(a, b) => {
+                        compact.add_and(translate(&remap, a), translate(&remap, b))
+                    }
+                    AigNode::Const0 => unreachable!(),
+                });
+            }
+        }
+        compact.pos = self.pos.iter().map(|&lit| translate(&remap, lit)).collect();
+        *self = compact;
+        remap
+    }
+
+    fn mark_reachable(&self, roots: impl IntoIterator<Item = AigLit>, reachable: &mut [bool]) {
+        let mut stack: Vec<_> = roots.into_iter().collect();
+        while let Some(lit) = stack.pop() {
+            let i = lit.node_index();
+            if !std::mem::replace(&mut reachable[i], true)
+                && let AigNode::And(a, b) = self.nodes[i]
+            {
+                stack.extend([a, b]);
+            }
+        }
+    }
+}
+
+fn translate(remap: &[Option<AigLit>], lit: AigLit) -> AigLit {
+    AigLit(remap[lit.node_index()].unwrap().0 ^ (lit.0 & 1))
+}
+
+fn truth_mask(n: usize) -> u16 {
+    ((1_u32 << (1 << n)) - 1) as u16
 }
 
 #[derive(Debug, Error)]

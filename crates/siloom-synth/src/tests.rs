@@ -1,0 +1,430 @@
+use super::*;
+use siloom_ir::{CellId, ConstBit, NetId, PortDir, Signal, TopPort};
+
+fn port(nl: &mut Netlist, name: &str, dir: PortDir, nets: &[NetId]) {
+    nl.top_ports.push(TopPort {
+        name: name.into(),
+        dir,
+        bits: nets.iter().copied().map(Signal::Net).collect(),
+    });
+}
+
+fn design(n: usize) -> (Netlist, Vec<NetId>) {
+    let mut nl = Netlist::new("top");
+    let inputs: Vec<_> = (0..n).map(|i| nl.add_net(format!("x{i}"))).collect();
+    port(&mut nl, "x", PortDir::Input, &inputs);
+    (nl, inputs)
+}
+
+fn lut(nl: &mut Netlist, name: &str, pins: &[NetId], init: &str) -> (CellId, NetId) {
+    let n = pins.len();
+    let cell = nl.add_cell(name, &format!("LUT{n}"));
+    nl.cells[cell.0 as usize]
+        .params
+        .insert("INIT".into(), init.into());
+    for (i, &net) in pins.iter().enumerate() {
+        nl.connect(cell, &format!("I{i}"), PortDir::Input, net)
+            .unwrap();
+    }
+    let out = nl.add_net(format!("{name}.out"));
+    nl.connect(cell, "F", PortDir::Output, out).unwrap();
+    (cell, out)
+}
+
+fn compare(a: &Netlist, b: &Netlist) -> EquivalenceResult {
+    ConeEquivOracle::default().check_combinational(a, b)
+}
+
+fn lut_depth(nl: &Netlist, output: NetId) -> usize {
+    let Some(driver) = &nl.nets[output.0 as usize].driver else {
+        return 0;
+    };
+    let cell = &nl.cells[driver.cell.0 as usize];
+    1 + cell
+        .ports
+        .iter()
+        .filter_map(|pin| match (pin.dir, pin.signal) {
+            (PortDir::Input, Signal::Net(net)) => Some(lut_depth(nl, net)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn aig_strashes_folds_and_sweeps() {
+    let mut aig = Aig::default();
+    let a = aig.add_pi(0);
+    let b = aig.add_pi(1);
+    assert_eq!(aig.add_pi(0), a);
+    let dead = aig.add_pi(2);
+    let dead = aig.add_and(dead, b);
+    let ab = aig.add_and(a, b);
+    assert_eq!(aig.add_and(b, a), ab);
+    assert_eq!(aig.add_and(a, a), a);
+    assert_eq!(aig.add_and(a, a.inv()), AigLit::FALSE);
+    assert_eq!(aig.add_and(a, AigLit::FALSE), AigLit::FALSE);
+    assert_eq!(aig.add_and(a, AigLit::TRUE), a);
+    assert_eq!(aig.add_and(a, ab), ab);
+    assert_eq!(aig.add_and(a.inv(), ab.inv()), a.inv());
+    assert_eq!(aig.add_and(a.inv(), ab), AigLit::FALSE);
+    aig.pos.push(ab.inv());
+    let remap = aig.sweep();
+    assert!(remap[dead.node_index()].is_none());
+    assert_eq!(aig.nodes().len(), 4);
+    let a = remap[a.node_index()].unwrap();
+    let b = remap[b.node_index()].unwrap();
+    assert_eq!(aig.add_and(b, a), aig.pos[0].inv());
+    assert_eq!(aig.truth_table(aig.pos[0], &[a, b]), Some(0b0111));
+    assert_eq!(aig.truth_table(aig.pos[0], &[a]), None);
+}
+
+#[test]
+fn shannon_decomposes_every_three_input_table_and_selected_four_input_tables() {
+    let mut aig = Aig::default();
+    let pis = [aig.add_pi(0), aig.add_pi(1), aig.add_pi(2), aig.add_pi(3)];
+    for (inputs, tables) in [
+        (&pis[..3], (0..=255).collect::<Vec<_>>()),
+        (&pis[..], vec![0, 1, 0x8000, 0xb319, 0x6996, u16::MAX]),
+    ] {
+        for table in tables {
+            let lit = aig.add_lut(inputs, table);
+            assert_eq!(aig.truth_table(lit, inputs), Some(table));
+        }
+    }
+    let xor = aig.add_lut(&[pis[0], pis[0]], 0b0110);
+    assert_eq!(xor, AigLit::FALSE);
+}
+
+#[test]
+fn mapper_removes_redundant_luts() {
+    let (mut nl, x) = design(4);
+    let (_, na) = lut(&mut nl, "not_a", &x[..1], "01");
+    let (_, a) = lut(&mut nl, "recover_a", &[na], "01");
+    let (_, mux) = lut(&mut nl, "mux_aa", &[a, x[0], x[2]], "8'hca");
+    let (_, ab) = lut(&mut nl, "ab", &[mux, x[1]], "0x8");
+    let (_, zero) = lut(&mut nl, "xor_self", &[x[3], x[3]], "0110");
+    let (_, out) = lut(&mut nl, "out", &[ab, zero], "0110");
+    port(&mut nl, "y", PortDir::Output, &[out]);
+    let expected = nl.clone();
+    AigLutMapper.run(&mut nl).unwrap();
+    assert_eq!((expected.cells.len(), lut_depth(&expected, out)), (6, 5));
+    assert_eq!((nl.cells.len(), lut_depth(&nl, out)), (1, 1));
+    assert_eq!(nl.interner.resolve(nl.cells[0].kind), "LUT2");
+    assert_eq!(nl.cells[0].params["INIT"], "1000");
+    assert_eq!(compare(&expected, &nl), EquivalenceResult::Verified);
+}
+
+#[test]
+fn cut_mapper_collapses_cascades_to_minimum_depth_and_keeps_family_ports() {
+    let (mut nl, x) = design(6);
+    let mut y = x[0];
+    for (i, &b) in x.iter().enumerate().skip(1) {
+        (_, y) = lut(&mut nl, &format!("and{i}"), &[y, b], "1000");
+    }
+    port(&mut nl, "y", PortDir::Output, &[y]);
+    let original = nl.clone();
+    AigLutMapper.run(&mut nl).unwrap();
+    assert_eq!((original.cells.len(), lut_depth(&original, y)), (5, 5));
+    assert_eq!((nl.cells.len(), lut_depth(&nl, y)), (2, 2));
+    assert_eq!(compare(&original, &nl), EquivalenceResult::Verified);
+    let root = &nl.nets[y.0 as usize].driver.as_ref().unwrap();
+    assert_eq!(nl.interner.resolve(root.port), "F");
+}
+
+#[test]
+fn cuts_cross_lut_port_conventions_and_reuse_a_boundary_driver() {
+    let (mut nl, x) = design(6);
+    let (_, tmp) = lut(&mut nl, "tmp", &x[..2], "1000");
+    let (_, shared) = lut(&mut nl, "shared", &[tmp, x[2]], "1000");
+    let (out, y) = lut(&mut nl, "out", &[shared, x[3], x[4], x[5]], "0x8000");
+    let o = nl.interner.intern("O");
+    nl.cells[out.0 as usize].ports.last_mut().unwrap().port = o;
+    nl.nets[y.0 as usize].driver.as_mut().unwrap().port = o;
+    port(&mut nl, "y", PortDir::Output, &[shared, y]);
+    let original = nl.clone();
+    AigLutMapper.run(&mut nl).unwrap();
+    assert_eq!(nl.cells.len(), 2);
+    assert_eq!(nl.nets[y.0 as usize].driver.as_ref().unwrap().port, o);
+    assert_eq!(nl.nets[shared.0 as usize].users.len(), 1);
+    assert_eq!(compare(&original, &nl), EquivalenceResult::Verified);
+}
+
+#[test]
+fn sb_carry_and_flip_flop_are_fixed_boundaries() {
+    let (mut nl, x) = design(4);
+    let (_, tmp) = lut(&mut nl, "tmp", &x[..1], "01");
+    let (_, carry_in) = lut(&mut nl, "carry_in", &[tmp], "01");
+    let carry = nl.add_cell("carry", "SB_CARRY");
+    let c = nl.add_net("c");
+    nl.connect(carry, "CI", PortDir::Input, carry_in).unwrap();
+    nl.connect(carry, "I0", PortDir::Input, x[1]).unwrap();
+    nl.connect(carry, "I1", PortDir::Input, x[2]).unwrap();
+    nl.connect(carry, "CO", PortDir::Output, c).unwrap();
+    let ff = nl.add_cell("ff", "SB_DFF");
+    let q = nl.add_net("q");
+    nl.connect(ff, "D", PortDir::Input, c).unwrap();
+    nl.connect(ff, "C", PortDir::Input, x[3]).unwrap();
+    nl.connect(ff, "Q", PortDir::Output, q).unwrap();
+    port(&mut nl, "y", PortDir::Output, &[q]);
+    let original = nl.clone();
+    AigLutMapper.run(&mut nl).unwrap();
+    assert_eq!(nl.cells.len(), 3);
+    for cell in &nl.cells[..2] {
+        let before = original
+            .cells
+            .iter()
+            .find(|c| c.hier_name == cell.hier_name)
+            .unwrap();
+        assert_eq!(before.ports, cell.ports);
+    }
+    assert_eq!(compare(&original, &nl), EquivalenceResult::Verified);
+}
+
+#[test]
+fn ice40_lut_retains_primitive_and_init_convention() {
+    let (mut nl, x) = design(1);
+    let y = nl.add_net("y");
+    let sb = nl.add_cell("sb", "SB_LUT4");
+    nl.connect(sb, "O", PortDir::Output, y).unwrap();
+    nl.connect(sb, "I0", PortDir::Input, x[0]).unwrap();
+    for pin in ["I1", "I2", "I3"] {
+        nl.connect_signal(sb, pin, PortDir::Input, Signal::Const(ConstBit::Zero))
+            .unwrap();
+    }
+    nl.cells[sb.0 as usize]
+        .params
+        .insert("LUT_INIT".into(), "16'h5555".into());
+    port(&mut nl, "y", PortDir::Output, &[y]);
+    let expected = nl.clone();
+    AigLutMapper.run(&mut nl).unwrap();
+    assert_eq!(nl.interner.resolve(nl.cells[0].kind), "SB_LUT4");
+    assert_eq!(nl.cells[0].params["LUT_INIT"], "0101010101010101");
+    assert_eq!(nl.cells[0].ports.len(), 5);
+    assert_eq!(compare(&expected, &nl), EquivalenceResult::Verified);
+}
+
+#[test]
+fn mapper_preserves_fixed_cells_and_provenance_oracle_checks_flop_inputs() {
+    let (mut nl, x) = design(3);
+    let ib = nl.add_cell("ibuf", "IBUF");
+    let buffered = nl.add_net("buffered");
+    nl.connect(ib, "I", PortDir::Input, x[0]).unwrap();
+    nl.connect(ib, "O", PortDir::Output, buffered).unwrap();
+    let (_, tmp) = lut(&mut nl, "tmp", &[buffered], "01");
+    let (root, d) = lut(&mut nl, "d", &[tmp], "01");
+    let q = nl.add_net("q");
+    let ff = nl.add_cell("ff", "DFF");
+    nl.connect(ff, "D", PortDir::Input, d).unwrap();
+    nl.connect(ff, "CLK", PortDir::Input, x[1]).unwrap();
+    nl.connect(ff, "Q", PortDir::Output, q).unwrap();
+    nl.cells[ff.0 as usize]
+        .attrs
+        .insert("keep".into(), "1".into());
+    let (_, y) = lut(&mut nl, "y", &[q, x[2]], "0110");
+    let ob = nl.add_cell("obuf", "OBUF");
+    let pad = nl.add_net("pad");
+    nl.connect(ob, "I", PortDir::Input, y).unwrap();
+    nl.connect(ob, "O", PortDir::Output, pad).unwrap();
+    port(&mut nl, "pad", PortDir::Output, &[pad]);
+    let span = nl.provenance.parse_yosys_src("top.v:1.2-1.3")[0];
+    nl.provenance.attach_cell_span(ff, span);
+    nl.provenance.attach_cell_span(root, span);
+    nl.provenance.attach_net_span(d, span);
+    let expected = nl.clone();
+    AigLutMapper.run(&mut nl).unwrap();
+    assert_eq!(compare(&expected, &nl), EquivalenceResult::Verified);
+    for &id in &[ff, ib, ob] {
+        let mut original = expected.cells[id.0 as usize].clone();
+        let after = nl
+            .cells
+            .iter()
+            .find(|c| c.hier_name == original.hier_name)
+            .unwrap();
+        original.id = after.id;
+        assert_eq!(&original, after);
+    }
+    let flop = nl.cells.iter().find(|c| c.hier_name == "ff").unwrap().id;
+    let root = nl.nets[d.0 as usize].driver.as_ref().unwrap().cell;
+    assert_eq!(
+        nl.provenance.cell_spans(flop),
+        nl.provenance.cell_spans(root)
+    );
+    assert_eq!(nl.provenance.cell_spans(root), nl.provenance.net_spans(d));
+    nl.cells[root.0 as usize]
+        .params
+        .insert("INIT".into(), "01".into());
+    assert!(
+        matches!(compare(&expected, &nl), EquivalenceResult::Counterexample(details) if details.contains("ff.D differs"))
+    );
+}
+
+#[test]
+fn unknown_cells_are_fixed_by_mapper_and_not_verified_by_oracle() {
+    let (mut nl, x) = design(1);
+    let (_, tmp) = lut(&mut nl, "tmp", &x, "01");
+    let (_, in_net) = lut(&mut nl, "feed", &[tmp], "01");
+    let opaque = nl.add_cell("opaque", "UNKNOWN");
+    let out_net = nl.add_net("opaque.out");
+    nl.connect(opaque, "IN", PortDir::Input, in_net).unwrap();
+    nl.connect(opaque, "OUT", PortDir::Output, out_net).unwrap();
+    nl.cells[opaque.0 as usize]
+        .params
+        .insert("mode".into(), "2".into());
+    let (_, y) = lut(&mut nl, "y", &[out_net], "01");
+    port(&mut nl, "y", PortDir::Output, &[y]);
+    let mut fixed = nl.cells[opaque.0 as usize].clone();
+    AigLutMapper.run(&mut nl).unwrap();
+    fixed.id = CellId(0);
+    assert_eq!(nl.cells[0], fixed);
+    assert!(nl.nets[in_net.0 as usize].driver.is_some());
+    assert!(
+        matches!(compare(&nl, &nl), EquivalenceResult::NotVerified(reason) if reason.contains("UNKNOWN"))
+    );
+}
+
+#[test]
+fn oracle_reports_init_flip_with_concrete_assignment() {
+    let (mut a, x) = design(2);
+    let (_, y) = lut(&mut a, "out", &x, "0110");
+    port(&mut a, "y", PortDir::Output, &[y]);
+    let mut b = a.clone();
+    b.cells[0].params.insert("INIT".into(), "0100".into());
+    assert_eq!(
+        compare(&a, &b),
+        EquivalenceResult::Counterexample(
+            "y[0] differs: reference=1, candidate=0; inputs: x[0]=1, x[1]=0".into()
+        )
+    );
+}
+
+#[test]
+fn oracle_rejects_loops_even_if_lut_has_constant_truth_table() {
+    let (mut nl, x) = design(1);
+    let y = nl.add_net("y");
+    let c = nl.add_cell("loop", "LUT1");
+    nl.cells[0].params.insert("INIT".into(), "00".into());
+    nl.connect(c, "I0", PortDir::Input, y).unwrap();
+    nl.connect(c, "F", PortDir::Output, y).unwrap();
+    port(&mut nl, "y", PortDir::Output, &x);
+    assert!(
+        matches!(compare(&nl, &nl), EquivalenceResult::NotVerified(reason) if reason.contains("loop"))
+    );
+    assert!(AigLutMapper.run(&mut nl).is_err());
+}
+
+fn wide_and(n: usize, reverse: bool, last_init: &str) -> Netlist {
+    let (mut nl, mut x) = design(n);
+    if reverse {
+        x.reverse();
+    }
+    let mut v = x[0];
+    for (i, &b) in x.iter().enumerate().skip(1) {
+        let init = if i + 1 == n { last_init } else { "1000" };
+        (_, v) = lut(&mut nl, &format!("and{i}"), &[v, b], init);
+    }
+    port(&mut nl, "y", PortDir::Output, &[v]);
+    nl
+}
+
+#[test]
+fn oracle_exercises_sat_unsat_and_budget_exhaustion_for_large_cones() {
+    let a = wide_and(16, false, "1000");
+    let b = wide_and(16, true, "1000");
+    assert_eq!(compare(&a, &b), EquivalenceResult::Verified);
+    assert!(
+        matches!(ConeEquivOracle::new(0).check_combinational(&a, &b), EquivalenceResult::NotVerified(reason) if reason.contains("SAT budget"))
+    );
+    let changed = wide_and(16, true, "0010");
+    assert!(
+        matches!(compare(&a, &changed), EquivalenceResult::Counterexample(reason) if reason.contains("x[15]=1") && reason.contains("x[0]="))
+    );
+}
+
+#[test]
+fn oracle_exhausts_fourteen_input_table_without_sat_budget() {
+    let a = wide_and(14, false, "1000");
+    let reordered = wide_and(14, true, "1000");
+    let oracle = ConeEquivOracle::new(0);
+    assert_eq!(
+        oracle.check_combinational(&a, &reordered),
+        EquivalenceResult::Verified
+    );
+    let b = wide_and(14, true, "0000");
+    assert!(
+        matches!(oracle.check_combinational(&a, &b), EquivalenceResult::Counterexample(reason)
+        if (0..14).all(|i| reason.contains(&format!("x[{i}]=1"))))
+    );
+}
+
+#[test]
+fn oracle_matches_top_pins_across_net_renumbering_and_preserves_input_aliases() {
+    let (mut a, x) = design(2);
+    port(&mut a, "alias", PortDir::Input, &x[..1]);
+    let (_, y) = lut(&mut a, "out", &x, "1000");
+    port(&mut a, "y", PortDir::Output, &[y]);
+    let mut b = Netlist::new("top");
+    let b1 = b.add_net("x1");
+    let b0 = b.add_net("x0");
+    port(&mut b, "alias", PortDir::Input, &[b0]);
+    port(&mut b, "x", PortDir::Input, &[b0, b1]);
+    let (_, y) = lut(&mut b, "out", &[b0, b1], "1000");
+    port(&mut b, "y", PortDir::Output, &[y]);
+    assert_eq!(compare(&a, &b), EquivalenceResult::Verified);
+    b.cells[0].params.insert("INIT".into(), "0000".into());
+    assert!(
+        matches!(compare(&a, &b), EquivalenceResult::Counterexample(reason) if reason.contains("alias[0]=1, x[0]=1, x[1]=1"))
+    );
+    b.top_ports[0].bits[0] = Signal::Net(b1);
+    assert!(matches!(compare(&a, &b), EquivalenceResult::NotVerified(_)));
+}
+
+#[test]
+fn deterministic_lut_network_fuzz() {
+    let mut rng = 0xd1b5_4a32_d192_ed03_u64;
+    let mut random = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng as u32 as usize
+    };
+    let (mut before, mut after) = (0, 0);
+    for n in 4..=8 {
+        for case in 0..20 {
+            let (mut nl, mut nets) = design(n);
+            for i in 0..18 {
+                let k = 1 + (random() % 4);
+                let inputs: Vec<_> = (0..k).map(|_| nets[random() % nets.len()]).collect();
+                let pattern = (random() as u16) & truth_mask(k);
+                let (_, out) = lut(
+                    &mut nl,
+                    &format!("lut_{i}"),
+                    &inputs,
+                    &format!("{pattern:0width$b}", width = 1 << k),
+                );
+                nets.push(out);
+            }
+            port(&mut nl, "y", PortDir::Output, &nets[nets.len() - 3..]);
+            let mut a = nl.clone();
+            let mut b = nl.clone();
+            AigLutMapper.run(&mut a).unwrap();
+            AigLutMapper.run(&mut b).unwrap();
+            before += nl.cells.len();
+            after += a.cells.len();
+            assert_eq!(a.cells, b.cells);
+            assert_eq!(a.nets.len(), b.nets.len());
+            for (a, b) in a.nets.iter().zip(&b.nets) {
+                assert_eq!(
+                    (&a.hier_name, &a.driver, &a.users),
+                    (&b.hier_name, &b.driver, &b.users)
+                );
+            }
+            assert_eq!(
+                compare(&nl, &a),
+                EquivalenceResult::Verified,
+                "n={n} case={case}"
+            );
+        }
+    }
+    eprintln!("100 fuzz networks: {before} -> {after} LUTs");
+}
