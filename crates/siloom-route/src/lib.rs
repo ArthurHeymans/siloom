@@ -1,13 +1,23 @@
-//! Deterministic negotiated-congestion Dijkstra router (fixed-point integer
-//! costs, explicit tie-breaking, atomic publication on success).
+//! Deterministic negotiated-congestion A* router (fixed-point integer costs,
+//! explicit tie-breaking, optional fixed-point per-net timing criticality, and
+//! atomic publication on success).
 
 use siloom_ir::NetId;
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PipId, PlacedRouted, WireId};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap};
 use thiserror::Error;
 
 const COST_SCALE: i64 = 1024;
+
+/// Fixed-point criticality scale: `0` = slack-rich, `1000` = fully critical.
+pub const CRITICALITY_SCALE: u32 = 1000;
+/// Effective criticality cap so congestion is never ignored completely and
+/// PathFinder negotiation still converges for fully critical nets.
+const CRITICALITY_CAP: i64 = 990;
+/// The A* heuristic charges `min_pip_delay / HEURISTIC_TILES_PER_HOP` per tile
+/// of Manhattan distance (Gowin/iCE40 fabric wires span at most ~8 tiles).
+const HEURISTIC_TILES_PER_HOP: i64 = 4;
 
 #[derive(Debug, Error)]
 pub enum RouteError {
@@ -27,8 +37,356 @@ pub trait Router: Send + Sync {
     ) -> Result<(), RouteError>;
 }
 
-/// Deterministic PathFinder router using fixed-point integer costs and
-/// guaranteed-admissible Dijkstra (`h = 0`) as the Gate-0 reference.
+/// One routable net: driver wire, sink wires, and effective criticality.
+#[derive(Debug, Clone)]
+struct NetSpec {
+    id: NetId,
+    drv: WireId,
+    sinks: Vec<WireId>,
+    /// Effective fixed-point criticality in `0..=CRITICALITY_CAP`.
+    crit: i64,
+}
+
+/// Deterministic routing order: most critical first, then `NetId`.
+fn route_order(a: &NetSpec) -> (Reverse<i64>, NetId) {
+    (Reverse(a.crit), a.id)
+}
+
+/// Collect routable nets in `NetId` order.
+fn collect_nets(
+    db: &dyn DeviceView,
+    packed: &PackedDesign,
+    pr: &PlacedRouted,
+    net_criticality: &BTreeMap<NetId, u32>,
+) -> Result<Vec<NetSpec>, RouteError> {
+    let netlist = &packed.netlist;
+    let mut out = Vec::new();
+    for net in &netlist.nets {
+        let Some(drv) = &net.driver else {
+            continue;
+        };
+        if net.users.is_empty() {
+            continue;
+        }
+        let drv_bel = pr.cell_to_bel[&drv.cell];
+        let drv_port = packed.physical_pin(drv.cell, netlist.interner.resolve(drv.port));
+        let drv_wire =
+            db.bel_pin_wire(drv_bel, drv_port)
+                .ok_or_else(|| RouteError::MissingPin {
+                    net: net.id,
+                    pin: drv_port.to_owned(),
+                })?;
+        let mut sinks = Vec::with_capacity(net.users.len());
+        for u in &net.users {
+            let u_bel = pr.cell_to_bel[&u.cell];
+            let u_port = packed.physical_pin(u.cell, netlist.interner.resolve(u.port));
+            let u_wire = db
+                .bel_pin_wire(u_bel, u_port)
+                .ok_or_else(|| RouteError::MissingPin {
+                    net: net.id,
+                    pin: u_port.to_owned(),
+                })?;
+            sinks.push(u_wire);
+        }
+        let crit = net_criticality.get(&net.id).map_or(0, |&c| {
+            i64::from(c.min(CRITICALITY_SCALE)).min(CRITICALITY_CAP)
+        });
+        out.push(NetSpec {
+            id: net.id,
+            drv: drv_wire,
+            sinks,
+            crit,
+        });
+    }
+    Ok(out)
+}
+
+/// Per-search dense scratch arrays (reset lazily via a touched list / stamps),
+/// replacing per-sink `HashMap`s; results are independent of reuse history.
+struct Scratch {
+    dist: Vec<i64>,
+    parent: Vec<(WireId, PipId)>,
+    touched: Vec<WireId>,
+    tree_stamp: Vec<u32>,
+    stamp: u32,
+    heap: BinaryHeap<(Reverse<i64>, Reverse<WireId>, i64)>,
+}
+
+impl Scratch {
+    fn new(num_wires: usize) -> Self {
+        Self {
+            dist: vec![i64::MAX; num_wires],
+            parent: vec![(WireId(0), PipId(0)); num_wires],
+            touched: Vec::new(),
+            tree_stamp: vec![0; num_wires],
+            stamp: 0,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn reset_dist(&mut self) {
+        for w in self.touched.drain(..) {
+            self.dist[w.0 as usize] = i64::MAX;
+        }
+        self.heap.clear();
+    }
+
+    fn relax(&mut self, w: WireId, g: i64) -> bool {
+        let d = &mut self.dist[w.0 as usize];
+        if g < *d {
+            if *d == i64::MAX {
+                self.touched.push(w);
+            }
+            *d = g;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Fixed-point congestion / delay cost model shared by all routers.
+#[derive(Clone, Copy)]
+struct CostModel<'a> {
+    present_use: &'a [u32],
+    history_fp: &'a [i64],
+    pres_fac_fp: i64,
+    /// Heuristic cost per tile of Manhattan distance.
+    h_per_tile: i64,
+}
+
+impl CostModel<'_> {
+    /// Cost of entering wire `v` through a PIP with max delay `base`.
+    ///
+    /// `crit = 0` reproduces the pure negotiated-congestion cost exactly;
+    /// higher criticality blends in the raw (congestion-free) delay term.
+    fn step(&self, v: WireId, base: i64, in_tree: bool, crit: i64) -> i64 {
+        let delay = base.saturating_mul(COST_SCALE);
+        if in_tree {
+            return delay;
+        }
+        let occ = i64::from(self.present_use[v.0 as usize]);
+        let hist = COST_SCALE + self.history_fp[v.0 as usize];
+        let pres = COST_SCALE.saturating_add(self.pres_fac_fp.saturating_mul(occ));
+        // base * (hist/SCALE) * (pres/SCALE) * SCALE
+        let cong = base
+            .saturating_mul(hist)
+            .saturating_mul(pres)
+            .saturating_div(COST_SCALE);
+        if crit == 0 {
+            return cong;
+        }
+        let s = i64::from(CRITICALITY_SCALE);
+        let mixed = (i128::from(crit) * i128::from(delay)
+            + i128::from(s - crit) * i128::from(cong))
+            / i128::from(s);
+        i64::try_from(mixed).unwrap_or(i64::MAX)
+    }
+
+    fn heuristic(&self, db: &dyn DeviceView, w: WireId, target: Option<(i32, i32)>) -> i64 {
+        match (target, db.wire_coord(w)) {
+            (Some((tx, ty)), Some(c)) => {
+                let d = i64::from((i32::from(c.x) - tx).unsigned_abs())
+                    + i64::from((i32::from(c.y) - ty).unsigned_abs());
+                d.saturating_mul(self.h_per_tile)
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// `min_pip_delay * COST_SCALE / HEURISTIC_TILES_PER_HOP` (deterministic, device-derived).
+fn heuristic_per_tile(db: &dyn DeviceView) -> i64 {
+    let mut min_base = i64::MAX;
+    for p in 0..db.num_pips() {
+        if let Some(d) = db.pip_delay(PipId(p as u32)) {
+            min_base = min_base.min(d.max.0.max(1) as i64);
+        }
+    }
+    if min_base == i64::MAX {
+        return 0;
+    }
+    min_base * COST_SCALE / HEURISTIC_TILES_PER_HOP
+}
+
+/// Route one net as a Steiner tree of A* searches (sinks in netlist order,
+/// lowest `(f, WireId)` popped first so ties break deterministically).
+fn route_net(
+    db: &dyn DeviceView,
+    spec: &NetSpec,
+    cost: &CostModel<'_>,
+    s: &mut Scratch,
+) -> Option<Vec<PipId>> {
+    s.stamp = s.stamp.wrapping_add(1);
+    if s.stamp == 0 {
+        s.tree_stamp.iter_mut().for_each(|t| *t = 0);
+        s.stamp = 1;
+    }
+    let stamp = s.stamp;
+    let mut tree: Vec<WireId> = vec![spec.drv];
+    s.tree_stamp[spec.drv.0 as usize] = stamp;
+    let mut net_pips: Vec<PipId> = Vec::new();
+
+    for &target in &spec.sinks {
+        if s.tree_stamp[target.0 as usize] == stamp {
+            continue;
+        }
+        s.reset_dist();
+        let tcoord = db
+            .wire_coord(target)
+            .map(|c| (i32::from(c.x), i32::from(c.y)));
+        for &tw in &tree {
+            s.relax(tw, 0);
+            let h = cost.heuristic(db, tw, tcoord);
+            s.heap.push((Reverse(h), Reverse(tw), 0));
+        }
+
+        let mut found = false;
+        while let Some((_, Reverse(u), g_u)) = s.heap.pop() {
+            if g_u > s.dist[u.0 as usize] {
+                continue;
+            }
+            if u == target {
+                found = true;
+                break;
+            }
+            let Some(downhill) = db.wire_downhill_pips(u) else {
+                continue;
+            };
+            for &pip_id in downhill {
+                let (Some(v), Some(delay)) = (db.pip_dst(pip_id), db.pip_delay(pip_id)) else {
+                    continue;
+                };
+                let base = delay.max.0.max(1) as i64;
+                let in_tree = s.tree_stamp[v.0 as usize] == stamp;
+                let cand = g_u.saturating_add(cost.step(v, base, in_tree, spec.crit));
+                if s.relax(v, cand) {
+                    s.parent[v.0 as usize] = (u, pip_id);
+                    let f = cand.saturating_add(cost.heuristic(db, v, tcoord));
+                    s.heap.push((Reverse(f), Reverse(v), cand));
+                }
+            }
+        }
+        if !found {
+            s.reset_dist();
+            return None;
+        }
+
+        let mut cur = target;
+        while s.tree_stamp[cur.0 as usize] != stamp {
+            let (prev, pip_id) = s.parent[cur.0 as usize];
+            net_pips.push(pip_id);
+            s.tree_stamp[cur.0 as usize] = stamp;
+            tree.push(cur);
+            cur = prev;
+        }
+    }
+    s.reset_dist();
+    net_pips.sort_unstable();
+    net_pips.dedup();
+    Some(net_pips)
+}
+
+/// Wires occupied by a routed net (driver + every PIP endpoint), sorted.
+fn net_used_wires(db: &dyn DeviceView, drv: WireId, pips: &[PipId]) -> Vec<WireId> {
+    let mut used = Vec::with_capacity(2 * pips.len() + 1);
+    used.push(drv);
+    for &pid in pips {
+        if let (Some(s), Some(d)) = (db.pip_src(pid), db.pip_dst(pid)) {
+            used.push(s);
+            used.push(d);
+        }
+    }
+    used.sort_unstable();
+    used.dedup();
+    used
+}
+
+/// Shared negotiated-congestion state.
+struct RouteState {
+    present_use: Vec<u32>,
+    history_fp: Vec<i64>,
+    net_wires: BTreeMap<NetId, Vec<WireId>>,
+    staged_pips: BTreeMap<NetId, Vec<PipId>>,
+}
+
+impl RouteState {
+    fn new(num_wires: usize) -> Self {
+        Self {
+            present_use: vec![0; num_wires],
+            history_fp: vec![0; num_wires],
+            net_wires: BTreeMap::new(),
+            staged_pips: BTreeMap::new(),
+        }
+    }
+
+    fn rip_up(&mut self, net: NetId) {
+        if let Some(old) = self.net_wires.remove(&net) {
+            for w in old {
+                let u = &mut self.present_use[w.0 as usize];
+                *u = u.saturating_sub(1);
+            }
+        }
+    }
+
+    fn commit(&mut self, db: &dyn DeviceView, spec: &NetSpec, pips: Vec<PipId>) {
+        let used = net_used_wires(db, spec.drv, &pips);
+        for &w in &used {
+            self.present_use[w.0 as usize] += 1;
+        }
+        self.net_wires.insert(spec.id, used);
+        self.staged_pips.insert(spec.id, pips);
+    }
+
+    fn cost(&self, pres_fac_fp: i64, h_per_tile: i64) -> CostModel<'_> {
+        CostModel {
+            present_use: &self.present_use,
+            history_fp: &self.history_fp,
+            pres_fac_fp,
+            h_per_tile,
+        }
+    }
+
+    /// Serially rip up and reroute `spec` against the live state.
+    fn reroute(
+        &mut self,
+        db: &dyn DeviceView,
+        spec: &NetSpec,
+        pres_fac_fp: i64,
+        h_per_tile: i64,
+        scratch: &mut Scratch,
+        iter: usize,
+    ) -> Result<(), RouteError> {
+        self.rip_up(spec.id);
+        let pips = route_net(db, spec, &self.cost(pres_fac_fp, h_per_tile), scratch)
+            .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
+        self.commit(db, spec, pips);
+        Ok(())
+    }
+
+    /// Whether `net` must be (re)routed: never routed yet, or touching an over-used wire.
+    /// Nets with legal routes keep them (incremental PathFinder, as nextpnr `router2`).
+    fn needs_reroute(&self, net: NetId) -> bool {
+        self.net_wires
+            .get(&net)
+            .is_none_or(|ws| ws.iter().any(|w| self.present_use[w.0 as usize] > 1))
+    }
+
+    /// Update history; return the number of over-used wires.
+    fn update_history(&mut self) -> usize {
+        let mut congested = 0usize;
+        for (h, &occ) in self.history_fp.iter_mut().zip(&self.present_use) {
+            if occ > 1 {
+                congested += 1;
+                *h = h.saturating_add((COST_SCALE / 2) * i64::from(occ - 1));
+            }
+        }
+        congested
+    }
+}
+
+/// Deterministic PathFinder router using fixed-point integer costs and a
+/// deterministic A* search (distance heuristic, `(f, WireId)` tie-breaking).
 /// Never mutates `pr.net_pips` until a 0-congestion route is found.
 #[derive(Debug)]
 pub struct PathFinderRouter {
@@ -42,84 +400,41 @@ impl Default for PathFinderRouter {
 }
 
 impl PathFinderRouter {
-    fn route_net_dijkstra(
+    /// Timing-driven routing: `net_criticality` maps nets to fixed-point
+    /// criticality `0..=1000` (`CRITICALITY_SCALE`). Critical nets route first
+    /// (then `NetId` order) and weight PIP delay over congestion. An empty map
+    /// is exactly [`Router::route`].
+    pub fn route_with_criticality(
+        &self,
         db: &dyn DeviceView,
-        drv_wire: WireId,
-        sink_wires: &[WireId],
-        present_use: &[u32],
-        history_fp: &[i64],
-        pres_fac_fp: i64,
-    ) -> Option<Vec<PipId>> {
-        let mut net_pips: BTreeSet<PipId> = BTreeSet::new();
-        let mut tree_wires: BTreeSet<WireId> = BTreeSet::new();
-        tree_wires.insert(drv_wire);
+        _arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &mut PlacedRouted,
+        net_criticality: &BTreeMap<NetId, u32>,
+    ) -> Result<(), RouteError> {
+        let mut nets = collect_nets(db, packed, pr, net_criticality)?;
+        nets.sort_by_key(route_order);
+        let h_per_tile = heuristic_per_tile(db);
+        let mut st = RouteState::new(db.num_wires());
+        let mut scratch = Scratch::new(db.num_wires());
 
-        for &target in sink_wires {
-            if tree_wires.contains(&target) {
-                continue;
-            }
-            let mut dist: HashMap<WireId, i64> = HashMap::new();
-            let mut parent: HashMap<WireId, (WireId, PipId)> = HashMap::new();
-            // Explicit deterministic tie-breaker: lowest cost, then lowest WireId.
-            let mut heap: BinaryHeap<(Reverse<i64>, Reverse<WireId>)> = BinaryHeap::new();
-
-            for &tw in &tree_wires {
-                dist.insert(tw, 0);
-                heap.push((Reverse(0), Reverse(tw)));
-            }
-
-            let mut found = false;
-            while let Some((Reverse(g_u), Reverse(u))) = heap.pop() {
-                if g_u > *dist.get(&u).unwrap_or(&i64::MAX) {
-                    continue;
-                }
-                if u == target {
-                    found = true;
-                    break;
-                }
-                let Some(downhill) = db.wire_downhill_pips(u) else {
-                    continue;
-                };
-                for &pip_id in downhill {
-                    let (Some(v), Some(delay)) = (db.pip_dst(pip_id), db.pip_delay(pip_id)) else {
-                        continue;
-                    };
-                    let base = delay.max.0.max(1) as i64;
-                    let step = if tree_wires.contains(&v) {
-                        base * COST_SCALE
-                    } else {
-                        let occ = present_use[v.0 as usize] as i64;
-                        let hist = COST_SCALE + history_fp[v.0 as usize];
-                        let pres = COST_SCALE + pres_fac_fp * occ;
-                        // Fixed-point multiplication: base * (hist/SCALE) * (pres/SCALE) * SCALE
-                        base.saturating_mul(hist)
-                            .saturating_mul(pres)
-                            .saturating_div(COST_SCALE)
-                    };
-                    let cand = g_u.saturating_add(step);
-                    let cur_best = *dist.get(&v).unwrap_or(&i64::MAX);
-                    if cand < cur_best {
-                        dist.insert(v, cand);
-                        parent.insert(v, (u, pip_id));
-                        heap.push((Reverse(cand), Reverse(v)));
-                    }
+        let mut pres_fac_fp: i64 = COST_SCALE / 2; // 0.5 in fixed-point
+        for iter in 0..self.max_iters {
+            for spec in &nets {
+                if st.needs_reroute(spec.id) {
+                    st.reroute(db, spec, pres_fac_fp, h_per_tile, &mut scratch, iter)?;
                 }
             }
-
-            if !found {
-                return None;
+            if st.update_history() == 0 {
+                // Atomic publication: replace `pr.net_pips` only on complete success.
+                pr.net_pips = st.staged_pips;
+                return Ok(());
             }
-
-            let mut cur = target;
-            while !tree_wires.contains(&cur) {
-                let (prev, pip_id) = parent[&cur];
-                net_pips.insert(pip_id);
-                tree_wires.insert(cur);
-                cur = prev;
-            }
+            pres_fac_fp = pres_fac_fp.saturating_mul(3) / 2;
         }
 
-        Some(net_pips.into_iter().collect())
+        let bad = nets.first().map_or(NetId(0), |s| s.id);
+        Err(RouteError::Unroutable(bad, self.max_iters))
     }
 }
 
@@ -127,101 +442,11 @@ impl Router for PathFinderRouter {
     fn route(
         &self,
         db: &dyn DeviceView,
-        _arch: &dyn Arch,
+        arch: &dyn Arch,
         packed: &PackedDesign,
         pr: &mut PlacedRouted,
     ) -> Result<(), RouteError> {
-        let netlist = &packed.netlist;
-        let num_wires = db.num_wires();
-        let mut present_use = vec![0u32; num_wires];
-        let mut history_fp = vec![0i64; num_wires];
-        let mut net_wires: BTreeMap<NetId, Vec<WireId>> = BTreeMap::new();
-        let mut staged_pips: BTreeMap<NetId, Vec<PipId>> = BTreeMap::new();
-
-        // Collect routable nets in deterministic NetId order.
-        let mut routable: Vec<(NetId, WireId, Vec<WireId>)> = Vec::new();
-        for net in &netlist.nets {
-            let Some(drv) = &net.driver else {
-                continue;
-            };
-            if net.users.is_empty() {
-                continue;
-            }
-            let drv_bel = pr.cell_to_bel[&drv.cell];
-            let drv_port = packed.physical_pin(drv.cell, netlist.interner.resolve(drv.port));
-            let drv_wire = db
-                .bel_pin_wire(drv_bel, drv_port)
-                .ok_or_else(|| RouteError::MissingPin {
-                    net: net.id,
-                    pin: drv_port.to_owned(),
-                })?;
-
-            let mut sinks = Vec::with_capacity(net.users.len());
-            for u in &net.users {
-                let u_bel = pr.cell_to_bel[&u.cell];
-                let u_port = packed.physical_pin(u.cell, netlist.interner.resolve(u.port));
-                let u_wire = db
-                    .bel_pin_wire(u_bel, u_port)
-                    .ok_or_else(|| RouteError::MissingPin {
-                        net: net.id,
-                        pin: u_port.to_owned(),
-                    })?;
-                sinks.push(u_wire);
-            }
-            routable.push((net.id, drv_wire, sinks));
-        }
-
-        let mut pres_fac_fp: i64 = COST_SCALE / 2; // 0.5 in fixed-point
-        for iter in 0..self.max_iters {
-            for &(net_id, drv_wire, ref sinks) in &routable {
-                if let Some(old_ws) = net_wires.remove(&net_id) {
-                    for w in old_ws {
-                        present_use[w.0 as usize] = present_use[w.0 as usize].saturating_sub(1);
-                    }
-                }
-                let pips = Self::route_net_dijkstra(
-                    db,
-                    drv_wire,
-                    sinks,
-                    &present_use,
-                    &history_fp,
-                    pres_fac_fp,
-                )
-                .ok_or(RouteError::Unroutable(net_id, iter + 1))?;
-
-                let mut used = BTreeSet::new();
-                used.insert(drv_wire);
-                for &pip_id in &pips {
-                    if let (Some(src), Some(dst)) = (db.pip_src(pip_id), db.pip_dst(pip_id)) {
-                        used.insert(src);
-                        used.insert(dst);
-                    }
-                }
-                for &w in &used {
-                    present_use[w.0 as usize] += 1;
-                }
-                net_wires.insert(net_id, used.into_iter().collect());
-                staged_pips.insert(net_id, pips);
-            }
-
-            let mut congested = 0usize;
-            for (i, &occ) in present_use.iter().enumerate() {
-                if occ > 1 {
-                    congested += 1;
-                    history_fp[i] = history_fp[i]
-                        .saturating_add((COST_SCALE / 2) * (occ - 1) as i64);
-                }
-            }
-            if congested == 0 {
-                // Atomic publication: replace `pr.net_pips` only on complete success.
-                pr.net_pips = staged_pips;
-                return Ok(());
-            }
-            pres_fac_fp = pres_fac_fp.saturating_mul(3) / 2;
-        }
-
-        let bad = routable.first().map_or(NetId(0), |&(nid, _, _)| nid);
-        Err(RouteError::Unroutable(bad, self.max_iters))
+        self.route_with_criticality(db, arch, packed, pr, &BTreeMap::new())
     }
 }
 
@@ -230,7 +455,8 @@ impl Router for PathFinderRouter {
 ///
 /// Quadrant workers route strictly-contained nets against a read-only snapshot
 /// of `present_use`/`history_fp` and commit in fixed quadrant order `0..4`,
-/// followed by serial routing of boundary-crossing nets. Output is **bit-exact
+/// followed by serial routing of boundary-crossing nets. Within every bin nets
+/// route in `(criticality desc, NetId)` order. Output is **bit-exact
 /// identical** regardless of `num_threads`.
 #[derive(Debug, Clone)]
 pub struct ParallelPathFinderRouter {
@@ -247,80 +473,54 @@ impl Default for ParallelPathFinderRouter {
     }
 }
 
-impl Router for ParallelPathFinderRouter {
-    fn route(
+impl ParallelPathFinderRouter {
+    /// Timing-driven parallel routing (see [`PathFinderRouter::route_with_criticality`]).
+    pub fn route_with_criticality(
         &self,
         db: &dyn DeviceView,
         _arch: &dyn Arch,
         packed: &PackedDesign,
         pr: &mut PlacedRouted,
+        net_criticality: &BTreeMap<NetId, u32>,
     ) -> Result<(), RouteError> {
         use rayon::prelude::*;
 
-        let netlist = &packed.netlist;
+        let nets = collect_nets(db, packed, pr, net_criticality)?;
+        let first_net = nets.first().map(|s| s.id);
         let num_wires = db.num_wires();
-        let mut present_use = vec![0u32; num_wires];
-        let mut history_fp = vec![0i64; num_wires];
-        let mut net_wires: BTreeMap<NetId, Vec<WireId>> = BTreeMap::new();
-        let mut staged_pips: BTreeMap<NetId, Vec<PipId>> = BTreeMap::new();
+        let h_per_tile = heuristic_per_tile(db);
+        let mut st = RouteState::new(num_wires);
+        let mut scratch = Scratch::new(num_wires);
 
         let mid_x = db.meta().width / 2;
         let mid_y = db.meta().height / 2;
+        let classify = |w: WireId| -> u8 {
+            let c = db
+                .wire_coord(w)
+                .unwrap_or(siloom_physdb::TileCoord { x: 0, y: 0 });
+            let qx = u8::from(c.x >= mid_x);
+            let qy = u8::from(c.y >= mid_y);
+            1u8 << (qy * 2 + qx)
+        };
 
         // Partition nets deterministically into 4 spatial quadrants + 1 crossing bin.
-        type NetSpec = (NetId, WireId, Vec<WireId>);
-        let mut quad_bins: [Vec<NetSpec>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut quad_bins: [Vec<NetSpec>; 4] = Default::default();
         let mut crossing: Vec<NetSpec> = Vec::new();
-        let mut first_net: Option<NetId> = None;
-
-        for net in &netlist.nets {
-            let Some(drv) = &net.driver else { continue };
-            if net.users.is_empty() {
-                continue;
-            }
-            if first_net.is_none() {
-                first_net = Some(net.id);
-            }
-            let drv_bel = pr.cell_to_bel[&drv.cell];
-            let drv_port = packed.physical_pin(drv.cell, netlist.interner.resolve(drv.port));
-            let drv_wire = db
-                .bel_pin_wire(drv_bel, drv_port)
-                .ok_or_else(|| RouteError::MissingPin {
-                    net: net.id,
-                    pin: drv_port.to_owned(),
-                })?;
-
-            let mut sinks = Vec::with_capacity(net.users.len());
-            let mut q_mask: u8 = 0;
-            let classify_w = |w: WireId| -> u8 {
-                let c = db.wire_coord(w).unwrap_or(siloom_physdb::TileCoord { x: 0, y: 0 });
-                let qx = u8::from(c.x >= mid_x);
-                let qy = u8::from(c.y >= mid_y);
-                1u8 << (qy * 2 + qx)
-            };
-            q_mask |= classify_w(drv_wire);
-
-            for u in &net.users {
-                let u_bel = pr.cell_to_bel[&u.cell];
-                let u_port = packed.physical_pin(u.cell, netlist.interner.resolve(u.port));
-                let u_wire = db
-                    .bel_pin_wire(u_bel, u_port)
-                    .ok_or_else(|| RouteError::MissingPin {
-                        net: net.id,
-                        pin: u_port.to_owned(),
-                    })?;
-                q_mask |= classify_w(u_wire);
-                sinks.push(u_wire);
-            }
-
-            let spec = (net.id, drv_wire, sinks);
+        for spec in nets {
+            let q_mask = spec
+                .sinks
+                .iter()
+                .fold(classify(spec.drv), |m, &w| m | classify(w));
             if q_mask.count_ones() == 1 {
-                let q_idx = q_mask.trailing_zeros() as usize;
-                quad_bins[q_idx].push(spec);
+                quad_bins[q_mask.trailing_zeros() as usize].push(spec);
             } else {
                 crossing.push(spec);
             }
         }
+        for bin in &mut quad_bins {
+            bin.sort_by_key(route_order);
+        }
+        crossing.sort_by_key(route_order);
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(self.num_threads.max(1))
@@ -329,162 +529,86 @@ impl Router for ParallelPathFinderRouter {
 
         let mut pres_fac_fp: i64 = COST_SCALE / 2;
         for iter in 0..self.max_iters {
-            // 1. Rip up all quadrant nets before snapshot so each quadrant sees clean baseline.
-            for bin in &quad_bins {
-                for &(net_id, _, _) in bin {
-                    if let Some(old_ws) = net_wires.remove(&net_id) {
-                        for w in old_ws {
-                            present_use[w.0 as usize] = present_use[w.0 as usize].saturating_sub(1);
-                        }
-                    }
+            // 1. Select (from the previous iteration's congestion) and rip up the quadrant
+            //    nets to reroute before the snapshot, so each quadrant sees a clean baseline.
+            let selected: Vec<Vec<bool>> = quad_bins
+                .iter()
+                .map(|bin| bin.iter().map(|s| st.needs_reroute(s.id)).collect())
+                .collect();
+            for (bin, sel) in quad_bins.iter().zip(&selected) {
+                for (spec, _) in bin.iter().zip(sel).filter(|(_, s)| **s) {
+                    st.rip_up(spec.id);
                 }
             }
 
             // 2. Route the 4 quadrants in parallel against a shared read-only snapshot.
             //    Collect an indexed Vec<Result<...>> so error selection is deterministic in quadrant order.
-            let pres_snap = &present_use;
-            let hist_snap = &history_fp;
-            let quad_results: Vec<Result<Vec<(NetId, WireId, Vec<PipId>)>, RouteError>> =
-                pool.install(|| {
-                    quad_bins
-                        .par_iter()
-                        .map(|bin| {
-                            let mut local_use = pres_snap.clone();
-                            let mut out = Vec::with_capacity(bin.len());
-                            for &(net_id, drv_wire, ref sinks) in bin {
-                                let pips = PathFinderRouter::route_net_dijkstra(
-                                    db,
-                                    drv_wire,
-                                    sinks,
-                                    &local_use,
-                                    hist_snap,
-                                    pres_fac_fp,
-                                )
-                                .ok_or(RouteError::Unroutable(net_id, iter + 1))?;
-                                let mut used = BTreeSet::new();
-                                used.insert(drv_wire);
-                                for &pid in &pips {
-                                    if let (Some(s), Some(d)) = (db.pip_src(pid), db.pip_dst(pid)) {
-                                        used.insert(s);
-                                        used.insert(d);
-                                    }
-                                }
-                                for &w in &used {
-                                    local_use[w.0 as usize] += 1;
-                                }
-                                out.push((net_id, drv_wire, pips));
+            let pres_snap = &st.present_use;
+            let hist_snap = &st.history_fp;
+            let quad_results: Vec<Result<Vec<Vec<PipId>>, RouteError>> = pool.install(|| {
+                quad_bins
+                    .par_iter()
+                    .zip(selected.par_iter())
+                    .map(|(bin, sel)| {
+                        let mut out = Vec::with_capacity(bin.len());
+                        if !sel.contains(&true) {
+                            return Ok(out);
+                        }
+                        let mut local_use = pres_snap.clone();
+                        let mut local_scratch = Scratch::new(num_wires);
+                        for (spec, _) in bin.iter().zip(sel).filter(|(_, s)| **s) {
+                            let cost = CostModel {
+                                present_use: &local_use,
+                                history_fp: hist_snap,
+                                pres_fac_fp,
+                                h_per_tile,
+                            };
+                            let pips = route_net(db, spec, &cost, &mut local_scratch)
+                                .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
+                            for w in net_used_wires(db, spec.drv, &pips) {
+                                local_use[w.0 as usize] += 1;
                             }
-                            Ok(out)
-                        })
-                        .collect()
-                });
+                            out.push(pips);
+                        }
+                        Ok(out)
+                    })
+                    .collect()
+            });
 
             // 3. Deterministic commit of quadrants 0..4 in fixed order.
-            for res in quad_results {
-                let q_out = res?;
-                for (net_id, drv_wire, pips) in q_out {
-                    let mut used = BTreeSet::new();
-                    used.insert(drv_wire);
-                    for &pid in &pips {
-                        if let (Some(s), Some(d)) = (db.pip_src(pid), db.pip_dst(pid)) {
-                            used.insert(s);
-                            used.insert(d);
-                        }
-                    }
-                    for &w in &used {
-                        present_use[w.0 as usize] += 1;
-                    }
-                    net_wires.insert(net_id, used.into_iter().collect());
-                    staged_pips.insert(net_id, pips);
+            for ((bin, sel), res) in quad_bins.iter().zip(&selected).zip(quad_results) {
+                let routed = bin.iter().zip(sel).filter(|(_, s)| **s);
+                for ((spec, _), pips) in routed.zip(res?) {
+                    st.commit(db, spec, pips);
                 }
             }
 
             // 3b. Deterministic cross-bin symmetry breaker: if two parallel quadrants
             //     picked overlapping wires, serially reroute only the conflicting quadrant
-            //     nets in canonical NetId order so equal-cost ties cannot livelock!
-            let mut conflicted_quad: Vec<(NetId, WireId, Vec<WireId>)> = Vec::new();
-            for bin in &quad_bins {
-                for &(net_id, drv_wire, ref sinks) in bin {
-                    if let Some(ws) = net_wires.get(&net_id) {
-                        if ws.iter().any(|w| present_use[w.0 as usize] > 1) {
-                            conflicted_quad.push((net_id, drv_wire, sinks.clone()));
-                        }
-                    }
-                }
-            }
-            conflicted_quad.sort_by_key(|&(nid, _, _)| nid);
-            for (net_id, drv_wire, sinks) in conflicted_quad {
-                if let Some(old_ws) = net_wires.remove(&net_id) {
-                    for w in old_ws {
-                        present_use[w.0 as usize] = present_use[w.0 as usize].saturating_sub(1);
-                    }
-                }
-                let pips = PathFinderRouter::route_net_dijkstra(
-                    db,
-                    drv_wire,
-                    &sinks,
-                    &present_use,
-                    &history_fp,
-                    pres_fac_fp,
-                )
-                .ok_or(RouteError::Unroutable(net_id, iter + 1))?;
-                let mut used = BTreeSet::new();
-                used.insert(drv_wire);
-                for &pid in &pips {
-                    if let (Some(s), Some(d)) = (db.pip_src(pid), db.pip_dst(pid)) {
-                        used.insert(s);
-                        used.insert(d);
-                    }
-                }
-                for &w in &used {
-                    present_use[w.0 as usize] += 1;
-                }
-                net_wires.insert(net_id, used.into_iter().collect());
-                staged_pips.insert(net_id, pips);
+            //     nets in canonical (criticality, NetId) order so equal-cost ties cannot livelock!
+            let mut conflicted: Vec<&NetSpec> = quad_bins
+                .iter()
+                .flatten()
+                .filter(|spec| {
+                    st.net_wires
+                        .get(&spec.id)
+                        .is_some_and(|ws| ws.iter().any(|w| st.present_use[w.0 as usize] > 1))
+                })
+                .collect();
+            conflicted.sort_by_key(|s| route_order(s));
+            for spec in conflicted {
+                st.reroute(db, spec, pres_fac_fp, h_per_tile, &mut scratch, iter)?;
             }
 
-            // 4. Route boundary-crossing nets serially in deterministic NetId order.
-            for &(net_id, drv_wire, ref sinks) in &crossing {
-                if let Some(old_ws) = net_wires.remove(&net_id) {
-                    for w in old_ws {
-                        present_use[w.0 as usize] = present_use[w.0 as usize].saturating_sub(1);
-                    }
-                }
-                let pips = PathFinderRouter::route_net_dijkstra(
-                    db,
-                    drv_wire,
-                    sinks,
-                    &present_use,
-                    &history_fp,
-                    pres_fac_fp,
-                )
-                .ok_or(RouteError::Unroutable(net_id, iter + 1))?;
-
-                let mut used = BTreeSet::new();
-                used.insert(drv_wire);
-                for &pid in &pips {
-                    if let (Some(s), Some(d)) = (db.pip_src(pid), db.pip_dst(pid)) {
-                        used.insert(s);
-                        used.insert(d);
-                    }
-                }
-                for &w in &used {
-                    present_use[w.0 as usize] += 1;
-                }
-                net_wires.insert(net_id, used.into_iter().collect());
-                staged_pips.insert(net_id, pips);
-            }
-
-            let mut congested = 0usize;
-            for (i, &occ) in present_use.iter().enumerate() {
-                if occ > 1 {
-                    congested += 1;
-                    history_fp[i] =
-                        history_fp[i].saturating_add((COST_SCALE / 2) * (occ - 1) as i64);
+            // 4. Route boundary-crossing nets serially in deterministic order.
+            for spec in &crossing {
+                if st.needs_reroute(spec.id) {
+                    st.reroute(db, spec, pres_fac_fp, h_per_tile, &mut scratch, iter)?;
                 }
             }
-            if congested == 0 {
-                pr.net_pips = staged_pips;
+
+            if st.update_history() == 0 {
+                pr.net_pips = st.staged_pips;
                 return Ok(());
             }
             pres_fac_fp = pres_fac_fp.saturating_mul(3) / 2;
@@ -494,6 +618,18 @@ impl Router for ParallelPathFinderRouter {
             first_net.unwrap_or(NetId(0)),
             self.max_iters,
         ))
+    }
+}
+
+impl Router for ParallelPathFinderRouter {
+    fn route(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &mut PlacedRouted,
+    ) -> Result<(), RouteError> {
+        self.route_with_criticality(db, arch, packed, pr, &BTreeMap::new())
     }
 }
 
@@ -673,5 +809,224 @@ mod tests {
         .unwrap();
         archcheck(&db, &MockArch, &packed, &pr1).unwrap();
         assert_eq!(pr1.net_pips, pr4.net_pips);
+    }
+
+    /// Two nets (`n0`, `n1`) that both want the 2-PIP path through shared wire `S`;
+    /// each also has a private 4-PIP detour. Returns `(db, packed, pr, n0, n1, S)`.
+    fn contested_short_path() -> (ChipDb, PackedDesign, PlacedRouted, NetId, NetId, WireId) {
+        use siloom_physdb::{BelInfo, DelayPair, DeviceMeta, PipInfo, TileCoord, WireInfo};
+        let mut db = ChipDb {
+            meta: DeviceMeta {
+                family: "crit".into(),
+                part: "CRIT".into(),
+                package: "V".into(),
+                speed_grade: "1".into(),
+                source_version: "test".into(),
+                width: 2,
+                height: 2,
+            },
+            bels: Vec::new(),
+            wires: Vec::new(),
+            pips: Vec::new(),
+        };
+        let add_w = |db: &mut ChipDb, name: &str| -> WireId {
+            let id = WireId(db.wires.len() as u32);
+            db.wires.push(WireInfo {
+                id,
+                name: name.into(),
+                coord: TileCoord { x: 0, y: 0 },
+                uphill: Vec::new(),
+                downhill: Vec::new(),
+            });
+            id
+        };
+        let add_p = |db: &mut ChipDb, src: WireId, dst: WireId| {
+            let id = PipId(db.pips.len() as u32);
+            db.pips.push(PipInfo {
+                id,
+                src,
+                dst,
+                delay: DelayPair::uniform(100),
+            });
+            db.wires[src.0 as usize].downhill.push(id);
+            db.wires[dst.0 as usize].uphill.push(id);
+        };
+        let add_bel = |db: &mut ChipDb, pin: &str, w: WireId| -> BelId {
+            let id = BelId(db.bels.len() as u32);
+            let mut pins = BTreeMap::new();
+            pins.insert(pin.into(), w);
+            db.bels.push(BelInfo {
+                id,
+                name: format!("B{}", id.0),
+                kind: "LUT4".into(),
+                coord: TileCoord { x: 0, y: 0 },
+                z: id.0 as u16,
+                pins,
+            });
+            id
+        };
+        let short = add_w(&mut db, "S");
+        let mut nl = Netlist::new("crit");
+        let mut pr = PlacedRouted::default();
+        let mut nets = Vec::new();
+        for k in 0..2 {
+            let d = add_w(&mut db, &format!("d{k}"));
+            let s = add_w(&mut db, &format!("s{k}"));
+            add_p(&mut db, d, short);
+            add_p(&mut db, short, s);
+            let mut prev = d;
+            for j in 0..3 {
+                let w = add_w(&mut db, &format!("long{k}_{j}"));
+                add_p(&mut db, prev, w);
+                prev = w;
+            }
+            add_p(&mut db, prev, s);
+            let bd = add_bel(&mut db, "F", d);
+            let bs = add_bel(&mut db, "I0", s);
+            let cd = nl.add_cell(format!("drv{k}"), "LUT4");
+            let cs = nl.add_cell(format!("snk{k}"), "LUT4");
+            let n = nl.add_net(format!("n{k}"));
+            nl.connect(cd, "F", PortDir::Output, n).unwrap();
+            nl.connect(cs, "I0", PortDir::Input, n).unwrap();
+            pr.cell_to_bel.insert(cd, bd);
+            pr.cell_to_bel.insert(cs, bs);
+            nets.push(n);
+        }
+        (
+            db,
+            PackedDesign::from_netlist(nl),
+            pr,
+            nets[0],
+            nets[1],
+            short,
+        )
+    }
+
+    fn net_delay(db: &ChipDb, pr: &PlacedRouted, n: NetId) -> i64 {
+        pr.net_pips[&n]
+            .iter()
+            .map(|&p| i64::from(db.pip_delay(p).unwrap().max.0))
+            .sum()
+    }
+
+    #[test]
+    fn critical_net_wins_the_short_path_over_a_low_criticality_net() {
+        let (db, packed, pr0, n0, n1, short) = contested_short_path();
+        let uses_short = |pr: &PlacedRouted, n: NetId| {
+            pr.net_pips[&n]
+                .iter()
+                .any(|&p| db.pip_dst(p) == Some(short))
+        };
+
+        // Baseline (no criticality): negotiation hands `S` to n1, n0 detours.
+        let mut base = pr0.clone();
+        PathFinderRouter::default()
+            .route(&db, &MockArch, &packed, &mut base)
+            .unwrap();
+        assert!(uses_short(&base, n1) && !uses_short(&base, n0));
+        // An empty criticality map is exactly `Router::route`.
+        let mut empty = pr0.clone();
+        PathFinderRouter::default()
+            .route_with_criticality(&db, &MockArch, &packed, &mut empty, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(empty.net_pips, base.net_pips);
+
+        // Whichever net is critical takes the shorter-delay path, for both routers.
+        for (hi, lo) in [(n0, n1), (n1, n0)] {
+            let crit = BTreeMap::from([(hi, CRITICALITY_SCALE), (lo, 50)]);
+            let mut serial = pr0.clone();
+            PathFinderRouter::default()
+                .route_with_criticality(&db, &MockArch, &packed, &mut serial, &crit)
+                .unwrap();
+            archcheck(&db, &MockArch, &packed, &serial).unwrap();
+            assert!(uses_short(&serial, hi) && !uses_short(&serial, lo));
+            assert_eq!(net_delay(&db, &serial, hi), 200);
+            assert_eq!(net_delay(&db, &serial, lo), 400);
+            for threads in [1, 4] {
+                let mut par = pr0.clone();
+                ParallelPathFinderRouter {
+                    max_iters: 32,
+                    num_threads: threads,
+                }
+                .route_with_criticality(&db, &MockArch, &packed, &mut par, &crit)
+                .unwrap();
+                assert_eq!(par.net_pips, serial.net_pips, "threads={threads}");
+            }
+        }
+    }
+
+    #[test]
+    fn criticality_routing_is_bit_exact_across_1_and_4_threads() {
+        let db = ChipDb::mock_grid(8, 8);
+        let arch = MockArch;
+        let mut nl = Netlist::new("crit_par");
+        let cells: Vec<_> = (0..12)
+            .map(|i| nl.add_cell(format!("l{i}"), "LUT4"))
+            .collect();
+        let mut nets = Vec::new();
+        for i in 0..11 {
+            let n = nl.add_net(format!("n{i}"));
+            nl.connect(cells[i], "F", PortDir::Output, n).unwrap();
+            nl.connect(cells[i + 1], "I0", PortDir::Input, n).unwrap();
+            // A fanout sink on every third net to build multi-sink trees.
+            if i % 3 == 0 {
+                nl.connect(cells[(i + 5) % 12], "I1", PortDir::Input, n)
+                    .unwrap();
+            }
+            nets.push(n);
+        }
+        let packed = PackedDesign::from_netlist(nl);
+        let lut_at = |x: u16, y: u16| -> BelId {
+            db.bels
+                .iter()
+                .find(|b| b.kind == "LUT4" && b.coord.x == x && b.coord.y == y && b.z == 0)
+                .unwrap()
+                .id
+        };
+        let locs = [
+            (1, 1),
+            (2, 1),
+            (6, 1),
+            (5, 2),
+            (1, 6),
+            (2, 6),
+            (6, 6),
+            (5, 5),
+            (3, 3),
+            (4, 4),
+            (1, 4),
+            (6, 3),
+        ];
+        let mut pr0 = PlacedRouted::default();
+        for (i, &(x, y)) in locs.iter().enumerate() {
+            pr0.cell_to_bel.insert(cells[i], lut_at(x, y));
+        }
+        // Deterministic fixed-point criticalities, including ties and out-of-range values.
+        let crit: BTreeMap<NetId, u32> = nets
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (n, [1000, 0, 750, 750, 20, 5000, 999, 1, 500, 0, 300][i]))
+            .collect();
+
+        let mut serial = pr0.clone();
+        PathFinderRouter::default()
+            .route_with_criticality(&db, &arch, &packed, &mut serial, &crit)
+            .unwrap();
+        archcheck(&db, &arch, &packed, &serial).unwrap();
+
+        let mut results = Vec::new();
+        for threads in [1, 4, 1, 4] {
+            let mut pr = pr0.clone();
+            ParallelPathFinderRouter {
+                max_iters: 32,
+                num_threads: threads,
+            }
+            .route_with_criticality(&db, &arch, &packed, &mut pr, &crit)
+            .unwrap();
+            archcheck(&db, &arch, &packed, &pr).unwrap();
+            results.push(pr.net_pips);
+        }
+        assert!(results.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(results[0].len(), nets.len());
     }
 }

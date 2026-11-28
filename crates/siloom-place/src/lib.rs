@@ -236,7 +236,8 @@ impl Placer for BaselinePlacer {
             std::collections::HashMap::new();
         for idx in 0..db.num_bels() {
             let bid = BelId(idx as u32);
-            if let (Some(c), Some(z), Some(k)) = (db.bel_coord(bid), db.bel_z(bid), db.bel_kind(bid))
+            if let (Some(c), Some(z), Some(k)) =
+                (db.bel_coord(bid), db.bel_z(bid), db.bel_kind(bid))
             {
                 bel_by_loc.insert((c.x, c.y, z, k), bid);
             }
@@ -294,8 +295,7 @@ impl Placer for BaselinePlacer {
                     let m_kind = netlist
                         .interner
                         .resolve(netlist.cells[m_cell.0 as usize].kind);
-                    let Some(&m_bel) =
-                        bel_by_loc.get(&(tx as u16, ty as u16, tz as u16, m_kind))
+                    let Some(&m_bel) = bel_by_loc.get(&(tx as u16, ty as u16, tz as u16, m_kind))
                     else {
                         continue 'candidate;
                     };
@@ -323,7 +323,10 @@ impl Placer for BaselinePlacer {
                         inserted_keys.push(c);
                     }
                 }
-                if arch.check_placement_legality(db, packed, &partial_map).is_ok() {
+                if arch
+                    .check_placement_legality(db, packed, &partial_map)
+                    .is_ok()
+                {
                     for &(c, b) in &assignments {
                         if state.cell_to_bel[c.0 as usize].is_none() {
                             state.place_cell(c, b, None)?;
@@ -362,7 +365,10 @@ impl Placer for BaselinePlacer {
                         .is_some_and(|bk| arch.bel_accepts_cell(bk, kind))
                 {
                     partial_map.insert(cell.id, bid);
-                    if arch.check_placement_legality(db, packed, &partial_map).is_ok() {
+                    if arch
+                        .check_placement_legality(db, packed, &partial_map)
+                        .is_ok()
+                    {
                         chosen = Some(bid);
                         break;
                     }
@@ -381,12 +387,445 @@ impl Placer for BaselinePlacer {
     }
 }
 
+/// `(cell, bel)` pairs of one candidate unit placement.
+type Assignment = Vec<(CellId, BelId)>;
+
+/// A rigid placement unit: a relative cluster or a single unclustered cell.
+struct Unit {
+    root: CellId,
+    require_root_z: Option<u16>,
+    members: Vec<(CellId, i16, i16, i16)>,
+}
+
+/// Nets with more pins than this (clocks, constants, resets) do not steer the
+/// relocation target (they still count in the HPWL objective).
+const RELOC_MAX_NET_PINS: usize = 32;
+/// Search window (tiles, Manhattan) around the relocation target.
+const RELOC_RADIUS: i32 = 6;
+/// Max anchor BELs evaluated per unit move.
+const RELOC_MAX_ANCHORS: usize = 48;
+
+fn net_hpwl(db: &dyn DeviceView, netlist: &Netlist, st: &PhysState, ni: usize) -> u64 {
+    let net = &netlist.nets[ni];
+    let mut min_x = u16::MAX;
+    let mut max_x = 0u16;
+    let mut min_y = u16::MAX;
+    let mut max_y = 0u16;
+    let mut count = 0usize;
+    let cells = net
+        .driver
+        .iter()
+        .map(|d| d.cell)
+        .chain(net.users.iter().map(|u| u.cell));
+    for cell in cells {
+        if let Some(c) = st.cell_to_bel[cell.0 as usize].and_then(|b| db.bel_coord(b)) {
+            min_x = min_x.min(c.x);
+            max_x = max_x.max(c.x);
+            min_y = min_y.min(c.y);
+            max_y = max_y.max(c.y);
+            count += 1;
+        }
+    }
+    if count >= 2 {
+        (max_x - min_x) as u64 + (max_y - min_y) as u64
+    } else {
+        0
+    }
+}
+
+/// Shared read-only context of the rigid-unit relocation refinement.
+struct RelocCtx<'a> {
+    db: &'a dyn DeviceView,
+    arch: &'a dyn Arch,
+    packed: &'a PackedDesign,
+    cell_nets: &'a [Vec<usize>],
+    bels_by_loc: &'a std::collections::HashMap<(u16, u16, u16), Vec<BelId>>,
+    bels_by_tile: &'a std::collections::HashMap<(u16, u16), Vec<BelId>>,
+}
+
+impl RelocCtx<'_> {
+    /// Free, compatible, distinct BELs for `unit` anchored at `root_bel`.
+    fn resolve(&self, state: &PhysState, unit: &Unit, root_bel: BelId) -> Option<Assignment> {
+        let netlist = &self.packed.netlist;
+        let kind_of = |c: CellId| netlist.interner.resolve(netlist.cells[c.0 as usize].kind);
+        let rc = self.db.bel_coord(root_bel)?;
+        let rz = self.db.bel_z(root_bel)?;
+        if unit.require_root_z.is_some_and(|z| z != rz)
+            || state.bel_to_cell[root_bel.0 as usize].is_some()
+            || !self
+                .db
+                .bel_kind(root_bel)
+                .is_some_and(|bk| self.arch.bel_accepts_cell(bk, kind_of(unit.root)))
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(1 + unit.members.len());
+        out.push((unit.root, root_bel));
+        for &(m, dx, dy, dz) in &unit.members {
+            let loc = (
+                u16::try_from(i32::from(rc.x) + i32::from(dx)).ok()?,
+                u16::try_from(i32::from(rc.y) + i32::from(dy)).ok()?,
+                u16::try_from(i32::from(rz) + i32::from(dz)).ok()?,
+            );
+            let &b = self.bels_by_loc.get(&loc)?.iter().find(|&&b| {
+                state.bel_to_cell[b.0 as usize].is_none()
+                    && !out.iter().any(|&(_, ob)| ob == b)
+                    && self
+                        .db
+                        .bel_kind(b)
+                        .is_some_and(|bk| self.arch.bel_accepts_cell(bk, kind_of(m)))
+            })?;
+            out.push((m, b));
+        }
+        Some(out)
+    }
+
+    /// Deterministic integer-only simulated annealing over rigid units (moves to
+    /// free anchors within a shrinking window; Metropolis acceptance with a
+    /// fixed-point `exp`). Every accepted move keeps `check_placement_legality`.
+    fn anneal(
+        &self,
+        state: &mut PhysState,
+        partial_map: &mut BTreeMap<CellId, BelId>,
+        units: &[Unit],
+        moves_per_unit: usize,
+        seed: u64,
+    ) -> Result<(), PlaceError> {
+        const STAGES: usize = 24;
+        if units.is_empty() || moves_per_unit == 0 {
+            return Ok(());
+        }
+        let netlist = &self.packed.netlist;
+        let meta = self.db.meta();
+        let unit_nets: Vec<Vec<usize>> = units
+            .iter()
+            .map(|u| {
+                let mut nets: Vec<usize> = std::iter::once(u.root)
+                    .chain(u.members.iter().map(|m| m.0))
+                    .flat_map(|c| self.cell_nets[c.0 as usize].iter().copied())
+                    .collect();
+                nets.sort_unstable();
+                nets.dedup();
+                nets
+            })
+            .collect();
+        let root_kinds: Vec<&str> = units
+            .iter()
+            .map(|u| {
+                netlist
+                    .interner
+                    .resolve(netlist.cells[u.root.0 as usize].kind)
+            })
+            .collect();
+        let mut rng = XorShift64::new(seed);
+        let total_moves = units.len().saturating_mul(moves_per_unit);
+        let per_stage = (total_moves / STAGES).max(1);
+        let mut radius: i32 = i32::from(meta.width.max(meta.height) / 4).max(2);
+        // Temperature in Q8 HPWL units, calibrated on the first stage (`0` = unset).
+        let mut temp_q8: u64 = 0;
+        let mut calib_sum: u64 = 0;
+        let mut calib_n: u64 = 0;
+
+        for stage in 0..STAGES {
+            let greedy = stage + 1 == STAGES;
+            let mut accepted = 0usize;
+            for _ in 0..per_stage {
+                let ui = rng.below(units.len() as u64) as usize;
+                let unit = &units[ui];
+                let Some(cur) =
+                    state.cell_to_bel[unit.root.0 as usize].and_then(|b| self.db.bel_coord(b))
+                else {
+                    continue;
+                };
+                let span = (2 * radius + 1) as u64;
+                let tx = (i32::from(cur.x) + rng.below(span) as i32 - radius)
+                    .clamp(0, i32::from(meta.width) - 1);
+                let ty = (i32::from(cur.y) + rng.below(span) as i32 - radius)
+                    .clamp(0, i32::from(meta.height) - 1);
+                let Some(bels) = self.bels_by_tile.get(&(tx as u16, ty as u16)) else {
+                    continue;
+                };
+                let fits: Vec<BelId> =
+                    bels.iter()
+                        .copied()
+                        .filter(|&b| {
+                            state.bel_to_cell[b.0 as usize].is_none()
+                                && unit
+                                    .require_root_z
+                                    .is_none_or(|z| self.db.bel_z(b) == Some(z))
+                                && self.db.bel_kind(b).is_some_and(|bk| {
+                                    self.arch.bel_accepts_cell(bk, root_kinds[ui])
+                                })
+                        })
+                        .collect();
+                if fits.is_empty() {
+                    continue;
+                }
+                let anchor = fits[rng.below(fits.len() as u64) as usize];
+                let Some(assign) = self.resolve(state, unit, anchor) else {
+                    continue;
+                };
+                let nets = &unit_nets[ui];
+                let before: u64 = nets
+                    .iter()
+                    .map(|&ni| net_hpwl(self.db, netlist, state, ni))
+                    .sum();
+                let mut j = UndoJournal::default();
+                for &(c, nb) in &assign {
+                    state.place_cell(c, nb, Some(&mut j))?;
+                }
+                let after: u64 = nets
+                    .iter()
+                    .map(|&ni| net_hpwl(self.db, netlist, state, ni))
+                    .sum();
+                let accept = if after <= before {
+                    true
+                } else if greedy {
+                    false
+                } else if let Some(ratio_q8) = ((after - before) << 16).checked_div(temp_q8) {
+                    u64::from(rng.next_u32()) < exp_neg_q8(ratio_q8)
+                } else {
+                    // Calibration stage: T0 = mean uphill delta (accepts it with p = 1/e).
+                    calib_sum += after - before;
+                    calib_n += 1;
+                    false
+                };
+                if !accept {
+                    state.rollback(&mut j);
+                    continue;
+                }
+                let old: Vec<(CellId, Option<BelId>)> = assign
+                    .iter()
+                    .map(|&(c, _)| (c, partial_map.get(&c).copied()))
+                    .collect();
+                for &(c, b) in &assign {
+                    partial_map.insert(c, b);
+                }
+                if self
+                    .arch
+                    .check_placement_legality(self.db, self.packed, partial_map)
+                    .is_ok()
+                {
+                    accepted += 1;
+                } else {
+                    state.rollback(&mut j);
+                    for (c, ob) in old {
+                        match ob {
+                            Some(b) => partial_map.insert(c, b),
+                            None => partial_map.remove(&c),
+                        };
+                    }
+                }
+            }
+            if temp_q8 == 0 {
+                temp_q8 = (calib_sum * 256 / calib_n.max(1)).max(1);
+            } else {
+                temp_q8 = temp_q8 * 4 / 5;
+            }
+            // VPR-style window adaptation towards a ~44% acceptance rate.
+            let rate_pm = (accepted * 1000 / per_stage) as i32;
+            radius =
+                (radius * (560 + rate_pm) / 1000).clamp(1, i32::from(meta.width.max(meta.height)));
+        }
+        Ok(())
+    }
+
+    /// Deterministic greedy relocation passes; every accepted move strictly
+    /// lowers HPWL and keeps `check_placement_legality` satisfied.
+    fn relocate_units(
+        &self,
+        state: &mut PhysState,
+        partial_map: &mut BTreeMap<CellId, BelId>,
+        units: &[Unit],
+        passes: usize,
+    ) -> Result<(), PlaceError> {
+        let netlist = &self.packed.netlist;
+        let meta = self.db.meta();
+        for _ in 0..passes {
+            let mut improved = false;
+            for unit in units {
+                let cells: Vec<CellId> = std::iter::once(unit.root)
+                    .chain(unit.members.iter().map(|m| m.0))
+                    .collect();
+                let mut nets: Vec<usize> = cells
+                    .iter()
+                    .flat_map(|c| self.cell_nets[c.0 as usize].iter().copied())
+                    .collect();
+                nets.sort_unstable();
+                nets.dedup();
+
+                // Median of the external pins of the unit's (small) nets.
+                let mut px: Vec<u16> = Vec::new();
+                let mut py: Vec<u16> = Vec::new();
+                for &ni in &nets {
+                    let net = &netlist.nets[ni];
+                    if net.users.len() + 1 > RELOC_MAX_NET_PINS {
+                        continue;
+                    }
+                    let pins = net
+                        .driver
+                        .iter()
+                        .map(|d| d.cell)
+                        .chain(net.users.iter().map(|u| u.cell));
+                    for c in pins.filter(|c| !cells.contains(c)) {
+                        if let Some(co) =
+                            state.cell_to_bel[c.0 as usize].and_then(|b| self.db.bel_coord(b))
+                        {
+                            px.push(co.x);
+                            py.push(co.y);
+                        }
+                    }
+                }
+                if px.is_empty() {
+                    continue;
+                }
+                px.sort_unstable();
+                py.sort_unstable();
+                let (tx, ty) = (i32::from(px[px.len() / 2]), i32::from(py[py.len() / 2]));
+                let Some(cur) =
+                    state.cell_to_bel[unit.root.0 as usize].and_then(|b| self.db.bel_coord(b))
+                else {
+                    continue;
+                };
+                if (i32::from(cur.x), i32::from(cur.y)) == (tx, ty) {
+                    continue;
+                }
+
+                let mut tiles: Vec<(i32, i32, i32)> = Vec::new();
+                for y in
+                    (ty - RELOC_RADIUS).max(0)..=(ty + RELOC_RADIUS).min(i32::from(meta.height) - 1)
+                {
+                    for x in (tx - RELOC_RADIUS).max(0)
+                        ..=(tx + RELOC_RADIUS).min(i32::from(meta.width) - 1)
+                    {
+                        let d = (x - tx).abs() + (y - ty).abs();
+                        if d <= RELOC_RADIUS {
+                            tiles.push((d, y, x));
+                        }
+                    }
+                }
+                tiles.sort_unstable();
+
+                let before: u64 = nets
+                    .iter()
+                    .map(|&ni| net_hpwl(self.db, netlist, state, ni))
+                    .sum();
+                let mut scored: Vec<(u64, BelId, Assignment)> = Vec::new();
+                let mut anchors = 0usize;
+                'tiles: for &(_, y, x) in &tiles {
+                    let Some(bels) = self.bels_by_tile.get(&(x as u16, y as u16)) else {
+                        continue;
+                    };
+                    for &b in bels {
+                        let Some(assign) = self.resolve(state, unit, b) else {
+                            continue;
+                        };
+                        let mut j = UndoJournal::default();
+                        for &(c, nb) in &assign {
+                            state.place_cell(c, nb, Some(&mut j))?;
+                        }
+                        let after: u64 = nets
+                            .iter()
+                            .map(|&ni| net_hpwl(self.db, netlist, state, ni))
+                            .sum();
+                        state.rollback(&mut j);
+                        if after < before {
+                            scored.push((after, b, assign));
+                        }
+                        anchors += 1;
+                        if anchors >= RELOC_MAX_ANCHORS {
+                            break 'tiles;
+                        }
+                    }
+                }
+                scored.sort_by_key(|(after, b, _)| (*after, *b));
+                for (_, _, assign) in scored {
+                    let old: Vec<(CellId, Option<BelId>)> = assign
+                        .iter()
+                        .map(|&(c, _)| (c, partial_map.get(&c).copied()))
+                        .collect();
+                    for &(c, b) in &assign {
+                        partial_map.insert(c, b);
+                    }
+                    if self
+                        .arch
+                        .check_placement_legality(self.db, self.packed, partial_map)
+                        .is_ok()
+                    {
+                        for &(c, b) in &assign {
+                            state.place_cell(c, b, None)?;
+                        }
+                        improved = true;
+                        break;
+                    }
+                    for (c, ob) in old {
+                        match ob {
+                            Some(b) => partial_map.insert(c, b),
+                            None => partial_map.remove(&c),
+                        };
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic `xorshift64*` PRNG (placement must not depend on platform RNGs).
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9E37_79B9_7F4A_7C15 | 1)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n.max(1)
+    }
+}
+
+/// `exp(-x) * 2^32` for `x = ratio_q8 / 256`, integer-only (bit-exact everywhere).
+fn exp_neg_q8(ratio_q8: u64) -> u64 {
+    const E_NEG1_Q32: u64 = 1_580_030_169; // exp(-1) * 2^32
+    let int = ratio_q8 >> 8;
+    if int >= 24 {
+        return 0;
+    }
+    let mut v: u64 = 1 << 32;
+    for _ in 0..int {
+        v = (v * E_NEG1_Q32) >> 32;
+    }
+    // exp(-f) for f in [0, 1) via 4th-order Taylor series in Q16.
+    let f = (ratio_q8 & 0xff) << 8; // Q16
+    let one = 1u64 << 16;
+    let f2 = (f * f) >> 16;
+    let f3 = (f2 * f) >> 16;
+    let f4 = (f3 * f) >> 16;
+    let frac = (one + f2 / 2 + f4 / 24).saturating_sub(f + f3 / 6);
+    (v * frac) >> 16
+}
+
 /// Force-directed analytical placer with fixed-BEL anchors, cluster-aware
 /// nearest-BEL legalization, and transactional greedy HPWL swap refinement.
 #[derive(Debug, Clone)]
 pub struct AnalyticalPlacer {
     pub iterations: usize,
     pub refine_passes: usize,
+    /// Simulated-annealing moves per rigid unit (`0` disables annealing).
+    pub anneal_moves_per_unit: usize,
 }
 
 impl Default for AnalyticalPlacer {
@@ -394,6 +833,7 @@ impl Default for AnalyticalPlacer {
         Self {
             iterations: 30,
             refine_passes: 4,
+            anneal_moves_per_unit: 64,
         }
     }
 }
@@ -404,7 +844,7 @@ impl Placer for AnalyticalPlacer {
         db: &dyn DeviceView,
         arch: &dyn Arch,
         packed: &PackedDesign,
-        _seed: u64,
+        seed: u64,
     ) -> Result<PhysState, PlaceError> {
         let netlist = &packed.netlist;
         let n_cells = netlist.cells.len();
@@ -603,8 +1043,7 @@ impl Placer for AnalyticalPlacer {
                             && db
                                 .bel_kind(b)
                                 .is_some_and(|bk| arch.bel_accepts_cell(bk, m_kind))
-                            && state.bel_to_cell[b.0 as usize]
-                                .map_or(true, |occ| occ == m_cell)
+                            && state.bel_to_cell[b.0 as usize].map_or(true, |occ| occ == m_cell)
                             && !used.contains(&b)
                     }) else {
                         continue 'cand;
@@ -620,7 +1059,10 @@ impl Placer for AnalyticalPlacer {
                         inserted.push(c);
                     }
                 }
-                if arch.check_placement_legality(db, packed, &partial_map).is_ok() {
+                if arch
+                    .check_placement_legality(db, packed, &partial_map)
+                    .is_ok()
+                {
                     for &(c, b) in &assignments {
                         if state.cell_to_bel[c.0 as usize].is_none() {
                             state.place_cell(c, b, None)?;
@@ -643,7 +1085,12 @@ impl Placer for AnalyticalPlacer {
             }
         }
 
-        // Legalize remaining movable cells to nearest unoccupied legal BEL.
+        // Legalize remaining movable cells to the nearest unoccupied legal BEL in
+        // `(distance, BelId)` order. Compatible BELs are cached per cell kind and the
+        // (global) legality check runs in ascending order only until the first legal
+        // BEL: the same choice as an exhaustive scan with far fewer legality checks.
+        let mut kind_bels: std::collections::HashMap<&str, Vec<(BelId, f32, f32)>> =
+            std::collections::HashMap::new();
         for cell in &netlist.cells {
             if state.cell_to_bel[cell.id.0 as usize].is_some() {
                 continue;
@@ -651,33 +1098,40 @@ impl Placer for AnalyticalPlacer {
             let kind = netlist.interner.resolve(cell.kind);
             let tx = xs[cell.id.0 as usize];
             let ty = ys[cell.id.0 as usize];
-            let mut best: Option<(i64, BelId)> = None;
+            let compatible = kind_bels.entry(kind).or_insert_with(|| {
+                (0..db.num_bels())
+                    .map(|idx| BelId(idx as u32))
+                    .filter(|&b| {
+                        db.bel_kind(b)
+                            .is_some_and(|bk| arch.bel_accepts_cell(bk, kind))
+                    })
+                    .filter_map(|b| db.bel_coord(b).map(|c| (b, c.x as f32, c.y as f32)))
+                    .collect()
+            });
+            let mut order: Vec<(i64, BelId)> = compatible
+                .iter()
+                .filter(|(b, _, _)| state.bel_to_cell[b.0 as usize].is_none())
+                .map(|&(b, x, y)| {
+                    let dx = x - tx;
+                    let dy = y - ty;
+                    (((dx * dx + dy * dy) * 1024.0) as i64, b)
+                })
+                .collect();
+            order.sort_unstable();
 
-            for idx in 0..db.num_bels() {
-                if state.bel_to_cell[idx].is_some() {
-                    continue;
-                }
-                let bid = BelId(idx as u32);
-                let Some(bk) = db.bel_kind(bid) else { continue };
-                if !arch.bel_accepts_cell(bk, kind) {
-                    continue;
-                }
-                let Some(c) = db.bel_coord(bid) else { continue };
-                let dx = c.x as f32 - tx;
-                let dy = c.y as f32 - ty;
-                let dist_q = ((dx * dx + dy * dy) * 1024.0) as i64;
-                if best.is_some_and(|(bd, bb)| (dist_q, bid) >= (bd, bb)) {
-                    continue;
-                }
+            let mut chosen = None;
+            for (_, bid) in order {
                 partial_map.insert(cell.id, bid);
-                let ok = arch.check_placement_legality(db, packed, &partial_map).is_ok();
+                let ok = arch
+                    .check_placement_legality(db, packed, &partial_map)
+                    .is_ok();
                 partial_map.remove(&cell.id);
                 if ok {
-                    best = Some((dist_q, bid));
+                    chosen = Some(bid);
+                    break;
                 }
             }
-
-            let (_, bel) = best.ok_or_else(|| PlaceError::InsufficientBels {
+            let bel = chosen.ok_or_else(|| PlaceError::InsufficientBels {
                 kind: kind.to_owned(),
                 need: 1,
                 avail: 0,
@@ -685,6 +1139,55 @@ impl Placer for AnalyticalPlacer {
             state.place_cell(cell.id, bel, None)?;
             partial_map.insert(cell.id, bel);
         }
+
+        // 3b. Rigid-unit relocation refinement: move whole clusters (and single
+        //     cells) towards the median of their connections when HPWL improves.
+        let mut units: Vec<Unit> = Vec::new();
+        for cluster in &packed.clusters {
+            let fixed = std::iter::once(cluster.root)
+                .chain(cluster.members.iter().map(|m| m.0))
+                .any(|c| is_fixed[c.0 as usize]);
+            if !fixed {
+                units.push(Unit {
+                    root: cluster.root,
+                    require_root_z: cluster.require_root_z,
+                    members: cluster.members.clone(),
+                });
+            }
+        }
+        for cell in &netlist.cells {
+            if !is_fixed[cell.id.0 as usize] && !clustered_cells.contains(&cell.id) {
+                units.push(Unit {
+                    root: cell.id,
+                    require_root_z: None,
+                    members: Vec::new(),
+                });
+            }
+        }
+        let mut bels_by_tile: std::collections::HashMap<(u16, u16), Vec<BelId>> =
+            std::collections::HashMap::new();
+        for idx in 0..db.num_bels() {
+            let bid = BelId(idx as u32);
+            if let Some(c) = db.bel_coord(bid) {
+                bels_by_tile.entry((c.x, c.y)).or_default().push(bid);
+            }
+        }
+        let ctx = RelocCtx {
+            db,
+            arch,
+            packed,
+            cell_nets: &cell_nets,
+            bels_by_loc: &bels_by_loc,
+            bels_by_tile: &bels_by_tile,
+        };
+        ctx.anneal(
+            &mut state,
+            &mut partial_map,
+            &units,
+            self.anneal_moves_per_unit,
+            seed,
+        )?;
+        ctx.relocate_units(&mut state, &mut partial_map, &units, self.refine_passes)?;
 
         // 4. Local incident-net bounded greedy HPWL swap refinement using UndoJournal.
         // Each trial evaluates only the nets touched by the swapped pair (scanning pins
@@ -696,36 +1199,7 @@ impl Placer for AnalyticalPlacer {
             .filter(|cid| !is_fixed[cid.0 as usize] && !clustered_cells.contains(cid))
             .collect();
 
-        let net_hpwl = |st: &PhysState, ni: usize| -> u64 {
-            let net = &netlist.nets[ni];
-            let mut min_x = u16::MAX;
-            let mut max_x = 0u16;
-            let mut min_y = u16::MAX;
-            let mut max_y = 0u16;
-            let mut count = 0usize;
-            let mut visit = |cell: CellId| {
-                if let Some(bel) = st.cell_to_bel[cell.0 as usize] {
-                    if let Some(c) = db.bel_coord(bel) {
-                        min_x = min_x.min(c.x);
-                        max_x = max_x.max(c.x);
-                        min_y = min_y.min(c.y);
-                        max_y = max_y.max(c.y);
-                        count += 1;
-                    }
-                }
-            };
-            if let Some(drv) = &net.driver {
-                visit(drv.cell);
-            }
-            for u in &net.users {
-                visit(u.cell);
-            }
-            if count >= 2 {
-                (max_x - min_x) as u64 + (max_y - min_y) as u64
-            } else {
-                0
-            }
-        };
+        let net_hpwl = |st: &PhysState, ni: usize| net_hpwl(db, netlist, st, ni);
 
         const MAX_PARTNERS: usize = 64;
         for _ in 0..self.refine_passes {
@@ -764,7 +1238,10 @@ impl Placer for AnalyticalPlacer {
                         let bb = state.cell_to_bel[b.0 as usize].unwrap();
                         partial_map.insert(a, ba);
                         partial_map.insert(b, bb);
-                        if arch.check_placement_legality(db, packed, &partial_map).is_ok() {
+                        if arch
+                            .check_placement_legality(db, packed, &partial_map)
+                            .is_ok()
+                        {
                             improved = true;
                             continue;
                         }
@@ -800,7 +1277,9 @@ mod tests {
         let snap_b = state.bel_to_cell.clone();
 
         let mut j = UndoJournal::default();
-        state.swap_cells(CellId(0), CellId(1), Some(&mut j)).unwrap();
+        state
+            .swap_cells(CellId(0), CellId(1), Some(&mut j))
+            .unwrap();
         state.place_cell(CellId(0), BelId(3), Some(&mut j)).unwrap();
         state.rollback(&mut j);
 
@@ -920,5 +1399,127 @@ mod tests {
             .unwrap();
         assert_eq!(state.cell_to_bel[root.0 as usize], Some(BelId(0)));
         assert_eq!(state.cell_to_bel[member.0 as usize], Some(BelId(2)));
+    }
+
+    /// Two crossing chains of `LUT4 + DFF` clusters between four fixed IOBs on
+    /// a 12x12 mock grid: legalization alone strands clusters in placement order.
+    fn crossing_cluster_chains() -> (siloom_physdb::ChipDb, PackedDesign) {
+        use siloom_ir::PortDir;
+        use siloom_physdb::{ChipDb, RelativeCluster};
+        let db = ChipDb::mock_grid(12, 12);
+        let mut nl = Netlist::new("chains");
+        let mut packed_clusters = Vec::new();
+        let mut fixed = Vec::new();
+        let iob = |x: u16, y: u16| {
+            db.bels
+                .iter()
+                .find(|b| b.kind == "IOB" && b.coord.x == x && b.coord.y == y)
+                .unwrap()
+                .id
+        };
+        for (k, (src, dst)) in [((0, 0), (11, 11)), ((11, 0), (0, 11))]
+            .into_iter()
+            .enumerate()
+        {
+            let io_in = nl.add_cell(format!("in{k}"), "IOB");
+            let mut prev = nl.add_net(format!("c{k}_n0"));
+            nl.connect(io_in, "O", PortDir::Output, prev).unwrap();
+            for i in 0..8 {
+                let lut = nl.add_cell(format!("c{k}_lut{i}"), "LUT4");
+                let ff = nl.add_cell(format!("c{k}_ff{i}"), "DFF");
+                let f = nl.add_net(format!("c{k}_f{i}"));
+                let q = nl.add_net(format!("c{k}_q{i}"));
+                nl.connect(lut, "I0", PortDir::Input, prev).unwrap();
+                nl.connect(lut, "F", PortDir::Output, f).unwrap();
+                nl.connect(ff, "D", PortDir::Input, f).unwrap();
+                nl.connect(ff, "Q", PortDir::Output, q).unwrap();
+                packed_clusters.push(RelativeCluster {
+                    root: lut,
+                    require_root_z: Some(0),
+                    members: vec![(ff, 0, 0, 2)],
+                });
+                prev = q;
+            }
+            let io_out = nl.add_cell(format!("out{k}"), "IOB");
+            nl.connect(io_out, "I", PortDir::Input, prev).unwrap();
+            fixed.push((io_in, iob(src.0, src.1)));
+            fixed.push((io_out, iob(dst.0, dst.1)));
+        }
+        let mut packed = PackedDesign::from_netlist(nl);
+        packed.clusters = packed_clusters;
+        packed.fixed_bels = fixed.into_iter().collect();
+        (db, packed)
+    }
+
+    #[test]
+    fn unit_annealing_and_relocation_are_deterministic_legal_and_reduce_hpwl() {
+        use siloom_physdb::MockArch;
+        let (db, packed) = crossing_cluster_chains();
+        let arch = MockArch;
+        let unrefined = AnalyticalPlacer {
+            refine_passes: 0,
+            anneal_moves_per_unit: 0,
+            ..AnalyticalPlacer::default()
+        }
+        .place(&db, &arch, &packed, 1)
+        .unwrap();
+        let a = AnalyticalPlacer::default()
+            .place(&db, &arch, &packed, 1)
+            .unwrap();
+        let b = AnalyticalPlacer::default()
+            .place(&db, &arch, &packed, 1)
+            .unwrap();
+        assert_eq!(a.cell_to_bel, b.cell_to_bel, "same seed must be bit-exact");
+
+        let (h0, h1) = (
+            unrefined.hpwl(&db, &packed.netlist),
+            a.hpwl(&db, &packed.netlist),
+        );
+        assert!(h1 < h0, "refined HPWL {h1} should beat legalized-only {h0}");
+
+        // Fixed BELs stay put and every cluster keeps its exact relative geometry.
+        for (&c, &bel) in &packed.fixed_bels {
+            assert_eq!(a.cell_to_bel[c.0 as usize], Some(bel));
+        }
+        for cl in &packed.clusters {
+            let root = db.bels[a.cell_to_bel[cl.root.0 as usize].unwrap().0 as usize].clone();
+            assert_eq!(root.z, 0);
+            for &(m, dx, dy, dz) in &cl.members {
+                let mb = &db.bels[a.cell_to_bel[m.0 as usize].unwrap().0 as usize];
+                assert_eq!(
+                    i32::from(mb.coord.x),
+                    i32::from(root.coord.x) + i32::from(dx)
+                );
+                assert_eq!(
+                    i32::from(mb.coord.y),
+                    i32::from(root.coord.y) + i32::from(dy)
+                );
+                assert_eq!(i32::from(mb.z), i32::from(root.z) + i32::from(dz));
+            }
+        }
+        // No two cells share a BEL.
+        let mut bels: Vec<_> = a.cell_to_bel.iter().flatten().collect();
+        let n = bels.len();
+        bels.sort();
+        bels.dedup();
+        assert_eq!(bels.len(), n);
+    }
+
+    #[test]
+    fn integer_exp_matches_reference_points() {
+        // exp(-x) * 2^32 within 0.1% at a few reference points (bit-exact by construction).
+        for (x_q8, want) in [
+            (0u64, 1.0f64),
+            (128, (-0.5f64).exp()),
+            (256, (-1.0f64).exp()),
+            (640, (-2.5f64).exp()),
+        ] {
+            let got = exp_neg_q8(x_q8) as f64 / 4_294_967_296.0;
+            assert!(
+                (got - want).abs() < 1e-3 * want.max(1e-3),
+                "x={x_q8}: {got} vs {want}"
+            );
+        }
+        assert_eq!(exp_neg_q8(24 * 256), 0);
     }
 }

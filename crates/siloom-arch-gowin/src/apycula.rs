@@ -165,6 +165,42 @@ fn rc2tbrl_0(
     Some(format!("IO{edge}{idx}"))
 }
 
+/// One synthesized Gowin wide-LUT mux BEL (`MUX2_LUT5..8`) inside a logic tile.
+pub(crate) struct WideLutBel {
+    pub kind: &'static str,
+    pub name: &'static str,
+    pub z: u16,
+    pub i0: &'static str,
+    pub i1: &'static str,
+    pub o: &'static str,
+    pub s0: &'static str,
+}
+
+const fn wl(
+    kind: &'static str,
+    name: &'static str,
+    z: u16,
+    i0: &'static str,
+    i1: &'static str,
+    o: &'static str,
+    s0: &'static str,
+) -> WideLutBel {
+    WideLutBel { kind, name, z, i0, i1, o, s0 }
+}
+
+/// Wide-LUT mux BELs, pins and `z` exactly as nextpnr `gowin_arch_gen.py`
+/// (`MUX20_Z = 16`, `MUX21_Z = 18`, `MUX23_Z = 22`, `MUX27_Z = 29`).
+pub(crate) const WIDE_LUT_BELS: [WideLutBel; 8] = [
+    wl("MUX2_LUT5", "MUX0", 16, "F0", "F1", "OF0", "SEL0"),
+    wl("MUX2_LUT5", "MUX2", 20, "F2", "F3", "OF2", "SEL2"),
+    wl("MUX2_LUT5", "MUX4", 24, "F4", "F5", "OF4", "SEL4"),
+    wl("MUX2_LUT5", "MUX6", 28, "F6", "F7", "OF6", "SEL6"),
+    wl("MUX2_LUT6", "MUX1", 18, "OF2", "OF0", "OF1", "SEL1"),
+    wl("MUX2_LUT6", "MUX5", 26, "OF6", "OF4", "OF5", "SEL5"),
+    wl("MUX2_LUT7", "MUX3", 22, "OF5", "OF1", "OF3", "SEL3"),
+    wl("MUX2_LUT8", "MUX7", 29, "OF30", "OF3", "OF7", "SEL7"),
+];
+
 struct ParsedTile {
     bels: BTreeMap<String, BTreeMap<String, String>>,
     pips: BTreeMap<String, Vec<String>>,
@@ -412,6 +448,13 @@ impl GowinDevice {
                         wire2global(r as i32 + 1, c as i32 + 1, rows as i32, cols as i32, "CIN0");
                     uf.union(&a, &b);
                 }
+                // `MUX2_LUT8.I0` (`X{x}/OF30`) is the `MUX2_LUT7` output of the next
+                // logic tile (`X{x+1}/OF3`), as in nextpnr `gowin_arch_gen.py`.
+                if is_logic(r, c + 1) {
+                    let a = wire2global(r as i32 + 1, c as i32 + 1, rows as i32, cols as i32, "OF30");
+                    let b = wire2global(r as i32 + 1, c as i32 + 2, rows as i32, cols as i32, "OF3");
+                    uf.union(&a, &b);
+                }
             }
         }
 
@@ -535,6 +578,18 @@ impl GowinDevice {
                             let suffix = bname.chars().last().unwrap();
                             io_loc_map.insert(format!("{base}{suffix}"), bid);
                         }
+                    }
+                }
+
+                // Wide-LUT muxes are not Apycula BELs: synthesize them once per logic
+                // tile (8 LUTs + ALUs), exactly as nextpnr `create_logic_tiletype`.
+                if t.bels.contains_key("ALU0") && (0..8).all(|i| t.bels.contains_key(&format!("LUT{i}"))) {
+                    for wb in WIDE_LUT_BELS {
+                        let mut pins = BTreeMap::new();
+                        for (pin, wire) in [("I0", wb.i0), ("I1", wb.i1), ("O", wb.o), ("S0", wb.s0)] {
+                            pins.insert(pin.to_owned(), get_wire(r, c, wire));
+                        }
+                        push_bel(c as u16, r as u16, wb.z, wb.kind, wb.name, pins);
                     }
                 }
 

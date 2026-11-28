@@ -15,3 +15,7 @@ rkyv.workspace = true
 siloom-archive.workspace = true
 lzma-rs.workspace = true
 rmpv.workspace = true
+
+[dev-dependencies]
+siloom-place.workspace = true
+siloom-route.workspace = true

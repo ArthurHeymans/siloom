@@ -2,7 +2,7 @@
 //! - Strict `.gwdb` device graph parser (exported from Apycula) implementing [`DeviceView`].
 //! - Strict `.cst` constraint parser (`IO_LOC "port" pin;`).
 //! - `GowinArch`, `GowinPacker` (`LUT1..4`, `DFF*`, `ALU` carry chains,
-//!   `VCC`/`GND`, `IBUF`, `OBUF`), and `GowinEmitter` emitting
+//!   `MUX2_LUT5..8` wide-LUT trees, `VCC`/`GND`, `IBUF`, `OBUF`), and `GowinEmitter` emitting
 //!   `gowin_pack`-compatible PNR JSON (`NEXTPNR_BEL` + `ROUTING`).
 //! - [`GowinDb`]: device + vendor naming, implemented by the text-parsed
 //!   [`GowinDevice`] and the zero-copy `rkyv` [`GowinArchivedDevice`].
@@ -794,6 +794,147 @@ fn is_gowin_lut(kind: &str) -> bool {
     matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4")
 }
 
+/// Wide-LUT level of a `MUX2_LUT5..8` cell kind.
+pub fn gowin_mux_level(kind: &str) -> Option<u8> {
+    match kind {
+        "MUX2_LUT5" => Some(5),
+        "MUX2_LUT6" => Some(6),
+        "MUX2_LUT7" => Some(7),
+        "MUX2_LUT8" => Some(8),
+        _ => None,
+    }
+}
+
+/// Lowest legal BEL `z` of each wide-LUT level (`MUX20_Z`, `MUX21_Z`, `MUX23_Z`, `MUX27_Z`).
+fn mux_canonical_z(level: u8) -> i16 {
+    match level {
+        5 => 16,
+        6 => 18,
+        7 => 22,
+        _ => 29,
+    }
+}
+
+/// `(port, dx, dz)` of the two children of a wide-LUT mux, mirroring nextpnr
+/// `GowinPacker::pack_wideluts` (`MUX2_LUT8.I0` comes from the next tile).
+fn mux_children(level: u8) -> [(&'static str, i16, i16); 2] {
+    match level {
+        8 => [("I0", 1, -7), ("I1", 0, -7)],
+        7 => [("I0", 0, 4), ("I1", 0, -4)],
+        6 => [("I0", 0, 2), ("I1", 0, -2)],
+        _ => [("I0", 0, -16), ("I1", 0, 2 - 16)],
+    }
+}
+
+/// Position of a LUT leaf inside a wide-LUT cluster.
+#[derive(Debug, Clone, Copy)]
+struct WideLutPos {
+    cluster: usize,
+    dx: i16,
+    /// `z` offset from the cluster root.
+    dz: i16,
+    /// `z` of the LUT when the root sits at its canonical (lowest) `z`.
+    canon_z: i16,
+}
+
+/// Pack `MUX2_LUT5..8` trees into `RelativeCluster`s rooted at the widest mux
+/// (`LUT4`s -> `MUX2_LUT5` -> `MUX2_LUT6` -> `MUX2_LUT7` -> `MUX2_LUT8`).
+fn pack_wide_luts(
+    nl: &Netlist,
+    clusters: &mut Vec<RelativeCluster>,
+) -> Result<HashMap<CellId, WideLutPos>, PackError> {
+    let mut leaves: HashMap<CellId, WideLutPos> = HashMap::new();
+    let mut clustered: HashSet<CellId> = HashSet::new();
+    let mut roots: Vec<(std::cmp::Reverse<u8>, CellId)> = Vec::new();
+    for cell in &nl.cells {
+        let kind = nl.interner.resolve(cell.kind);
+        let Some(level) = gowin_mux_level(kind) else {
+            continue;
+        };
+        for p in &cell.ports {
+            let pn = nl.interner.resolve(p.port);
+            let ok = match pn {
+                "I0" | "I1" | "S0" => p.dir == PortDir::Input,
+                "O" => p.dir == PortDir::Output,
+                _ => false,
+            };
+            if !ok {
+                return Err(PackError::Failed(format!(
+                    "{kind} `{}` has unsupported port `{pn}` ({:?})",
+                    cell.hier_name, p.dir
+                )));
+            }
+        }
+        roots.push((std::cmp::Reverse(level), cell.id));
+    }
+    // Widest muxes first, then CellId order (deterministic).
+    roots.sort();
+    for (std::cmp::Reverse(level), root) in roots {
+        if clustered.contains(&root) {
+            continue;
+        }
+        let cluster_idx = clusters.len();
+        clustered.insert(root);
+        let mut members = Vec::new();
+        // DFS stack of (cell, level, dx, dz).
+        let mut stack = vec![(root, level, 0i16, 0i16)];
+        while let Some((cur, lvl, dx, dz)) = stack.pop() {
+            for (port, cdx, cdz) in mux_children(lvl) {
+                let cur_name = &nl.cells[cur.0 as usize].hier_name;
+                let net = port_net(nl, cur, port).ok_or_else(|| {
+                    PackError::Failed(format!("MUX2_LUT{lvl} `{cur_name}` has no net on `{port}`"))
+                })?;
+                let (want_kind, want_port) = if lvl == 5 {
+                    (None, "F")
+                } else {
+                    (Some(format!("MUX2_LUT{}", lvl - 1)), "O")
+                };
+                let drv = nl.nets[net.0 as usize].driver.as_ref().filter(|d| {
+                    let dk = nl.interner.resolve(nl.cells[d.cell.0 as usize].kind);
+                    nl.interner.resolve(d.port) == want_port
+                        && want_kind.as_deref().map_or(is_gowin_lut(dk), |w| w == dk)
+                });
+                let Some(drv) = drv else {
+                    return Err(PackError::Failed(format!(
+                        "MUX2_LUT{lvl} `{cur_name}`.{port} must be driven by {}.{want_port}",
+                        want_kind.as_deref().unwrap_or("LUT1..4")
+                    )));
+                };
+                let child = drv.cell;
+                if !clustered.insert(child) {
+                    return Err(PackError::Failed(format!(
+                        "wide-LUT child `{}` of `{cur_name}` is shared by another MUX2 tree",
+                        nl.cells[child.0 as usize].hier_name
+                    )));
+                }
+                let (ndx, ndz) = (dx + cdx, dz + cdz);
+                members.push((child, ndx, 0, ndz));
+                if lvl == 5 {
+                    leaves.insert(
+                        child,
+                        WideLutPos {
+                            cluster: cluster_idx,
+                            dx: ndx,
+                            dz: ndz,
+                            canon_z: mux_canonical_z(level) + ndz,
+                        },
+                    );
+                } else {
+                    stack.push((child, lvl - 1, ndx, ndz));
+                }
+            }
+        }
+        // Deterministic member order: by (dx, dz).
+        members.sort_by_key(|&(c, dx, _, dz)| (dx, dz, c));
+        clusters.push(RelativeCluster {
+            root,
+            require_root_z: None,
+            members,
+        });
+    }
+    Ok(leaves)
+}
+
 fn port_sig(nl: &Netlist, cell: CellId, port: &str) -> Option<Signal> {
     let sym = nl.interner.get(port)?;
     nl.cells[cell.0 as usize]
@@ -1248,6 +1389,15 @@ impl Arch for GowinArch {
                 max: DelayPs(400),
             },
             "VCC" | "GND" => DelayPair::uniform(0),
+            // Dedicated wide-LUT mux: data hop (`I0/I1 -> O`) is fast, select is a LUT-like path.
+            k if gowin_mux_level(k).is_some() && in_port == "S0" => DelayPair {
+                min: DelayPs(220),
+                max: DelayPs(330),
+            },
+            k if gowin_mux_level(k).is_some() => DelayPair {
+                min: DelayPs(80),
+                max: DelayPs(140),
+            },
             k if is_gowin_dff(k) => DelayPair {
                 min: DelayPs(200),
                 max: DelayPs(350),
@@ -1265,6 +1415,7 @@ impl Arch for GowinArch {
             ("DFF", k) if is_gowin_dff(k) => true,
             ("IOB", "IBUF" | "OBUF") => true,
             ("ALU", "ALU") | ("VCC", "VCC") | ("GND", "GND") => true,
+            (b, c) if gowin_mux_level(b).is_some() => b == c,
             _ => false,
         }
     }
@@ -1287,8 +1438,9 @@ struct AluPos {
     k: usize,
 }
 
-/// Gowin packer (`LUT1..4`, `ALU` carry chains, `DFF*` with `LUT+DFF` /
-/// `ALU+DFF` slice pairing, `IBUF`, `OBUF`, `VCC`/`GND`).
+/// Gowin packer (`LUT1..4`, `MUX2_LUT5..8` wide-LUT clusters, `ALU` carry
+/// chains, `DFF*` with `LUT+DFF` / `ALU+DFF` slice pairing, `IBUF`, `OBUF`,
+/// `VCC`/`GND`).
 pub struct GowinPacker<'a> {
     pub device: &'a dyn GowinDb,
     pub cst: &'a GowinCst,
@@ -1589,6 +1741,7 @@ impl Packer for GowinPacker<'_> {
             }
             match kind {
                 "LUT1" | "LUT2" | "LUT3" | "LUT4" => {}
+                k if gowin_mux_level(k).is_some() => {}
                 "ALU" => alu_cells.push(cell_id),
                 "VCC" | "GND" => {
                     let bel = self.const_bel(kind)?;
@@ -1669,6 +1822,9 @@ impl Packer for GowinPacker<'_> {
             }
         }
 
+        // Wide-LUT `MUX2_LUT5..8` trees (rooted at the widest mux, LUT4 leaves).
+        let wide_pos = pack_wide_luts(&packed_nl, &mut clusters)?;
+
         // ALU carry chains (may create `$PACKER_VCC` and carry-in/out/dummy ALUs).
         let alu_pos = pack_alu_chains(&mut packed_nl, &mut consts, &alu_cells, &mut clusters)?;
         for (kind, net) in [("VCC", consts.vcc), ("GND", consts.gnd)] {
@@ -1714,8 +1870,27 @@ impl Packer for GowinPacker<'_> {
         // Pair every remaining DFF with its driving LUT at (dx=0, dy=0, dz=+1) so `F{i} -> XD{i}`
         // connects directly in silicon. Insert a pass-through LUT1 (`INIT="10"`) when
         // `DFF.D` is not driven by an unpaired LUT1..4.
+        // A DFF fed by a wide-LUT leaf joins that leaf's cluster (`dz + 1`) when its
+        // slice has a DFF and the CLS shares kind/CLK/CE/LSR; otherwise it falls back
+        // to a pass-through LUT1 (as does a DFF fed by a mux `O`, which has no `XD` path).
         let mut paired_luts: HashSet<CellId> = HashSet::new();
+        let mut wide_cls_sigs: HashMap<(usize, i16, i16), DffSig> = HashMap::new();
         for dff_id in remaining_dffs {
+            let wide = port_net(&packed_nl, dff_id, "D")
+                .and_then(|d| packed_nl.nets[d.0 as usize].driver.as_ref())
+                .filter(|drv| packed_nl.interner.resolve(drv.port) == "F")
+                .and_then(|drv| wide_pos.get(&drv.cell).map(|p| (drv.cell, *p)))
+                .filter(|(lut, p)| !paired_luts.contains(lut) && p.canon_z / 2 < 6);
+            if let Some((lut, p)) = wide {
+                let sig = dff_sig(&packed_nl, &packed_nl.cells[dff_id.0 as usize]);
+                let key = (p.cluster, p.dx, p.canon_z / 4);
+                if wide_cls_sigs.get(&key).is_none_or(|prev| prev == &sig) {
+                    wide_cls_sigs.insert(key, sig);
+                    paired_luts.insert(lut);
+                    clusters[p.cluster].members.push((dff_id, p.dx, 0, p.dz + 1));
+                    continue;
+                }
+            }
             let (dff_name, d_net) = {
                 let dff = &packed_nl.cells[dff_id.0 as usize];
                 let d_net = port_net(&packed_nl, dff_id, "D").ok_or_else(|| {
@@ -1731,7 +1906,11 @@ impl Packer for GowinPacker<'_> {
                     let drv_cell = &packed_nl.cells[drv.cell.0 as usize];
                     let dk = packed_nl.interner.resolve(drv_cell.kind);
                     let dp = packed_nl.interner.resolve(drv.port);
-                    if is_gowin_lut(dk) && dp == "F" && !paired_luts.contains(&drv.cell) {
+                    if is_gowin_lut(dk)
+                        && dp == "F"
+                        && !paired_luts.contains(&drv.cell)
+                        && !wide_pos.contains_key(&drv.cell)
+                    {
                         Some(drv.cell)
                     } else {
                         None
@@ -2577,5 +2756,320 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.contains("\"X1Y0/ALU0\"") && a.contains("X1Y0/XD1/F1"));
         assert!(!a.contains("\"type\": \"VCC\""), "VCC/GND cells are implicit");
+    }
+
+    /// Synthetic `.gwdb` with `ntiles` 8-LUT logic tiles at `y = 0`, `x = 1..=ntiles`
+    /// (LUT0..7, DFF0..5, `F{i} -> XD{i}` PIPs) plus the wide-LUT muxes of
+    /// [`apycula::WIDE_LUT_BELS`], with `X{x}/OF30` merged into `X{x+1}/OF3`.
+    fn wide_gwdb(ntiles: u16) -> String {
+        let mut wires: Vec<String> = Vec::new();
+        let mut bels: Vec<String> = Vec::new();
+        let mut pips: Vec<String> = Vec::new();
+        let w = |x: u16, name: &str, wires: &mut Vec<String>| -> usize {
+            wires.push(format!("W {x} 0 X{x}Y0/{name}"));
+            wires.len() - 1
+        };
+        let vcc = w(0, "VCC", &mut wires);
+        let gnd = w(0, "VSS", &mut wires);
+        let of3: Vec<usize> = (1..=ntiles).map(|x| w(x, "OF3", &mut wires)).collect();
+        for x in 1..=ntiles {
+            let xi = (x - 1) as usize;
+            let mut tw: HashMap<String, usize> = HashMap::new();
+            tw.insert("OF3".into(), of3[xi]);
+            let of30 = of3.get(xi + 1).copied().unwrap_or_else(|| w(x, "OF30", &mut wires));
+            tw.insert("OF30".into(), of30);
+            for i in 0..8 {
+                for p in ["F", "OF", "SEL"] {
+                    let n = format!("{p}{i}");
+                    tw.entry(n.clone()).or_insert_with(|| w(x, &n, &mut wires));
+                }
+            }
+            let clk = w(x, "CLK0", &mut wires);
+            for i in 0..8 {
+                let abcd: Vec<usize> = ["A", "B", "C", "D"]
+                    .iter()
+                    .map(|p| w(x, &format!("{p}{i}"), &mut wires))
+                    .collect();
+                let f = tw[&format!("F{i}")];
+                bels.push(format!(
+                    "B {x} 0 {} LUT4 LUT{i} F={f} I0={} I1={} I2={} I3={}",
+                    2 * i,
+                    abcd[0],
+                    abcd[1],
+                    abcd[2],
+                    abcd[3]
+                ));
+                if i < 6 {
+                    let xd = w(x, &format!("XD{i}"), &mut wires);
+                    let q = w(x, &format!("Q{i}"), &mut wires);
+                    bels.push(format!("B {x} 0 {} DFF DFF{i} CLK={clk} D={xd} Q={q}", 2 * i + 1));
+                    pips.push(format!("P {f} {xd} {x} 0 XD{i} F{i}"));
+                }
+            }
+            for wb in &apycula::WIDE_LUT_BELS {
+                bels.push(format!(
+                    "B {x} 0 {} {} {} I0={} I1={} O={} S0={}",
+                    wb.z, wb.kind, wb.name, tw[wb.i0], tw[wb.i1], tw[wb.o], tw[wb.s0]
+                ));
+            }
+        }
+        bels.push(format!("B 0 0 900 VCC VCC V={vcc}"));
+        bels.push(format!("B 0 0 901 GND GND G={gnd}"));
+        let mut s = format!(
+            "DEVICE GW1N-9C P QFN88P C6/I5 {} 1 {} {} {}\n",
+            ntiles + 1,
+            wires.len(),
+            bels.len(),
+            pips.len()
+        );
+        for l in wires.iter().chain(&bels).chain(&pips) {
+            s.push_str(l);
+            s.push('\n');
+        }
+        s
+    }
+
+    /// Yosys-style `MUX2_LUT{level}` tree (`level = 4` is a single LUT4 leaf).
+    /// Returns the output net.
+    fn wide_tree(nl: &mut Netlist, level: u8, prefix: &str, ins: &[NetId; 4]) -> NetId {
+        let out = nl.add_net(format!("{prefix}_o"));
+        if level == 4 {
+            let lut = nl.add_cell(format!("{prefix}_lut"), "LUT4");
+            nl.cells[lut.0 as usize]
+                .params
+                .insert("INIT".into(), "1000000000000110".into());
+            for (i, &n) in ins.iter().enumerate() {
+                nl.connect(lut, &format!("I{i}"), PortDir::Input, n).unwrap();
+            }
+            nl.connect(lut, "F", PortDir::Output, out).unwrap();
+            return out;
+        }
+        let a = wide_tree(nl, level - 1, &format!("{prefix}a"), ins);
+        let b = wide_tree(nl, level - 1, &format!("{prefix}b"), ins);
+        let sel = nl.add_net(format!("{prefix}_sel"));
+        let mux = nl.add_cell(format!("{prefix}_mux"), &format!("MUX2_LUT{level}"));
+        nl.connect(mux, "I0", PortDir::Input, a).unwrap();
+        nl.connect(mux, "I1", PortDir::Input, b).unwrap();
+        nl.connect(mux, "S0", PortDir::Input, sel).unwrap();
+        nl.connect(mux, "O", PortDir::Output, out).unwrap();
+        out
+    }
+
+    /// Leaf LUT of a [`wide_tree`] reached through only `I1` (`b`) or only `I0` (`a`) inputs.
+    fn wide_leaf(nl: &Netlist, level: u8, path: &str) -> CellId {
+        cell_named(nl, &format!("t{}_lut", path.repeat(usize::from(level - 4))))
+    }
+
+    /// Wide-LUT tree of `level` plus DFFs on the all-`I1` leaf (`u_dff_leaf`),
+    /// the all-`I0` leaf (`u_dff_hi`), and the root `O` (`u_dff_out`).
+    fn wide_netlist(level: u8) -> Netlist {
+        let mut nl = Netlist::new("wide");
+        let ins = [0, 1, 2, 3].map(|i| nl.add_net(format!("in{i}")));
+        let out = wide_tree(&mut nl, level, "t", &ins);
+        let clk = nl.add_net("clk");
+        let leaf_b = net_of(&nl, wide_leaf(&nl, level, "b"), "F").unwrap();
+        let leaf_a = net_of(&nl, wide_leaf(&nl, level, "a"), "F").unwrap();
+        for (name, d) in [("u_dff_leaf", leaf_b), ("u_dff_hi", leaf_a), ("u_dff_out", out)] {
+            let q = nl.add_net(format!("{name}_q"));
+            let ff = nl.add_cell(name, "DFF");
+            nl.connect(ff, "CLK", PortDir::Input, clk).unwrap();
+            nl.connect(ff, "D", PortDir::Input, d).unwrap();
+            nl.connect(ff, "Q", PortDir::Output, q).unwrap();
+        }
+        nl
+    }
+
+    fn bel_at_z(db: &GowinDevice, x: i16, z: i16) -> BelId {
+        db.bels
+            .iter()
+            .find(|b| i16::try_from(b.coord.x) == Ok(x) && i16::try_from(b.z) == Ok(z))
+            .unwrap_or_else(|| panic!("no BEL at X{x}/z={z}"))
+            .id
+    }
+
+    /// Every mux input must sit on its child's output wire, and every DFF on
+    /// its LUT's `F -> XD` slice (in silicon these connections are hard-wired).
+    fn assert_wide_wiring(db: &GowinDevice, nl: &Netlist, map: &BTreeMap<CellId, BelId>) {
+        for cell in &nl.cells {
+            let kind = nl.interner.resolve(cell.kind);
+            if gowin_mux_level(kind).is_some() {
+                for port in ["I0", "I1"] {
+                    let n = net_of(nl, cell.id, port).unwrap();
+                    let drv = nl.nets[n.0 as usize].driver.as_ref().unwrap();
+                    let dport = nl.interner.resolve(drv.port);
+                    assert_eq!(
+                        db.bel_pin_wire(map[&cell.id], port),
+                        db.bel_pin_wire(map[&drv.cell], dport),
+                        "{}.{port} vs {}.{dport}",
+                        cell.hier_name,
+                        nl.cells[drv.cell.0 as usize].hier_name
+                    );
+                }
+            }
+        }
+        check_gowin_slice_legality(db, nl, map).unwrap();
+    }
+
+    #[test]
+    fn wide_lut_mux5_to_mux7_pack_into_hardwired_relative_clusters() {
+        let db = GowinDevice::from_gwdb(&wide_gwdb(1)).unwrap();
+        let cst = GowinCst::default();
+        let packer = GowinPacker {
+            device: &db,
+            cst: &cst,
+        };
+        for level in 5..=7u8 {
+            let packed = packer.pack(&wide_netlist(level), &db).unwrap();
+            let nl = &packed.netlist;
+            let root = cell_named(nl, "t_mux");
+            let cl = packed.clusters.iter().find(|c| c.root == root).unwrap();
+            assert_eq!(cl.require_root_z, None);
+            // 2^(L-4) LUTs + (2^(L-4) - 2) inner muxes + the leaf DFFs.
+            let leaves = 1usize << (level - 4);
+            // The all-`I0` leaf of a MUX2_LUT7 is LUT6, whose slice has no DFF.
+            let merged_dffs = if level == 7 { 1 } else { 2 };
+            assert_eq!(cl.members.len(), 2 * leaves - 2 + merged_dffs, "level {level}");
+            let leaf_dz = |leaf: CellId| cl.members.iter().find(|m| m.0 == leaf).unwrap().3;
+            let dff_leaf = cell_named(nl, "u_dff_leaf");
+            let dz = leaf_dz(wide_leaf(nl, level, "b"));
+            assert!(cl.members.contains(&(dff_leaf, 0, 0, dz + 1)));
+            let dff_hi = cell_named(nl, "u_dff_hi");
+            if level == 7 {
+                assert_eq!(leaf_dz(wide_leaf(nl, level, "a")), 12 - 22);
+                assert!(cl.members.iter().all(|m| m.0 != dff_hi));
+            } else {
+                let dz = leaf_dz(wide_leaf(nl, level, "a"));
+                assert!(cl.members.contains(&(dff_hi, 0, 0, dz + 1)));
+            }
+            // The DFF on the mux output has no `OF -> XD` path: pass-through LUT1
+            // (as is the DFF on the DFF-less LUT6 slice).
+            let mut passed = vec![("u_dff_out$pass_lut", "u_dff_out")];
+            if level == 7 {
+                passed.push(("u_dff_hi$pass_lut", "u_dff_hi"));
+            }
+            for (pass, ff) in passed {
+                let (pass, ff) = (cell_named(nl, pass), cell_named(nl, ff));
+                assert!(packed
+                    .clusters
+                    .iter()
+                    .any(|c| c.root == pass && c.members == vec![(ff, 0, 0, 1)]));
+            }
+
+            // Every legal root `z` of this level yields hard-wired, legal slices.
+            let root_zs: &[i16] = match level {
+                5 => &[16, 20, 24],
+                6 => &[18],
+                _ => &[22],
+            };
+            for &rz in root_zs {
+                let mut map = BTreeMap::new();
+                map.insert(root, bel_at_z(&db, 1, rz));
+                for &(c, dx, _, dz) in &cl.members {
+                    map.insert(c, bel_at_z(&db, 1 + dx, rz + dz));
+                }
+                assert_wide_wiring(&db, nl, &map);
+                GowinArch.check_placement_legality(&db, &packed, &map).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn wide_lut_mux8_spans_two_tiles_through_of30_node() {
+        let db = GowinDevice::from_gwdb(&wide_gwdb(2)).unwrap();
+        let cst = GowinCst::default();
+        let packer = GowinPacker {
+            device: &db,
+            cst: &cst,
+        };
+        let packed = packer.pack(&wide_netlist(8), &db).unwrap();
+        let nl = &packed.netlist;
+        let root = cell_named(nl, "t_mux");
+        let cl = packed.clusters.iter().find(|c| c.root == root).unwrap();
+        assert_eq!(cl.members.iter().filter(|m| m.1 == 1).count(), 15);
+        let mut map = BTreeMap::new();
+        map.insert(root, bel_at_z(&db, 1, 29));
+        for &(c, dx, _, dz) in &cl.members {
+            map.insert(c, bel_at_z(&db, 1 + dx, 29 + dz));
+        }
+        assert_wide_wiring(&db, nl, &map);
+        // The I0 subtree lives in the next tile: X1/OF30 == X2/OF3.
+        let i0_child = nl.nets[net_of(nl, root, "I0").unwrap().0 as usize]
+            .driver
+            .as_ref()
+            .unwrap()
+            .cell;
+        assert_eq!(db.bel_coord(map[&i0_child]).unwrap().x, 2);
+    }
+
+    #[test]
+    fn wide_lut_clusters_place_legally_and_emit_mux_bels() {
+        use siloom_place::{AnalyticalPlacer, Placer};
+        let db = GowinDevice::from_gwdb(&wide_gwdb(4)).unwrap();
+        let cst = GowinCst::default();
+        let packer = GowinPacker {
+            device: &db,
+            cst: &cst,
+        };
+        // A MUX2_LUT7 tree and an independent MUX2_LUT5 tree share the device.
+        let mut nl = wide_netlist(7);
+        let ins = [0, 1, 2, 3].map(|i| nl.add_net(format!("x{i}")));
+        wide_tree(&mut nl, 5, "s", &ins);
+        let packed = packer.pack(&nl, &db).unwrap();
+        let state = AnalyticalPlacer::default()
+            .place(&db, &GowinArch, &packed, 1)
+            .unwrap();
+        let pr = state.to_placed_routed();
+        assert_wide_wiring(&db, &packed.netlist, &pr.cell_to_bel);
+        GowinArch
+            .check_placement_legality(&db, &packed, &pr.cell_to_bel)
+            .unwrap();
+
+        let json = GowinEmitter { device: &db }
+            .emit_config(&db, &packed, &pr)
+            .unwrap();
+        let doc: Value = serde_json::from_str(&json).unwrap();
+        let cells = &doc["modules"]["wide"]["cells"];
+        let bel = cells["t_mux"]["attributes"]["NEXTPNR_BEL"].as_str().unwrap();
+        assert!(bel.ends_with("/MUX3"), "{bel}");
+        assert_eq!(cells["t_mux"]["type"], "MUX2_LUT7");
+        let s_bel = cells["s_mux"]["attributes"]["NEXTPNR_BEL"].as_str().unwrap();
+        assert!(
+            ["/MUX0", "/MUX2", "/MUX4", "/MUX6"].iter().any(|m| s_bel.ends_with(m)),
+            "{s_bel}"
+        );
+    }
+
+    #[test]
+    fn wide_lut_rejects_shared_or_mistyped_children() {
+        let db = GowinDevice::from_gwdb(&wide_gwdb(1)).unwrap();
+        let cst = GowinCst::default();
+        let packer = GowinPacker {
+            device: &db,
+            cst: &cst,
+        };
+        // Two MUX2_LUT5s reading the same LUT output cannot both own it.
+        let mut nl = wide_netlist(5);
+        let leaf = cell_named(&nl, "ta_lut");
+        let f = net_of(&nl, leaf, "F").unwrap();
+        let o = nl.add_net("o2");
+        let m2 = nl.add_cell("m2", "MUX2_LUT5");
+        nl.connect(m2, "I0", PortDir::Input, f).unwrap();
+        nl.connect(m2, "I1", PortDir::Input, f).unwrap();
+        nl.connect(m2, "O", PortDir::Output, o).unwrap();
+        let err = packer.pack(&nl, &db).unwrap_err().to_string();
+        assert!(err.contains("shared by another MUX2 tree"), "{err}");
+
+        // MUX2_LUT6 fed directly by a LUT (not a MUX2_LUT5) is not a legal tree.
+        let mut nl = wide_netlist(5);
+        let leaf = cell_named(&nl, "ta_lut");
+        let f = net_of(&nl, leaf, "F").unwrap();
+        let root_o = net_of(&nl, cell_named(&nl, "t_mux"), "O").unwrap();
+        let o = nl.add_net("o6");
+        let m6 = nl.add_cell("m6", "MUX2_LUT6");
+        nl.connect(m6, "I0", PortDir::Input, root_o).unwrap();
+        nl.connect(m6, "I1", PortDir::Input, f).unwrap();
+        nl.connect(m6, "O", PortDir::Output, o).unwrap();
+        let err = packer.pack(&nl, &db).unwrap_err().to_string();
+        assert!(err.contains("must be driven by MUX2_LUT5.O"), "{err}");
     }
 }
