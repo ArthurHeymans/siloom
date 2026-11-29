@@ -6,6 +6,7 @@
 //! targeting any [`siloom_synth::TechLibrary`] (ready for [`siloom_synth::AigLutMapper`] and
 //! [`siloom_synth::ConeEquivOracle`]).
 
+mod bsram;
 pub mod gowin_stubs;
 mod inout;
 
@@ -188,11 +189,14 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
     }
     let cfg = LowerConfig {
         top: opts.top.clone(),
-        blast_memories_up_to: Some(opts.blast_memories_up_to),
+        // When Gowin primitives are enabled, keep memories unblasted until after
+        // BSRAM inference so eligible sync RAMs map to SDPB/SDPX9B and only
+        // remaining small/multi-port arrays fall back to register blasting.
+        blast_memories_up_to: (!opts.use_gowin_alu).then_some(opts.blast_memories_up_to),
         black_box_modules: active_blackboxes.clone(),
         ..LowerConfig::default()
     };
-    let sv_nl = match comp.lower_netlist(&cfg) {
+    let mut sv_nl = match comp.lower_netlist(&cfg) {
         LowerOutcome::Lowered(nl) => nl,
         LowerOutcome::Unsupported(ds) => {
             let msg = ds
@@ -211,6 +215,26 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
             return Err(FrontendError::Lower(msg));
         }
     };
+    if opts.use_gowin_alu && !sv_nl.memories.is_empty() {
+        // Temporarily mark BSRAM-eligible memories with sentinel depth so
+        // `blast_memories` blasts only non-BSRAM memories and remaps MemIds cleanly.
+        let pre_plans = bsram::analyze_gowin_bsrams(&sv_nl);
+        let kept_depths: HashMap<String, u32> = pre_plans
+            .iter()
+            .map(|p| (p.mem_name.clone(), p.depth))
+            .collect();
+        for m in &mut sv_nl.memories {
+            if kept_depths.contains_key(&m.name) {
+                m.depth = u32::MAX;
+            }
+        }
+        sv_nl.blast_memories(opts.blast_memories_up_to);
+        for m in &mut sv_nl.memories {
+            if let Some(&orig_depth) = kept_depths.get(&m.name) {
+                m.depth = orig_depth;
+            }
+        }
+    }
     lower_sv_netlist_with_elab(&sv_nl, Some(&elab.design), &active_blackboxes, opts)
 }
 
@@ -272,12 +296,27 @@ fn lower_sv_netlist_with_elab(
     active_blackboxes: &[String],
     opts: &FrontendOptions,
 ) -> Result<Netlist, FrontendError> {
-    if !sv.memories.is_empty() {
+    let bsram_plans = if opts.use_gowin_alu && !sv.memories.is_empty() {
+        bsram::analyze_gowin_bsrams(sv)
+    } else {
+        Vec::new()
+    };
+    let inferred_mems: HashSet<svlang::netlist::MemId> =
+        bsram_plans.iter().map(|p| p.mem_id).collect();
+    if let Some(unhandled) = sv.memories.iter().find(|m| !inferred_mems.contains(&m.id)) {
         return Err(FrontendError::Unsupported(format!(
             "unblasted memory array `{}` ({}x{}) is not yet supported in bit-blasting",
-            sv.memories[0].name, sv.memories[0].depth, sv.memories[0].width
+            unhandled.name, unhandled.depth, unhandled.width
         )));
     }
+    let bsram_states: HashSet<svlang::netlist::StateId> = bsram_plans
+        .iter()
+        .flat_map(|p| p.reads.iter().map(|r| r.state_id))
+        .collect();
+    let bsram_mem_reads: HashSet<ValueId> = bsram_plans
+        .iter()
+        .flat_map(|p| p.reads.iter().map(|r| r.mem_read_vid))
+        .collect();
     let mut b = Blaster::new(&sv.top, &opts.lib, opts.use_gowin_alu)?;
 
     // 0. Identify synthetic top-level `inout` triples (`P__siloom_{in,out,oe}`)
@@ -450,9 +489,13 @@ fn lower_sv_netlist_with_elab(
             ValueKind::StateOut(sid) => state_q[sid.0 as usize].clone(),
             ValueKind::Op { op, args } => b.lower_op(op, args, v.width as usize, &val_bits)?,
             ValueKind::MemRead { .. } => {
-                return Err(FrontendError::Unsupported(
-                    "unblasted memory read is not supported".into(),
-                ));
+                if bsram_mem_reads.contains(&vid) {
+                    vec![Signal::Const(ConstBit::Zero); v.width as usize]
+                } else {
+                    return Err(FrontendError::Unsupported(
+                        "unblasted memory read is not supported".into(),
+                    ));
+                }
             }
             ValueKind::Sampled(_) => {
                 return Err(FrontendError::Unsupported(
@@ -475,8 +518,11 @@ fn lower_sv_netlist_with_elab(
         val_bits.push(bits);
     }
 
-    // 4. Emit DFF cells for every sequential state.
+    // 4. Emit DFF cells for every sequential state (skipping states absorbed into BSRAMs).
     for (si, st) in sv.states.iter().enumerate() {
+        if bsram_states.contains(&svlang::netlist::StateId(si as u32)) {
+            continue;
+        }
         let clk_spec = st.clock.expect("validated above");
         let clk_sig = val_bits[clk_spec.signal.0 as usize][0];
         if let Signal::Net(cn) = clk_sig {
@@ -578,6 +624,106 @@ fn lower_sv_netlist_with_elab(
                     };
                     b.connect(cid, &port_name, pdir, sig)?;
                 }
+            }
+        }
+    }
+
+    // 4c. Emit inferred Gowin BSRAM (`SDPB` / `SDPX9B`) primitives.
+    for plan in &bsram_plans {
+        let wr_clk = val_bits[plan.wr_clk.0 as usize][0];
+        if let Signal::Net(cn) = wr_clk {
+            b.nl.nets[cn.0 as usize].is_clock = true;
+        }
+        let wr_en = val_bits[plan.wr_en.0 as usize][0];
+        let wr_addr = &val_bits[plan.wr_addr.0 as usize];
+        let wr_data = &val_bits[plan.wr_data.0 as usize];
+        for (ri, rp) in plan.reads.iter().enumerate() {
+            let cname = if plan.reads.len() == 1 {
+                format!("{}$bsram", plan.mem_name)
+            } else {
+                format!("{}$bsram_{ri}", plan.mem_name)
+            };
+            let cid = b.nl.add_cell(cname, plan.prim_kind);
+            {
+                let params = &mut b.nl.cells[cid.0 as usize].params;
+                params.insert("BIT_WIDTH_0".into(), plan.bit_width.to_string());
+                params.insert("BIT_WIDTH_1".into(), plan.bit_width.to_string());
+                params.insert("READ_MODE".into(), "0".into());
+                params.insert("BLK_SEL_0".into(), "000".into());
+                params.insert("BLK_SEL_1".into(), "000".into());
+                params.insert("RESET_MODE".into(), "SYNC".into());
+            }
+
+            // Port A (write)
+            b.connect(cid, "CLKA", PortDir::Input, wr_clk)?;
+            b.connect(cid, "CEA", PortDir::Input, wr_en)?;
+            b.connect(cid, "RESETA", PortDir::Input, Signal::Const(ConstBit::Zero))?;
+            for k in 0..3 {
+                b.connect(
+                    cid,
+                    &format!("BLKSELA[{k}]"),
+                    PortDir::Input,
+                    Signal::Const(ConstBit::Zero),
+                )?;
+            }
+            for bit_idx in 0..14u32 {
+                let sig = if (plan.bit_width == 16 || plan.bit_width == 18) && bit_idx < 2
+                    || (plan.bit_width == 32 || plan.bit_width == 36) && bit_idx < 4
+                {
+                    Signal::Const(ConstBit::One)
+                } else if bit_idx >= plan.addr_shift
+                    && ((bit_idx - plan.addr_shift) as usize) < wr_addr.len()
+                {
+                    wr_addr[(bit_idx - plan.addr_shift) as usize]
+                } else {
+                    Signal::Const(ConstBit::Zero)
+                };
+                b.connect(cid, &format!("ADA[{bit_idx}]"), PortDir::Input, sig)?;
+            }
+            for i in 0..plan.bit_width as usize {
+                let sig = wr_data
+                    .get(i)
+                    .copied()
+                    .unwrap_or(Signal::Const(ConstBit::Zero));
+                b.connect(cid, &format!("DI[{i}]"), PortDir::Input, sig)?;
+            }
+
+            // Port B (read)
+            let rd_clk = val_bits[rp.rd_clk.0 as usize][0];
+            if let Signal::Net(cn) = rd_clk {
+                b.nl.nets[cn.0 as usize].is_clock = true;
+            }
+            let rd_en = match rp.rd_en {
+                None => Signal::Const(ConstBit::One),
+                Some((s, true)) => val_bits[s.0 as usize][0],
+                Some((s, false)) => b.not1(val_bits[s.0 as usize][0])?,
+            };
+            let rd_addr = &val_bits[rp.rd_addr.0 as usize];
+            b.connect(cid, "CLKB", PortDir::Input, rd_clk)?;
+            b.connect(cid, "CEB", PortDir::Input, rd_en)?;
+            b.connect(cid, "RESETB", PortDir::Input, Signal::Const(ConstBit::Zero))?;
+            b.connect(cid, "OCE", PortDir::Input, Signal::Const(ConstBit::One))?;
+            for k in 0..3 {
+                b.connect(
+                    cid,
+                    &format!("BLKSELB[{k}]"),
+                    PortDir::Input,
+                    Signal::Const(ConstBit::Zero),
+                )?;
+            }
+            for bit_idx in 0..14u32 {
+                let sig = if bit_idx >= plan.addr_shift
+                    && ((bit_idx - plan.addr_shift) as usize) < rd_addr.len()
+                {
+                    rd_addr[(bit_idx - plan.addr_shift) as usize]
+                } else {
+                    Signal::Const(ConstBit::Zero)
+                };
+                b.connect(cid, &format!("ADB[{bit_idx}]"), PortDir::Input, sig)?;
+            }
+            let q_bits = &state_q[rp.state_id.0 as usize];
+            for (i, &q_sig) in q_bits.iter().enumerate() {
+                b.connect(cid, &format!("DO[{i}]"), PortDir::Output, q_sig)?;
             }
         }
     }

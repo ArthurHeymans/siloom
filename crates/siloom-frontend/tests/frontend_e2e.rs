@@ -261,3 +261,51 @@ fn gowin_blackbox_rpll_inout_iobuf_and_async_negedge_dffs() {
             .any(|p| p.name == "dq" && p.dir == siloom_ir::PortDir::Inout && p.bits.len() == 2)
     );
 }
+
+#[test]
+fn gowin_infers_sdpb_bsram_for_sync_fifo_memory() {
+    let sv = r#"
+        module fifo_ram(
+            input wire clk,
+            input wire rst,
+            input wire wr_en,
+            input wire [7:0] wr_addr,
+            input wire [7:0] wr_data,
+            input wire [7:0] rd_addr,
+            output reg [7:0] rd_data
+        );
+            reg [7:0] mem [0:255];
+            always @(posedge clk) begin
+                if (!rst) begin
+                    if (wr_en)
+                        mem[wr_addr] <= wr_data;
+                    rd_data <= mem[rd_addr];
+                end
+            end
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("fifo_ram".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        blast_memories_up_to: 256,
+        use_gowin_alu: true,
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("fifo_ram.v", sv, &opts).expect("infer SDPB");
+    let sdpb_cells: Vec<_> = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "SDPB")
+        .collect();
+    assert_eq!(sdpb_cells.len(), 1, "expected 1 inferred SDPB cell");
+    assert_eq!(sdpb_cells[0].params["BIT_WIDTH_0"], "8");
+    assert_eq!(sdpb_cells[0].params["BIT_WIDTH_1"], "8");
+    assert_eq!(sdpb_cells[0].params["READ_MODE"], "0");
+    // Data array and read register were absorbed into the BSRAM — zero DFFs remain.
+    let dffs = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind).starts_with("DFF"))
+        .count();
+    assert_eq!(dffs, 0, "expected 0 DFFs after BSRAM inference, got {dffs}");
+}
