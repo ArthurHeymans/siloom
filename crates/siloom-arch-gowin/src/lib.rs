@@ -922,6 +922,125 @@ struct WideLutPos {
     canon_z: i16,
 }
 
+/// If `lut_kind`/`init` implements a 2:1 mux `sel ? d1 : d0` over `I0..I2`,
+/// return `Some((d0_port, d1_port, sel_port))`.
+fn match_mux2_lut(kind: &str, init: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    let tt: u16 = match kind {
+        "LUT3" if init.len() == 8 && init.bytes().all(|b| b == b'0' || b == b'1') => {
+            u16::from_str_radix(init, 2).ok()?
+        }
+        "LUT4" if init.len() == 16 && init.bytes().all(|b| b == b'0' || b == b'1') => {
+            let full = u16::from_str_radix(init, 2).ok()?;
+            // Must be independent of I3 (upper and lower 8 bits identical).
+            if (full >> 8) != (full & 0xff) {
+                return None;
+            }
+            full & 0xff
+        }
+        _ => return None,
+    };
+    const PORTS: [&str; 3] = ["I0", "I1", "I2"];
+    for sel in 0..3 {
+        let others: [usize; 2] = match sel {
+            0 => [1, 2],
+            1 => [0, 2],
+            _ => [0, 1],
+        };
+        for &(d0, d1) in &[(others[0], others[1]), (others[1], others[0])] {
+            let mut expected = 0u16;
+            for r in 0..8u16 {
+                let s = (r >> sel) & 1;
+                let bit = if s != 0 { (r >> d1) & 1 } else { (r >> d0) & 1 };
+                expected |= bit << r;
+            }
+            if tt == expected {
+                return Some((PORTS[d0], PORTS[d1], PORTS[sel]));
+            }
+        }
+    }
+    None
+}
+
+/// Infer Gowin hardwired wide-LUT muxes (`MUX2_LUT5`, `MUX2_LUT6`, `MUX2_LUT7`)
+/// from 2:1 mux `LUT3`/`LUT4` cells (in any input permutation) whose two data
+/// inputs are distinct single-fanout `LUT1..4` (or lower-level `MUX2_LUT*`) cells.
+fn infer_gowin_wide_muxes(nl: &mut Netlist) -> Result<(), PackError> {
+    let mut claimed: HashSet<CellId> = HashSet::new();
+    for (target_kind, child_lvl) in [
+        ("MUX2_LUT5", None),
+        ("MUX2_LUT6", Some(5u8)),
+        ("MUX2_LUT7", Some(6u8)),
+    ] {
+        let mut upgrades: Vec<(CellId, &'static str, &'static str, &'static str)> = Vec::new();
+        for ci in 0..nl.cells.len() {
+            let cid = CellId(ci as u32);
+            if claimed.contains(&cid) {
+                continue;
+            }
+            let cell = &nl.cells[ci];
+            let kind = nl.interner.resolve(cell.kind);
+            let Some(init) = cell.params.get("INIT").map(String::as_str) else {
+                continue;
+            };
+            let Some((p0, p1, ps)) = match_mux2_lut(kind, init) else {
+                continue;
+            };
+            let (Some(n0), Some(n1), Some(_ns), Some(_nf)) = (
+                port_net(nl, cid, p0),
+                port_net(nl, cid, p1),
+                port_net(nl, cid, ps),
+                port_net(nl, cid, "F"),
+            ) else {
+                continue;
+            };
+            if nl.nets[n0.0 as usize].users.len() != 1 || nl.nets[n1.0 as usize].users.len() != 1 {
+                continue;
+            }
+            let (Some(d0), Some(d1)) = (
+                nl.nets[n0.0 as usize].driver.as_ref().map(|d| d.cell),
+                nl.nets[n1.0 as usize].driver.as_ref().map(|d| d.cell),
+            ) else {
+                continue;
+            };
+            if d0 == d1 || claimed.contains(&d0) || claimed.contains(&d1) {
+                continue;
+            }
+            let child_ok = |c: CellId| {
+                let k = nl.interner.resolve(nl.cells[c.0 as usize].kind);
+                match child_lvl {
+                    None => is_gowin_lut(k),
+                    Some(lvl) => gowin_mux_level(k) == Some(lvl),
+                }
+            };
+            if child_ok(d0) && child_ok(d1) {
+                claimed.insert(d0);
+                claimed.insert(d1);
+                upgrades.push((cid, p0, p1, ps));
+            }
+        }
+        for (cid, p0, p1, ps) in upgrades {
+            let i0 = port_net(nl, cid, p0).unwrap();
+            let i1 = port_net(nl, cid, p1).unwrap();
+            let ns = port_net(nl, cid, ps).unwrap();
+            let nf = port_net(nl, cid, "F").unwrap();
+            for p in ["I0", "I1", "I2", "I3", "F"] {
+                disconnect_port(nl, cid, p);
+            }
+            nl.cells[cid.0 as usize].kind = nl.interner.intern(target_kind);
+            nl.cells[cid.0 as usize].params.remove("INIT");
+            nl.connect(cid, "I0", PortDir::Input, i0)
+                .map_err(|e| PackError::Failed(e.to_string()))?;
+            nl.connect(cid, "I1", PortDir::Input, i1)
+                .map_err(|e| PackError::Failed(e.to_string()))?;
+            nl.connect(cid, "S0", PortDir::Input, ns)
+                .map_err(|e| PackError::Failed(e.to_string()))?;
+            nl.connect(cid, "O", PortDir::Output, nf)
+                .map_err(|e| PackError::Failed(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Pack `MUX2_LUT5..8` trees into `RelativeCluster`s rooted at the widest mux
 /// (`LUT4`s -> `MUX2_LUT5` -> `MUX2_LUT6` -> `MUX2_LUT7` -> `MUX2_LUT8`).
 fn pack_wide_luts(
@@ -2491,6 +2610,8 @@ impl Packer for GowinPacker<'_> {
             pack_dsp_cell(&mut packed_nl, &mut consts, dsp)?;
         }
 
+        // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs before wide-LUT packing.
+        infer_gowin_wide_muxes(&mut packed_nl)?;
         // Wide-LUT `MUX2_LUT5..8` trees (rooted at the widest mux, LUT4 leaves).
         let wide_pos = pack_wide_luts(&packed_nl, &mut clusters)?;
 

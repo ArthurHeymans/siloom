@@ -94,6 +94,23 @@ impl AnalyticalPlacer {
     }
 }
 
+/// Estimate per-net timing criticalities (`0..=1000`) directly from a placed
+/// design using `(dx, dy)` Manhattan wire delays (O(V + E), sub-millisecond).
+///
+/// Used to seed the initial routing pass with timing priorities even when no
+/// SDC file is provided.
+pub fn placement_net_criticality(
+    db: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: &PackedDesign,
+    state: &PhysState,
+) -> BTreeMap<NetId, u32> {
+    let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
+        .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
+        .collect();
+    timing::PlacementTiming::new(arch, &packed.netlist).placement_criticality(state, &coords)
+}
+
 impl Placer for AnalyticalPlacer {
     fn place(
         &self,

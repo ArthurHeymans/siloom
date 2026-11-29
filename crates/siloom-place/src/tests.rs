@@ -196,9 +196,9 @@ fn unit_annealing_and_relocation_are_deterministic_legal_and_reduce_hpwl() {
     let (db, packed) = crossing_cluster_chains();
     let arch = MockArch;
     let unrefined = AnalyticalPlacer {
+        iterations: 0,
         refine_passes: 0,
         anneal_moves_per_unit: 0,
-        ..AnalyticalPlacer::default()
     }
     .place(&db, &arch, &packed, 1)
     .unwrap();

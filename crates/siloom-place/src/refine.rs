@@ -272,12 +272,12 @@ impl RelocCtx<'_, '_> {
         timing: Option<&PlacementTiming>,
     ) -> Result<(), PlaceError> {
         const STAGES: usize = 24;
-        const MAX_MOVES: usize = 180_000;
+        const MAX_MOVES: usize = 300_000;
         if self.netted.is_empty() || moves_per_unit == 0 {
             return Ok(());
         }
         let meta = self.ctx.db.meta();
-        let mut radius = i32::from(meta.width.max(meta.height) / 5).max(2);
+        let mut radius = i32::from(meta.width.max(meta.height) / 3).max(2);
         let mut rng = XorShift64::new(seed);
         let n = self.movable.len();
         // VPR-style N^(4/3) attempt scaling, with a cap for larger designs.

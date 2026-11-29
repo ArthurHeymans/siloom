@@ -142,7 +142,8 @@ fn incremental_timing_repair(
     report: TimingReport,
 ) -> FlowResult<(TimingReport, usize)> {
     const CRIT_THRESHOLD: u32 = 850;
-    const MAX_REPAIR_NETS: usize = 12;
+    const MAX_REPAIR_NETS: usize = 16;
+    const MAX_REPAIR_FANOUT: usize = 16;
 
     if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
         return Ok((report, 0));
@@ -150,7 +151,10 @@ fn incremental_timing_repair(
     let mut crit_nets: Vec<(u32, NetId)> = report
         .net_criticality
         .iter()
-        .filter_map(|(&nid, &c)| (c >= CRIT_THRESHOLD).then_some((c, nid)))
+        .filter_map(|(&nid, &c)| {
+            let fanout = packed.netlist.nets[nid.0 as usize].users.len();
+            (c >= CRIT_THRESHOLD && fanout <= MAX_REPAIR_FANOUT).then_some((c, nid))
+        })
         .collect();
     if crit_nets.is_empty() {
         return Ok((report, 0));
@@ -303,7 +307,9 @@ pub fn place_route_and_refine(
     let mut td_place = false;
 
     if effort == Effort::Default {
-        let (report, td_passes) = if initial.wns_ps < 0 {
+        let (report, td_passes) = if initial.wns_ps < 0
+            || (initial.worst_reg_period_ps > 0 && best_packed.netlist.cells.len() <= 4000)
+        {
             incremental_timing_repair(
                 view,
                 arch,

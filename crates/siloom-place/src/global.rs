@@ -71,59 +71,270 @@ impl SteeringNets {
     }
 }
 
+/// Solve a symmetric positive-definite sparse linear system `A x = rhs`
+/// (where `A[i, i] = diag[i]` and `A[i, j] = -w` for `(j, w)` in `off[i]`)
+/// using Jacobi-preconditioned Conjugate Gradient.
+fn solve_pcg(diag: &[f64], off: &[Vec<(usize, f64)>], rhs: &[f64], x: &mut [f64], max_iters: usize) {
+    let n = diag.len();
+    if n == 0 {
+        return;
+    }
+    let mut r = vec![0.0f64; n];
+    let mut z = vec![0.0f64; n];
+    let mut p = vec![0.0f64; n];
+    let mut ap = vec![0.0f64; n];
+
+    let mut rhs_norm2 = 0.0f64;
+    for i in 0..n {
+        let mut ax = diag[i] * x[i];
+        for &(j, w) in &off[i] {
+            ax -= w * x[j];
+        }
+        r[i] = rhs[i] - ax;
+        rhs_norm2 += rhs[i] * rhs[i];
+    }
+    let tol2 = 1e-10 * rhs_norm2.max(1.0);
+    let mut rz = 0.0f64;
+    for i in 0..n {
+        let inv_d = if diag[i] > 1e-12 { 1.0 / diag[i] } else { 1.0 };
+        z[i] = r[i] * inv_d;
+        p[i] = z[i];
+        rz += r[i] * z[i];
+    }
+    if rz <= tol2 {
+        return;
+    }
+
+    for _ in 0..max_iters {
+        let mut pap = 0.0f64;
+        for i in 0..n {
+            let mut v = diag[i] * p[i];
+            for &(j, w) in &off[i] {
+                v -= w * p[j];
+            }
+            ap[i] = v;
+            pap += p[i] * v;
+        }
+        if pap <= 1e-18 {
+            break;
+        }
+        let alpha = rz / pap;
+        let mut r_norm2 = 0.0f64;
+        for i in 0..n {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+            r_norm2 += r[i] * r[i];
+        }
+        if r_norm2 <= tol2 {
+            break;
+        }
+        let mut rz_new = 0.0f64;
+        for i in 0..n {
+            let inv_d = if diag[i] > 1e-12 { 1.0 / diag[i] } else { 1.0 };
+            z[i] = r[i] * inv_d;
+            rz_new += r[i] * z[i];
+        }
+        if rz_new <= 1e-18 {
+            break;
+        }
+        let beta = rz_new / rz;
+        for i in 0..n {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz = rz_new;
+    }
+}
+
+/// Bound-to-Bound (B2B) quadratic global placer with Jacobi-preconditioned
+/// Conjugate Gradient and recursive capacity spreading (HeAP / SimPL style).
+///
+/// Solves at the rigid-unit level so multi-cell clusters (ALU carry chains,
+/// wide-LUT muxes) move cohesively while B2B edge weights linearize L1 HPWL
+/// so long I/O nets do not stretch the logic core across the chip.
 pub(crate) fn relax(ctx: &PlacementCtx<'_>, nets: &SteeringNets, iterations: usize) -> Vec<Point> {
     let meta = ctx.db.meta();
-    let center = (
-        i64::from(meta.width.saturating_sub(1)) * SCALE / 2,
-        i64::from(meta.height.saturating_sub(1)) * SCALE / 2,
-    );
-    let mut pos = vec![center; ctx.cell_kinds.len()];
-    let mut fixed = vec![false; pos.len()];
+    let max_x = f64::from(meta.width.saturating_sub(1));
+    let max_y = f64::from(meta.height.saturating_sub(1));
+    let cx = max_x * 0.5;
+    let cy = max_y * 0.5;
+
+    let num_cells = ctx.cell_kinds.len();
+    let center = ((cx * SCALE as f64) as i64, (cy * SCALE as f64) as i64);
+    let mut pos = vec![center; num_cells];
+    let mut fixed_cell = vec![false; num_cells];
     for (&cell, &bel) in &ctx.packed.fixed_bels {
-        fixed[cell.0 as usize] = true;
+        fixed_cell[cell.0 as usize] = true;
         if let Some(c) = ctx.coords.get(bel.0 as usize).copied().flatten() {
             pos[cell.0 as usize] = (i64::from(c.x) * SCALE, i64::from(c.y) * SCALE);
         }
     }
-    let mut pools = density_pools(ctx, &fixed);
-    let mut centers = vec![center; nets.nets.len()];
-    let mut next = pos.clone();
-    for i in 0..iterations {
-        for (n, point) in nets.nets.iter().zip(&mut centers) {
-            let (x, y) = n
-                .pins
-                .iter()
-                .map(|c| pos[c.0 as usize])
-                .fold((0, 0), |(sx, sy), (x, y)| (sx + x, sy + y));
-            *point = (x / n.pins.len() as i64, y / n.pins.len() as i64);
-        }
-        for c in 0..pos.len() {
-            if fixed[c] || nets.by_cell[c].is_empty() {
-                next[c] = pos[c];
-                continue;
-            }
-            let (mut x, mut y, mut w) = (0i128, 0i128, 0i128);
-            for &ni in &nets.by_cell[c] {
-                let weight = i128::from(nets.nets[ni].weight);
-                x += i128::from(centers[ni].0) * weight;
-                y += i128::from(centers[ni].1) * weight;
-                w += weight;
-            }
-            next[c] = (
-                (pos[c].0 + (x / w) as i64) / 2,
-                (pos[c].1 + (y / w) as i64) / 2,
-            );
-        }
-        std::mem::swap(&mut pos, &mut next);
-        if (i + 1) % 4 == 0 || i + 1 == iterations {
-            for (cut, cells) in &mut pools {
-                cut.spread(cells, &mut pos);
-            }
-        }
-    }
-    if iterations == 0 {
+
+    let mut pools = density_pools(ctx, &fixed_cell);
+    if iterations == 0 || nets.nets.is_empty() {
         for (cut, cells) in &mut pools {
             cut.spread(cells, &mut pos);
+        }
+        return pos;
+    }
+
+    // Map each cell to its rigid unit (clusters move as one variable).
+    let num_units = ctx.units.len();
+    let mut cell_to_unit = vec![0usize; num_cells];
+    let mut unit_fixed = vec![false; num_units];
+    let mut ux = vec![cx; num_units];
+    let mut uy = vec![cy; num_units];
+    for (ui, u) in ctx.units.iter().enumerate() {
+        let mut is_fix = false;
+        let mut fx_sum = 0.0f64;
+        let mut fy_sum = 0.0f64;
+        let mut f_cnt = 0usize;
+        for c in u.cells() {
+            cell_to_unit[c.0 as usize] = ui;
+            if fixed_cell[c.0 as usize] {
+                is_fix = true;
+                fx_sum += pos[c.0 as usize].0 as f64 / SCALE as f64;
+                fy_sum += pos[c.0 as usize].1 as f64 / SCALE as f64;
+                f_cnt += 1;
+            }
+        }
+        unit_fixed[ui] = is_fix;
+        if is_fix && f_cnt > 0 {
+            ux[ui] = fx_sum / f_cnt as f64;
+            uy[ui] = fy_sum / f_cnt as f64;
+        }
+    }
+
+    // Compact list of movable units (`unit_id -> var_idx`).
+    let mut unit_to_var: Vec<Option<usize>> = vec![None; num_units];
+    let mut var_to_unit: Vec<usize> = Vec::new();
+    for (ui, &is_fix) in unit_fixed.iter().enumerate() {
+        if !is_fix {
+            unit_to_var[ui] = Some(var_to_unit.len());
+            var_to_unit.push(ui);
+        }
+    }
+    let n_vars = var_to_unit.len();
+    if n_vars == 0 {
+        return pos;
+    }
+
+    // Deduplicate each steering net's pins at the unit level.
+    let unit_nets: Vec<(Vec<usize>, f64)> = nets
+        .nets
+        .iter()
+        .filter_map(|n| {
+            let mut upins: Vec<usize> = n.pins.iter().map(|c| cell_to_unit[c.0 as usize]).collect();
+            upins.sort_unstable();
+            upins.dedup();
+            (upins.len() >= 2).then_some((upins, n.weight as f64 / 1000.0))
+        })
+        .collect();
+
+    let outer_iters = (iterations / 5).clamp(4, 8);
+    let mut anchor_x = vec![cx; n_vars];
+    let mut anchor_y = vec![cy; n_vars];
+    let mut sol_x = vec![cx; n_vars];
+    let mut sol_y = vec![cy; n_vars];
+    let mut diag = vec![0.0f64; n_vars];
+    let mut rhs = vec![0.0f64; n_vars];
+    let mut off: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_vars];
+
+    for outer in 0..outer_iters {
+        // Gentle anchor on iter 0 pulls logic together cleanly; progressively
+        // stronger anchors on later iterations honor capacity spreading.
+        let alpha = if outer == 0 {
+            1e-3
+        } else {
+            0.04 * (outer as f64)
+        };
+
+        for axis in 0..2 {
+            diag.fill(alpha);
+            for i in 0..n_vars {
+                rhs[i] = alpha * if axis == 0 { anchor_x[i] } else { anchor_y[i] };
+                off[i].clear();
+            }
+            let coords = if axis == 0 { &ux } else { &uy };
+            for (upins, wn) in &unit_nets {
+                let p = upins.len();
+                let mut min_u = upins[0];
+                let mut max_u = upins[0];
+                let mut min_c = coords[min_u];
+                let mut max_c = coords[max_u];
+                for &u in &upins[1..] {
+                    let c = coords[u];
+                    if c < min_c {
+                        min_c = c;
+                        min_u = u;
+                    }
+                    if c > max_c {
+                        max_c = c;
+                        max_u = u;
+                    }
+                }
+                let scale = 2.0 * wn / ((p - 1) as f64);
+                let mut add_edge = |a: usize, b: usize| {
+                    let w = scale / (coords[a] - coords[b]).abs().max(1.0);
+                    match (unit_to_var[a], unit_to_var[b]) {
+                        (Some(va), Some(vb)) => {
+                            diag[va] += w;
+                            diag[vb] += w;
+                            off[va].push((vb, w));
+                            off[vb].push((va, w));
+                        }
+                        (Some(va), None) => {
+                            diag[va] += w;
+                            rhs[va] += w * coords[b];
+                        }
+                        (None, Some(vb)) => {
+                            diag[vb] += w;
+                            rhs[vb] += w * coords[a];
+                        }
+                        (None, None) => {}
+                    }
+                };
+                for &u in upins {
+                    if u != min_u {
+                        add_edge(u, min_u);
+                    }
+                    if u != max_u && u != min_u {
+                        add_edge(u, max_u);
+                    }
+                }
+            }
+            let sol = if axis == 0 { &mut sol_x } else { &mut sol_y };
+            solve_pcg(&diag, &off, &rhs, sol, 40);
+            let limit = if axis == 0 { max_x } else { max_y };
+            let out_u = if axis == 0 { &mut ux } else { &mut uy };
+            for (vi, &ui) in var_to_unit.iter().enumerate() {
+                let v = sol[vi].clamp(0.0, limit);
+                sol[vi] = v;
+                out_u[ui] = v;
+            }
+        }
+
+        // Write unit positions to cells, then apply capacity spreading.
+        for (ui, u) in ctx.units.iter().enumerate() {
+            if !unit_fixed[ui] {
+                let pt = ((ux[ui] * SCALE as f64) as i64, (uy[ui] * SCALE as f64) as i64);
+                for c in u.cells() {
+                    pos[c.0 as usize] = pt;
+                }
+            }
+        }
+        for (cut, cells) in &mut pools {
+            cut.spread(cells, &mut pos);
+        }
+        // Update anchors from spread unit centroids.
+        for (vi, &ui) in var_to_unit.iter().enumerate() {
+            let root = ctx.units[ui].root;
+            let (sx, sy) = pos[root.0 as usize];
+            anchor_x[vi] = sx as f64 / SCALE as f64;
+            anchor_y[vi] = sy as f64 / SCALE as f64;
+            ux[ui] = anchor_x[vi];
+            uy[ui] = anchor_y[vi];
+            sol_x[vi] = anchor_x[vi];
+            sol_y[vi] = anchor_y[vi];
         }
     }
     pos

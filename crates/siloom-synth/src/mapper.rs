@@ -152,11 +152,18 @@ fn map(
         .filter_map(|&net| by_net[net.0 as usize].map(|i| (net, cells[i], formats[i])))
         .collect();
     aig.pos.extend(roots.iter().map(|&(net, _, _)| nets[&net]));
-    let remap = aig.sweep();
-    let mut families = vec![0usize; aig.nodes().len()];
-    for (old, new) in remap.into_iter().enumerate() {
+    let remap1 = aig.sweep();
+    let mut fam1 = vec![0usize; aig.nodes().len()];
+    for (old, new) in remap1.into_iter().enumerate() {
         if let Some(new) = new {
-            families[new.node_index()] = origins[old];
+            fam1[new.node_index()] = origins[old];
+        }
+    }
+    let remap2 = aig.balance();
+    let mut families = vec![0usize; aig.nodes().len()];
+    for (old, new) in remap2.into_iter().enumerate() {
+        if let Some(new) = new {
+            families[new.node_index()] = fam1[old];
         }
     }
     let cover = best_cuts(&aig, arrivals_ps, lut_delay_ps);

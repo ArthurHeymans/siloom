@@ -231,6 +231,113 @@ impl Aig {
         remap
     }
 
+    /// Associative AND-tree balancing (ABC `balance` style): flattens maximal
+    /// non-inverted single-fanout AND supergates and rebuilds them as minimum-depth
+    /// binary trees, cutting logic depth on wide reductions and comparisons without
+    /// duplicating shared fanout cones.
+    pub fn balance(&mut self) -> Vec<Option<AigLit>> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let n = self.nodes.len();
+        let mut fanout = vec![0u32; n];
+        for node in self.nodes.iter().skip(1) {
+            if let AigNode::And(a, b) = *node {
+                fanout[a.node_index()] += 1;
+                fanout[b.node_index()] += 1;
+            }
+        }
+        for &po in &self.pos {
+            fanout[po.node_index()] += 1;
+        }
+
+        let mut balanced = Self::default();
+        let mut remap: Vec<Option<AigLit>> = vec![None; n];
+        remap[0] = Some(AigLit::FALSE);
+        let mut levels: Vec<u32> = vec![0]; // indexed by node index in `balanced`
+
+        let level_of = |lit: AigLit, levels: &[u32]| -> u32 { levels[lit.node_index()] };
+
+        for i in 1..n {
+            match self.nodes[i] {
+                AigNode::Const0 => {}
+                AigNode::Pi(pi) => {
+                    let lit = balanced.add_pi(pi);
+                    if levels.len() <= lit.node_index() {
+                        levels.resize(lit.node_index() + 1, 0);
+                    }
+                    remap[i] = Some(lit);
+                }
+                AigNode::And(a, b) => {
+                    // Collect associative non-inverted AND supergate leaves.
+                    let mut raw_leaves: Vec<AigLit> = Vec::with_capacity(8);
+                    let mut stack = vec![a, b];
+                    while let Some(cur) = stack.pop() {
+                        let ci = cur.node_index();
+                        if !cur.is_inverted()
+                            && fanout[ci] == 1
+                            && let AigNode::And(l, r) = self.nodes[ci]
+                        {
+                            stack.push(l);
+                            stack.push(r);
+                        } else {
+                            raw_leaves.push(cur);
+                        }
+                    }
+
+                    // Translate leaves into `balanced`, deduplicating and checking constants.
+                    let mut leaves: Vec<AigLit> = Vec::with_capacity(raw_leaves.len());
+                    let mut zero = false;
+                    for raw in raw_leaves {
+                        let lit = translate(&remap, raw);
+                        if lit == AigLit::FALSE {
+                            zero = true;
+                            break;
+                        }
+                        if lit == AigLit::TRUE {
+                            continue;
+                        }
+                        if leaves.contains(&lit.inv()) {
+                            zero = true;
+                            break;
+                        }
+                        if !leaves.contains(&lit) {
+                            leaves.push(lit);
+                        }
+                    }
+
+                    let out_lit = if zero {
+                        AigLit::FALSE
+                    } else if leaves.is_empty() {
+                        AigLit::TRUE
+                    } else if leaves.len() == 1 {
+                        leaves[0]
+                    } else {
+                        let mut heap: BinaryHeap<(Reverse<u32>, Reverse<AigLit>)> = leaves
+                            .into_iter()
+                            .map(|lit| (Reverse(level_of(lit, &levels)), Reverse(lit)))
+                            .collect();
+                        while heap.len() > 1 {
+                            let (Reverse(lv1), Reverse(l1)) = heap.pop().unwrap();
+                            let (Reverse(lv2), Reverse(l2)) = heap.pop().unwrap();
+                            let merged = balanced.add_and(l1, l2);
+                            let idx = merged.node_index();
+                            if levels.len() <= idx {
+                                levels.resize(idx + 1, lv1.max(lv2) + 1);
+                            }
+                            heap.push((Reverse(levels[idx]), Reverse(merged)));
+                        }
+                        heap.pop().unwrap().1.0
+                    };
+                    remap[i] = Some(out_lit);
+                }
+            }
+        }
+        balanced.pos = self.pos.iter().map(|&lit| translate(&remap, lit)).collect();
+        *self = balanced;
+        remap
+    }
+
     fn mark_reachable(&self, roots: impl IntoIterator<Item = AigLit>, reachable: &mut [bool]) {
         let mut stack: Vec<_> = roots.into_iter().collect();
         while let Some(lit) = stack.pop() {
