@@ -922,9 +922,18 @@ struct WideLutPos {
     canon_z: i16,
 }
 
-/// If `lut_kind`/`init` implements a 2:1 mux `sel ? d1 : d0` over `I0..I2`,
-/// return `Some((d0_port, d1_port, sel_port))`.
-fn match_mux2_lut(kind: &str, init: &str) -> Option<(&'static str, &'static str, &'static str)> {
+/// Match result for a 2:1 mux LUT: `(d0_port, d1_port, sel_port, inv_d0, inv_d1)`.
+struct Mux2Match {
+    d0_port: &'static str,
+    d1_port: &'static str,
+    sel_port: &'static str,
+    inv_d0: bool,
+    inv_d1: bool,
+}
+
+/// If `lut_kind`/`init` implements a 2:1 mux `sel ? (d1 ^ inv_d1) : (d0 ^ inv_d0)`
+/// over `I0..I2`, return its pin mapping and input polarities.
+fn match_mux2_lut(kind: &str, init: &str) -> Option<Mux2Match> {
     let tt: u16 = match kind {
         "LUT3" if init.len() == 8 && init.bytes().all(|b| b == b'0' || b == b'1') => {
             u16::from_str_radix(init, 2).ok()?
@@ -940,30 +949,101 @@ fn match_mux2_lut(kind: &str, init: &str) -> Option<(&'static str, &'static str,
         _ => return None,
     };
     const PORTS: [&str; 3] = ["I0", "I1", "I2"];
-    for sel in 0..3 {
-        let others: [usize; 2] = match sel {
-            0 => [1, 2],
-            1 => [0, 2],
-            _ => [0, 1],
-        };
-        for &(d0, d1) in &[(others[0], others[1]), (others[1], others[0])] {
-            let mut expected = 0u16;
-            for r in 0..8u16 {
-                let s = (r >> sel) & 1;
-                let bit = if s != 0 { (r >> d1) & 1 } else { (r >> d0) & 1 };
-                expected |= bit << r;
-            }
-            if tt == expected {
-                return Some((PORTS[d0], PORTS[d1], PORTS[sel]));
+    // Try non-inverted polarities first so we avoid unnecessary child INIT flips.
+    for &(inv0, inv1) in &[(false, false), (true, false), (false, true), (true, true)] {
+        for (sel, &sel_port) in PORTS.iter().enumerate() {
+            let others: [usize; 2] = match sel {
+                0 => [1, 2],
+                1 => [0, 2],
+                _ => [0, 1],
+            };
+            for &(d0, d1) in &[(others[0], others[1]), (others[1], others[0])] {
+                let mut expected = 0u16;
+                for r in 0..8u16 {
+                    let s = (r >> sel) & 1;
+                    let bit = if s != 0 {
+                        ((r >> d1) & 1) ^ u16::from(inv1)
+                    } else {
+                        ((r >> d0) & 1) ^ u16::from(inv0)
+                    };
+                    expected |= bit << r;
+                }
+                if tt == expected {
+                    return Some(Mux2Match {
+                        d0_port: PORTS[d0],
+                        d1_port: PORTS[d1],
+                        sel_port,
+                        inv_d0: inv0,
+                        inv_d1: inv1,
+                    });
+                }
             }
         }
     }
     None
 }
 
+/// Whether a single-fanout `LUT1..4` or `MUX2_LUT*` subtree can have its output
+/// polarity inverted by flipping its leaf LUT `INIT` bits.
+fn can_invert_mux_subtree(nl: &Netlist, cid: CellId) -> bool {
+    let cell = &nl.cells[cid.0 as usize];
+    let kind = nl.interner.resolve(cell.kind);
+    if is_gowin_lut(kind) {
+        return cell
+            .params
+            .get("INIT")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'1'));
+    }
+    if gowin_mux_level(kind).is_some() {
+        let (Some(n0), Some(n1)) = (port_net(nl, cid, "I0"), port_net(nl, cid, "I1")) else {
+            return false;
+        };
+        if nl.nets[n0.0 as usize].users.len() != 1 || nl.nets[n1.0 as usize].users.len() != 1 {
+            return false;
+        }
+        let (Some(d0), Some(d1)) = (
+            nl.nets[n0.0 as usize].driver.as_ref().map(|d| d.cell),
+            nl.nets[n1.0 as usize].driver.as_ref().map(|d| d.cell),
+        ) else {
+            return false;
+        };
+        return can_invert_mux_subtree(nl, d0) && can_invert_mux_subtree(nl, d1);
+    }
+    false
+}
+
+/// Invert the output of a single-fanout `LUT1..4` or `MUX2_LUT*` subtree by
+/// flipping all leaf LUT `INIT` bits.
+fn invert_mux_subtree(nl: &mut Netlist, cid: CellId) {
+    let kind = nl.interner.resolve(nl.cells[cid.0 as usize].kind).to_owned();
+    if is_gowin_lut(&kind) {
+        if let Some(init) = nl.cells[cid.0 as usize].params.get_mut("INIT") {
+            let flipped: String = init
+                .bytes()
+                .map(|b| if b == b'0' { '1' } else { '0' })
+                .collect();
+            *init = flipped;
+        }
+        return;
+    }
+    if gowin_mux_level(&kind).is_some() {
+        let d0 = port_net(nl, cid, "I0")
+            .and_then(|n| nl.nets[n.0 as usize].driver.as_ref().map(|d| d.cell));
+        let d1 = port_net(nl, cid, "I1")
+            .and_then(|n| nl.nets[n.0 as usize].driver.as_ref().map(|d| d.cell));
+        if let Some(c0) = d0 {
+            invert_mux_subtree(nl, c0);
+        }
+        if let Some(c1) = d1 {
+            invert_mux_subtree(nl, c1);
+        }
+    }
+}
+
 /// Infer Gowin hardwired wide-LUT muxes (`MUX2_LUT5`, `MUX2_LUT6`, `MUX2_LUT7`)
-/// from 2:1 mux `LUT3`/`LUT4` cells (in any input permutation) whose two data
-/// inputs are distinct single-fanout `LUT1..4` (or lower-level `MUX2_LUT*`) cells.
+/// from 2:1 mux `LUT3`/`LUT4` cells (in any input permutation or input polarity)
+/// whose two data inputs are distinct single-fanout `LUT1..4` (or lower-level
+/// `MUX2_LUT*`) cells.
 fn infer_gowin_wide_muxes(nl: &mut Netlist) -> Result<(), PackError> {
     let mut claimed: HashSet<CellId> = HashSet::new();
     for (target_kind, child_lvl) in [
@@ -971,7 +1051,8 @@ fn infer_gowin_wide_muxes(nl: &mut Netlist) -> Result<(), PackError> {
         ("MUX2_LUT6", Some(5u8)),
         ("MUX2_LUT7", Some(6u8)),
     ] {
-        let mut upgrades: Vec<(CellId, &'static str, &'static str, &'static str)> = Vec::new();
+        let mut upgrades: Vec<(CellId, Mux2Match, CellId, CellId)> = Vec::new();
+        let mut promoted_this_pass: HashSet<CellId> = HashSet::new();
         for ci in 0..nl.cells.len() {
             let cid = CellId(ci as u32);
             if claimed.contains(&cid) {
@@ -982,13 +1063,13 @@ fn infer_gowin_wide_muxes(nl: &mut Netlist) -> Result<(), PackError> {
             let Some(init) = cell.params.get("INIT").map(String::as_str) else {
                 continue;
             };
-            let Some((p0, p1, ps)) = match_mux2_lut(kind, init) else {
+            let Some(m) = match_mux2_lut(kind, init) else {
                 continue;
             };
             let (Some(n0), Some(n1), Some(_ns), Some(_nf)) = (
-                port_net(nl, cid, p0),
-                port_net(nl, cid, p1),
-                port_net(nl, cid, ps),
+                port_net(nl, cid, m.d0_port),
+                port_net(nl, cid, m.d1_port),
+                port_net(nl, cid, m.sel_port),
                 port_net(nl, cid, "F"),
             ) else {
                 continue;
@@ -1002,7 +1083,12 @@ fn infer_gowin_wide_muxes(nl: &mut Netlist) -> Result<(), PackError> {
             ) else {
                 continue;
             };
-            if d0 == d1 || claimed.contains(&d0) || claimed.contains(&d1) {
+            if d0 == d1
+                || claimed.contains(&d0)
+                || claimed.contains(&d1)
+                || promoted_this_pass.contains(&d0)
+                || promoted_this_pass.contains(&d1)
+            {
                 continue;
             }
             let child_ok = |c: CellId| {
@@ -1012,16 +1098,27 @@ fn infer_gowin_wide_muxes(nl: &mut Netlist) -> Result<(), PackError> {
                     Some(lvl) => gowin_mux_level(k) == Some(lvl),
                 }
             };
-            if child_ok(d0) && child_ok(d1) {
+            if child_ok(d0)
+                && child_ok(d1)
+                && (!m.inv_d0 || can_invert_mux_subtree(nl, d0))
+                && (!m.inv_d1 || can_invert_mux_subtree(nl, d1))
+            {
                 claimed.insert(d0);
                 claimed.insert(d1);
-                upgrades.push((cid, p0, p1, ps));
+                promoted_this_pass.insert(cid);
+                upgrades.push((cid, m, d0, d1));
             }
         }
-        for (cid, p0, p1, ps) in upgrades {
-            let i0 = port_net(nl, cid, p0).unwrap();
-            let i1 = port_net(nl, cid, p1).unwrap();
-            let ns = port_net(nl, cid, ps).unwrap();
+        for (cid, m, d0, d1) in upgrades {
+            if m.inv_d0 {
+                invert_mux_subtree(nl, d0);
+            }
+            if m.inv_d1 {
+                invert_mux_subtree(nl, d1);
+            }
+            let i0 = port_net(nl, cid, m.d0_port).unwrap();
+            let i1 = port_net(nl, cid, m.d1_port).unwrap();
+            let ns = port_net(nl, cid, m.sel_port).unwrap();
             let nf = port_net(nl, cid, "F").unwrap();
             for p in ["I0", "I1", "I2", "I3", "F"] {
                 disconnect_port(nl, cid, p);

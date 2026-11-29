@@ -500,10 +500,109 @@ fn lower_sv_netlist_with_elab(
         state_q.push(qs);
     }
 
+    // 2b. Identify single-use linear `NetOp::Mux` chains (`Mux(c, t, Mux(...))`)
+    //     so their root lowers as a decoded binary mux tree or balanced O(log N)
+    //     priority-mux tree instead of an O(N)-deep linear chain.
+    let mut val_uses = vec![0u32; sv.values.len()];
+    let mut mark_root = |vid: ValueId| {
+        if let Some(slot) = val_uses.get_mut(vid.0 as usize) {
+            *slot = slot.saturating_add(2);
+        }
+    };
+    for out in &sv.outputs {
+        mark_root(out.value);
+    }
+    for (si, st) in sv.states.iter().enumerate() {
+        if !live_state[si] || bsram_states.contains(&svlang::netlist::StateId(si as u32)) {
+            continue;
+        }
+        if let Some(clk) = &st.clock {
+            mark_root(clk.signal);
+        }
+        if let Some(arst) = &st.async_reset {
+            mark_root(arst.signal);
+            mark_root(arst.value);
+        }
+        if let Some(ctrl) = &dff_ctrls[si] {
+            mark_root(ctrl.data);
+            if let Some((ce, _)) = ctrl.ce {
+                mark_root(ce);
+            }
+            if let Some((sr, _, _)) = ctrl.sync_rst {
+                mark_root(sr);
+            }
+        } else {
+            mark_root(st.next);
+        }
+    }
+    for plan in &bsram_plans {
+        mark_root(plan.wr_clk);
+        mark_root(plan.wr_en);
+        mark_root(plan.wr_addr);
+        mark_root(plan.wr_data);
+        for rp in &plan.reads {
+            mark_root(rp.rd_clk);
+            mark_root(rp.rd_addr);
+            if let Some((en_vid, _)) = rp.rd_en {
+                mark_root(en_vid);
+            }
+        }
+    }
+    if let Some(design) = elab {
+        for inst in &bb_insts {
+            for &sym_id in &inst.ports {
+                let sym = design.symbol(sym_id);
+                if matches!(sym.kind, SymbolKind::Port { dir: SvPortDir::Input, .. })
+                    && let Some(&vid) = sym_to_val.get(&sym_id)
+                {
+                    mark_root(vid);
+                }
+            }
+        }
+    }
+    for (vi, v) in sv.values.iter().enumerate() {
+        if !live_val[vi] {
+            continue;
+        }
+        if let ValueKind::Op { args, .. } = &v.kind {
+            for &a in args {
+                if let Some(slot) = val_uses.get_mut(a.0 as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut absorbed_mux = vec![false; sv.values.len()];
+    for (vi, v) in sv.values.iter().enumerate() {
+        if !live_val[vi] {
+            continue;
+        }
+        if let ValueKind::Op {
+            op: NetOp::Mux,
+            args,
+        } = &v.kind
+            && args.len() == 3
+        {
+            let f_idx = args[2].0 as usize;
+            if live_val[f_idx]
+                && val_uses[f_idx] == 1
+                && matches!(
+                    sv.values[f_idx].kind,
+                    ValueKind::Op {
+                        op: NetOp::Mux,
+                        ..
+                    }
+                )
+            {
+                absorbed_mux[f_idx] = true;
+            }
+        }
+    }
+
     // 3. Lower every live value node in topological order.
     let mut val_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.values.len());
     for (vi, v) in sv.values.iter().enumerate() {
-        if !live_val[vi] {
+        if !live_val[vi] || absorbed_mux[vi] {
             val_bits.push(Vec::new());
             continue;
         }
@@ -518,6 +617,12 @@ fn lower_sv_netlist_with_elab(
                 })
                 .collect(),
             ValueKind::StateOut(sid) => state_q[sid.0 as usize].clone(),
+            ValueKind::Op {
+                op: NetOp::Mux,
+                args,
+            } if args.len() == 3 && absorbed_mux[args[2].0 as usize] => {
+                b.lower_mux_chain(sv, vid, &absorbed_mux, &val_bits)?
+            }
             ValueKind::Op { op, args } => b.lower_op(op, args, v.width as usize, &val_bits)?,
             ValueKind::MemRead { .. } => {
                 if bsram_mem_reads.contains(&vid) {
@@ -1189,22 +1294,90 @@ impl<'a> Blaster<'a> {
         Ok((out, carry))
     }
 
+    fn all_zero(bits: &[Signal]) -> bool {
+        bits.iter().all(|s| matches!(s, Signal::Const(ConstBit::Zero)))
+    }
+
+    fn active_hi(a: &[Signal], b: &[Signal]) -> usize {
+        let mut hi = a.len();
+        while hi > 0
+            && matches!(a[hi - 1], Signal::Const(ConstBit::Zero))
+            && matches!(b[hi - 1], Signal::Const(ConstBit::Zero))
+        {
+            hi -= 1;
+        }
+        hi
+    }
+
+    fn use_alu_for(&self, a: &[Signal], b: &[Signal]) -> bool {
+        if !self.use_gowin_alu || !(5..=24).contains(&a.len()) {
+            return false;
+        }
+        let non_const = a
+            .iter()
+            .zip(b.iter())
+            .filter(|(ab, bb)| !matches!(ab, Signal::Const(_)) || !matches!(bb, Signal::Const(_)))
+            .count();
+        non_const >= 5
+    }
+
     fn ripple_add(
         &mut self,
         a: &[Signal],
         b: &[Signal],
         mut carry: Signal,
     ) -> Result<(Vec<Signal>, Signal), FrontendError> {
-        if self.use_gowin_alu && (4..=24).contains(&a.len()) {
-            return self.gowin_alu_chain(a, b, carry, "0");
+        let n = a.len();
+        let mut out = vec![Signal::Const(ConstBit::Zero); n];
+        // Trim trailing positions where carry==0 and at least one operand bit is 0.
+        let mut lo = 0usize;
+        if matches!(carry, Signal::Const(ConstBit::Zero)) {
+            while lo < n {
+                if matches!(a[lo], Signal::Const(ConstBit::Zero)) {
+                    out[lo] = b[lo];
+                    lo += 1;
+                } else if matches!(b[lo], Signal::Const(ConstBit::Zero)) {
+                    out[lo] = a[lo];
+                    lo += 1;
+                } else {
+                    break;
+                }
+            }
         }
-        let mut out = Vec::with_capacity(a.len());
-        for (&ab, &bb) in a.iter().zip(b.iter()) {
-            let (s, c) = self.full_add(ab, bb, carry)?;
-            out.push(s);
-            carry = c;
+        let hi = Self::active_hi(a, b);
+        if lo >= hi {
+            if lo < n {
+                out[lo] = carry;
+                return Ok((out, Signal::Const(ConstBit::Zero)));
+            }
+            return Ok((out, carry));
         }
-        Ok((out, carry))
+        let aslice = &a[lo..hi];
+        let bslice = &b[lo..hi];
+        let (mid, mid_cout) = if matches!(carry, Signal::Const(ConstBit::Zero))
+            && Self::all_zero(aslice)
+        {
+            (bslice.to_vec(), Signal::Const(ConstBit::Zero))
+        } else if matches!(carry, Signal::Const(ConstBit::Zero)) && Self::all_zero(bslice) {
+            (aslice.to_vec(), Signal::Const(ConstBit::Zero))
+        } else if self.use_alu_for(aslice, bslice) {
+            self.gowin_alu_chain(aslice, bslice, carry, "0")?
+        } else {
+            let mut mid = Vec::with_capacity(aslice.len());
+            for (&ab, &bb) in aslice.iter().zip(bslice.iter()) {
+                let (s, c) = self.full_add(ab, bb, carry)?;
+                mid.push(s);
+                carry = c;
+            }
+            (mid, carry)
+        };
+        out[lo..hi].copy_from_slice(&mid);
+        if hi < n {
+            out[hi] = mid_cout;
+            Ok((out, Signal::Const(ConstBit::Zero)))
+        } else {
+            Ok((out, mid_cout))
+        }
     }
 
     fn ripple_sub(
@@ -1212,36 +1385,233 @@ impl<'a> Blaster<'a> {
         a: &[Signal],
         b: &[Signal],
     ) -> Result<(Vec<Signal>, Signal), FrontendError> {
-        if self.use_gowin_alu && (4..=24).contains(&a.len()) {
-            return self.gowin_alu_chain(a, b, Signal::Const(ConstBit::One), "1");
+        let n = a.len();
+        let mut out = vec![Signal::Const(ConstBit::Zero); n];
+        // Trailing positions where b[lo] == 0 have diff = a[lo] and no borrow (cout = 1).
+        let mut lo = 0usize;
+        while lo < n && matches!(b[lo], Signal::Const(ConstBit::Zero)) {
+            out[lo] = a[lo];
+            lo += 1;
         }
-        let nb: Vec<Signal> = b
-            .iter()
-            .map(|&bit| self.not1(bit))
-            .collect::<Result<_, _>>()?;
-        self.ripple_add(a, &nb, Signal::Const(ConstBit::One))
+        let hi = Self::active_hi(a, b);
+        if lo >= hi {
+            out[lo..n].copy_from_slice(&a[lo..n]);
+            return Ok((out, Signal::Const(ConstBit::One)));
+        }
+        let aslice = &a[lo..hi];
+        let bslice = &b[lo..hi];
+        let (mid, mid_cout) = if self.use_alu_for(aslice, bslice) {
+            self.gowin_alu_chain(aslice, bslice, Signal::Const(ConstBit::One), "1")?
+        } else {
+            let nb: Vec<Signal> = bslice
+                .iter()
+                .map(|&bit| self.not1(bit))
+                .collect::<Result<_, _>>()?;
+            let mut carry = Signal::Const(ConstBit::One);
+            let mut mid = Vec::with_capacity(aslice.len());
+            for (&ab, &bb) in aslice.iter().zip(nb.iter()) {
+                let (s, c) = self.full_add(ab, bb, carry)?;
+                mid.push(s);
+                carry = c;
+            }
+            (mid, carry)
+        };
+        out[lo..hi].copy_from_slice(&mid);
+        if hi < n {
+            let borrow = self.not1(mid_cout)?;
+            out[hi..n].fill(borrow);
+        }
+        Ok((out, mid_cout))
+    }
+
+    /// Balanced binary-tree reduction for associative 2-input operators (`O(log W)` depth).
+    fn reduce_tree(
+        &mut self,
+        mut layer: Vec<Signal>,
+        identity: ConstBit,
+        mut combine: impl FnMut(&mut Self, Signal, Signal) -> Result<Signal, FrontendError>,
+    ) -> Result<Signal, FrontendError> {
+        if layer.is_empty() {
+            return Ok(Signal::Const(identity));
+        }
+        while layer.len() > 1 {
+            let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+            let mut it = layer.into_iter();
+            while let Some(a) = it.next() {
+                if let Some(b) = it.next() {
+                    next.push(combine(self, a, b)?);
+                } else {
+                    next.push(a);
+                }
+            }
+            layer = next;
+        }
+        Ok(layer[0])
     }
 
     fn red_or(&mut self, bits: &[Signal]) -> Result<Signal, FrontendError> {
-        let mut acc = Signal::Const(ConstBit::Zero);
-        for &bit in bits {
-            acc = self.or2(acc, bit)?;
-        }
-        Ok(acc)
+        self.reduce_tree(bits.to_vec(), ConstBit::Zero, Self::or2)
     }
 
     fn red_and(&mut self, bits: &[Signal]) -> Result<Signal, FrontendError> {
-        let mut acc = Signal::Const(ConstBit::One);
-        for &bit in bits {
-            acc = self.and2(acc, bit)?;
-        }
-        Ok(acc)
+        self.reduce_tree(bits.to_vec(), ConstBit::One, Self::and2)
     }
 
     fn red_xor(&mut self, bits: &[Signal]) -> Result<Signal, FrontendError> {
-        let mut acc = Signal::Const(ConstBit::Zero);
-        for &bit in bits {
-            acc = self.xor2(acc, bit)?;
+        self.reduce_tree(bits.to_vec(), ConstBit::Zero, Self::xor2)
+    }
+
+    fn mux2_vec(
+        &mut self,
+        sel: Signal,
+        t: &[Signal],
+        f: &[Signal],
+    ) -> Result<Vec<Signal>, FrontendError> {
+        t.iter()
+            .zip(f)
+            .map(|(&tb, &fb)| self.mux2(sel, tb, fb))
+            .collect()
+    }
+
+    /// Lower a linear chain of single-use `NetOp::Mux` nodes as either:
+    /// - a decoded binary mux tree (when every condition compares the same index
+    ///   against a small integer constant), or
+    /// - an associative balanced `O(log N)` priority-mux tree.
+    fn lower_mux_chain(
+        &mut self,
+        sv: &SvNetlist,
+        root: ValueId,
+        absorbed_mux: &[bool],
+        vals: &[Vec<Signal>],
+    ) -> Result<Vec<Signal>, FrontendError> {
+        let mut arms: Vec<(ValueId, ValueId)> = Vec::new();
+        let mut cur = root;
+        while cur == root || absorbed_mux[cur.0 as usize] {
+            match &sv.values[cur.0 as usize].kind {
+                ValueKind::Op {
+                    op: NetOp::Mux,
+                    args,
+                } if args.len() == 3 => {
+                    arms.push((args[0], args[1]));
+                    cur = args[2];
+                }
+                _ => break,
+            }
+        }
+        let default = cur;
+
+        // Try Case A: every arm condition is `idx == const_k` (k < 256) on the same `idx`.
+        let parse_const_u8 = |vid: ValueId| -> Option<usize> {
+            let v = &sv.values[vid.0 as usize];
+            let ValueKind::Const(cv) = &v.kind else {
+                return None;
+            };
+            let mut val = 0usize;
+            for i in 0..v.width {
+                match cv.bit_state(i) {
+                    BitState::Zero => {}
+                    BitState::One => {
+                        if i >= 8 {
+                            return None;
+                        }
+                        val |= 1usize << i;
+                    }
+                    BitState::X | BitState::Z => return None,
+                }
+            }
+            Some(val)
+        };
+        let match_eq_const = |cond: ValueId| -> Option<(ValueId, usize)> {
+            let ValueKind::Op {
+                op: NetOp::Eq | NetOp::CaseEq,
+                args,
+            } = &sv.values[cond.0 as usize].kind
+            else {
+                return None;
+            };
+            if args.len() != 2 {
+                return None;
+            }
+            if let Some(k) = parse_const_u8(args[1]) {
+                Some((args[0], k))
+            } else {
+                parse_const_u8(args[0]).map(|k| (args[1], k))
+            }
+        };
+
+        if arms.len() >= 3 {
+            let mut decoded_idx: Option<ValueId> = None;
+            let mut decoded_arms: Vec<(usize, ValueId)> = Vec::with_capacity(arms.len());
+            let mut all_decoded = true;
+            for &(cond, data) in &arms {
+                if let Some((idx, k)) = match_eq_const(cond) {
+                    if let Some(prev) = decoded_idx {
+                        if prev != idx {
+                            all_decoded = false;
+                            break;
+                        }
+                    } else {
+                        decoded_idx = Some(idx);
+                    }
+                    decoded_arms.push((k, data));
+                } else {
+                    all_decoded = false;
+                    break;
+                }
+            }
+            if all_decoded
+                && let Some(idx_val) = decoded_idx
+            {
+                let idx_bits = vals[idx_val.0 as usize].clone();
+                if !idx_bits.is_empty() {
+                    let idx_cap = if idx_bits.len() >= 9 {
+                        256usize
+                    } else {
+                        1usize << idx_bits.len()
+                    };
+                    let max_k = decoded_arms
+                        .iter()
+                        .filter_map(|&(k, _)| (k < idx_cap).then_some(k))
+                        .max()
+                        .unwrap_or(0);
+                    let sel_bits = ((max_k + 1).next_power_of_two().trailing_zeros() as usize)
+                        .clamp(1, idx_bits.len().min(8));
+                    let table_len = 1usize << sel_bits;
+                    if table_len <= decoded_arms.len() * 2 {
+                        let mut table: Vec<Option<ValueId>> = vec![None; table_len];
+                        for (k, data) in decoded_arms {
+                            if k < table_len && table[k].is_none() {
+                                table[k] = Some(data);
+                            }
+                        }
+                        let mut layer: Vec<Vec<Signal>> = table
+                            .into_iter()
+                            .map(|opt| vals[opt.unwrap_or(default).0 as usize].clone())
+                            .collect();
+                        for &s in &idx_bits[..sel_bits] {
+                            let mut next = Vec::with_capacity(layer.len() / 2);
+                            let mut it = layer.into_iter();
+                            while let (Some(d0), Some(d1)) = (it.next(), it.next()) {
+                                next.push(self.mux2_vec(s, &d1, &d0)?);
+                            }
+                            layer = next;
+                        }
+                        let mut out = layer.pop().unwrap();
+                        if idx_bits.len() > sel_bits && !Self::all_zero(&idx_bits[sel_bits..]) {
+                            let out_of_range = self.red_or(&idx_bits[sel_bits..])?;
+                            out = self.mux2_vec(out_of_range, &vals[default.0 as usize], &out)?;
+                        }
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+
+        // Fallback: lower linear chain preserving bit-level `d[b] == prev[b]` folding.
+        let mut acc = vals[default.0 as usize].clone();
+        for (c, d) in arms.into_iter().rev() {
+            let sel = vals[c.0 as usize][0];
+            acc = self.mux2_vec(sel, &vals[d.0 as usize], &acc)?;
         }
         Ok(acc)
     }
@@ -1285,10 +1655,21 @@ impl<'a> Blaster<'a> {
                 .0),
             NetOp::Sub => Ok(self.ripple_sub(arg(0), arg(1))?.0),
             NetOp::Mul => {
-                let a = arg(0).clone();
-                let b = arg(1).clone();
+                let mut a = arg(0).clone();
+                let mut b = arg(1).clone();
+                let nz = |v: &[Signal]| {
+                    v.iter()
+                        .filter(|s| !matches!(s, Signal::Const(ConstBit::Zero)))
+                        .count()
+                };
+                if nz(&a) < nz(&b) {
+                    std::mem::swap(&mut a, &mut b);
+                }
                 let mut acc = vec![Signal::Const(ConstBit::Zero); width];
                 for (i, &bb) in b.iter().enumerate().take(width) {
+                    if matches!(bb, Signal::Const(ConstBit::Zero)) {
+                        continue;
+                    }
                     let mut pp = vec![Signal::Const(ConstBit::Zero); width];
                     for j in 0..(width - i) {
                         pp[i + j] = self.and2(a[j], bb)?;
@@ -1315,31 +1696,32 @@ impl<'a> Blaster<'a> {
                 Ok(vec![self.or2(a, b)?])
             }
             NetOp::Eq | NetOp::CaseEq => {
-                let mut eq = Signal::Const(ConstBit::One);
-                for (&a, &b) in arg(0).iter().zip(arg(1)) {
-                    let bit_eq = self.xnor2(a, b)?;
-                    eq = self.and2(eq, bit_eq)?;
-                }
-                Ok(vec![eq])
+                let bits: Vec<Signal> = arg(0)
+                    .iter()
+                    .zip(arg(1))
+                    .map(|(&a, &b)| self.xnor2(a, b))
+                    .collect::<Result<_, _>>()?;
+                Ok(vec![self.red_and(&bits)?])
             }
             NetOp::Neq | NetOp::CaseNeq => {
-                let mut neq = Signal::Const(ConstBit::Zero);
-                for (&a, &b) in arg(0).iter().zip(arg(1)) {
-                    let bit_neq = self.xor2(a, b)?;
-                    neq = self.or2(neq, bit_neq)?;
-                }
-                Ok(vec![neq])
+                let bits: Vec<Signal> = arg(0)
+                    .iter()
+                    .zip(arg(1))
+                    .map(|(&a, &b)| self.xor2(a, b))
+                    .collect::<Result<_, _>>()?;
+                Ok(vec![self.red_or(&bits)?])
             }
             NetOp::WildEq { rhs } | NetOp::WildNeq { rhs } => {
-                let mut eq = Signal::Const(ConstBit::One);
+                let mut bits = Vec::new();
                 for (i, &a) in arg(0).iter().enumerate() {
                     let bit_eq = match rhs.bit_state(i as u32) {
                         BitState::Zero => self.not1(a)?,
                         BitState::One => a,
                         BitState::X | BitState::Z => continue,
                     };
-                    eq = self.and2(eq, bit_eq)?;
+                    bits.push(bit_eq);
                 }
+                let eq = self.red_and(&bits)?;
                 let res = if matches!(op, NetOp::WildNeq { .. }) {
                     self.not1(eq)?
                 } else {

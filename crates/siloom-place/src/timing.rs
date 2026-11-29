@@ -125,22 +125,32 @@ impl PlacementTiming {
         state: &PhysState,
         coords: &[Option<TileCoord>],
     ) -> BTreeMap<NetId, u32> {
-        self.compute_criticality_impl(Some(state), coords)
+        self.compute_criticality_with(|c| {
+            let bel = state.cell_to_bel[c.0 as usize]?;
+            coords.get(bel.0 as usize).copied().flatten()
+        })
     }
 
-    fn compute_criticality_impl(
+    /// Compute per-net criticalities (`0..=1000`) from continuous global-placer
+    /// coordinates `(x * SCALE, y * SCALE)`.
+    pub fn point_criticality(&self, pos: &[(i64, i64)], scale: i64) -> BTreeMap<NetId, u32> {
+        let half = scale / 2;
+        self.compute_criticality_with(|c| {
+            let &(px, py) = pos.get(c.0 as usize)?;
+            Some(TileCoord {
+                x: ((px + half) / scale).clamp(0, i64::from(u16::MAX)) as u16,
+                y: ((py + half) / scale).clamp(0, i64::from(u16::MAX)) as u16,
+            })
+        })
+    }
+
+    fn compute_criticality_with(
         &self,
-        state: Option<&PhysState>,
-        coords: &[Option<TileCoord>],
+        cell_coord: impl Fn(CellId) -> Option<TileCoord>,
     ) -> BTreeMap<NetId, u32> {
         if self.topo_nets.is_empty() {
             return BTreeMap::new();
         }
-        let cell_coord = |c: CellId| -> Option<TileCoord> {
-            let st = state?;
-            let bel = st.cell_to_bel[c.0 as usize]?;
-            coords.get(bel.0 as usize).copied().flatten()
-        };
 
         // Forward pass: register-launched arrival times (ps).
         let mut arr: Vec<Option<i32>> = vec![None; self.num_nets];
@@ -150,15 +160,11 @@ impl PlacementTiming {
                 arr[ni] = Some(t_cq);
                 continue;
             }
-            let dcoord = self.net_drv_cell[ni].and_then(cell_coord);
+            let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
             let mut best: Option<i32> = None;
             for &(in_nid, in_drv, cd) in &self.comb_fanin[ni] {
                 if let Some(in_arr) = arr[in_nid.0 as usize] {
-                    let w_ps = if state.is_some() {
-                        Self::est_wire_ps(in_drv.and_then(cell_coord), dcoord)
-                    } else {
-                        0
-                    };
+                    let w_ps = Self::est_wire_ps(in_drv.and_then(&cell_coord), dcoord);
                     let cand = in_arr + w_ps + cd;
                     best = Some(best.map_or(cand, |b| b.max(cand)));
                 }
@@ -173,14 +179,10 @@ impl PlacementTiming {
             let Some(drv_arr) = arr[ni] else {
                 continue;
             };
-            let dcoord = self.net_drv_cell[ni].and_then(cell_coord);
+            let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
             for &(scell, is_reg_ep, setup) in &self.net_sinks[ni] {
                 if is_reg_ep {
-                    let w_ps = if state.is_some() {
-                        Self::est_wire_ps(dcoord, cell_coord(scell))
-                    } else {
-                        0
-                    };
+                    let w_ps = Self::est_wire_ps(dcoord, cell_coord(scell));
                     worst_reg = worst_reg.max(drv_arr + w_ps + setup);
                 }
             }
@@ -193,26 +195,18 @@ impl PlacementTiming {
         let mut req = vec![i32::MAX; self.num_nets];
         for &nid in self.topo_nets.iter().rev() {
             let ni = nid.0 as usize;
-            let dcoord = self.net_drv_cell[ni].and_then(cell_coord);
+            let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
             let mut r = req[ni];
             for &(scell, is_reg_ep, setup) in &self.net_sinks[ni] {
                 if is_reg_ep {
-                    let w_ps = if state.is_some() {
-                        Self::est_wire_ps(dcoord, cell_coord(scell))
-                    } else {
-                        0
-                    };
+                    let w_ps = Self::est_wire_ps(dcoord, cell_coord(scell));
                     r = r.min(worst_reg - setup - w_ps);
                 }
             }
             req[ni] = r;
             if r < i32::MAX {
                 for &(in_nid, in_drv, cd) in &self.comb_fanin[ni] {
-                    let w_ps = if state.is_some() {
-                        Self::est_wire_ps(in_drv.and_then(cell_coord), dcoord)
-                    } else {
-                        0
-                    };
+                    let w_ps = Self::est_wire_ps(in_drv.and_then(&cell_coord), dcoord);
                     let in_req = r - cd - w_ps;
                     req[in_nid.0 as usize] = req[in_nid.0 as usize].min(in_req);
                 }

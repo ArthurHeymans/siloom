@@ -1,4 +1,5 @@
 use crate::legalize::{PlacementCtx, Point};
+use crate::timing::PlacementTiming;
 use siloom_ir::{CellId, NetId, Netlist};
 use siloom_physdb::{Arch, TileCoord};
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,7 +152,12 @@ fn solve_pcg(diag: &[f64], off: &[Vec<(usize, f64)>], rhs: &[f64], x: &mut [f64]
 /// Solves at the rigid-unit level so multi-cell clusters (ALU carry chains,
 /// wide-LUT muxes) move cohesively while B2B edge weights linearize L1 HPWL
 /// so long I/O nets do not stretch the logic core across the chip.
-pub(crate) fn relax(ctx: &PlacementCtx<'_>, nets: &SteeringNets, iterations: usize) -> Vec<Point> {
+pub(crate) fn relax(
+    ctx: &PlacementCtx<'_>,
+    nets: &SteeringNets,
+    iterations: usize,
+    timing: Option<&PlacementTiming>,
+) -> Vec<Point> {
     let meta = ctx.db.meta();
     let max_x = f64::from(meta.width.saturating_sub(1));
     let max_y = f64::from(meta.height.saturating_sub(1));
@@ -218,15 +224,16 @@ pub(crate) fn relax(ctx: &PlacementCtx<'_>, nets: &SteeringNets, iterations: usi
         return pos;
     }
 
-    // Deduplicate each steering net's pins at the unit level.
-    let unit_nets: Vec<(Vec<usize>, f64)> = nets
+    // Deduplicate each steering net's pins at the unit level, keeping `(NetId, upins, base_w, eff_w)`.
+    let mut unit_nets: Vec<(NetId, Vec<usize>, f64, f64)> = nets
         .nets
         .iter()
         .filter_map(|n| {
             let mut upins: Vec<usize> = n.pins.iter().map(|c| cell_to_unit[c.0 as usize]).collect();
             upins.sort_unstable();
             upins.dedup();
-            (upins.len() >= 2).then_some((upins, n.weight as f64 / 1000.0))
+            let base_w = n.weight as f64 / 1000.0;
+            (upins.len() >= 2).then_some((n.id, upins, base_w, base_w))
         })
         .collect();
 
@@ -255,7 +262,7 @@ pub(crate) fn relax(ctx: &PlacementCtx<'_>, nets: &SteeringNets, iterations: usi
                 off[i].clear();
             }
             let coords = if axis == 0 { &ux } else { &uy };
-            for (upins, wn) in &unit_nets {
+            for (_, upins, _, wn) in &unit_nets {
                 let p = upins.len();
                 let mut min_u = upins[0];
                 let mut max_u = upins[0];
@@ -335,6 +342,26 @@ pub(crate) fn relax(ctx: &PlacementCtx<'_>, nets: &SteeringNets, iterations: usi
             uy[ui] = anchor_y[vi];
             sol_x[vi] = anchor_x[vi];
             sol_y[vi] = anchor_y[vi];
+        }
+        // Timing-weighted B2B: refresh per-net criticalities from current
+        // spread coordinates so subsequent CG solves pull critical paths tight.
+        if let Some(pt) = timing
+            && outer + 1 < outer_iters
+        {
+            let crits = pt.point_criticality(&pos, SCALE);
+            if !crits.is_empty() {
+                for (nid, upins, base_w, eff_w) in &mut unit_nets {
+                    let c = f64::from(crits.get(nid).copied().unwrap_or(0)) / 1000.0;
+                    // Attenuate timing boost on higher-fanout nets so they
+                    // don't collapse unrelated logic into one region.
+                    let fo_atten = if upins.len() > 8 {
+                        8.0 / (upins.len() as f64)
+                    } else {
+                        1.0
+                    };
+                    *eff_w = *base_w * (1.0 + 4.0 * c * c * fo_atten);
+                }
+            }
         }
     }
     pos

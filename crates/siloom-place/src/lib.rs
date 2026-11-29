@@ -81,7 +81,12 @@ impl AnalyticalPlacer {
         let ctx = PlacementCtx::new(db, arch, packed);
         let pt = timing::PlacementTiming::new(arch, &packed.netlist);
         let nets = global::SteeringNets::new(arch, &packed.netlist, net_weights);
-        let positions = global::relax(&ctx, &nets, self.iterations);
+        let positions = global::relax(
+            &ctx,
+            &nets,
+            self.iterations,
+            net_weights.is_empty().then_some(&pt),
+        );
         let mut state = ctx.legalize(Some(&positions))?;
         refine::RelocCtx::new(&ctx, &nets).run(
             &mut state,
