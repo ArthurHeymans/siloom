@@ -1140,6 +1140,71 @@ fn infer_gowin_wide_muxes(nl: &mut Netlist) -> Result<(), PackError> {
     Ok(())
 }
 
+/// Promote `LUT1`/`LUT2`/`LUT3` cells to `LUT4` using the fastest input pins
+/// (`I3`, `I2..I3`, `I1..I3`) instead of the slowest `I0..I2` pins.
+///
+/// On Gowin silicon, `I3 -> F` (`d_f`) is ~180–400 ps faster than `I0 -> F`
+/// (`a_f`), so shifting small LUTs to the upper pins saves ~100–200 ps per LUT
+/// stage at zero area or routing cost.
+fn promote_small_luts_to_fast_pins(nl: &mut Netlist) -> Result<(), PackError> {
+    let lut4_sym = nl.interner.intern("LUT4");
+    for ci in 0..nl.cells.len() {
+        let cid = CellId(ci as u32);
+        let kind = nl.interner.resolve(nl.cells[ci].kind);
+        let (shift, expected_len, pin_map): (u8, usize, &[(&str, &str)]) = match kind {
+            "LUT1" => (3, 2, &[("I0", "I3")]),
+            "LUT2" => (2, 4, &[("I0", "I2"), ("I1", "I3")]),
+            "LUT3" => (1, 8, &[("I0", "I1"), ("I1", "I2"), ("I2", "I3")]),
+            _ => continue,
+        };
+        let Some(init) = nl.cells[ci].params.get("INIT").cloned() else {
+            continue;
+        };
+        if init.len() != expected_len || !init.bytes().all(|b| b == b'0' || b == b'1') {
+            continue;
+        }
+        // Only promote when all connected input ports are in `pin_map` and driven by nets.
+        let mut remapped_nets: Vec<(&str, &str, NetId)> = Vec::with_capacity(pin_map.len());
+        let mut can_promote = true;
+        for &(old_p, new_p) in pin_map {
+            if let Some(p) = nl.cells[ci]
+                .ports
+                .iter()
+                .find(|p| p.dir == PortDir::Input && nl.interner.resolve(p.port) == old_p)
+            {
+                match p.signal {
+                    Signal::Net(nid) => remapped_nets.push((old_p, new_p, nid)),
+                    _ => {
+                        can_promote = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !can_promote || remapped_nets.is_empty() {
+            continue;
+        }
+        let old_bytes = init.as_bytes();
+        let mask = expected_len - 1;
+        let mut new_init = String::with_capacity(16);
+        for idx in (0..16usize).rev() {
+            let old_idx = (idx >> shift) & mask;
+            let ch = old_bytes[mask - old_idx] as char;
+            new_init.push(ch);
+        }
+        for &(old_p, _, _) in &remapped_nets {
+            disconnect_port(nl, cid, old_p);
+        }
+        nl.cells[ci].kind = lut4_sym;
+        nl.cells[ci].params.insert("INIT".into(), new_init);
+        for &(_, new_p, nid) in &remapped_nets {
+            nl.connect(cid, new_p, PortDir::Input, nid)
+                .map_err(|e| PackError::Failed(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Pack `MUX2_LUT5..8` trees into `RelativeCluster`s rooted at the widest mux
 /// (`LUT4`s -> `MUX2_LUT5` -> `MUX2_LUT6` -> `MUX2_LUT7` -> `MUX2_LUT8`).
 fn pack_wide_luts(
@@ -2948,6 +3013,7 @@ impl Packer for GowinPacker<'_> {
 
         // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs before wide-LUT packing.
         infer_gowin_wide_muxes(&mut packed_nl)?;
+        promote_small_luts_to_fast_pins(&mut packed_nl)?;
         // Wide-LUT `MUX2_LUT5..8` trees (rooted at the widest mux, LUT4 leaves).
         let wide_pos = pack_wide_luts(&packed_nl, &mut clusters)?;
 
@@ -3107,15 +3173,16 @@ impl Packer for GowinPacker<'_> {
                 // Leave DFF unpaired so the router uses the tile-local `SEL{i} -> XD{i}` bypass.
                 continue;
             } else {
-                // Insert pass-through LUT1 (`F = I0`, INIT = "10").
-                let pass_lut = packed_nl.add_cell(format!("{dff_name}$pass_lut"), "LUT1");
+                // Insert pass-through LUT4 on the fastest input pin (`F = I3`, INIT = 0xFF00)
+                // instead of `I0` (`a_f` is ~400 ps slower than `d_f`).
+                let pass_lut = packed_nl.add_cell(format!("{dff_name}$pass_lut"), "LUT4");
                 packed_nl.cells[pass_lut.0 as usize]
                     .params
-                    .insert("INIT".into(), "10".into());
+                    .insert("INIT".into(), "1111111100000000".into());
                 let pass_net = packed_nl.add_net(format!("{dff_name}$pass_d"));
                 rewire_port(&mut packed_nl, dff_id, "D", PortDir::Input, pass_net)?;
                 packed_nl
-                    .connect(pass_lut, "I0", PortDir::Input, d_net)
+                    .connect(pass_lut, "I3", PortDir::Input, d_net)
                     .map_err(|e| PackError::Failed(e.to_string()))?;
                 packed_nl
                     .connect(pass_lut, "F", PortDir::Output, pass_net)
@@ -3524,11 +3591,11 @@ mod tests {
         assert_eq!(packed.clusters.len(), 2);
         assert_eq!(packed.clusters[0].root, lut);
         assert_eq!(packed.clusters[0].members, vec![(dff0, 0, 0, 1)]);
-        // Second cluster has a newly synthesized LUT1 root with INIT="10".
+        // Second cluster has a newly synthesized LUT4 root on fastest pin I3 with INIT=0xFF00.
         let pass_root = packed.clusters[1].root;
         assert_ne!(pass_root, lut);
-        assert_eq!(packed.netlist.interner.resolve(packed.netlist.cells[pass_root.0 as usize].kind), "LUT1");
-        assert_eq!(packed.netlist.cells[pass_root.0 as usize].params.get("INIT").map(String::as_str), Some("10"));
+        assert_eq!(packed.netlist.interner.resolve(packed.netlist.cells[pass_root.0 as usize].kind), "LUT4");
+        assert_eq!(packed.netlist.cells[pass_root.0 as usize].params.get("INIT").map(String::as_str), Some("1111111100000000"));
         assert_eq!(packed.clusters[1].members, vec![(dff1, 0, 0, 1)]);
     }
 
@@ -5107,5 +5174,54 @@ mod tests {
             .count();
         assert_eq!(sel_pass_luts, 0);
         assert!(sel_packed.clusters.is_empty());
+    }
+
+    #[test]
+    fn small_luts_promote_to_fast_upper_lut4_pins_preserving_truth_tables() {
+        let mut nl = Netlist::new("fast_pins");
+        let a = nl.add_net("a");
+        let b = nl.add_net("b");
+        let c = nl.add_net("c");
+        let y1 = nl.add_net("y1");
+        let y2 = nl.add_net("y2");
+        let y3 = nl.add_net("y3");
+
+        let l1 = nl.add_cell("l1", "LUT1");
+        nl.cells[l1.0 as usize].params.insert("INIT".into(), "01".into()); // !I0
+        nl.connect(l1, "I0", PortDir::Input, a).unwrap();
+        nl.connect(l1, "F", PortDir::Output, y1).unwrap();
+
+        let l2 = nl.add_cell("l2", "LUT2");
+        nl.cells[l2.0 as usize].params.insert("INIT".into(), "1000".into()); // I0 & I1
+        nl.connect(l2, "I0", PortDir::Input, a).unwrap();
+        nl.connect(l2, "I1", PortDir::Input, b).unwrap();
+        nl.connect(l2, "F", PortDir::Output, y2).unwrap();
+
+        let l3 = nl.add_cell("l3", "LUT3");
+        nl.cells[l3.0 as usize]
+            .params
+            .insert("INIT".into(), "10000000".into()); // I0 & I1 & I2
+        nl.connect(l3, "I0", PortDir::Input, a).unwrap();
+        nl.connect(l3, "I1", PortDir::Input, b).unwrap();
+        nl.connect(l3, "I2", PortDir::Input, c).unwrap();
+        nl.connect(l3, "F", PortDir::Output, y3).unwrap();
+
+        promote_small_luts_to_fast_pins(&mut nl).unwrap();
+
+        assert_eq!(nl.interner.resolve(nl.cells[l1.0 as usize].kind), "LUT4");
+        assert_eq!(nl.cells[l1.0 as usize].params["INIT"], "0000000011111111");
+        assert_eq!(port_net(&nl, l1, "I3"), Some(a));
+        assert_eq!(port_net(&nl, l1, "I0"), None);
+
+        assert_eq!(nl.interner.resolve(nl.cells[l2.0 as usize].kind), "LUT4");
+        assert_eq!(nl.cells[l2.0 as usize].params["INIT"], "1111000000000000");
+        assert_eq!(port_net(&nl, l2, "I2"), Some(a));
+        assert_eq!(port_net(&nl, l2, "I3"), Some(b));
+
+        assert_eq!(nl.interner.resolve(nl.cells[l3.0 as usize].kind), "LUT4");
+        assert_eq!(nl.cells[l3.0 as usize].params["INIT"], "1100000000000000");
+        assert_eq!(port_net(&nl, l3, "I1"), Some(a));
+        assert_eq!(port_net(&nl, l3, "I2"), Some(b));
+        assert_eq!(port_net(&nl, l3, "I3"), Some(c));
     }
 }

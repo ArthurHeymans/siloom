@@ -4,7 +4,7 @@ use clap::ValueEnum;
 use siloom_ir::{NetId, Netlist};
 use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted, archcheck};
-use siloom_place::{AnalyticalPlacer, placement_net_criticality_with_clocks};
+use siloom_place::{AnalyticalPlacer, placement_sink_criticality_with_clocks};
 use siloom_route::{RouteStats, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use siloom_synth::{
@@ -275,18 +275,28 @@ pub fn place_route_and_refine(
     timings.place_ms = t_place.elapsed().as_millis();
 
     let t_route = Instant::now();
-    let init_crit: BTreeMap<NetId, u32> =
-        placement_net_criticality_with_clocks(view, arch, &best_packed, &state, &clock_periods)
-            .into_iter()
-            .filter(|&(_, c)| c >= 850)
-            .collect();
+    let (raw_net_crit, raw_sink_crit) = placement_sink_criticality_with_clocks(
+        view,
+        arch,
+        &best_packed,
+        &state,
+        &clock_periods,
+    );
+    let init_net_crit: BTreeMap<NetId, u32> = raw_net_crit
+        .into_iter()
+        .filter(|&(_, c)| c >= 600)
+        .collect();
+    let init_sink_crit: BTreeMap<_, u32> = raw_sink_crit
+        .into_iter()
+        .filter(|&(_, c)| c >= 600)
+        .collect();
     router_ctx.route_with_sink_criticality(
         view,
         arch,
         &best_packed,
         &mut best_pr,
-        &init_crit,
-        &BTreeMap::new(),
+        &init_net_crit,
+        &init_sink_crit,
         32,
         parallel,
     )?;

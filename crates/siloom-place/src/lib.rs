@@ -144,6 +144,27 @@ pub fn placement_net_criticality_with_clocks(
         .placement_criticality(state, &coords)
 }
 
+/// Multi-clock-aware per-net and per-sink criticalities (`0..=1000`) directly
+/// from a placed design, used to seed initial routing with sink-specific
+/// Steiner tree branching.
+#[allow(clippy::type_complexity)]
+pub fn placement_sink_criticality_with_clocks(
+    db: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: &PackedDesign,
+    state: &PhysState,
+    clock_periods: &BTreeMap<NetId, i32>,
+) -> (
+    BTreeMap<NetId, u32>,
+    BTreeMap<(siloom_ir::CellId, String), u32>,
+) {
+    let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
+        .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
+        .collect();
+    timing::PlacementTiming::with_clock_periods(arch, &packed.netlist, clock_periods)
+        .placement_criticality_with_sinks(state, &coords)
+}
+
 impl Placer for AnalyticalPlacer {
     fn place(
         &self,

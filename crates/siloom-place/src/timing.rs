@@ -9,16 +9,54 @@ use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{Arch, TileCoord};
 use std::collections::{BTreeMap, VecDeque};
 
+#[inline]
+fn is_dedicated_wire(drv_kind: Option<&str>, sink_kind: &str, sink_port: &str) -> bool {
+    sink_port == "CIN"
+        || (sink_kind.starts_with("MUX2_LUT") && matches!(sink_port, "I0" | "I1"))
+        || (sink_port == "D"
+            && sink_kind.starts_with("DFF")
+            && matches!(drv_kind, Some(k) if k.starts_with("LUT") || k == "ALU"))
+}
+
+type CritEdge = (CellId, CellId, u32);
+type SinkCritMap = BTreeMap<(CellId, String), u32>;
+
+struct CombFanin {
+    in_net: NetId,
+    in_drv: Option<CellId>,
+    cell_arc_ps: i32,
+    dedicated: bool,
+}
+
+struct NetSink {
+    cell: CellId,
+    port: String,
+    is_reg_ep: bool,
+    setup_ps: i32,
+    period_ps: Option<i32>,
+    dedicated: bool,
+}
+
+struct CombSink {
+    cell: CellId,
+    port: String,
+    out_net: NetId,
+    cell_arc_ps: i32,
+    dedicated: bool,
+}
+
 pub(crate) struct PlacementTiming {
     num_nets: usize,
     topo_nets: Vec<NetId>,
     net_drv_cell: Vec<Option<CellId>>,
     /// For each net driven by a register endpoint: its `CLK -> Q` delay (ps).
     reg_launch_ps: Vec<Option<i32>>,
-    /// For each net driven by a combinational cell: `(in_net, in_cell_opt, cell_arc_ps)`.
-    comb_fanin: Vec<Vec<(NetId, Option<CellId>, i32)>>,
-    /// For each net: `(sink_cell, is_reg_endpoint, setup_ps, clock_period_ps)`.
-    net_sinks: Vec<Vec<(CellId, bool, i32, Option<i32>)>>,
+    /// For each net driven by a combinational cell: incoming combinational arcs.
+    comb_fanin: Vec<Vec<CombFanin>>,
+    /// For each net: sink pins (register endpoints and combinational inputs).
+    net_sinks: Vec<Vec<NetSink>>,
+    /// For each net: combinational downstream arcs for per-sink required times.
+    net_comb_sinks: Vec<Vec<CombSink>>,
     /// Maximum constrained clock period (ps) seen across endpoints, if any.
     max_clock_period_ps: i32,
 }
@@ -32,8 +70,9 @@ impl PlacementTiming {
         let num_nets = nl.nets.len();
         let mut net_drv_cell = vec![None; num_nets];
         let mut reg_launch_ps = vec![None; num_nets];
-        let mut comb_fanin: Vec<Vec<(NetId, Option<CellId>, i32)>> = vec![Vec::new(); num_nets];
-        let mut net_sinks: Vec<Vec<(CellId, bool, i32, Option<i32>)>> = vec![Vec::new(); num_nets];
+        let mut comb_fanin: Vec<Vec<CombFanin>> = (0..num_nets).map(|_| Vec::new()).collect();
+        let mut net_sinks: Vec<Vec<NetSink>> = (0..num_nets).map(|_| Vec::new()).collect();
+        let mut net_comb_sinks: Vec<Vec<CombSink>> = (0..num_nets).map(|_| Vec::new()).collect();
         let mut indeg = vec![0u32; num_nets];
         let mut succs: Vec<Vec<NetId>> = vec![Vec::new(); num_nets];
         let mut max_clock_period_ps = 0i32;
@@ -64,6 +103,10 @@ impl PlacementTiming {
 
         for net in &nl.nets {
             let ni = net.id.0 as usize;
+            let drv_kind = net
+                .driver
+                .as_ref()
+                .map(|d| nl.interner.resolve(nl.cells[d.cell.0 as usize].kind));
             if let Some(drv) = &net.driver {
                 let dcell = &nl.cells[drv.cell.0 as usize];
                 let dkind = nl.interner.resolve(dcell.kind);
@@ -80,8 +123,24 @@ impl PlacementTiming {
                         {
                             let in_port = nl.interner.resolve(p.port);
                             let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
-                            let in_drv = nl.nets[in_nid.0 as usize].driver.as_ref().map(|d| d.cell);
-                            comb_fanin[ni].push((in_nid, in_drv, cd));
+                            let in_drv_ref = nl.nets[in_nid.0 as usize].driver.as_ref();
+                            let in_drv = in_drv_ref.map(|d| d.cell);
+                            let in_drv_kind = in_drv_ref
+                                .map(|d| nl.interner.resolve(nl.cells[d.cell.0 as usize].kind));
+                            let dedicated = is_dedicated_wire(in_drv_kind, dkind, in_port);
+                            comb_fanin[ni].push(CombFanin {
+                                in_net: in_nid,
+                                in_drv,
+                                cell_arc_ps: cd,
+                                dedicated,
+                            });
+                            net_comb_sinks[in_nid.0 as usize].push(CombSink {
+                                cell: dcell.id,
+                                port: in_port.to_owned(),
+                                out_net: net.id,
+                                cell_arc_ps: cd,
+                                dedicated,
+                            });
                             succs[in_nid.0 as usize].push(net.id);
                             indeg[ni] += 1;
                         }
@@ -111,7 +170,15 @@ impl PlacementTiming {
                 } else {
                     None
                 };
-                net_sinks[ni].push((u.cell, is_reg_ep, setup, period));
+                let dedicated = is_dedicated_wire(drv_kind, ukind, uport);
+                net_sinks[ni].push(NetSink {
+                    cell: u.cell,
+                    port: uport.to_owned(),
+                    is_reg_ep,
+                    setup_ps: setup,
+                    period_ps: period,
+                    dedicated,
+                });
             }
         }
 
@@ -143,17 +210,21 @@ impl PlacementTiming {
             reg_launch_ps,
             comb_fanin,
             net_sinks,
+            net_comb_sinks,
             max_clock_period_ps,
         }
     }
 
     #[inline]
-    fn est_wire_ps(a: Option<TileCoord>, b: Option<TileCoord>) -> i32 {
+    fn est_wire_ps(a: Option<TileCoord>, b: Option<TileCoord>, dedicated: bool) -> i32 {
+        if dedicated {
+            return 0;
+        }
         match (a, b) {
             (Some(ca), Some(cb)) => {
                 let d = i32::from((i32::from(ca.x) - i32::from(cb.x)).unsigned_abs() as u16)
                     + i32::from((i32::from(ca.y) - i32::from(cb.y)).unsigned_abs() as u16);
-                if d == 0 { 0 } else { 250 + 280 * d }
+                if d == 0 { 150 } else { 250 + 280 * d }
             }
             _ => 0,
         }
@@ -166,31 +237,86 @@ impl PlacementTiming {
         state: &PhysState,
         coords: &[Option<TileCoord>],
     ) -> BTreeMap<NetId, u32> {
-        self.compute_criticality_with(|c| {
-            let bel = state.cell_to_bel[c.0 as usize]?;
-            coords.get(bel.0 as usize).copied().flatten()
-        })
+        self.compute_timing_with(
+            |c| {
+                let bel = state.cell_to_bel[c.0 as usize]?;
+                coords.get(bel.0 as usize).copied().flatten()
+            },
+            false,
+        )
+        .0
+    }
+
+    /// Compute both per-net and per-sink criticalities (`0..=1000`) from the live
+    /// placement `state`, used to seed initial routing with sink-specific Steiner
+    /// priorities.
+    pub fn placement_criticality_with_sinks(
+        &self,
+        state: &PhysState,
+        coords: &[Option<TileCoord>],
+    ) -> (BTreeMap<NetId, u32>, SinkCritMap) {
+        let (net_crit, sink_crit, _) = self.compute_timing_with(
+            |c| {
+                let bel = state.cell_to_bel[c.0 as usize]?;
+                coords.get(bel.0 as usize).copied().flatten()
+            },
+            true,
+        );
+        (net_crit, sink_crit)
+    }
+
+    /// Compute per-net criticalities and per-edge `(drv_cell, sink_cell, crit)`
+    /// for all non-dedicated critical edges (`crit >= min_edge_crit`), including
+    /// high-fanout nets (> 64 pins) that are excluded from HPWL steering.
+    pub fn placement_critical_edges(
+        &self,
+        state: &PhysState,
+        coords: &[Option<TileCoord>],
+        min_edge_crit: u32,
+    ) -> (BTreeMap<NetId, u32>, Vec<CritEdge>) {
+        let (net_crit, _, edges) = self.compute_timing_with(
+            |c| {
+                let bel = state.cell_to_bel[c.0 as usize]?;
+                coords.get(bel.0 as usize).copied().flatten()
+            },
+            true,
+        );
+        let filtered = edges
+            .into_iter()
+            .filter(|&(_, _, c)| c >= min_edge_crit)
+            .collect();
+        (net_crit, filtered)
     }
 
     /// Compute per-net criticalities (`0..=1000`) from continuous global-placer
     /// coordinates `(x * SCALE, y * SCALE)`.
     pub fn point_criticality(&self, pos: &[(i64, i64)], scale: i64) -> BTreeMap<NetId, u32> {
         let half = scale / 2;
-        self.compute_criticality_with(|c| {
-            let &(px, py) = pos.get(c.0 as usize)?;
-            Some(TileCoord {
-                x: ((px + half) / scale).clamp(0, i64::from(u16::MAX)) as u16,
-                y: ((py + half) / scale).clamp(0, i64::from(u16::MAX)) as u16,
-            })
-        })
+        self.compute_timing_with(
+            |c| {
+                let &(px, py) = pos.get(c.0 as usize)?;
+                Some(TileCoord {
+                    x: ((px + half) / scale).clamp(0, i64::from(u16::MAX)) as u16,
+                    y: ((py + half) / scale).clamp(0, i64::from(u16::MAX)) as u16,
+                })
+            },
+            false,
+        )
+        .0
     }
 
-    fn compute_criticality_with(
+    #[allow(clippy::type_complexity)]
+    fn compute_timing_with(
         &self,
         cell_coord: impl Fn(CellId) -> Option<TileCoord>,
-    ) -> BTreeMap<NetId, u32> {
+        want_sinks: bool,
+    ) -> (
+        BTreeMap<NetId, u32>,
+        BTreeMap<(CellId, String), u32>,
+        Vec<(CellId, CellId, u32)>,
+    ) {
         if self.topo_nets.is_empty() {
-            return BTreeMap::new();
+            return (BTreeMap::new(), BTreeMap::new(), Vec::new());
         }
 
         // Forward pass: register-launched arrival times (ps).
@@ -203,10 +329,10 @@ impl PlacementTiming {
             }
             let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
             let mut best: Option<i32> = None;
-            for &(in_nid, in_drv, cd) in &self.comb_fanin[ni] {
-                if let Some(in_arr) = arr[in_nid.0 as usize] {
-                    let w_ps = Self::est_wire_ps(in_drv.and_then(&cell_coord), dcoord);
-                    let cand = in_arr + w_ps + cd;
+            for f in &self.comb_fanin[ni] {
+                if let Some(in_arr) = arr[f.in_net.0 as usize] {
+                    let w_ps = Self::est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
+                    let cand = in_arr + w_ps + f.cell_arc_ps;
                     best = Some(best.map_or(cand, |b| b.max(cand)));
                 }
             }
@@ -224,19 +350,19 @@ impl PlacementTiming {
                 continue;
             };
             let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
-            for &(scell, is_reg_ep, setup, period_opt) in &self.net_sinks[ni] {
-                if is_reg_ep {
-                    let w_ps = Self::est_wire_ps(dcoord, cell_coord(scell));
-                    let total = drv_arr + w_ps + setup;
+            for s in &self.net_sinks[ni] {
+                if s.is_reg_ep {
+                    let w_ps = Self::est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
+                    let total = drv_arr + w_ps + s.setup_ps;
                     worst_reg = worst_reg.max(total);
-                    if let Some(per) = period_opt {
+                    if let Some(per) = s.period_ps {
                         min_constrained_slack = min_constrained_slack.min(per - total);
                     }
                 }
             }
         }
         if worst_reg <= 0 {
-            return BTreeMap::new();
+            return (BTreeMap::new(), BTreeMap::new(), Vec::new());
         }
 
         // Backward pass: required time at each net's driver pin.
@@ -245,19 +371,19 @@ impl PlacementTiming {
             let ni = nid.0 as usize;
             let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
             let mut r = req[ni];
-            for &(scell, is_reg_ep, setup, period_opt) in &self.net_sinks[ni] {
-                if is_reg_ep {
-                    let w_ps = Self::est_wire_ps(dcoord, cell_coord(scell));
-                    let target_per = period_opt.unwrap_or(worst_reg);
-                    r = r.min(target_per - setup - w_ps);
+            for s in &self.net_sinks[ni] {
+                if s.is_reg_ep {
+                    let w_ps = Self::est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
+                    let target_per = s.period_ps.unwrap_or(worst_reg);
+                    r = r.min(target_per - s.setup_ps - w_ps);
                 }
             }
             req[ni] = r;
             if r < i32::MAX {
-                for &(in_nid, in_drv, cd) in &self.comb_fanin[ni] {
-                    let w_ps = Self::est_wire_ps(in_drv.and_then(&cell_coord), dcoord);
-                    let in_req = r - cd - w_ps;
-                    req[in_nid.0 as usize] = req[in_nid.0 as usize].min(in_req);
+                for f in &self.comb_fanin[ni] {
+                    let w_ps = Self::est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
+                    let in_req = r - f.cell_arc_ps - w_ps;
+                    req[f.in_net.0 as usize] = req[f.in_net.0 as usize].min(in_req);
                 }
             }
         }
@@ -268,18 +394,77 @@ impl PlacementTiming {
             i64::from(min_constrained_slack)
         };
         let span = i64::from(worst_reg.max(self.max_clock_period_ps).max(1));
-        let mut out = BTreeMap::new();
-        for i in 0..self.num_nets {
-            if let Some(a) = arr[i]
-                && req[i] < i32::MAX
+        let slack_to_crit = |slack: i32| -> u32 {
+            let rel_slack = (i64::from(slack) - slack_floor).max(0);
+            (((span - rel_slack) * 1000) / span).clamp(0, 1000) as u32
+        };
+
+        let mut net_out = BTreeMap::new();
+        for (i, (&arr_i, &req_i)) in arr.iter().zip(&req).enumerate() {
+            if let Some(a) = arr_i
+                && req_i < i32::MAX
             {
-                let rel_slack = (i64::from(req[i] - a) - slack_floor).max(0);
-                let crit = (((span - rel_slack) * 1000) / span).clamp(0, 1000) as u32;
+                let crit = slack_to_crit(req_i - a);
                 if crit > 0 {
-                    out.insert(NetId(i as u32), crit);
+                    net_out.insert(NetId(i as u32), crit);
                 }
             }
         }
-        out
+
+        let mut sink_out = BTreeMap::new();
+        let mut edges_out = Vec::new();
+        if want_sinks {
+            for (i, &arr_i) in arr.iter().enumerate() {
+                let Some(drv_arr) = arr_i else {
+                    continue;
+                };
+                let drv_cell = self.net_drv_cell[i];
+                let dcoord = drv_cell.and_then(&cell_coord);
+                // Register endpoint sinks on this net.
+                for s in &self.net_sinks[i] {
+                    if s.is_reg_ep {
+                        let w_ps = Self::est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
+                        let target_per = s.period_ps.unwrap_or(worst_reg);
+                        let s_slack = (target_per - s.setup_ps) - (drv_arr + w_ps);
+                        let crit = slack_to_crit(s_slack);
+                        if crit > 0 {
+                            sink_out
+                                .entry((s.cell, s.port.clone()))
+                                .and_modify(|c: &mut u32| *c = (*c).max(crit))
+                                .or_insert(crit);
+                            if !s.dedicated
+                                && let Some(dc) = drv_cell
+                                && dc != s.cell
+                            {
+                                edges_out.push((dc, s.cell, crit));
+                            }
+                        }
+                    }
+                }
+                // Combinational sinks on this net.
+                for cs in &self.net_comb_sinks[i] {
+                    let out_req = req[cs.out_net.0 as usize];
+                    if out_req < i32::MAX {
+                        let w_ps = Self::est_wire_ps(dcoord, cell_coord(cs.cell), cs.dedicated);
+                        let s_slack = (out_req - cs.cell_arc_ps) - (drv_arr + w_ps);
+                        let crit = slack_to_crit(s_slack);
+                        if crit > 0 {
+                            sink_out
+                                .entry((cs.cell, cs.port.clone()))
+                                .and_modify(|c: &mut u32| *c = (*c).max(crit))
+                                .or_insert(crit);
+                            if !cs.dedicated
+                                && let Some(dc) = drv_cell
+                                && dc != cs.cell
+                            {
+                                edges_out.push((dc, cs.cell, crit));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (net_out, sink_out, edges_out)
     }
 }

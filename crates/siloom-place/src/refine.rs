@@ -16,6 +16,17 @@ pub(crate) struct RelocCtx<'a, 'db> {
     movable: Vec<usize>,
     netted: Vec<usize>,
     root_to_unit: Vec<Option<usize>>,
+    cell_to_unit: Vec<Option<usize>>,
+}
+
+/// Per-edge critical timing term (`weight * manhattan(drv, sink)`) evaluated
+/// alongside HPWL so moving a single critical sink closer to its driver on a
+/// multi-sink or high-fanout (> 64 pin) net produces a direct cost improvement.
+#[derive(Default)]
+struct CritEdges {
+    edges: Vec<(CellId, CellId, u64)>,
+    by_unit: Vec<Vec<usize>>,
+    costs: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -27,6 +38,8 @@ struct Trial {
     sources: Vec<TileCoord>,
     touched: Vec<usize>,
     costs: Vec<u64>,
+    touched_edges: Vec<usize>,
+    edge_costs: Vec<u64>,
 }
 
 impl RelocCtx<'_, '_> {
@@ -34,6 +47,7 @@ impl RelocCtx<'_, '_> {
         let mut movable = Vec::new();
         let mut netted = Vec::new();
         let mut root_to_unit = vec![None; nets.by_cell.len()];
+        let mut cell_to_unit = vec![None; nets.by_cell.len()];
         let mut unit_nets = Vec::with_capacity(ctx.units.len());
         for (i, u) in ctx.units.iter().enumerate() {
             let mut incident: Vec<_> = u
@@ -42,6 +56,9 @@ impl RelocCtx<'_, '_> {
                 .collect();
             incident.sort_unstable();
             incident.dedup();
+            for c in u.cells() {
+                cell_to_unit[c.0 as usize] = Some(i);
+            }
             if !u.cells().any(|c| ctx.packed.fixed_bels.contains_key(&c)) {
                 root_to_unit[u.root.0 as usize] = Some(i);
                 movable.push(i);
@@ -58,6 +75,7 @@ impl RelocCtx<'_, '_> {
             movable,
             netted,
             root_to_unit,
+            cell_to_unit,
         }
     }
 
@@ -74,11 +92,13 @@ impl RelocCtx<'_, '_> {
         let mut costs: Vec<_> = (0..self.nets.nets.len())
             .map(|n| self.net_cost(state, n, weights[n]))
             .collect();
+        let mut crit_edges = CritEdges::default();
         let mut trial = Trial::default();
         self.anneal(
             state,
             &mut weights,
             &mut costs,
+            &mut crit_edges,
             &mut trial,
             moves_per_unit,
             seed,
@@ -86,16 +106,72 @@ impl RelocCtx<'_, '_> {
             ext_crits,
         )?;
         for _ in 0..passes {
-            let relocated = self.relocate(state, &weights, &mut costs, &mut trial)?;
-            let swapped = self.greedy_swaps(state, &weights, &mut costs, &mut trial)?;
+            let relocated = self.relocate(state, &weights, &mut costs, &mut crit_edges, &mut trial)?;
+            let swapped =
+                self.greedy_swaps(state, &weights, &mut costs, &mut crit_edges, &mut trial)?;
             if !relocated && !swapped {
                 break;
             }
         }
         if let Some(pt) = timing {
-            self.tighten_critical(state, &mut weights, &mut costs, &mut trial, pt, ext_crits)?;
+            self.tighten_critical(
+                state,
+                &mut weights,
+                &mut costs,
+                &mut crit_edges,
+                &mut trial,
+                pt,
+                ext_crits,
+            )?;
         }
         Ok(())
+    }
+
+    fn rebuild_crit_edges(
+        &self,
+        state: &PhysState,
+        raw_edges: &[(CellId, CellId, u32)],
+        crit_edges: &mut CritEdges,
+    ) {
+        crit_edges.edges.clear();
+        crit_edges.costs.clear();
+        crit_edges.by_unit.resize(self.ctx.units.len(), Vec::new());
+        for v in &mut crit_edges.by_unit {
+            v.clear();
+        }
+        for &(drv, sink, crit) in raw_edges {
+            let Some(du) = self.cell_to_unit.get(drv.0 as usize).copied().flatten() else {
+                continue;
+            };
+            let Some(su) = self.cell_to_unit.get(sink.0 as usize).copied().flatten() else {
+                continue;
+            };
+            if du == su {
+                continue;
+            }
+            let c = u64::from(crit.min(1000));
+            // Smooth quadratic edge weight above c=700: ~333 at c=800, ~3000 at c=1000,
+            // strong enough to pull critical sinks toward drivers without inflating global HPWL.
+            let excess = c.saturating_sub(700);
+            let w = ((excess * excess) / 30).max(200);
+            let ei = crit_edges.edges.len();
+            crit_edges.edges.push((drv, sink, w));
+            crit_edges.costs.push(self.edge_cost(state, drv, sink, w));
+            crit_edges.by_unit[du].push(ei);
+            crit_edges.by_unit[su].push(ei);
+        }
+    }
+
+    #[inline]
+    fn edge_cost(&self, state: &PhysState, drv: CellId, sink: CellId, weight: u64) -> u64 {
+        match (self.coord(state, drv), self.coord(state, sink)) {
+            (Some(a), Some(b)) => {
+                let dx = u64::from(a.x.abs_diff(b.x));
+                let dy = u64::from(a.y.abs_diff(b.y));
+                weight * (dx + dy)
+            }
+            _ => 0,
+        }
     }
 
     fn net_cost(&self, state: &PhysState, ni: usize, weight: u64) -> u64 {
@@ -118,17 +194,33 @@ impl RelocCtx<'_, '_> {
         state.bel_to_cell[bel.0 as usize].and_then(|c| self.root_to_unit[c.0 as usize])
     }
 
-    fn start_trial(&self, state: &PhysState, trial: &mut Trial, i: usize, j: Option<usize>) {
+    fn start_trial(
+        &self,
+        state: &PhysState,
+        crit_edges: &CritEdges,
+        trial: &mut Trial,
+        i: usize,
+        j: Option<usize>,
+    ) {
         trial.moved.clear();
         trial.sources.clear();
         trial.touched.clear();
+        trial.touched_edges.clear();
         trial.touched.extend_from_slice(&self.unit_nets[i]);
         trial.moved.extend(self.ctx.units[i].cells());
+        if !crit_edges.edges.is_empty() {
+            trial.touched_edges.extend_from_slice(&crit_edges.by_unit[i]);
+        }
         if let Some(j) = j {
             trial.touched.extend_from_slice(&self.unit_nets[j]);
             trial.touched.sort_unstable();
             trial.touched.dedup();
             trial.moved.extend(self.ctx.units[j].cells());
+            if !crit_edges.edges.is_empty() {
+                trial.touched_edges.extend_from_slice(&crit_edges.by_unit[j]);
+                trial.touched_edges.sort_unstable();
+                trial.touched_edges.dedup();
+            }
         }
         for &cell in &trial.moved {
             if let Some(c) = self.coord(state, cell)
@@ -142,6 +234,7 @@ impl RelocCtx<'_, '_> {
     fn try_move(
         &self,
         state: &mut PhysState,
+        crit_edges: &CritEdges,
         trial: &mut Trial,
         i: usize,
         bel: BelId,
@@ -153,7 +246,7 @@ impl RelocCtx<'_, '_> {
         {
             return Ok(false);
         }
-        self.start_trial(state, trial, i, None);
+        self.start_trial(state, crit_edges, trial, i, None);
         for &(cell, dest) in &trial.assignment {
             state.place_cell(cell, dest, Some(&mut trial.journal))?;
         }
@@ -163,6 +256,7 @@ impl RelocCtx<'_, '_> {
     fn try_swap(
         &self,
         state: &mut PhysState,
+        crit_edges: &CritEdges,
         trial: &mut Trial,
         i: usize,
         j: usize,
@@ -190,7 +284,7 @@ impl RelocCtx<'_, '_> {
             }
             trial.pairs.push((ca, cb));
         }
-        self.start_trial(state, trial, i, Some(j));
+        self.start_trial(state, crit_edges, trial, i, Some(j));
         for &(ca, cb) in &trial.pairs {
             state.swap_cells(ca, cb, Some(&mut trial.journal))?;
         }
@@ -224,20 +318,31 @@ impl RelocCtx<'_, '_> {
         trial: &mut Trial,
         weights: &[u64],
         costs: &[u64],
+        crit_edges: &CritEdges,
     ) -> i64 {
         trial.costs.clear();
-        let mut delta = 0;
+        let mut delta = 0i64;
         for &n in &trial.touched {
             let cost = self.net_cost(state, n, weights[n]);
             delta += cost as i64 - costs[n] as i64;
             trial.costs.push(cost);
         }
+        trial.edge_costs.clear();
+        for &ei in &trial.touched_edges {
+            let (drv, sink, w) = crit_edges.edges[ei];
+            let cost = self.edge_cost(state, drv, sink, w);
+            delta += cost as i64 - crit_edges.costs[ei] as i64;
+            trial.edge_costs.push(cost);
+        }
         delta
     }
 
-    fn accept_trial(&self, trial: &mut Trial, costs: &mut [u64]) {
+    fn accept_trial(&self, trial: &mut Trial, costs: &mut [u64], crit_edges: &mut CritEdges) {
         for (&n, &cost) in trial.touched.iter().zip(&trial.costs) {
             costs[n] = cost;
+        }
+        for (&ei, &cost) in trial.touched_edges.iter().zip(&trial.edge_costs) {
+            crit_edges.costs[ei] = cost;
         }
         trial.journal.clear();
     }
@@ -245,6 +350,7 @@ impl RelocCtx<'_, '_> {
     fn random_trial(
         &self,
         state: &mut PhysState,
+        crit_edges: &CritEdges,
         trial: &mut Trial,
         rng: &mut XorShift64,
         radius: i32,
@@ -264,10 +370,10 @@ impl RelocCtx<'_, '_> {
         let offset = rng.below(bels.len() as u64) as usize;
         for &bel in bels[offset..].iter().chain(&bels[..offset]) {
             if let Some(j) = self.root_at(state, bel) {
-                if self.try_swap(state, trial, i, j)? {
+                if self.try_swap(state, crit_edges, trial, i, j)? {
                     return Ok(true);
                 }
-            } else if self.try_move(state, trial, i, bel)? {
+            } else if self.try_move(state, crit_edges, trial, i, bel)? {
                 return Ok(true);
             }
         }
@@ -280,6 +386,7 @@ impl RelocCtx<'_, '_> {
         state: &mut PhysState,
         weights: &mut [u64],
         costs: &mut [u64],
+        crit_edges: &mut CritEdges,
         trial: &mut Trial,
         moves_per_unit: usize,
         seed: u64,
@@ -304,9 +411,11 @@ impl RelocCtx<'_, '_> {
         // applying a greedy pass or otherwise biasing the sample by acceptance.
         let (mut sum, mut samples) = (0u64, 0u64);
         for _ in 0..(per_stage / 2).clamp(96, 1024) {
-            if self.random_trial(state, trial, &mut rng, radius)? {
+            if self.random_trial(state, crit_edges, trial, &mut rng, radius)? {
                 if self.legal_trial(state, trial) {
-                    let magnitude = self.score_trial(state, trial, weights, costs).unsigned_abs();
+                    let magnitude = self
+                        .score_trial(state, trial, weights, costs, crit_edges)
+                        .unsigned_abs();
                     if magnitude != 0 {
                         sum = sum.saturating_add(magnitude);
                         samples += 1;
@@ -320,17 +429,17 @@ impl RelocCtx<'_, '_> {
         let mut best_cost = total_cost;
         let mut best_state = state.clone();
         for stage in 0..STAGES {
-            // Once the first half of annealing has compacted the design, apply
-            // moderate timing weights to the top critical paths (crit >= 500)
-            // without destabilizing the temperature schedule for non-critical nets.
+            // Refresh timing weights + per-edge critical delay terms at 1/3 and 2/3
+            // of annealing while temperature is still warm enough to reorganize
+            // multi-sink and high-fanout critical cones.
             if let Some(pt) = timing
-                && (stage == STAGES / 2 || stage == (STAGES * 3) / 4)
+                && (stage == STAGES / 3 || stage == (STAGES * 2) / 3)
             {
                 if total_cost > best_cost {
                     state.cell_to_bel.copy_from_slice(&best_state.cell_to_bel);
                     state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);
                 }
-                let crits = pt.placement_criticality(state, &self.ctx.coords);
+                let (crits, raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 800);
                 if !crits.is_empty() || !ext_crits.is_empty() {
                     for (ni, net) in self.nets.nets.iter().enumerate() {
                         let c = crits
@@ -341,7 +450,9 @@ impl RelocCtx<'_, '_> {
                         weights[ni] = smooth_crit_weight(c, net.pins.len());
                         costs[ni] = self.net_cost(state, ni, weights[ni]);
                     }
-                    total_cost = costs.iter().map(|&c| c as i64).sum();
+                    self.rebuild_crit_edges(state, &raw_edges, crit_edges);
+                    total_cost = costs.iter().map(|&c| c as i64).sum::<i64>()
+                        + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
                     best_cost = total_cost;
                     best_state.cell_to_bel.copy_from_slice(&state.cell_to_bel);
                     best_state.bel_to_cell.copy_from_slice(&state.bel_to_cell);
@@ -350,11 +461,11 @@ impl RelocCtx<'_, '_> {
             let greedy = stage + 1 == STAGES;
             let (mut proposed, mut accepted) = (0, 0);
             for _ in 0..per_stage {
-                if !self.random_trial(state, trial, &mut rng, radius)? {
+                if !self.random_trial(state, crit_edges, trial, &mut rng, radius)? {
                     continue;
                 }
                 proposed += 1;
-                let delta = self.score_trial(state, trial, weights, costs);
+                let delta = self.score_trial(state, trial, weights, costs, crit_edges);
                 let accept = delta < 0
                     || (!greedy
                         && (delta == 0 || {
@@ -362,7 +473,7 @@ impl RelocCtx<'_, '_> {
                             u64::from(rng.next_u32()) < exp_neg_q8(ratio_q8)
                         }));
                 if accept && self.legal_trial(state, trial) {
-                    self.accept_trial(trial, costs);
+                    self.accept_trial(trial, costs, crit_edges);
                     total_cost += delta;
                     accepted += 1;
                 } else {
@@ -387,6 +498,9 @@ impl RelocCtx<'_, '_> {
             for (n, cost) in costs.iter_mut().enumerate() {
                 *cost = self.net_cost(state, n, weights[n]);
             }
+            for (ei, &(drv, sink, w)) in crit_edges.edges.iter().enumerate() {
+                crit_edges.costs[ei] = self.edge_cost(state, drv, sink, w);
+            }
         }
         Ok(())
     }
@@ -397,6 +511,7 @@ impl RelocCtx<'_, '_> {
         state: &mut PhysState,
         weights: &[u64],
         costs: &mut [u64],
+        crit_edges: &mut CritEdges,
         trial: &mut Trial,
     ) -> Result<bool, PlaceError> {
         const MAX_ANCHORS: usize = 36;
@@ -418,6 +533,20 @@ impl RelocCtx<'_, '_> {
                     }
                 }
             }
+            if !crit_edges.edges.is_empty() {
+                for &ei in &crit_edges.by_unit[i] {
+                    let (drv, sink, w) = crit_edges.edges[ei];
+                    let other = if self.cell_to_unit[drv.0 as usize] == Some(i) {
+                        sink
+                    } else {
+                        drv
+                    };
+                    if let Some(p) = self.coord(state, other) {
+                        px.push((p.x, w));
+                        py.push((p.y, w));
+                    }
+                }
+            }
             if px.is_empty() {
                 continue;
             }
@@ -428,11 +557,11 @@ impl RelocCtx<'_, '_> {
             let mut scanned = 0;
             let mut best = None;
             for bel in self.nearby_bels(target, 6) {
-                if !self.try_move(state, trial, i, bel)? {
+                if !self.try_move(state, crit_edges, trial, i, bel)? {
                     continue;
                 }
                 scanned += 1;
-                let delta = self.score_trial(state, trial, weights, costs);
+                let delta = self.score_trial(state, trial, weights, costs, crit_edges);
                 if delta < 0
                     && best.is_none_or(|(d, _)| delta < d)
                     && self.legal_trial(state, trial)
@@ -445,10 +574,10 @@ impl RelocCtx<'_, '_> {
                 }
             }
             if let Some((_, bel)) = best {
-                let applied = self.try_move(state, trial, i, bel)?;
+                let applied = self.try_move(state, crit_edges, trial, i, bel)?;
                 debug_assert!(applied);
-                self.score_trial(state, trial, weights, costs);
-                self.accept_trial(trial, costs);
+                self.score_trial(state, trial, weights, costs, crit_edges);
+                self.accept_trial(trial, costs, crit_edges);
                 improved = true;
             }
         }
@@ -460,6 +589,7 @@ impl RelocCtx<'_, '_> {
         state: &mut PhysState,
         weights: &[u64],
         costs: &mut [u64],
+        crit_edges: &mut CritEdges,
         trial: &mut Trial,
     ) -> Result<bool, PlaceError> {
         const MAX_PARTNERS: usize = 24;
@@ -473,14 +603,14 @@ impl RelocCtx<'_, '_> {
                 let Some(j) = self.root_at(state, bel) else {
                     continue;
                 };
-                if !self.try_swap(state, trial, i, j)? {
+                if !self.try_swap(state, crit_edges, trial, i, j)? {
                     continue;
                 }
                 scanned += 1;
-                if self.score_trial(state, trial, weights, costs) < 0
+                if self.score_trial(state, trial, weights, costs, crit_edges) < 0
                     && self.legal_trial(state, trial)
                 {
-                    self.accept_trial(trial, costs);
+                    self.accept_trial(trial, costs, crit_edges);
                     improved = true;
                     break;
                 }
@@ -494,25 +624,27 @@ impl RelocCtx<'_, '_> {
     }
 
     /// Targeted critical-path tightening: moves *or swaps* units on high-criticality
-    /// nets (`crit >= 800`) directly into the neighborhood of their criticality-weighted
-    /// median, refreshing in-placer timing between passes so dense regions don't block
-    /// critical cells from converging.
+    /// nets or per-sink critical edges (`crit >= 750`, including >64-pin nets)
+    /// directly into the neighborhood of their criticality-weighted median,
+    /// refreshing in-placer timing between passes.
+    #[allow(clippy::too_many_arguments)]
     fn tighten_critical(
         &self,
         state: &mut PhysState,
         weights: &mut [u64],
         costs: &mut [u64],
+        crit_edges: &mut CritEdges,
         trial: &mut Trial,
         pt: &PlacementTiming,
         ext_crits: &BTreeMap<NetId, u32>,
     ) -> Result<(), PlaceError> {
-        const CRIT_MIN: u32 = 800;
-        const PASSES: usize = 3;
+        const CRIT_MIN: u32 = 750;
+        const PASSES: usize = 4;
         const MAX_CANDIDATES: usize = 48;
 
         let (mut px, mut py) = (Vec::new(), Vec::new());
         for _ in 0..PASSES {
-            let live = pt.placement_criticality(state, &self.ctx.coords);
+            let (live, raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 650);
             if live.is_empty() && ext_crits.is_empty() {
                 break;
             }
@@ -525,12 +657,13 @@ impl RelocCtx<'_, '_> {
                 weights[ni] = smooth_crit_weight(c, net.pins.len());
                 costs[ni] = self.net_cost(state, ni, weights[ni]);
             }
+            self.rebuild_crit_edges(state, &raw_edges, crit_edges);
 
             let mut crit_units: Vec<(u32, usize)> = self
-                .netted
+                .movable
                 .iter()
                 .filter_map(|&i| {
-                    let max_c = self.unit_nets[i]
+                    let net_c = self.unit_nets[i]
                         .iter()
                         .map(|&ni| {
                             let nid = self.nets.nets[ni].id;
@@ -541,6 +674,12 @@ impl RelocCtx<'_, '_> {
                         })
                         .max()
                         .unwrap_or(0);
+                    let edge_c = if crit_edges.by_unit.get(i).is_some_and(|v| !v.is_empty()) {
+                        CRIT_MIN
+                    } else {
+                        0
+                    };
+                    let max_c = net_c.max(edge_c);
                     (max_c >= CRIT_MIN).then_some((max_c, i))
                 })
                 .collect();
@@ -566,6 +705,20 @@ impl RelocCtx<'_, '_> {
                         }
                     }
                 }
+                if !crit_edges.edges.is_empty() {
+                    for &ei in &crit_edges.by_unit[i] {
+                        let (drv, sink, w) = crit_edges.edges[ei];
+                        let other = if self.cell_to_unit[drv.0 as usize] == Some(i) {
+                            sink
+                        } else {
+                            drv
+                        };
+                        if let Some(p) = self.coord(state, other) {
+                            px.push((p.x, w));
+                            py.push((p.y, w));
+                        }
+                    }
+                }
                 if px.is_empty() {
                     continue;
                 }
@@ -578,15 +731,15 @@ impl RelocCtx<'_, '_> {
                 for bel in self.nearby_bels(target, 4) {
                     let partner = self.root_at(state, bel);
                     let tried = if let Some(j) = partner {
-                        self.try_swap(state, trial, i, j)?
+                        self.try_swap(state, crit_edges, trial, i, j)?
                     } else {
-                        self.try_move(state, trial, i, bel)?
+                        self.try_move(state, crit_edges, trial, i, bel)?
                     };
                     if !tried {
                         continue;
                     }
                     scanned += 1;
-                    let delta = self.score_trial(state, trial, weights, costs);
+                    let delta = self.score_trial(state, trial, weights, costs, crit_edges);
                     if delta < 0
                         && best.is_none_or(|(d, _, _)| delta < d)
                         && self.legal_trial(state, trial)
@@ -600,13 +753,13 @@ impl RelocCtx<'_, '_> {
                 }
                 if let Some((_, bel, partner)) = best {
                     let applied = if let Some(j) = partner {
-                        self.try_swap(state, trial, i, j)?
+                        self.try_swap(state, crit_edges, trial, i, j)?
                     } else {
-                        self.try_move(state, trial, i, bel)?
+                        self.try_move(state, crit_edges, trial, i, bel)?
                     };
                     debug_assert!(applied);
-                    self.score_trial(state, trial, weights, costs);
-                    self.accept_trial(trial, costs);
+                    self.score_trial(state, trial, weights, costs, crit_edges);
+                    self.accept_trial(trial, costs, crit_edges);
                     improved = true;
                 }
             }

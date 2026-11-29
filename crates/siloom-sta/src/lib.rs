@@ -588,11 +588,13 @@ impl StaEngine {
         let mut worst_path_max = 0i32;
         let mut worst_reg_max = 0i32;
         let mut worst_path_min = i32::MAX;
-        let mut worst_slack = i32::MAX;
+        let mut worst_reg_slack = i32::MAX;
+        let mut worst_all_slack = i32::MAX;
         let mut unconstrained = 0usize;
 
         // Track endpoint required times for backward slack & criticality propagation.
-        let mut endpoint_sinks: Vec<(SinkPinKey, Option<i32>, i32)> = Vec::new();
+        // `(key, cell_period, setup, is_reg_to_reg)`
+        let mut endpoint_sinks: Vec<(SinkPinKey, Option<i32>, i32, bool)> = Vec::new();
 
         for cell in &netlist.cells {
             let kind = netlist.interner.resolve(cell.kind);
@@ -628,20 +630,26 @@ impl StaEngine {
                         let setup = arch.setup_time(kind, pname).0;
                         let eff_max = arr_max + setup;
                         worst_path_max = worst_path_max.max(eff_max);
+                        let mut is_reg_to_reg = false;
                         if !is_io
                             && let Some(reg_drv) = reg_drv_arr[nid.0 as usize]
                         {
                             let full_drv = self.driver_arrival_max.get(&nid).map_or(0, |d| d.0);
                             let wire_d = (arr_max - full_drv).max(0);
-                            worst_reg_max = worst_reg_max.max(reg_drv + wire_d + setup);
+                            let reg_eff_max = reg_drv + wire_d + setup;
+                            worst_reg_max = worst_reg_max.max(reg_eff_max);
+                            is_reg_to_reg = true;
+                            if let Some(period) = cell_period {
+                                worst_reg_slack = worst_reg_slack.min(period - reg_eff_max);
+                            }
                         }
                         worst_path_min = worst_path_min.min(arr_min);
                         if let Some(period) = cell_period {
-                            worst_slack = worst_slack.min(period - eff_max);
+                            worst_all_slack = worst_all_slack.min(period - eff_max);
                         } else {
                             unconstrained += 1;
                         }
-                        endpoint_sinks.push((key, cell_period, setup));
+                        endpoint_sinks.push((key, cell_period, setup, is_reg_to_reg));
                     }
                 }
             }
@@ -650,6 +658,12 @@ impl StaEngine {
         if worst_path_min == i32::MAX {
             worst_path_min = 0;
         }
+        let has_reg_paths = worst_reg_max > 0;
+        let worst_slack = if worst_reg_slack != i32::MAX {
+            worst_reg_slack
+        } else {
+            worst_all_slack
+        };
         let wns_ps = if worst_slack == i32::MAX {
             0
         } else {
@@ -671,19 +685,42 @@ impl StaEngine {
 
         // Single-pass exact reverse topological backward required-time propagation
         // (no sweep cap; handles arbitrarily deep combinational cones in O(V+E)).
-        let ref_period = if worst_reg_max > 0 {
+        // When register-to-register paths exist, exclude unconstrained I/O-launched
+        // paths from required-time seeding and slack calculation so `IOBUF -> DFF`
+        // paths without `set_input_delay` never steal criticality from reg-to-reg paths.
+        let ref_period = if has_reg_paths {
             worst_reg_max
         } else {
             worst_path_max.max(1)
         };
         let mut sink_req: BTreeMap<SinkPinKey, i32> = BTreeMap::new();
-        for (key, cell_period, setup) in &endpoint_sinks {
+        for (key, cell_period, setup, is_reg_to_reg) in &endpoint_sinks {
+            if has_reg_paths && !*is_reg_to_reg {
+                continue;
+            }
             let target = cell_period.unwrap_or(ref_period);
             let req = target - *setup;
             sink_req
                 .entry(key.clone())
                 .and_modify(|r| *r = (*r).min(req))
                 .or_insert(req);
+        }
+
+        let mut reg_sink_arr: BTreeMap<SinkPinKey, i32> = BTreeMap::new();
+        if has_reg_paths {
+            for &nid in &topo_nets {
+                let Some(reg_drv) = reg_drv_arr[nid.0 as usize] else {
+                    continue;
+                };
+                let full_drv = self.driver_arrival_max.get(&nid).map_or(0, |d| d.0);
+                for u in &netlist.nets[nid.0 as usize].users {
+                    let pname = netlist.interner.resolve(u.port);
+                    let key = (u.cell, pname.to_owned());
+                    let full_sink = self.sink_arrival_max.get(&key).map_or(full_drv, |d| d.0);
+                    let wire_d = (full_sink - full_drv).max(0);
+                    reg_sink_arr.insert(key, reg_drv + wire_d);
+                }
+            }
         }
 
         for &nid in topo_nets.iter().rev() {
@@ -708,8 +745,11 @@ impl StaEngine {
                     let out_port = netlist.interner.resolve(drv.port);
                     for p in &dcell.ports {
                         if p.dir == PortDir::Input
-                            && let Signal::Net(_) = p.signal
+                            && let Signal::Net(in_nid) = p.signal
                         {
+                            if has_reg_paths && reg_drv_arr[in_nid.0 as usize].is_none() {
+                                continue;
+                            }
                             let in_port = netlist.interner.resolve(p.port);
                             let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
                             let ireq = best_req - cd;
@@ -728,7 +768,14 @@ impl StaEngine {
         let mut sink_criticality: BTreeMap<SinkPinKey, u32> = BTreeMap::new();
         let mut min_all_slack = i32::MAX;
         for (key, &req) in &sink_req {
-            let arr = self.sink_arrival_max.get(key).map_or(0, |d| d.0);
+            let arr = if has_reg_paths {
+                let Some(&ra) = reg_sink_arr.get(key) else {
+                    continue;
+                };
+                ra
+            } else {
+                self.sink_arrival_max.get(key).map_or(0, |d| d.0)
+            };
             let slack = req - arr;
             min_all_slack = min_all_slack.min(slack);
             sink_slack_ps.insert(key.clone(), slack);
@@ -737,7 +784,12 @@ impl StaEngine {
         // paths using synthetic `ref_period` never mask loosely constrained register paths.
         let min_constrained_slack = endpoint_sinks
             .iter()
-            .filter_map(|(k, per, _)| per.and_then(|_| sink_slack_ps.get(k).copied()))
+            .filter_map(|(k, per, _, is_reg)| {
+                if has_reg_paths && !*is_reg {
+                    return None;
+                }
+                per.and_then(|_| sink_slack_ps.get(k).copied())
+            })
             .min()
             .unwrap_or(min_all_slack);
         let slack_floor = if min_constrained_slack == i32::MAX {
@@ -1467,5 +1519,57 @@ mod tests {
             c_short < c_long,
             "less-negative path ({c_short}) must rank strictly below worst path ({c_long})"
         );
+    }
+
+    #[test]
+    fn unconstrained_io_launch_does_not_pollute_reg_wns_or_criticality() {
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = MockArch;
+        let mut nl = Netlist::new("io_launch_excl");
+        let clk = nl.add_net("clk");
+        let io_q = nl.add_net("io_q");
+        let l1_out = nl.add_net("l1_out");
+        let l2_out = nl.add_net("l2_out");
+        let l3_out = nl.add_net("l3_out");
+        let reg_q = nl.add_net("reg_q");
+
+        // Long unconstrained I/O-launched path: IBUF -> 3 LUTs -> d_io
+        let ibuf = nl.add_cell("ibuf", "IBUF");
+        let l1 = nl.add_cell("l1", "LUT4");
+        let l2 = nl.add_cell("l2", "LUT4");
+        let l3 = nl.add_cell("l3", "LUT4");
+        let d_io = nl.add_cell("d_io", "DFF");
+        nl.connect(ibuf, "O", PortDir::Output, io_q).unwrap();
+        nl.connect(l1, "I0", PortDir::Input, io_q).unwrap();
+        nl.connect(l1, "F", PortDir::Output, l1_out).unwrap();
+        nl.connect(l2, "I0", PortDir::Input, l1_out).unwrap();
+        nl.connect(l2, "F", PortDir::Output, l2_out).unwrap();
+        nl.connect(l3, "I0", PortDir::Input, l2_out).unwrap();
+        nl.connect(l3, "F", PortDir::Output, l3_out).unwrap();
+        nl.connect(d_io, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d_io, "D", PortDir::Input, l3_out).unwrap();
+
+        // Short reg-to-reg path: d0 -> d1 (direct, 0 LUTs)
+        let d0 = nl.add_cell("d0", "DFF");
+        let d1 = nl.add_cell("d1", "DFF");
+        nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d0, "Q", PortDir::Output, reg_q).unwrap();
+        nl.connect(d1, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d1, "D", PortDir::Input, reg_q).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        // Period 1.0 ns (1000 ps): reg-to-reg passes, 3-LUT I/O-launched path would fail if included.
+        let sdc = SdcConstraints::parse_subset("create_clock -period 1.0 clk").unwrap();
+        let mut sta = StaEngine::default();
+        let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+
+        assert!(
+            rep.wns_ps >= 0,
+            "unconstrained I/O-launched path must not make reg-to-reg wns_ps negative: {}",
+            rep.wns_ps
+        );
+        assert_eq!(rep.sink_criticality[&(d1, "D".into())], 1000);
+        assert!(!rep.sink_criticality.contains_key(&(d_io, "D".into())));
     }
 }

@@ -595,33 +595,48 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
     );
     if args.report_timing > 0 {
         let nl = &outcome.packed.netlist;
-        let mut worst: Vec<(i32, siloom_ir::CellId, &str)> = outcome
+        let mut worst: Vec<(i32, i32, siloom_ir::CellId, &str)> = outcome
             .report
-            .sink_arrival_max
+            .sink_slack_ps
             .iter()
-            .filter_map(|((cid, port), &arr)| {
+            .filter_map(|((cid, port), &slack)| {
                 let cell = &nl.cells[cid.0 as usize];
                 let kind = nl.interner.resolve(cell.kind);
+                let arr = outcome
+                    .report
+                    .sink_arrival_max
+                    .get(&(*cid, port.clone()))
+                    .map_or(0, |d| d.0);
                 (arch.is_timing_endpoint(nl, cell)
                     && !arch.is_io_endpoint(nl, cell)
                     && !arch.is_clock_port(kind, port))
-                .then_some((arr.0, *cid, port.as_str()))
+                .then_some((slack, arr, *cid, port.as_str()))
             })
             .collect();
-        worst.sort_by_key(|&(arr, cid, _)| (std::cmp::Reverse(arr), cid));
-        println!("siloom gowin top {} slowest endpoints:", args.report_timing.min(worst.len()));
-        for (idx, (arr, cid, port)) in worst.into_iter().take(args.report_timing).enumerate() {
+        worst.sort_by_key(|&(slack, arr, cid, _)| (slack, std::cmp::Reverse(arr), cid));
+        println!(
+            "siloom gowin top {} worst-slack reg endpoints:",
+            args.report_timing.min(worst.len())
+        );
+        for (idx, (slack, arr, cid, port)) in worst.into_iter().take(args.report_timing).enumerate()
+        {
             let cell = &nl.cells[cid.0 as usize];
             let kind = nl.interner.resolve(cell.kind);
             let bel = outcome
                 .pr
                 .cell_to_bel
                 .get(&cid)
-                .and_then(|&b| view.bel_coord(b).map(|c| format!("X{}Y{}/{}", c.x, c.y, device.bel_name(b))))
+                .and_then(|&b| {
+                    view.bel_coord(b)
+                        .map(|c| format!("X{}Y{}/{}", c.x, c.y, device.bel_name(b)))
+                })
                 .unwrap_or_else(|| "?".into());
-            println!("  arrival={}ps  {} ({kind}) .{port} @ {bel}", arr, cell.hier_name);
+            println!(
+                "  slack={slack}ps  arrival={arr}ps  {} ({kind}) .{port} @ {bel}",
+                cell.hier_name
+            );
             if idx == 0 {
-                // Backtrace the #1 slowest path using STA's per-pin arrivals.
+                // Backtrace the #1 worst-slack reg-to-reg path using STA's per-pin slack/arrivals.
                 let mut cur_cid = cid;
                 let mut cur_port = port.to_owned();
                 for _ in 0..40 {
@@ -646,7 +661,10 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
                         .get(&nid)
                         .map_or(0, |d| d.0);
                     let wire_ps = cur_arr - drv_arr;
-                    let Some(drv) = &nl.nets[nid.0 as usize].driver else { break };
+                    let fanout = nl.nets[nid.0 as usize].users.len();
+                    let Some(drv) = &nl.nets[nid.0 as usize].driver else {
+                        break;
+                    };
                     let dcell = &nl.cells[drv.cell.0 as usize];
                     let dkind = nl.interner.resolve(dcell.kind);
                     let dport = nl.interner.resolve(drv.port);
@@ -654,11 +672,14 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
                         .pr
                         .cell_to_bel
                         .get(&drv.cell)
-                        .and_then(|&b| view.bel_coord(b).map(|c| format!("X{}Y{}/{}", c.x, c.y, device.bel_name(b))))
+                        .and_then(|&b| {
+                            view.bel_coord(b)
+                                .map(|c| format!("X{}Y{}/{}", c.x, c.y, device.bel_name(b)))
+                        })
                         .unwrap_or_else(|| "?".into());
                     let pips = outcome.pr.net_pips.get(&nid).map_or(0, Vec::len);
                     println!(
-                        "    <- arr={drv_arr}ps (+{wire_ps}ps wire, {pips}pips) {} ({dkind}) .{dport} @ {dbel}",
+                        "    <- arr={drv_arr}ps (+{wire_ps}ps wire, {pips}pips, fo={fanout}) {} ({dkind}) .{dport} @ {dbel}",
                         dcell.hier_name
                     );
                     if arch.is_timing_endpoint(nl, dcell) {
@@ -670,14 +691,14 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
                         .filter(|p| p.dir == siloom_ir::PortDir::Input)
                         .filter_map(|p| {
                             let pname = nl.interner.resolve(p.port).to_owned();
-                            let a = outcome
+                            let s = outcome
                                 .report
-                                .sink_arrival_max
+                                .sink_slack_ps
                                 .get(&(drv.cell, pname.clone()))
-                                .map(|d| d.0)?;
-                            Some((a, drv.cell, pname))
+                                .copied()?;
+                            Some((s, drv.cell, pname))
                         })
-                        .max_by_key(|&(a, _, _)| a);
+                        .min_by_key(|&(s, _, _)| s);
                     let Some((_, nc, np)) = next else { break };
                     cur_cid = nc;
                     cur_port = np;

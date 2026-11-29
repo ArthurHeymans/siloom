@@ -27,17 +27,17 @@ const CRITICALITY_CAP: i64 = 980;
 fn full_crit_cap(iter: usize) -> i64 {
     match iter {
         0 => CRITICALITY_CAP,
-        1 => 950,
-        2 => 900,
-        3 => 800,
-        _ => (800 - 150 * (iter as i64 - 3)).max(0),
+        1 => 960,
+        2 => 940,
+        3 => 920,
+        _ => (920 - 20 * (iter as i64 - 3)).max(800),
     }
 }
 
 /// Iteration-dependent criticality cap for bounded incremental repair.
 #[inline]
 fn incremental_crit_cap(iter: usize) -> i64 {
-    (900 - 180 * iter as i64).max(0)
+    (950 - 30 * iter as i64).max(800)
 }
 
 /// Expanding per-net bounding-box margin by PathFinder iteration.
@@ -62,10 +62,6 @@ const FABRIC_PIP_MAX_SPAN: i64 = 8;
 /// Maximum tree wires seeded per sink when a net's Steiner tree grows large,
 /// avoiding quadratic per-sink reseeding on high-fanout nets.
 const MAX_ZERO_CRIT_SEEDS: usize = 32;
-/// Nets with more sinks than this tap their existing Steiner tree freely
-/// (`tree_seed_cost = 0`) like clock nets, avoiding chip-wide star-routing
-/// congestion and O(N^2) A* search on high-fanout reset/enable nets.
-const HIGH_FANOUT_FREE_TAP_SINKS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum RouteError {
@@ -278,6 +274,9 @@ fn collect_nets(
         let (mut min_x, mut max_x) = (i32::from(dc.x), i32::from(dc.x));
         let (mut min_y, mut max_y) = (i32::from(dc.y), i32::from(dc.y));
 
+        let net_crit_fallback = net_criticality
+            .get(&net.id)
+            .map_or(0, |&c| i64::from(c.min(CRITICALITY_SCALE)));
         let mut is_clock = net.is_clock;
         let mut sinks: Vec<(i64, WireId)> = Vec::with_capacity(net.users.len());
         for u in &net.users {
@@ -290,7 +289,7 @@ fn collect_nets(
                 }
             }
             let sc = if !has_sink_crit {
-                0
+                net_crit_fallback
             } else {
                 sink_criticality
                     .get(&(u.cell, logical.to_owned()))
@@ -586,7 +585,10 @@ fn route_net(
     for idx in 0..spec.sinks.len() {
         let target = spec.sinks[idx];
         let raw_sink_crit = spec.sink_crit[idx];
-        let eff_sink_crit = if spec.sinks.len() > HIGH_FANOUT_FREE_TAP_SINKS {
+        // On high-fanout nets (> 64 sinks), keep timing-driven tree branching for
+        // genuinely critical sinks (`>= 750`) while letting slack-rich sinks tap
+        // the existing Steiner tree freely for fast routing.
+        let eff_sink_crit = if spec.sinks.len() > 64 && raw_sink_crit < 750 {
             0
         } else {
             raw_sink_crit.min(cost.crit_cap)
