@@ -7,6 +7,7 @@
 //! [`siloom_synth::ConeEquivOracle`]).
 
 mod bsram;
+mod dff_opt;
 pub mod gowin_stubs;
 mod inout;
 
@@ -381,6 +382,28 @@ fn lower_sv_netlist_with_elab(
         }
     }
 
+    // 0c. Extract Gowin DFF sync-reset / clock-enable controls and compute backward
+    //     liveness so peeled muxes and dead registers are never bit-blasted.
+    let dff_ctrls: Vec<Option<dff_opt::ExtractedDffCtrl>> = sv
+        .states
+        .iter()
+        .enumerate()
+        .map(|(si, _)| {
+            let sid = svlang::netlist::StateId(si as u32);
+            (opts.use_gowin_alu && !bsram_states.contains(&sid))
+                .then(|| dff_opt::extract_dff_ctrl(sv, sid))
+        })
+        .collect();
+    let (live_val, live_state) = dff_opt::compute_liveness(
+        sv,
+        elab,
+        &bb_insts,
+        &sym_to_val,
+        &bsram_plans,
+        &bsram_states,
+        &dff_ctrls,
+    );
+
     // 1. Pre-allocate top-level input port nets (and optional IBUF cells).
     let mut input_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.inputs.len());
     let mut inout_in_nets: HashMap<String, Vec<NetId>> = HashMap::new();
@@ -433,9 +456,13 @@ fn lower_sv_netlist_with_elab(
         input_bits.push(fab_bits);
     }
 
-    // 2. Pre-allocate Q nets for all flip-flop states (validating sequential constraints).
+    // 2. Pre-allocate Q nets for all live flip-flop states (validating sequential constraints).
     let mut state_q: Vec<Vec<Signal>> = Vec::with_capacity(sv.states.len());
-    for st in &sv.states {
+    for (si, st) in sv.states.iter().enumerate() {
+        if !live_state[si] {
+            state_q.push(Vec::new());
+            continue;
+        }
         if st.latch_enable.is_some() {
             return Err(FrontendError::Unsupported(format!(
                 "level-sensitive latch `{}` is not supported",
@@ -473,9 +500,13 @@ fn lower_sv_netlist_with_elab(
         state_q.push(qs);
     }
 
-    // 3. Lower every value node in topological order.
+    // 3. Lower every live value node in topological order.
     let mut val_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.values.len());
     for (vi, v) in sv.values.iter().enumerate() {
+        if !live_val[vi] {
+            val_bits.push(Vec::new());
+            continue;
+        }
         let vid = ValueId(vi as u32);
         let bits = match &v.kind {
             ValueKind::Input(idx) => input_bits[*idx].clone(),
@@ -518,9 +549,9 @@ fn lower_sv_netlist_with_elab(
         val_bits.push(bits);
     }
 
-    // 4. Emit DFF cells for every sequential state (skipping states absorbed into BSRAMs).
+    // 4. Emit DFF cells for every live sequential state (skipping states absorbed into BSRAMs).
     for (si, st) in sv.states.iter().enumerate() {
-        if bsram_states.contains(&svlang::netlist::StateId(si as u32)) {
+        if !live_state[si] || bsram_states.contains(&svlang::netlist::StateId(si as u32)) {
             continue;
         }
         let clk_spec = st.clock.expect("validated above");
@@ -529,8 +560,22 @@ fn lower_sv_netlist_with_elab(
             b.nl.nets[cn.0 as usize].is_clock = true;
         }
         let negedge = clk_spec.edge == Edge::Negedge;
-        let next_bits = &val_bits[st.next.0 as usize];
+        let ctrl = dff_ctrls[si].as_ref();
+        let next_vid = ctrl.map_or(st.next, |c| c.data);
+        let next_bits = &val_bits[next_vid.0 as usize];
         let q_bits = &state_q[si];
+
+        let ce_sig_opt = match ctrl.and_then(|c| c.ce) {
+            Some((ce_vid, active_hi)) => {
+                let raw_ce = val_bits[ce_vid.0 as usize][0];
+                let ce_hi = if active_hi { raw_ce } else { b.not1(raw_ce)? };
+                match ce_hi {
+                    Signal::Const(ConstBit::One) => None,
+                    other => Some(Signal::Net(b.ensure_net(other)?)),
+                }
+            }
+            None => None,
+        };
 
         let async_rst = match st.async_reset {
             Some(ar) => {
@@ -542,6 +587,22 @@ fn lower_sv_netlist_with_elab(
                 };
                 let rst_net = b.ensure_net(rst_hi)?;
                 Some((Signal::Net(rst_net), ar.value))
+            }
+            None => None,
+        };
+
+        let sync_rst = match ctrl.and_then(|c| c.sync_rst.as_ref()) {
+            Some((rst_vid, active_hi, cv)) => {
+                let raw_rst = val_bits[rst_vid.0 as usize][0];
+                let rst_hi = if *active_hi {
+                    raw_rst
+                } else {
+                    b.not1(raw_rst)?
+                };
+                match rst_hi {
+                    Signal::Const(ConstBit::Zero) => None,
+                    other => Some((Signal::Net(b.ensure_net(other)?), cv)),
+                }
             }
             None => None,
         };
@@ -566,17 +627,64 @@ fn lower_sv_netlist_with_elab(
                         )));
                     }
                 };
-                let (kind, rst_port) = match (negedge, is_one) {
-                    (false, false) => ("DFFC", "CLEAR"),
-                    (false, true) => ("DFFP", "PRESET"),
-                    (true, false) => ("DFFNC", "CLEAR"),
-                    (true, true) => ("DFFNP", "PRESET"),
+                let (kind, rst_port) = match (negedge, is_one, ce_sig_opt.is_some()) {
+                    (false, false, false) => ("DFFC", "CLEAR"),
+                    (false, false, true) => ("DFFCE", "CLEAR"),
+                    (false, true, false) => ("DFFP", "PRESET"),
+                    (false, true, true) => ("DFFPE", "PRESET"),
+                    (true, false, false) => ("DFFNC", "CLEAR"),
+                    (true, false, true) => ("DFFNCE", "CLEAR"),
+                    (true, true, false) => ("DFFNP", "PRESET"),
+                    (true, true, true) => ("DFFNPE", "PRESET"),
                 };
                 let cid = b.nl.add_cell(&cell_name, kind);
                 let d_net = b.ensure_net(d_sig)?;
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
                 b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
+                if let Some(ce_sig) = ce_sig_opt {
+                    b.connect(cid, "CE", PortDir::Input, ce_sig)?;
+                }
+                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+            } else if let Some((rst_sig, cv)) = sync_rst {
+                let is_one = cv.bit_state(i as u32) == BitState::One;
+                let (kind, rst_port) = match (negedge, is_one, ce_sig_opt.is_some()) {
+                    (false, false, false) => ("DFFR", "RESET"),
+                    (false, false, true) => ("DFFRE", "RESET"),
+                    (false, true, false) => ("DFFS", "SET"),
+                    (false, true, true) => ("DFFSE", "SET"),
+                    (true, false, false) => ("DFFNR", "RESET"),
+                    (true, false, true) => ("DFFNRE", "RESET"),
+                    (true, true, false) => ("DFFNS", "SET"),
+                    (true, true, true) => ("DFFNSE", "SET"),
+                };
+                let cid = b.nl.add_cell(&cell_name, kind);
+                let d_net = b.ensure_net(d_sig)?;
+                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+                b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
+                if let Some(ce_sig) = ce_sig_opt {
+                    b.connect(cid, "CE", PortDir::Input, ce_sig)?;
+                }
+                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+            } else if let Some(ce_sig) = ce_sig_opt {
+                let kind = if negedge { "DFFNE" } else { "DFFE" };
+                let cid = b.nl.add_cell(&cell_name, kind);
+                let d_net = b.ensure_net(d_sig)?;
+                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+                b.connect(cid, "CE", PortDir::Input, ce_sig)?;
+                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+            } else if opts.use_gowin_alu
+                && let Some((peeled_d, peeled_ce)) = b.try_peel_lut_ce(d_sig, q_sig)?
+            {
+                let kind = if negedge { "DFFNE" } else { "DFFE" };
+                let cid = b.nl.add_cell(&cell_name, kind);
+                let d_net = b.ensure_net(peeled_d)?;
+                let ce_net = b.ensure_net(peeled_ce)?;
+                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+                b.connect(cid, "CE", PortDir::Input, Signal::Net(ce_net))?;
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
             } else if negedge {
                 let cid = b.nl.add_cell(&cell_name, "DFFN");
@@ -805,7 +913,7 @@ fn lower_sv_netlist_with_elab(
         });
     }
 
-    Ok(b.nl)
+    Ok(dff_opt::sweep_dead_cells(&b.nl))
 }
 
 struct Blaster<'a> {
@@ -858,6 +966,48 @@ impl<'a> Blaster<'a> {
                 };
                 self.emit_lut(&[], tt)
             }
+        }
+    }
+
+    /// If `d_sig` is driven by a 2:1 mux LUT (`sel ? t : f`, truth table `0xCA`)
+    /// feeding back `q_sig`, return `Some((data, ce_active_high))` so the flop
+    /// can use a native `DFFE`/`DFFNE` `CE` pin without the feedback LUT.
+    fn try_peel_lut_ce(
+        &mut self,
+        d_sig: Signal,
+        q_sig: Signal,
+    ) -> Result<Option<(Signal, Signal)>, FrontendError> {
+        let Signal::Net(d_net) = d_sig else {
+            return Ok(None);
+        };
+        let Some(drv) = self.nl.nets[d_net.0 as usize].driver.clone() else {
+            return Ok(None);
+        };
+        let cell = &self.nl.cells[drv.cell.0 as usize];
+        let kind = self.nl.interner.resolve(cell.kind);
+        let init = cell.params.get("INIT").map(String::as_str);
+        let is_mux2 = matches!(
+            (kind, init),
+            ("LUT3", Some("11001010")) | ("LUT4", Some("1100101011001010"))
+        );
+        if !is_mux2 {
+            return Ok(None);
+        }
+        let port_of = |name: &str| -> Option<Signal> {
+            cell.ports
+                .iter()
+                .find(|p| p.dir == PortDir::Input && self.nl.interner.resolve(p.port) == name)
+                .map(|p| p.signal)
+        };
+        let (Some(i0), Some(i1), Some(i2)) = (port_of("I0"), port_of("I1"), port_of("I2")) else {
+            return Ok(None);
+        };
+        if i0 == q_sig {
+            Ok(Some((i1, i2)))
+        } else if i1 == q_sig {
+            Ok(Some((i0, self.not1(i2)?)))
+        } else {
+            Ok(None)
         }
     }
 

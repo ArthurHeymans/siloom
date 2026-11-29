@@ -309,3 +309,44 @@ fn gowin_infers_sdpb_bsram_for_sync_fifo_memory() {
         .count();
     assert_eq!(dffs, 0, "expected 0 DFFs after BSRAM inference, got {dffs}");
 }
+
+#[test]
+fn gowin_extracts_dffe_dffre_and_sweeps_dead_registers() {
+    let sv = r#"
+        module ctrl_ffs(
+            input wire clk,
+            input wire rst,
+            input wire en,
+            input wire [3:0] d,
+            output reg [3:0] q_re,
+            output reg [3:0] q_e
+        );
+            reg [7:0] dead_reg;
+            always @(posedge clk) begin
+                dead_reg <= dead_reg + 8'd1;
+                if (rst)
+                    q_re <= 4'd0;
+                else if (en)
+                    q_re <= d;
+                if (en)
+                    q_e <= d;
+            end
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("ctrl_ffs".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        use_gowin_alu: true,
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("ctrl_ffs.v", sv, &opts).expect("elaborate ctrl_ffs");
+    let count = |kind: &str| {
+        nl.cells
+            .iter()
+            .filter(|c| nl.interner.resolve(c.kind) == kind)
+            .count()
+    };
+    assert_eq!(count("DFFRE"), 4, "expected 4 DFFREs");
+    assert_eq!(count("DFFE"), 4, "expected 4 DFFEs");
+    assert_eq!(count("DFF"), 0, "dead_reg should be swept");
+}

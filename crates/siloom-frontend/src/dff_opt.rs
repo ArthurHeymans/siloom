@@ -1,0 +1,271 @@
+//! Word-level flip-flop control extraction (`DFFE`/`DFFR`/`DFFS`/`DFFRE`/`DFFSE`
+//! and negedge counterparts) and backward liveness analysis on [`svlang::netlist::Netlist`].
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal, TopPort};
+use svlang::CVal;
+use svlang::netlist::{NetOp, Netlist as SvNetlist, StateId, ValueId, ValueKind};
+use svlang::semantic::elab_ir::{ElaboratedDesign, Instance, PortDir as SvPortDir, SymbolId, SymbolKind};
+
+use crate::bsram::InferredBsram;
+
+/// Extracted synchronous reset/set and clock-enable controls for one [`State`].
+#[derive(Debug, Clone)]
+pub(crate) struct ExtractedDffCtrl {
+    /// Underlying data expression feeding `D` (with reset/CE muxes peeled off).
+    pub data: ValueId,
+    /// Optional synchronous reset/set `(signal, active_high, reset_value)`.
+    pub sync_rst: Option<(ValueId, bool, CVal)>,
+    /// Optional clock-enable `(signal, active_high)`.
+    pub ce: Option<(ValueId, bool)>,
+}
+
+/// Peel standard Verilog `if (rst) q <= CONST; else if (ce) q <= d;` muxes
+/// from `st.next` so Gowin `DFFE`/`DFFR`/`DFFS`/`DFFRE`/`DFFSE` primitives can
+/// be emitted directly without feedback LUT3s.
+pub(crate) fn extract_dff_ctrl(sv: &SvNetlist, sid: StateId) -> ExtractedDffCtrl {
+    let st = &sv.states[sid.0 as usize];
+    let mut cur = st.next;
+    let mut sync_rst: Option<(ValueId, bool, CVal)> = None;
+    let mut ce: Option<(ValueId, bool)> = None;
+
+    // 1. Optional outer synchronous reset/set mux (only when no async reset is present,
+    //    because Gowin DFFs have a single LSR pin).
+    if st.async_reset.is_none()
+        && let ValueKind::Op {
+            op: NetOp::Mux,
+            args,
+        } = &sv.values[cur.0 as usize].kind
+        && args.len() == 3
+    {
+        let (sel, t_val, f_val) = (args[0], args[1], args[2]);
+        if let ValueKind::Const(cv) = &sv.values[t_val.0 as usize].kind {
+            sync_rst = Some((sel, true, cv.clone()));
+            cur = f_val;
+        } else if let ValueKind::Const(cv) = &sv.values[f_val.0 as usize].kind {
+            sync_rst = Some((sel, false, cv.clone()));
+            cur = t_val;
+        }
+    }
+
+    // 2. Optional clock-enable hold mux: `Mux(en, d, StateOut(sid))` or `Mux(hold, StateOut(sid), d)`.
+    if let ValueKind::Op {
+        op: NetOp::Mux,
+        args,
+    } = &sv.values[cur.0 as usize].kind
+        && args.len() == 3
+    {
+        let (sel, t_val, f_val) = (args[0], args[1], args[2]);
+        let t_is_self =
+            matches!(sv.values[t_val.0 as usize].kind, ValueKind::StateOut(s) if s == sid);
+        let f_is_self =
+            matches!(sv.values[f_val.0 as usize].kind, ValueKind::StateOut(s) if s == sid);
+        if f_is_self {
+            ce = Some((sel, true));
+            cur = t_val;
+        } else if t_is_self {
+            ce = Some((sel, false));
+            cur = f_val;
+        }
+    }
+
+    ExtractedDffCtrl {
+        data: cur,
+        sync_rst,
+        ce,
+    }
+}
+
+/// Backward reachability from primary outputs, black-box inputs, and BSRAM ports.
+/// Returns `(live_values, live_states)` so dead registers and peeled muxes are
+/// never bit-blasted into LUTs or DFFs.
+pub(crate) fn compute_liveness(
+    sv: &SvNetlist,
+    elab: Option<&ElaboratedDesign>,
+    bb_insts: &[&Instance],
+    sym_to_val: &HashMap<SymbolId, ValueId>,
+    bsram_plans: &[InferredBsram],
+    bsram_states: &HashSet<StateId>,
+    dff_ctrls: &[Option<ExtractedDffCtrl>],
+) -> (Vec<bool>, Vec<bool>) {
+    let mut live_val = vec![false; sv.values.len()];
+    let mut live_state = vec![false; sv.states.len()];
+    let mut q = VecDeque::new();
+
+    let enqueue = |vid: ValueId, live_val: &mut [bool], q: &mut VecDeque<ValueId>| {
+        let idx = vid.0 as usize;
+        if idx < live_val.len() && !live_val[idx] {
+            live_val[idx] = true;
+            q.push_back(vid);
+        }
+    };
+
+    for out in &sv.outputs {
+        enqueue(out.value, &mut live_val, &mut q);
+    }
+    if let Some(design) = elab {
+        for inst in bb_insts {
+            for &sym_id in &inst.ports {
+                let sym = design.symbol(sym_id);
+                if matches!(sym.kind, SymbolKind::Port { dir: SvPortDir::Input, .. })
+                    && let Some(&vid) = sym_to_val.get(&sym_id)
+                {
+                    enqueue(vid, &mut live_val, &mut q);
+                }
+            }
+        }
+    }
+    for plan in bsram_plans {
+        enqueue(plan.wr_clk, &mut live_val, &mut q);
+        enqueue(plan.wr_en, &mut live_val, &mut q);
+        enqueue(plan.wr_addr, &mut live_val, &mut q);
+        enqueue(plan.wr_data, &mut live_val, &mut q);
+        for rp in &plan.reads {
+            live_state[rp.state_id.0 as usize] = true;
+            enqueue(rp.rd_clk, &mut live_val, &mut q);
+            enqueue(rp.rd_addr, &mut live_val, &mut q);
+            if let Some((en_vid, _)) = rp.rd_en {
+                enqueue(en_vid, &mut live_val, &mut q);
+            }
+        }
+    }
+
+    while let Some(vid) = q.pop_front() {
+        match &sv.values[vid.0 as usize].kind {
+            ValueKind::Op { args, .. } => {
+                for &a in args {
+                    enqueue(a, &mut live_val, &mut q);
+                }
+            }
+            ValueKind::MemRead { addr, .. } => {
+                enqueue(*addr, &mut live_val, &mut q);
+            }
+            ValueKind::StateOut(sid) => {
+                let si = sid.0 as usize;
+                if !live_state[si] && !bsram_states.contains(sid) {
+                    live_state[si] = true;
+                    let st = &sv.states[si];
+                    if let Some(c) = st.clock {
+                        enqueue(c.signal, &mut live_val, &mut q);
+                    }
+                    if let Some(ar) = st.async_reset {
+                        enqueue(ar.signal, &mut live_val, &mut q);
+                        enqueue(ar.value, &mut live_val, &mut q);
+                    }
+                    if let Some(ctrl) = &dff_ctrls[si] {
+                        enqueue(ctrl.data, &mut live_val, &mut q);
+                        if let Some((rst_s, _, _)) = &ctrl.sync_rst {
+                            enqueue(*rst_s, &mut live_val, &mut q);
+                        }
+                        if let Some((ce_s, _)) = &ctrl.ce {
+                            enqueue(*ce_s, &mut live_val, &mut q);
+                        }
+                    } else {
+                        enqueue(st.next, &mut live_val, &mut q);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (live_val, live_state)
+}
+
+/// Sweep dead `LUT*`, `ALU`, and `DFF*` cells (and their dead nets) that cannot
+/// reach any top-level port or non-sweepable primitive (`IBUF`/`OBUF`/`IOBUF`/
+/// `rPLL`/`SDPB`/`SDPX9B`/etc.).
+pub(crate) fn sweep_dead_cells(nl: &Netlist) -> Netlist {
+    let mut live_cell = vec![false; nl.cells.len()];
+    let mut live_net = vec![false; nl.nets.len()];
+    let mut q: VecDeque<CellId> = VecDeque::new();
+
+    let is_sweepable = |kind: &str| {
+        kind.starts_with("LUT") || kind.starts_with("DFF") || kind == "ALU"
+    };
+
+    for tp in &nl.top_ports {
+        for &sig in &tp.bits {
+            if let Signal::Net(nid) = sig {
+                live_net[nid.0 as usize] = true;
+                if let Some(drv) = &nl.nets[nid.0 as usize].driver
+                    && !live_cell[drv.cell.0 as usize]
+                {
+                    live_cell[drv.cell.0 as usize] = true;
+                    q.push_back(drv.cell);
+                }
+            }
+        }
+    }
+    for cell in &nl.cells {
+        let kind = nl.interner.resolve(cell.kind);
+        if !is_sweepable(kind) && !live_cell[cell.id.0 as usize] {
+            live_cell[cell.id.0 as usize] = true;
+            q.push_back(cell.id);
+        }
+    }
+
+    while let Some(cid) = q.pop_front() {
+        for p in &nl.cells[cid.0 as usize].ports {
+            if let Signal::Net(nid) = p.signal {
+                live_net[nid.0 as usize] = true;
+                if p.dir != PortDir::Output
+                    && let Some(drv) = &nl.nets[nid.0 as usize].driver
+                    && !live_cell[drv.cell.0 as usize]
+                {
+                    live_cell[drv.cell.0 as usize] = true;
+                    q.push_back(drv.cell);
+                }
+            }
+        }
+    }
+
+    if live_cell.iter().all(|&b| b) {
+        return nl.clone();
+    }
+
+    let mut out = Netlist::new(&nl.top_module);
+    let mut net_map: Vec<Option<NetId>> = vec![None; nl.nets.len()];
+    for (ni, net) in nl.nets.iter().enumerate() {
+        if live_net[ni] {
+            let new_id = out.add_net(net.hier_name.clone());
+            out.nets[new_id.0 as usize].is_clock = net.is_clock;
+            net_map[ni] = Some(new_id);
+        }
+    }
+    for (ci, cell) in nl.cells.iter().enumerate() {
+        if !live_cell[ci] {
+            continue;
+        }
+        let kind = nl.interner.resolve(cell.kind);
+        let new_cid = out.add_cell(cell.hier_name.clone(), kind);
+        out.cells[new_cid.0 as usize].params = cell.params.clone();
+        out.cells[new_cid.0 as usize].attrs = cell.attrs.clone();
+        for p in &cell.ports {
+            let pname = nl.interner.resolve(p.port);
+            let new_sig = match p.signal {
+                Signal::Net(nid) => Signal::Net(net_map[nid.0 as usize].expect("live net")),
+                Signal::Const(cb) => Signal::Const(cb),
+            };
+            out.connect_signal(new_cid, pname, p.dir, new_sig)
+                .expect("valid netlist connection during sweep");
+        }
+    }
+    for tp in &nl.top_ports {
+        let bits = tp
+            .bits
+            .iter()
+            .map(|&s| match s {
+                Signal::Net(nid) => Signal::Net(net_map[nid.0 as usize].expect("live top net")),
+                Signal::Const(cb) => Signal::Const(cb),
+            })
+            .collect();
+        out.top_ports.push(TopPort {
+            name: tp.name.clone(),
+            dir: tp.dir,
+            bits,
+        });
+    }
+    out
+}
