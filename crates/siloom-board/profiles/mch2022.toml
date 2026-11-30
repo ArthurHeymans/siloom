@@ -1,0 +1,204 @@
+schema_version = 1
+
+[board]
+name = "mch2022"
+revision = "prod"
+part = "iCE40UP5K-SG48"
+package = "SG48"
+family = "ice40"
+
+[package]
+coverage = "complete"
+io_pins = [
+  "2", "3", "4", "6", "9", "10", "11", "12", "13", "14", "15", "16", "17",
+  "18", "19", "20", "21", "23", "25", "26", "27", "28", "31", "32", "34",
+  "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46",
+  "47", "48",
+]
+non_io_pins = ["1", "5", "7", "8", "22", "24", "29", "30", "33", "49"]
+
+[[banks]]
+bank_id = "0"
+vcco_mv = 3300
+pins = [
+  "23", "25", "26", "27", "28", "31", "32", "34", "35", "36", "37", "38",
+  "39", "40", "41", "42", "43",
+]
+notes = "3.3V rail (+3V3 on VCCIO_0): 12 MHz clock, LCD bus, open-drain RGB LED pads (39-41)."
+
+[[banks]]
+bank_id = "1"
+vcco_mv = 3300
+pins = [
+  "6", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+  "20", "21",
+]
+notes = "3.3V rail (+3V3 on SPI_VCCIO1): RP2040 UART, ESP32 IRQ & SPI bus, PSRAM, LCD RS."
+
+[[banks]]
+bank_id = "2"
+vcco_mv = 3300
+pins = ["2", "3", "4", "44", "45", "46", "47", "48"]
+notes = "3.3V rail (+3V3 on VCCIO_2): PMOD expansion header (free user I/O)."
+
+# Shared onboard peripherals (CDONE=7 and CRESET_B=8 are already non-I/O pins)
+[[reserved]]
+pin = "35"
+reason = "Onboard 12 MHz oscillator input"
+severity = "warning"
+board_drives = true
+
+[[reserved]]
+pin = "6"
+reason = "UART RX from RP2040"
+severity = "warning"
+board_drives = true
+
+[[reserved]]
+pin = "9"
+reason = "UART TX to RP2040"
+severity = "warning"
+
+[[reserved]]
+pin = "10"
+reason = "Interrupt line (irq_n) to ESP32"
+severity = "warning"
+
+[[reserved]]
+pin = "14"
+reason = "ESP32 configuration/runtime SPI MISO"
+severity = "warning"
+
+[[reserved]]
+pin = "15"
+reason = "ESP32 configuration/runtime SPI CLK"
+severity = "warning"
+board_drives = true
+
+[[reserved]]
+pin = "16"
+reason = "ESP32 configuration/runtime SPI CS_N"
+severity = "warning"
+board_drives = true
+
+[[reserved]]
+pin = "17"
+reason = "ESP32 configuration/runtime SPI MOSI"
+severity = "warning"
+board_drives = true
+
+[[reserved]]
+pin = "18"
+reason = "Onboard PSRAM CS_N"
+severity = "warning"
+
+[[reserved]]
+pin = "19"
+reason = "Onboard PSRAM CLK"
+severity = "warning"
+
+[[reserved]]
+pin = "20"
+reason = "Onboard PSRAM IO3"
+severity = "warning"
+
+[[reserved]]
+pin = "21"
+reason = "Onboard PSRAM IO0"
+severity = "warning"
+
+[[reserved]]
+pin = "12"
+reason = "Onboard PSRAM IO2"
+severity = "warning"
+
+[[reserved]]
+pin = "13"
+reason = "Onboard PSRAM IO1"
+severity = "warning"
+
+[[reserved]]
+pin = "11"
+reason = "LCD register select (RS)"
+severity = "warning"
+
+[[reserved]]
+pin = "23"
+reason = "LCD write strobe (WR_N)"
+severity = "warning"
+
+[[reserved]]
+pin = "25"
+reason = "LCD frame mark output (FMARK) driven by display controller"
+severity = "warning"
+board_drives = true
+
+[[reserved]]
+pin = "26"
+reason = "LCD parallel data D0"
+severity = "warning"
+
+[[reserved]]
+pin = "27"
+reason = "LCD parallel data D1"
+severity = "warning"
+
+[[reserved]]
+pin = "28"
+reason = "LCD chip select (CS_N)"
+severity = "warning"
+
+[[reserved]]
+pin = "31"
+reason = "LCD parallel data D2"
+severity = "warning"
+
+[[reserved]]
+pin = "32"
+reason = "LCD parallel data D3"
+severity = "warning"
+
+[[reserved]]
+pin = "34"
+reason = "LCD parallel data D4"
+severity = "warning"
+
+[[reserved]]
+pin = "36"
+reason = "LCD reset (RST_N)"
+severity = "warning"
+
+[[reserved]]
+pin = "37"
+reason = "LCD parallel data D5"
+severity = "warning"
+
+[[reserved]]
+pin = "38"
+reason = "LCD parallel data D6"
+severity = "warning"
+
+[[reserved]]
+pin = "42"
+reason = "LCD parallel data D7"
+severity = "warning"
+
+[[reserved]]
+pin = "43"
+reason = "LCD mode select"
+severity = "warning"
+
+[[reserved]]
+pin = "39"
+reason = "RGB LED green (open-drain SB_RGBA_DRV pad)"
+severity = "warning"
+
+[[reserved]]
+pin = "40"
+reason = "RGB LED red (open-drain SB_RGBA_DRV pad)"
+severity = "warning"
+
+[[reserved]]
+pin = "41"
+reason = "RGB LED blue (open-drain SB_RGBA_DRV pad)"
+severity = "warning"
