@@ -10,6 +10,7 @@ members = [
     "crates/siloom-place",
     "crates/siloom-route",
     "crates/siloom-synth",
+    "crates/siloom-verify",
     "crates/siloom-frontend",
     "crates/siloom-arch-ice40",
     "crates/siloom-arch-gowin",
@@ -49,6 +50,7 @@ siloom-pack = { version = "0.1.0", path = "crates/siloom-pack" }
 siloom-place = { version = "0.1.0", path = "crates/siloom-place" }
 siloom-route = { version = "0.1.0", path = "crates/siloom-route" }
 siloom-synth = { version = "0.1.0", path = "crates/siloom-synth" }
+siloom-verify = { version = "0.1.0", path = "crates/siloom-verify" }
 siloom-frontend = { version = "0.1.0", path = "crates/siloom-frontend" }
 siloom-arch-ice40 = { version = "0.1.0", path = "crates/siloom-arch-ice40" }
 siloom-arch-gowin = { version = "0.1.0", path = "crates/siloom-arch-gowin" }
