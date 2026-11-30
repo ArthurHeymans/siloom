@@ -339,6 +339,19 @@ impl Arch for GowinArch {
             _ => false,
         }
     }
+    fn max_fabric_pip_span(&self) -> u16 {
+        8
+    }
+    fn is_dedicated_wire(&self, drv_kind: Option<&str>, sink_kind: &str, sink_port: &str) -> bool {
+        sink_port == "CIN"
+            || (sink_kind.starts_with("MUX2_LUT") && matches!(sink_port, "I0" | "I1"))
+            || (sink_port == "D"
+                && sink_kind.starts_with("DFF")
+                && matches!(drv_kind, Some(k) if k.starts_with("LUT") || k == "ALU"))
+    }
+    fn delay_seed_pin(&self, bel_kind: &str) -> Option<&'static str> {
+        matches!(bel_kind, "LUT4" | "LUT1" | "LUT2" | "LUT3").then_some("F")
+    }
     fn check_placement_legality(
         &self,
         db: &dyn DeviceView,

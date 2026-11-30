@@ -911,10 +911,12 @@ impl RelocCtx<'_, '_> {
         ext_edges: &[(CellId, CellId, u32)],
     ) -> Result<(), PlaceError> {
         const CRIT_MIN: u32 = 750;
-        const PASSES: usize = 8;
+        const PASSES: usize = 4;
+        const MAX_CRIT_UNITS: usize = 256;
         const MAX_CANDIDATES: usize = 64;
 
         let (mut px, mut py) = (Vec::new(), Vec::new());
+        let mut unit_i_cells: Vec<CellId> = Vec::new();
         let mut touched_cells: Vec<CellId> = Vec::new();
         for _ in 0..PASSES {
             let (live, mut raw_edges, snap) =
@@ -962,6 +964,7 @@ impl RelocCtx<'_, '_> {
                 break;
             }
             crit_units.sort_unstable_by_key(|&(c, i)| (std::cmp::Reverse(c), i));
+            crit_units.truncate(MAX_CRIT_UNITS);
 
             let mut improved = false;
             for (_, i) in crit_units {
@@ -1019,20 +1022,41 @@ impl RelocCtx<'_, '_> {
                     (Some(target), 6i32, MAX_CANDIDATES),
                     (crit_mid.filter(|&m| m != target), 4i32, 32usize),
                 ];
+                unit_i_cells.clear();
+                unit_i_cells.extend(self.ctx.units[i].cells());
+                let unit_i_before =
+                    pt.local_cells_slack(&snap, state, &self.ctx.coords, &unit_i_cells);
+                let unit_i_bel = state.cell_to_bel[self.ctx.units[i].root.0 as usize].unwrap();
+                let unit_i_len = self.ctx.units[i].members.len();
                 for (origin_opt, radius, limit) in origins {
                     let Some(origin) = origin_opt else {
                         continue;
                     };
                     let mut scanned = 0usize;
                     for bel in self.nearby_bels(origin, radius) {
-                        let partner = self.root_at(state, bel);
-                        touched_cells.clear();
-                        touched_cells.extend(self.ctx.units[i].cells());
-                        if let Some(j) = partner {
-                            touched_cells.extend(self.ctx.units[j].cells());
+                        if !self.ctx.root_fits(&self.ctx.units[i], bel) {
+                            continue;
                         }
-                        let (before_wns, before_tns) =
-                            pt.local_cells_slack(&snap, state, &self.ctx.coords, &touched_cells);
+                        let partner = self.root_at(state, bel);
+                        let (before_wns, before_tns) = if let Some(j) = partner {
+                            if j == i
+                                || self.ctx.units[j].members.len() != unit_i_len
+                                || !self.ctx.root_fits(&self.ctx.units[j], unit_i_bel)
+                            {
+                                continue;
+                            }
+                            touched_cells.clear();
+                            touched_cells.extend_from_slice(&unit_i_cells);
+                            touched_cells.extend(self.ctx.units[j].cells());
+                            pt.local_cells_slack(&snap, state, &self.ctx.coords, &touched_cells)
+                        } else {
+                            if state.bel_to_cell[bel.0 as usize].is_some() {
+                                continue;
+                            }
+                            touched_cells.clear();
+                            touched_cells.extend_from_slice(&unit_i_cells);
+                            unit_i_before
+                        };
                         let tried = if let Some(j) = partner {
                             self.try_swap(state, crit_edges, trial, i, j)?
                         } else {

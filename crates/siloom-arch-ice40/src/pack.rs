@@ -1,4 +1,6 @@
-//! Lattice iCE40 packer (`SB_LUT4`, `SB_DFF*`, `SB_CARRY`, `SB_IO`).
+//! Lattice iCE40 packer (`SB_LUT4`, `SB_DFF*`, `SB_CARRY`, `SB_IO`, `SB_GB`,
+//! `SB_GB_IO`, `SB_RAM40_4K*`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_HFOSC`,
+//! `SB_LFOSC`, `SB_PLL40_*`).
 
 use crate::device::Ice40Device;
 use crate::pcf::Ice40Pcf;
@@ -33,6 +35,168 @@ pub(crate) fn parse_exact_bin_param(
         }
     }
     Ok(val)
+}
+
+/// Parse a canonical packed integer parameter (plain decimal, or explicit `0b`
+/// prefix such as `CLKHF_DIV="0b10"`). Never guesses binary on unprefixed digits.
+pub(crate) fn parse_packed_u32(s: &str, name: &str) -> Result<u32, PackError> {
+    let t = s.trim().trim_matches('"');
+    if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        u32::from_str_radix(bin, 2)
+            .map_err(|_| PackError::Failed(format!("invalid binary parameter `{name}` = `{t}`")))
+    } else {
+        t.parse::<u32>()
+            .map_err(|_| PackError::Failed(format!("invalid integer parameter `{name}` = `{t}`")))
+    }
+}
+
+/// Parse an integer or binary/hex parameter from Yosys JSON or Verilog syntax
+/// (`"000101"`, `"0b10"`, `"0x1f"`, `"4'b0101"`, `"15"`).
+pub(crate) fn parse_u32_param(s: &str, name: &str) -> Result<u32, PackError> {
+    let t = s.trim().trim_matches('"');
+    if t.is_empty() {
+        return Err(PackError::Failed(format!("empty parameter `{name}`")));
+    }
+    if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        return u32::from_str_radix(bin, 2)
+            .map_err(|_| PackError::Failed(format!("invalid binary parameter `{name}` = `{t}`")));
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16)
+            .map_err(|_| PackError::Failed(format!("invalid hex parameter `{name}` = `{t}`")));
+    }
+    if let Some((_, lit)) = t.split_once('\'') {
+        if let Some(bin) = lit.strip_prefix('b').or_else(|| lit.strip_prefix('B')) {
+            let clean: String = bin.chars().filter(|&c| c != '_').collect();
+            return u32::from_str_radix(&clean, 2).map_err(|_| {
+                PackError::Failed(format!("invalid Verilog binary `{name}` = `{t}`"))
+            });
+        }
+        if let Some(hex) = lit.strip_prefix('h').or_else(|| lit.strip_prefix('H')) {
+            let clean: String = hex.chars().filter(|&c| c != '_').collect();
+            return u32::from_str_radix(&clean, 16)
+                .map_err(|_| PackError::Failed(format!("invalid Verilog hex `{name}` = `{t}`")));
+        }
+        if let Some(dec) = lit.strip_prefix('d').or_else(|| lit.strip_prefix('D')) {
+            let clean: String = dec.chars().filter(|&c| c != '_').collect();
+            return clean.parse::<u32>().map_err(|_| {
+                PackError::Failed(format!("invalid Verilog decimal `{name}` = `{t}`"))
+            });
+        }
+    }
+    // Yosys JSON encodes bitvectors as strings of `'0'` and `'1'`.
+    if t.len() > 1 && t.chars().all(|c| c == '0' || c == '1') {
+        if t.len() <= 32 {
+            return u32::from_str_radix(t, 2).map_err(|_| {
+                PackError::Failed(format!("invalid binary parameter `{name}` = `{t}`"))
+            });
+        }
+        // Longer binary strings (e.g. 64-bit) with leading zeros: take low 32 bits if high bits are 0.
+        let (hi, lo) = t.split_at(t.len() - 32);
+        if hi.chars().all(|c| c == '0') {
+            return u32::from_str_radix(lo, 2).map_err(|_| {
+                PackError::Failed(format!("invalid binary parameter `{name}` = `{t}`"))
+            });
+        }
+        return Err(PackError::Failed(format!(
+            "parameter `{name}` overflows u32: `{t}`"
+        )));
+    }
+    t.parse::<u32>()
+        .map_err(|_| PackError::Failed(format!("invalid integer parameter `{name}` = `{t}`")))
+}
+
+/// Normalize a 256-bit BRAM `INIT_0`..`INIT_F` parameter into an exact
+/// 64-character lowercase hex string (MSB-first).
+///
+/// Accepts either:
+/// - Yosys JSON 256-bit binary strings (with `'x'`/`'X'`/`'z'`/`'Z'` explicitly mapped to `'0'`),
+/// - `"0x..."` / `"256'h..."` hex strings, or
+/// - plain 64-character (or shorter hex-containing) hex strings.
+pub(crate) fn normalize_ram_init_hex(raw: &str, name: &str) -> Result<String, PackError> {
+    let t = raw.trim().trim_matches('"');
+    if t.is_empty() {
+        return Ok("0".repeat(64));
+    }
+    if let Some(hex) = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .or_else(|| t.strip_prefix("256'h"))
+        .or_else(|| t.strip_prefix("256'H"))
+    {
+        return pad_hex_64(hex, name);
+    }
+    if let Some(bin) = t
+        .strip_prefix("0b")
+        .or_else(|| t.strip_prefix("0B"))
+        .or_else(|| t.strip_prefix("256'b"))
+        .or_else(|| t.strip_prefix("256'B"))
+    {
+        return bin_to_hex_64(bin, name);
+    }
+    // 64-char hex string containing a..f/A..F or digits > '1', or exact 64 hex chars.
+    if t.len() <= 64
+        && t.chars().all(|c| c.is_ascii_hexdigit() || c == '_')
+        && (t.len() == 64 || t.chars().any(|c| !matches!(c, '0' | '1' | '_')))
+    {
+        return pad_hex_64(t, name);
+    }
+    // Otherwise expect a 1..=256 bit binary string (Yosys JSON format).
+    bin_to_hex_64(t, name)
+}
+
+fn pad_hex_64(hex: &str, name: &str) -> Result<String, PackError> {
+    let clean: String = hex
+        .chars()
+        .filter(|&c| c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if clean.len() > 64 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PackError::Failed(format!(
+            "invalid hex BRAM init parameter `{name}`: `{hex}`"
+        )));
+    }
+    Ok(format!("{clean:0>64}"))
+}
+
+fn bin_to_hex_64(bin: &str, name: &str) -> Result<String, PackError> {
+    let mut bits = Vec::with_capacity(256);
+    for ch in bin.chars() {
+        match ch {
+            '_' => {}
+            '0' | 'x' | 'X' | 'z' | 'Z' => bits.push(0u8),
+            '1' => bits.push(1u8),
+            other => {
+                return Err(PackError::Failed(format!(
+                    "invalid bit `{other}` in BRAM init parameter `{name}`"
+                )));
+            }
+        }
+    }
+    if bits.len() > 256 {
+        return Err(PackError::Failed(format!(
+            "BRAM init parameter `{name}` has {} bits (>256)",
+            bits.len()
+        )));
+    }
+    let mut padded = vec![0u8; 256 - bits.len()];
+    padded.extend_from_slice(&bits);
+    let mut out = String::with_capacity(64);
+    for chunk in padded.as_chunks::<4>().0 {
+        let nib = (chunk[0] << 3) | (chunk[1] << 2) | (chunk[2] << 1) | chunk[3];
+        out.push(char::from_digit(nib as u32, 16).unwrap());
+    }
+    Ok(out)
+}
+
+/// Convert indexed port syntax `NAME[i]` to IceStorm chipdb form `NAME_i`.
+fn normalize_indexed_port(port: &str) -> String {
+    if let Some((base, rest)) = port.split_once('[')
+        && let Some(idx) = rest.strip_suffix(']')
+    {
+        return format!("{base}_{idx}");
+    }
+    port.to_owned()
 }
 
 /// Fold a known constant bit (`0` or `1`) on LUT4 input `input_idx` (`0..=3`)
@@ -91,6 +255,48 @@ fn classify_sb_dff(kind: &str) -> Option<DffSpec> {
     })
 }
 
+fn classify_ram40(kind: &str) -> Option<(bool, bool)> {
+    match kind {
+        "SB_RAM40_4K" => Some((false, false)),
+        "SB_RAM40_4KNR" => Some((true, false)),
+        "SB_RAM40_4KNW" => Some((false, true)),
+        "SB_RAM40_4KNRNW" => Some((true, true)),
+        _ => None,
+    }
+}
+
+fn classify_pll40(kind: &str) -> Option<(u8, bool)> {
+    // Returns (PLLTYPE, is_pad_variant)
+    match kind {
+        "SB_PLL40_PAD" => Some((2, true)),
+        "SB_PLL40_CORE" => Some((3, false)),
+        "SB_PLL40_2_PAD" => Some((4, true)),
+        "SB_PLL40_2F_PAD" => Some((6, true)),
+        "SB_PLL40_2F_CORE" => Some((7, false)),
+        _ => None,
+    }
+}
+
+fn encode_pll_feedback(raw: &str) -> Result<u32, PackError> {
+    match raw.trim().trim_matches('"') {
+        "DELAY" => Ok(0),
+        "SIMPLE" => Ok(1),
+        "PHASE_AND_DELAY" => Ok(2),
+        "EXTERNAL" => Ok(6),
+        other => parse_u32_param(other, "FEEDBACK_PATH"),
+    }
+}
+
+fn encode_pllout_select(raw: &str, name: &str) -> Result<u32, PackError> {
+    match raw.trim().trim_matches('"') {
+        "GENCLK" => Ok(0),
+        "GENCLK_HALF" => Ok(1),
+        "SHIFTREG_90deg" => Ok(2),
+        "SHIFTREG_0deg" => Ok(3),
+        other => parse_u32_param(other, name),
+    }
+}
+
 fn cell_port_signal(netlist: &Netlist, cell: &siloom_ir::Cell, port_name: &str) -> Option<Signal> {
     cell.ports
         .iter()
@@ -98,14 +304,22 @@ fn cell_port_signal(netlist: &Netlist, cell: &siloom_ir::Cell, port_name: &str) 
         .map(|p| p.signal)
 }
 
-/// Gate-1 iCE40 packer:
+/// Lattice iCE40 packer:
 /// - Packs `SB_CARRY` chains (+ fused `SB_LUT4`s) into vertical `RelativeCluster`s.
 /// - Folds constant inputs into `SB_LUT4` `LUT_INIT` and lowers to `ICESTORM_LC`.
 /// - Lowers `SB_DFF*` variants to `ICESTORM_LC` with `DFF_ENABLE=1`.
-/// - Inserts locked `SB_IO` cells and rejects surplus/typo `.pcf` bindings.
+/// - Packs `SB_GB`, `SB_GB_IO`, `SB_IO`, `SB_RAM40_4K*`, `SB_SPRAM256KA`,
+///   `SB_MAC16`, `SB_HFOSC`, `SB_LFOSC`, and `SB_PLL40_*` primitives.
+/// - Inserts locked `SB_IO` cells for bare top-level ports and rejects surplus/typo `.pcf` bindings.
 pub struct Ice40Packer<'a> {
     pub device: &'a Ice40Device,
     pub pcf: &'a Ice40Pcf,
+}
+
+impl Ice40Packer<'_> {
+    fn has_bel_kind(&self, bel_kind: &str) -> bool {
+        self.device.bels.iter().any(|b| b.kind == bel_kind)
+    }
 }
 
 impl Packer for Ice40Packer<'_> {
@@ -154,9 +368,29 @@ impl Packer for Ice40Packer<'_> {
             Ok(nid)
         };
 
+        // Map every top-port net to its PCF port key so user-instantiated
+        // `SB_IO`, `SB_GB_IO`, and `SB_PLL40_*PAD` cells consume their pads once.
+        let mut top_port_net_to_key: FxHashMap<NetId, String> = FxHashMap::default();
+        for tp in &netlist.top_ports {
+            for (bit_idx, sig) in tp.bits.iter().enumerate() {
+                if let Signal::Net(nid) = *sig {
+                    let port_key = if tp.bits.len() == 1 {
+                        tp.name.clone()
+                    } else {
+                        format!("{}[{bit_idx}]", tp.name)
+                    };
+                    top_port_net_to_key.insert(nid, port_key);
+                }
+            }
+        }
+
         let mut fixed_bels: BTreeMap<CellId, BelId> = BTreeMap::new();
         let mut clusters: Vec<RelativeCluster> = Vec::new();
         let mut consumed_cells: FxHashSet<CellId> = FxHashSet::default();
+        let mut matched_pcf_ports: FxHashSet<String> = FxHashSet::default();
+        let mut handled_top_ports: FxHashSet<String> = FxHashSet::default();
+        let mut used_pad_bels: FxHashSet<BelId> = FxHashSet::default();
+        let mut reserved_globals: FxHashSet<u8> = FxHashSet::default();
 
         // 1. Identify and pack `SB_CARRY` chains (+ fused `SB_LUT4`s consuming CO on I3).
         let carry_cells: Vec<CellId> = netlist
@@ -167,7 +401,6 @@ impl Packer for Ice40Packer<'_> {
             .collect();
 
         if !carry_cells.is_empty() {
-            // Map `CO net -> SB_CARRY CellId` and `CI net -> Vec<SB_CARRY CellId>` (handles forks!).
             let mut co_driver: FxHashMap<NetId, CellId> = FxHashMap::default();
             let mut ci_consumers: FxHashMap<NetId, Vec<CellId>> = FxHashMap::default();
             for &cid in &carry_cells {
@@ -183,7 +416,6 @@ impl Packer for Ice40Packer<'_> {
                 v.sort();
             }
 
-            // Map `I3 net -> SB_LUT4 CellId` for carry-sum LUT fusion.
             let mut lut_by_i3: FxHashMap<NetId, Vec<CellId>> = FxHashMap::default();
             for c in &netlist.cells {
                 if netlist.interner.resolve(c.kind) == "SB_LUT4"
@@ -193,13 +425,6 @@ impl Packer for Ice40Packer<'_> {
                 }
             }
 
-            // Classify every SB_CARRY CO net: does it have any fabric (non-dedicated) sink?
-            // A sink is dedicated ONLY if it is:
-            //   (a) the single primary next SB_CARRY.CI (when no fork exists), OR
-            //   (b) a single fusable SB_LUT4 whose I3 == co_net and I1/I2 match that next SB_CARRY
-            //       (or a single tail SB_LUT4 on I3 when co_net has no SB_CARRY consumer).
-            // Any other consumer (top-level output, DFF, forked SB_CARRY, non-I3 LUT pin, multiple LUTs)
-            // forces a carry-to-fabric pass-out LC right after this carry stage, splitting the chain.
             let mut needs_passout: FxHashSet<CellId> = FxHashSet::default();
             for &cid in &carry_cells {
                 let c = &netlist.cells[cid.0 as usize];
@@ -238,19 +463,15 @@ impl Packer for Ice40Packer<'_> {
                                 continue;
                             }
                         } else {
-                            // Tail LUT consuming CO on I3 can sit right above the last carry LC.
                             dedicated_lut_count += 1;
                             continue;
                         }
                     }
-                    // Anything else (DFF, non-I3 LUT pin, second LUT, non-matching LUT) needs fabric!
                     needs_passout.insert(cid);
                     break;
                 }
             }
 
-            // Build primary chain edges: stop chaining whenever a stage needs a fabric pass-out,
-            // so all downstream SB_CARRY stages re-enter cleanly via carry-entry LCs!
             let mut primary_next: FxHashMap<CellId, CellId> = FxHashMap::default();
             let mut split_heads: FxHashSet<CellId> = FxHashSet::default();
             for (&co_net, &drv_cid) in &co_driver {
@@ -297,8 +518,6 @@ impl Packer for Ice40Packer<'_> {
                     .ok_or_else(|| PackError::Failed("SB_CARRY missing CI port".into()))?;
 
                 let mut initial_const_ci: Option<bool> = None;
-                // Track the dedicated COUT net from the previous LC in the chain so
-                // STA & archcheck see every inter-stage dedicated COUT -> I3 link.
                 let mut prev_ded_cout: Option<NetId> = None;
 
                 match head_ci {
@@ -359,6 +578,22 @@ impl Packer for Ice40Packer<'_> {
                                     && cell_port_signal(netlist, lc, "I2") == Some(i1_sig)
                             })
                         }),
+                        Some(Signal::Const(cb)) if step_idx == 0 => {
+                            netlist.cells.iter().find_map(|lc| {
+                                if consumed_cells.contains(&lc.id)
+                                    || netlist.interner.resolve(lc.kind) != "SB_LUT4"
+                                {
+                                    return None;
+                                }
+                                let i3_ok = cell_port_signal(netlist, lc, "I3")
+                                    .unwrap_or(Signal::Const(ConstBit::Zero))
+                                    == Signal::Const(cb);
+                                (i3_ok
+                                    && cell_port_signal(netlist, lc, "I1") == Some(i0_sig)
+                                    && cell_port_signal(netlist, lc, "I2") == Some(i1_sig))
+                                .then_some(lc.id)
+                            })
+                        }
                         _ => None,
                     };
 
@@ -416,8 +651,6 @@ impl Packer for Ice40Packer<'_> {
                                 .map_err(|e| PackError::Failed(e.to_string()))?;
                         }
                     } else if let Some(ded_in) = prev_ded_cout {
-                        // Even without a fused sum LUT, connect dedicated COUT -> I3 so
-                        // STA & archcheck observe the carry-chain timing arc explicitly!
                         out.connect(lc_cid, "I3", PortDir::Input, ded_in)
                             .map_err(|e| PackError::Failed(e.to_string()))?;
                     }
@@ -444,8 +677,6 @@ impl Packer for Ice40Packer<'_> {
 
                     if let Some(co_n) = co_net {
                         if needs_passout.contains(&carry_cid) {
-                            // Drive an internal dedicated COUT net into a pass-out LC at slot+1
-                            // whose fabric output `O` drives `co_n`.
                             let ded_co = out.add_net(format!("$carry_ded_co_{}", carry_cid.0));
                             out.connect(lc_cid, "COUT", PortDir::Output, ded_co)
                                 .map_err(|e| PackError::Failed(e.to_string()))?;
@@ -454,7 +685,6 @@ impl Packer for Ice40Packer<'_> {
 
                             let passout = out
                                 .add_cell(format!("$carry_passout_{}", carry_cid.0), "ICESTORM_LC");
-                            // O = I3 -> 0xFF00
                             out.cells[passout.0 as usize]
                                 .params
                                 .insert("LUT_INIT".into(), "1111111100000000".into());
@@ -476,7 +706,6 @@ impl Packer for Ice40Packer<'_> {
                     chain_lcs.push(lc_cid);
                 }
 
-                // Append final carry-sum SB_LUT4 consuming `last_co_net` on I3 (if any).
                 if let Some(co_n) = last_co_net
                     && let Some(cands) = lut_by_i3.get(&co_n)
                     && let Some(&tail_lcid) =
@@ -544,7 +773,6 @@ impl Packer for Ice40Packer<'_> {
                 }
             }
 
-            // Fail closed on pure carry cycles (no head, so never visited above).
             for &cid in &carry_cells {
                 if !consumed_cells.contains(&cid) {
                     return Err(PackError::Failed(format!(
@@ -555,6 +783,41 @@ impl Packer for Ice40Packer<'_> {
         }
 
         // 2. Lower remaining unconsumed logical cells fail-closed.
+        // Pre-plan single-fanout `SB_LUT4 -> SB_DFF*.D` fusion into one `ICESTORM_LC`
+        // (halving LC usage and eliminating the extra routing hop on every registered LUT).
+        let mut dff_fused_lut: BTreeMap<CellId, CellId> = BTreeMap::new();
+        for cell in &netlist.cells {
+            if consumed_cells.contains(&cell.id) {
+                continue;
+            }
+            if classify_sb_dff(netlist.interner.resolve(cell.kind)).is_none() {
+                continue;
+            }
+            let Some(Signal::Net(d_net)) = cell_port_signal(netlist, cell, "D") else {
+                continue;
+            };
+            if top_port_net_to_key.contains_key(&d_net) {
+                continue;
+            }
+            let net_obj = &netlist.nets[d_net.0 as usize];
+            if net_obj.users.len() != 1 {
+                continue;
+            }
+            let Some(drv) = &net_obj.driver else {
+                continue;
+            };
+            if consumed_cells.contains(&drv.cell) {
+                continue;
+            }
+            let drv_cell = &netlist.cells[drv.cell.0 as usize];
+            if netlist.interner.resolve(drv_cell.kind) == "SB_LUT4"
+                && netlist.interner.resolve(drv.port) == "O"
+            {
+                consumed_cells.insert(drv.cell);
+                dff_fused_lut.insert(cell.id, drv.cell);
+            }
+        }
+
         for cell in &netlist.cells {
             if consumed_cells.contains(&cell.id) {
                 continue;
@@ -609,9 +872,60 @@ impl Packer for Ice40Packer<'_> {
                 }
             } else if let Some(dff) = classify_sb_dff(kind) {
                 let cid = out.add_cell(cell.hier_name.clone(), "ICESTORM_LC");
-                out.cells[cid.0 as usize]
-                    .params
-                    .insert("LUT_INIT".into(), "1010101010101010".into());
+                let fused = dff_fused_lut.get(&cell.id).copied();
+                if let Some(lcid) = fused {
+                    let lcell = &netlist.cells[lcid.0 as usize];
+                    let raw_init = lcell.params.get("LUT_INIT").ok_or_else(|| {
+                        PackError::Failed(format!("SB_LUT4 `{}` missing LUT_INIT", lcell.hier_name))
+                    })?;
+                    let mut lut_init = parse_exact_bin_param(raw_init, 16, "LUT_INIT")? as u16;
+                    let mut lut_in_conns: Vec<(&str, NetId)> = Vec::new();
+                    for lp in &lcell.ports {
+                        let lpname = netlist.interner.resolve(lp.port);
+                        if lpname == "O" {
+                            continue;
+                        }
+                        match lp.signal {
+                            Signal::Net(nid) => lut_in_conns.push((lpname, nid)),
+                            Signal::Const(cb) => {
+                                let input_idx = match lpname {
+                                    "I0" => 0,
+                                    "I1" => 1,
+                                    "I2" => 2,
+                                    "I3" => 3,
+                                    other => {
+                                        return Err(PackError::Failed(format!(
+                                            "constant connected to non-input port `{other}` on SB_LUT4 `{}`",
+                                            lcell.hier_name
+                                        )));
+                                    }
+                                };
+                                let val = match cb {
+                                    ConstBit::Zero => false,
+                                    ConstBit::One => true,
+                                    ConstBit::X | ConstBit::Z => {
+                                        return Err(PackError::Failed(format!(
+                                            "unsupported X/Z constant on SB_LUT4 `{}` port `{lpname}`",
+                                            lcell.hier_name
+                                        )));
+                                    }
+                                };
+                                lut_init = fold_lut4_const(lut_init, input_idx, val);
+                            }
+                        }
+                    }
+                    out.cells[cid.0 as usize]
+                        .params
+                        .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
+                    for (lpname, nid) in lut_in_conns {
+                        out.connect(cid, lpname, PortDir::Input, nid)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                    }
+                } else {
+                    out.cells[cid.0 as usize]
+                        .params
+                        .insert("LUT_INIT".into(), "1010101010101010".into());
+                }
                 out.cells[cid.0 as usize]
                     .params
                     .insert("DFF_ENABLE".into(), "1".into());
@@ -633,6 +947,9 @@ impl Packer for Ice40Packer<'_> {
 
                 for p in &cell.ports {
                     let pname = netlist.interner.resolve(p.port);
+                    if pname == "D" && fused.is_some() {
+                        continue;
+                    }
                     let mapped = match pname {
                         "D" => ("I0", PortDir::Input),
                         "C" => ("CLK", PortDir::Input),
@@ -660,6 +977,618 @@ impl Packer for Ice40Packer<'_> {
                     out.connect(cid, mapped.0, mapped.1, nid)
                         .map_err(|e| PackError::Failed(e.to_string()))?;
                 }
+            } else if kind == "SB_IO" {
+                let Some(Signal::Net(pad_net)) = cell_port_signal(netlist, cell, "PACKAGE_PIN")
+                else {
+                    return Err(PackError::Failed(format!(
+                        "SB_IO `{}` missing PACKAGE_PIN top-port connection",
+                        cell.hier_name
+                    )));
+                };
+                let port_key = top_port_net_to_key
+                    .get(&pad_net)
+                    .ok_or_else(|| {
+                        PackError::Failed(format!(
+                            "SB_IO `{}` PACKAGE_PIN is not connected to a top-level port",
+                            cell.hier_name
+                        ))
+                    })?
+                    .clone();
+                let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
+                    PackError::Failed(format!("missing PCF `set_io` for SB_IO port `{port_key}`"))
+                })?;
+                let bel_id = self
+                    .device
+                    .pin_bel(pin_name)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                if !used_pad_bels.insert(bel_id) {
+                    return Err(PackError::Failed(format!(
+                        "pad BEL {bel_id:?} (pin `{pin_name}`) already occupied"
+                    )));
+                }
+                matched_pcf_ports.insert(port_key.clone());
+                handled_top_ports.insert(port_key.clone());
+
+                let io_cid = out.add_cell(cell.hier_name.clone(), "SB_IO");
+                let pin_type = cell
+                    .params
+                    .get("PIN_TYPE")
+                    .map(|s| parse_u32_param(s, "PIN_TYPE"))
+                    .transpose()?
+                    .unwrap_or(0);
+                out.cells[io_cid.0 as usize]
+                    .params
+                    .insert("PIN_TYPE".into(), format!("{:06b}", pin_type & 0x3f));
+                if let Some(pu) = cell.params.get("PULLUP") {
+                    let v = parse_u32_param(pu, "PULLUP")?;
+                    out.cells[io_cid.0 as usize]
+                        .params
+                        .insert("PULLUP".into(), (v & 1).to_string());
+                }
+                if let Some(nt) = cell.params.get("NEG_TRIGGER") {
+                    let v = parse_u32_param(nt, "NEG_TRIGGER")?;
+                    out.cells[io_cid.0 as usize]
+                        .params
+                        .insert("NEG_TRIGGER".into(), (v & 1).to_string());
+                }
+                for p in &cell.ports {
+                    let pname = netlist.interner.resolve(p.port);
+                    if pname == "PACKAGE_PIN" {
+                        continue;
+                    }
+                    let nid = match p.signal {
+                        Signal::Net(n) => n,
+                        Signal::Const(ConstBit::Zero) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, false)?
+                        }
+                        Signal::Const(ConstBit::One) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, true)?
+                        }
+                        _ => continue,
+                    };
+                    out.connect(io_cid, pname, p.dir, nid)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                }
+                fixed_bels.insert(io_cid, bel_id);
+            } else if kind == "SB_GB" {
+                if !self.has_bel_kind("SB_GB") {
+                    return Err(PackError::Failed(
+                        "device chipdb has no SB_GB global buffer BELs".into(),
+                    ));
+                }
+                let gb_cid = out.add_cell(cell.hier_name.clone(), "SB_GB");
+                for p in &cell.ports {
+                    let pname = netlist.interner.resolve(p.port);
+                    match pname {
+                        "USER_SIGNAL_TO_GLOBAL_BUFFER" | "GLOBAL_BUFFER_OUTPUT" => {
+                            let nid = match p.signal {
+                                Signal::Net(n) => n,
+                                Signal::Const(ConstBit::Zero) if p.dir == PortDir::Input => {
+                                    get_const_net(&mut out, false)?
+                                }
+                                Signal::Const(ConstBit::One) if p.dir == PortDir::Input => {
+                                    get_const_net(&mut out, true)?
+                                }
+                                _ => {
+                                    return Err(PackError::Failed(format!(
+                                        "unsupported constant on SB_GB `{}` port `{pname}`",
+                                        cell.hier_name
+                                    )));
+                                }
+                            };
+                            out.connect(gb_cid, pname, p.dir, nid)
+                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                        }
+                        other => {
+                            return Err(PackError::Failed(format!(
+                                "unexpected port `{other}` on SB_GB `{}`",
+                                cell.hier_name
+                            )));
+                        }
+                    }
+                }
+            } else if kind == "SB_GB_IO" {
+                let Some(Signal::Net(pad_net)) = cell_port_signal(netlist, cell, "PACKAGE_PIN")
+                else {
+                    return Err(PackError::Failed(format!(
+                        "SB_GB_IO `{}` missing PACKAGE_PIN top-port connection",
+                        cell.hier_name
+                    )));
+                };
+                let port_key = top_port_net_to_key
+                    .get(&pad_net)
+                    .ok_or_else(|| {
+                        PackError::Failed(format!(
+                            "SB_GB_IO `{}` PACKAGE_PIN is not connected to a top-level port",
+                            cell.hier_name
+                        ))
+                    })?
+                    .clone();
+                let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
+                    PackError::Failed(format!(
+                        "missing PCF `set_io` for SB_GB_IO port `{port_key}`"
+                    ))
+                })?;
+                let loc = self
+                    .device
+                    .pin_loc(pin_name)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                let io_bel = self
+                    .device
+                    .pin_bel(pin_name)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                let &glb = self.device.gbufpin.get(&loc).ok_or_else(|| {
+                    PackError::Failed(format!(
+                        "SB_GB_IO `{}` pin `{pin_name}` at {loc:?} is not a global-buffer pad (.gbufpin)",
+                        cell.hier_name
+                    ))
+                })?;
+                let gb_bel = self.device.gb_bel_by_net[glb as usize].ok_or_else(|| {
+                    PackError::Failed(format!(
+                        "device chipdb has no SB_GB BEL for global network {glb}"
+                    ))
+                })?;
+                if !used_pad_bels.insert(io_bel) {
+                    return Err(PackError::Failed(format!(
+                        "pad BEL {io_bel:?} (pin `{pin_name}`) already occupied"
+                    )));
+                }
+                if !reserved_globals.insert(glb) {
+                    return Err(PackError::Failed(format!(
+                        "global network {glb} already driven by another dedicated buffer"
+                    )));
+                }
+                matched_pcf_ports.insert(port_key.clone());
+                handled_top_ports.insert(port_key.clone());
+
+                // 1) Companion SB_IO locked to the pad with IE forced on.
+                let io_cid = out.add_cell(format!("{}$io", cell.hier_name), "SB_IO");
+                let pin_type = cell
+                    .params
+                    .get("PIN_TYPE")
+                    .map(|s| parse_u32_param(s, "PIN_TYPE"))
+                    .transpose()?
+                    .unwrap_or(0b000001);
+                out.cells[io_cid.0 as usize]
+                    .params
+                    .insert("PIN_TYPE".into(), format!("{:06b}", pin_type & 0x3f));
+                out.cells[io_cid.0 as usize]
+                    .params
+                    .insert("FORCE_IE".into(), "1".into());
+                if let Some(pu) = cell.params.get("PULLUP") {
+                    let v = parse_u32_param(pu, "PULLUP")?;
+                    out.cells[io_cid.0 as usize]
+                        .params
+                        .insert("PULLUP".into(), (v & 1).to_string());
+                }
+                if let Some(nt) = cell.params.get("NEG_TRIGGER") {
+                    let v = parse_u32_param(nt, "NEG_TRIGGER")?;
+                    out.cells[io_cid.0 as usize]
+                        .params
+                        .insert("NEG_TRIGGER".into(), (v & 1).to_string());
+                }
+                let has_other_pad_users = netlist.nets[pad_net.0 as usize].users.iter().any(|u| {
+                    !(u.cell == cell.id && netlist.interner.resolve(u.port) == "PACKAGE_PIN")
+                });
+                if has_other_pad_users {
+                    return Err(PackError::Failed(format!(
+                        "SB_GB_IO `{}` PACKAGE_PIN net `{port_key}` cannot also drive fabric sinks directly; use D_IN_0 or GLOBAL_BUFFER_OUTPUT",
+                        cell.hier_name
+                    )));
+                }
+                // 2) Companion SB_GB locked to the pad's dedicated global buffer.
+                let gb_cid = out.add_cell(format!("{}$gb", cell.hier_name), "SB_GB");
+                out.cells[gb_cid.0 as usize]
+                    .params
+                    .insert("FOR_PAD_IN".into(), "1".into());
+                // Preserve PACKAGE_PIN on pad_net (0 sinks) so STA propagates `create_clock`
+                // from the top-level port through SB_GB_IO to GLOBAL_BUFFER_OUTPUT.
+                out.connect(gb_cid, "PACKAGE_PIN", PortDir::Output, pad_net)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+
+                for p in &cell.ports {
+                    let pname = netlist.interner.resolve(p.port);
+                    match pname {
+                        "PACKAGE_PIN" => {}
+                        "GLOBAL_BUFFER_OUTPUT" => {
+                            if let Signal::Net(nid) = p.signal {
+                                out.connect(gb_cid, "GLOBAL_BUFFER_OUTPUT", PortDir::Output, nid)
+                                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                            }
+                        }
+                        other => {
+                            let nid = match p.signal {
+                                Signal::Net(n) => n,
+                                Signal::Const(ConstBit::Zero) if p.dir == PortDir::Input => {
+                                    get_const_net(&mut out, false)?
+                                }
+                                Signal::Const(ConstBit::One) if p.dir == PortDir::Input => {
+                                    get_const_net(&mut out, true)?
+                                }
+                                _ => continue,
+                            };
+                            out.connect(io_cid, other, p.dir, nid)
+                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                        }
+                    }
+                }
+                fixed_bels.insert(io_cid, io_bel);
+                fixed_bels.insert(gb_cid, gb_bel);
+            } else if let Some((neg_r, neg_w)) = classify_ram40(kind) {
+                if !self.has_bel_kind("ICESTORM_RAM") {
+                    return Err(PackError::Failed(format!(
+                        "device chipdb has no ICESTORM_RAM BELs for {kind} `{}`",
+                        cell.hier_name
+                    )));
+                }
+                let ram_cid = out.add_cell(cell.hier_name.clone(), "ICESTORM_RAM");
+                if neg_r {
+                    out.cells[ram_cid.0 as usize]
+                        .params
+                        .insert("NEG_CLK_R".into(), "1".into());
+                }
+                if neg_w {
+                    out.cells[ram_cid.0 as usize]
+                        .params
+                        .insert("NEG_CLK_W".into(), "1".into());
+                }
+                let read_mode = cell
+                    .params
+                    .get("READ_MODE")
+                    .map(|s| parse_u32_param(s, "READ_MODE"))
+                    .transpose()?
+                    .unwrap_or(0);
+                let write_mode = cell
+                    .params
+                    .get("WRITE_MODE")
+                    .map(|s| parse_u32_param(s, "WRITE_MODE"))
+                    .transpose()?
+                    .unwrap_or(0);
+                if read_mode > 3 || write_mode > 3 {
+                    return Err(PackError::Failed(format!(
+                        "{kind} `{}` has out-of-range READ_MODE={read_mode}/WRITE_MODE={write_mode}",
+                        cell.hier_name
+                    )));
+                }
+                out.cells[ram_cid.0 as usize]
+                    .params
+                    .insert("READ_MODE".into(), read_mode.to_string());
+                out.cells[ram_cid.0 as usize]
+                    .params
+                    .insert("WRITE_MODE".into(), write_mode.to_string());
+
+                for row in 0..16u8 {
+                    let key = format!("INIT_{row:X}");
+                    if let Some(raw) = cell.params.get(&key) {
+                        let norm = normalize_ram_init_hex(raw, &key)?;
+                        out.cells[ram_cid.0 as usize].params.insert(key, norm);
+                    }
+                }
+
+                for p in &cell.ports {
+                    let raw_name = netlist.interner.resolve(p.port);
+                    let norm_name = match raw_name {
+                        "RCLKN" => "RCLK".to_owned(),
+                        "WCLKN" => "WCLK".to_owned(),
+                        other => normalize_indexed_port(other),
+                    };
+                    let nid = match p.signal {
+                        Signal::Net(n) => n,
+                        Signal::Const(ConstBit::Zero) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, false)?
+                        }
+                        Signal::Const(ConstBit::One) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, true)?
+                        }
+                        Signal::Const(ConstBit::X | ConstBit::Z) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, false)?
+                        }
+                        _ => continue,
+                    };
+                    out.connect(ram_cid, &norm_name, p.dir, nid)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                }
+            } else if kind == "SB_SPRAM256KA" {
+                if !self.has_bel_kind("SB_SPRAM256KA") {
+                    return Err(PackError::Failed(format!(
+                        "device chipdb has no SB_SPRAM256KA BELs for `{}`",
+                        cell.hier_name
+                    )));
+                }
+                let sp_cid = out.add_cell(cell.hier_name.clone(), "SB_SPRAM256KA");
+                for p in &cell.ports {
+                    let norm_name = normalize_indexed_port(netlist.interner.resolve(p.port));
+                    let nid = match p.signal {
+                        Signal::Net(n) => n,
+                        Signal::Const(ConstBit::Zero) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, false)?
+                        }
+                        Signal::Const(ConstBit::One) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, true)?
+                        }
+                        Signal::Const(ConstBit::X | ConstBit::Z) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, false)?
+                        }
+                        _ => continue,
+                    };
+                    out.connect(sp_cid, &norm_name, p.dir, nid)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                }
+            } else if kind == "SB_MAC16" {
+                if !self.has_bel_kind("SB_MAC16") {
+                    return Err(PackError::Failed(format!(
+                        "device chipdb has no SB_MAC16 BELs for `{}`",
+                        cell.hier_name
+                    )));
+                }
+                let mac_cid = out.add_cell(cell.hier_name.clone(), "SB_MAC16");
+                for (k, v) in &cell.params {
+                    let parsed = parse_u32_param(v, k)?;
+                    out.cells[mac_cid.0 as usize]
+                        .params
+                        .insert(k.clone(), parsed.to_string());
+                }
+                for p in &cell.ports {
+                    let raw_name = netlist.interner.resolve(p.port);
+                    if matches!(raw_name, "ACCUMCI" | "ACCUMCO" | "SIGNEXTIN" | "SIGNEXTOUT")
+                        && matches!(p.signal, Signal::Net(_))
+                    {
+                        return Err(PackError::Failed(format!(
+                            "SB_MAC16 `{}` cascade port `{raw_name}` is not supported in chipdb fabric routing",
+                            cell.hier_name
+                        )));
+                    }
+                    let norm_name = normalize_indexed_port(raw_name);
+                    let nid = match p.signal {
+                        Signal::Net(n) => n,
+                        Signal::Const(ConstBit::Zero) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, false)?
+                        }
+                        Signal::Const(ConstBit::One) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, true)?
+                        }
+                        Signal::Const(ConstBit::X | ConstBit::Z) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, false)?
+                        }
+                        _ => continue,
+                    };
+                    out.connect(mac_cid, &norm_name, p.dir, nid)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                }
+            } else if matches!(kind, "SB_HFOSC" | "SB_LFOSC") {
+                if !self.has_bel_kind(kind) {
+                    return Err(PackError::Failed(format!(
+                        "device chipdb has no {kind} BELs for `{}`",
+                        cell.hier_name
+                    )));
+                }
+                let osc_cid = out.add_cell(cell.hier_name.clone(), kind);
+                if kind == "SB_HFOSC" {
+                    let div = cell
+                        .params
+                        .get("CLKHF_DIV")
+                        .map(|s| parse_u32_param(s, "CLKHF_DIV"))
+                        .transpose()?
+                        .unwrap_or(0);
+                    if div > 3 {
+                        return Err(PackError::Failed(format!(
+                            "SB_HFOSC `{}` CLKHF_DIV={div} out of range (0..=3)",
+                            cell.hier_name
+                        )));
+                    }
+                    out.cells[osc_cid.0 as usize]
+                        .params
+                        .insert("CLKHF_DIV".into(), format!("0b{div:02b}"));
+                    if let Some(trim) = cell.params.get("TRIM_EN") {
+                        let tv = parse_u32_param(trim, "TRIM_EN")?;
+                        out.cells[osc_cid.0 as usize]
+                            .params
+                            .insert("TRIM_EN".into(), format!("0b{}", tv & 1));
+                    }
+                }
+                for p in &cell.ports {
+                    let pname = netlist.interner.resolve(p.port);
+                    let nid = match p.signal {
+                        Signal::Net(n) => n,
+                        Signal::Const(ConstBit::Zero) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, false)?
+                        }
+                        Signal::Const(ConstBit::One) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, true)?
+                        }
+                        _ => continue,
+                    };
+                    out.connect(osc_cid, pname, p.dir, nid)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                }
+            } else if let Some((plltype, is_pad)) = classify_pll40(kind) {
+                if !self.has_bel_kind("ICESTORM_PLL") {
+                    return Err(PackError::Failed(format!(
+                        "device chipdb has no unlocked ICESTORM_PLL BELs for {kind} `{}` (may be LOCKED in package `{}`)",
+                        cell.hier_name, self.device.meta.package
+                    )));
+                }
+                let pll_cid = out.add_cell(cell.hier_name.clone(), "ICESTORM_PLL");
+                let params = &mut out.cells[pll_cid.0 as usize].params;
+                params.insert("PLLTYPE".into(), plltype.to_string());
+
+                let fb = cell
+                    .params
+                    .get("FEEDBACK_PATH")
+                    .map(|s| encode_pll_feedback(s))
+                    .transpose()?
+                    .unwrap_or(1);
+                params.insert("FEEDBACK_PATH".into(), fb.to_string());
+
+                let sel_a = cell
+                    .params
+                    .get("PLLOUT_SELECT_PORTA")
+                    .or_else(|| cell.params.get("PLLOUT_SELECT"))
+                    .map(|s| encode_pllout_select(s, "PLLOUT_SELECT_A"))
+                    .transpose()?
+                    .unwrap_or(0);
+                params.insert("PLLOUT_SELECT_A".into(), sel_a.to_string());
+
+                let sel_b = cell
+                    .params
+                    .get("PLLOUT_SELECT_PORTB")
+                    .map(|s| encode_pllout_select(s, "PLLOUT_SELECT_B"))
+                    .transpose()?
+                    .unwrap_or(0);
+                params.insert("PLLOUT_SELECT_B".into(), sel_b.to_string());
+
+                let dyn_fb = cell
+                    .params
+                    .get("DELAY_ADJUSTMENT_MODE_FEEDBACK")
+                    .is_some_and(|v| v.trim().trim_matches('"') == "DYNAMIC");
+                let dyn_rel = cell
+                    .params
+                    .get("DELAY_ADJUSTMENT_MODE_RELATIVE")
+                    .is_some_and(|v| v.trim().trim_matches('"') == "DYNAMIC");
+                params.insert(
+                    "DELAY_ADJMODE_FB".into(),
+                    if dyn_fb { "1" } else { "0" }.into(),
+                );
+                params.insert(
+                    "DELAY_ADJMODE_REL".into(),
+                    if dyn_rel { "1" } else { "0" }.into(),
+                );
+
+                let fda_fb = if dyn_fb {
+                    15
+                } else {
+                    cell.params
+                        .get("FDA_FEEDBACK")
+                        .map(|s| parse_u32_param(s, "FDA_FEEDBACK"))
+                        .transpose()?
+                        .unwrap_or(0)
+                };
+                let fda_rel = if dyn_rel {
+                    15
+                } else {
+                    cell.params
+                        .get("FDA_RELATIVE")
+                        .map(|s| parse_u32_param(s, "FDA_RELATIVE"))
+                        .transpose()?
+                        .unwrap_or(0)
+                };
+                params.insert("FDA_FEEDBACK".into(), fda_fb.to_string());
+                params.insert("FDA_RELATIVE".into(), fda_rel.to_string());
+
+                for (dst_key, src_keys) in [
+                    ("DIVR", &["DIVR"][..]),
+                    ("DIVF", &["DIVF"][..]),
+                    ("DIVQ", &["DIVQ"][..]),
+                    ("FILTER_RANGE", &["FILTER_RANGE"][..]),
+                    ("SHIFTREG_DIV_MODE", &["SHIFTREG_DIV_MODE"][..]),
+                    (
+                        "ENABLE_ICEGATE_PORTA",
+                        &["ENABLE_ICEGATE_PORTA", "ENABLE_ICEGATE"][..],
+                    ),
+                    ("ENABLE_ICEGATE_PORTB", &["ENABLE_ICEGATE_PORTB"][..]),
+                    ("TEST_MODE", &["TEST_MODE"][..]),
+                ] {
+                    if let Some(raw) = src_keys.iter().find_map(|k| cell.params.get(*k)) {
+                        let v = parse_u32_param(raw, dst_key)?;
+                        params.insert(dst_key.into(), v.to_string());
+                    }
+                }
+
+                if is_pad {
+                    let Some(Signal::Net(pad_net)) = cell_port_signal(netlist, cell, "PACKAGEPIN")
+                    else {
+                        return Err(PackError::Failed(format!(
+                            "{kind} `{}` missing PACKAGEPIN top-port connection",
+                            cell.hier_name
+                        )));
+                    };
+                    let port_key = top_port_net_to_key
+                        .get(&pad_net)
+                        .ok_or_else(|| {
+                            PackError::Failed(format!(
+                                "{kind} `{}` PACKAGEPIN is not connected to a top-level port",
+                                cell.hier_name
+                            ))
+                        })?
+                        .clone();
+                    let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
+                        PackError::Failed(format!(
+                            "missing PCF `set_io` for {kind} PACKAGEPIN `{port_key}`"
+                        ))
+                    })?;
+                    let loc = self
+                        .device
+                        .pin_loc(pin_name)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    let io_bel = self
+                        .device
+                        .pin_bel(pin_name)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    let pll_bel = self.device.find_pll_bel_for_pad(loc).ok_or_else(|| {
+                        PackError::Failed(format!(
+                            "{kind} `{}` pin `{pin_name}` at {loc:?} does not match any unlocked PLL PAD site",
+                            cell.hier_name
+                        ))
+                    })?;
+                    if !used_pad_bels.insert(io_bel) {
+                        return Err(PackError::Failed(format!(
+                            "pad BEL {io_bel:?} (pin `{pin_name}`) already occupied"
+                        )));
+                    }
+                    if matches!(plltype, 4 | 6)
+                        && let Some(meta) = self.device.extra_cell_meta.get(&pll_bel)
+                        && let Some(b_loc) = meta.pllout_b
+                        && let Some(&b_io_bel) = self.device.io_bel_at.get(&b_loc)
+                        && !used_pad_bels.insert(b_io_bel)
+                    {
+                        return Err(PackError::Failed(format!(
+                            "PLLOUT_B pad BEL {b_io_bel:?} already occupied"
+                        )));
+                    }
+                    let has_other_pad_users =
+                        netlist.nets[pad_net.0 as usize].users.iter().any(|u| {
+                            !(u.cell == cell.id && netlist.interner.resolve(u.port) == "PACKAGEPIN")
+                        });
+                    if has_other_pad_users {
+                        return Err(PackError::Failed(format!(
+                            "{kind} `{}` PACKAGEPIN net `{port_key}` cannot also drive fabric sinks; use SB_PLL40_2_PAD Port A or SB_PLL40_CORE",
+                            cell.hier_name
+                        )));
+                    }
+                    matched_pcf_ports.insert(port_key.clone());
+                    handled_top_ports.insert(port_key);
+                    fixed_bels.insert(pll_cid, pll_bel);
+                    // Preserve PACKAGEPIN on pad_net (zero sinks, verified above) so STA can
+                    // propagate top-level `create_clock` constraints through PAD PLLs.
+                    out.connect(pll_cid, "PACKAGEPIN", PortDir::Output, pad_net)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                }
+
+                for p in &cell.ports {
+                    let raw_name = netlist.interner.resolve(p.port);
+                    if raw_name == "PACKAGEPIN" {
+                        continue;
+                    }
+                    let mapped_name = match raw_name {
+                        "PLLOUTCORE" | "PLLOUTCOREA" => "PLLOUT_A".to_owned(),
+                        "PLLOUTGLOBAL" | "PLLOUTGLOBALA" => "PLLOUT_A_GLOBAL".to_owned(),
+                        "PLLOUTCOREB" => "PLLOUT_B".to_owned(),
+                        "PLLOUTGLOBALB" => "PLLOUT_B_GLOBAL".to_owned(),
+                        other => normalize_indexed_port(other),
+                    };
+                    let nid = match p.signal {
+                        Signal::Net(n) => n,
+                        Signal::Const(ConstBit::Zero) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, false)?
+                        }
+                        Signal::Const(ConstBit::One) if p.dir == PortDir::Input => {
+                            get_const_net(&mut out, true)?
+                        }
+                        _ => continue,
+                    };
+                    out.connect(pll_cid, &mapped_name, p.dir, nid)
+                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                }
             } else {
                 return Err(PackError::UnsupportedPrimitive(
                     kind.to_owned(),
@@ -668,8 +1597,7 @@ impl Packer for Ice40Packer<'_> {
             }
         }
 
-        // 3. Insert SB_IO cells for top-level ports and reject surplus/typo PCF entries.
-        let mut matched_pcf_ports: FxHashSet<String> = FxHashSet::default();
+        // 3. Insert SB_IO cells for remaining bare top-level ports and reject surplus/typo PCF entries.
         let top_ports = out.top_ports.clone();
         for tp in &top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
@@ -678,6 +1606,9 @@ impl Packer for Ice40Packer<'_> {
                 } else {
                     format!("{}[{bit_idx}]", tp.name)
                 };
+                if handled_top_ports.contains(&port_key) {
+                    continue;
+                }
                 let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
                     PackError::Failed(format!("missing PCF `set_io` for top port `{port_key}`"))
                 })?;
@@ -686,6 +1617,11 @@ impl Packer for Ice40Packer<'_> {
                     .device
                     .pin_bel(pin_name)
                     .map_err(|e| PackError::Failed(e.to_string()))?;
+                if !used_pad_bels.insert(bel_id) {
+                    return Err(PackError::Failed(format!(
+                        "pad BEL {bel_id:?} (pin `{pin_name}`) already occupied"
+                    )));
+                }
 
                 let net_id = match *sig {
                     Signal::Net(n) => n,
@@ -720,7 +1656,7 @@ impl Packer for Ice40Packer<'_> {
                     }
                     PortDir::Inout => {
                         return Err(PackError::Failed(format!(
-                            "inout port `{port_key}` not yet supported in Gate-1 packer"
+                            "bare inout port `{port_key}` requires an explicit SB_IO instantiation"
                         )));
                     }
                 }

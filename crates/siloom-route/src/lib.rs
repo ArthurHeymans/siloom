@@ -123,6 +123,11 @@ pub struct PreparedGraph {
 impl PreparedGraph {
     /// Build a flat CSR routing graph and compute exact A* heuristics once.
     pub fn new(db: &dyn DeviceView) -> Self {
+        Self::new_with_max_span(db, FABRIC_PIP_MAX_SPAN)
+    }
+
+    /// Build a flat CSR routing graph using `max_fabric_span` to classify fabric vs. global PIPs.
+    pub fn new_with_max_span(db: &dyn DeviceView, max_fabric_span: i64) -> Self {
         let meta = db.meta();
         let num_wires = db.num_wires();
         let num_pips = db.num_pips();
@@ -158,7 +163,7 @@ impl PreparedGraph {
                 if dist > 0 {
                     let rate = i64::from(d).saturating_mul(COST_SCALE) / dist;
                     global_min = global_min.min(rate);
-                    if dist <= FABRIC_PIP_MAX_SPAN {
+                    if dist <= max_fabric_span {
                         fabric_min = fabric_min.min(rate);
                     }
                 }
@@ -353,6 +358,7 @@ impl ClassLookahead {
     fn build(
         graph: &FastRouterGraph<'_>,
         wires: &[WireState],
+        max_fabric_span: i64,
         pool: Option<&rayon::ThreadPool>,
     ) -> Self {
         use rayon::prelude::*;
@@ -460,7 +466,7 @@ impl ClassLookahead {
                         }
                         let span = i64::from((i32::from(uc.x) - i32::from(vc.x)).unsigned_abs())
                             + i64::from((i32::from(uc.y) - i32::from(vc.y)).unsigned_abs());
-                        if span > FABRIC_PIP_MAX_SPAN {
+                        if span > max_fabric_span {
                             continue;
                         }
                         let cand = g_u.saturating_add(edge.delay_max.max(1));
@@ -683,7 +689,7 @@ fn astar_backward_single_sink<P: RoutePolicy>(
                 }
                 let span = i64::from((i32::from(vc.x) - ux).unsigned_abs())
                     + i64::from((i32::from(vc.y) - uy).unsigned_abs());
-                if span > FABRIC_PIP_MAX_SPAN {
+                if span > cost.max_fabric_span {
                     continue;
                 }
             }
@@ -1056,6 +1062,7 @@ struct CostModel<'a> {
     pres_fac_fp: i64,
     fabric_h_per_tile: i64,
     crit_cap: i64,
+    max_fabric_span: i64,
 }
 
 impl CostModel<'_> {
@@ -1359,7 +1366,7 @@ fn astar_to_target<P: RoutePolicy>(
                 }
                 let span = i64::from((i32::from(uc.x) - vx).unsigned_abs())
                     + i64::from((i32::from(uc.y) - vy).unsigned_abs());
-                if span > FABRIC_PIP_MAX_SPAN {
+                if span > cost.max_fabric_span {
                     continue;
                 }
             }
@@ -1751,6 +1758,7 @@ fn net_used_wires(graph: &FastRouterGraph<'_>, drv: WireId, pips: &[PipId]) -> V
 struct RouteState {
     wires: Vec<WireState>,
     meta_initialized: bool,
+    max_fabric_span: i64,
     overused: Vec<WireId>,
     history_touched: Vec<WireId>,
     net_wires: BTreeMap<NetId, Vec<WireId>>,
@@ -1758,10 +1766,11 @@ struct RouteState {
 }
 
 impl RouteState {
-    fn new(num_wires: usize) -> Self {
+    fn new(num_wires: usize, max_fabric_span: i64) -> Self {
         Self {
             wires: vec![WireState::EMPTY; num_wires],
             meta_initialized: false,
+            max_fabric_span,
             overused: Vec::new(),
             history_touched: Vec::new(),
             net_wires: BTreeMap::new(),
@@ -1800,7 +1809,7 @@ impl RouteState {
                         let dx = i32::from(vc.x) - i32::from(wc.x);
                         let dy = i32::from(vc.y) - i32::from(wc.y);
                         let span = i64::from(dx.unsigned_abs()) + i64::from(dy.unsigned_abs());
-                        if span <= FABRIC_PIP_MAX_SPAN {
+                        if span <= self.max_fabric_span {
                             if dx > 0 {
                                 dir_mask |= 1 << 0;
                             } else if dx < 0 {
@@ -1938,6 +1947,7 @@ impl RouteState {
             pres_fac_fp,
             fabric_h_per_tile: graph.fabric_h_per_tile,
             crit_cap,
+            max_fabric_span: self.max_fabric_span,
         }
     }
 
@@ -2007,6 +2017,7 @@ pub struct RouterCtx {
     delay_table: DelayTable,
     fabric_h_per_tile: i64,
     global_h_per_tile: i64,
+    max_fabric_span: i64,
     state: RouteState,
     scratch: Scratch,
     worker_scratches: Vec<Mutex<Option<Scratch>>>,
@@ -2021,7 +2032,27 @@ pub struct RouterCtx {
 impl RouterCtx {
     /// Prepare a reusable routing context for `db` with `num_threads` worker threads.
     pub fn new(db: &dyn DeviceView, num_threads: usize) -> Self {
-        let delay_table = DelayTable::build(db);
+        Self::new_with_parts(db, DelayTable::build(db), FABRIC_PIP_MAX_SPAN, num_threads)
+    }
+
+    /// Prepare a reusable routing context calibrated for `arch` (using `arch`'s
+    /// maximum fabric PIP span and logic-BEL delay seed pin).
+    pub fn new_for_arch(db: &dyn DeviceView, arch: &dyn Arch, num_threads: usize) -> Self {
+        let max_span = i64::from(arch.max_fabric_pip_span().max(1));
+        Self::new_with_parts(
+            db,
+            DelayTable::build_for_arch(db, arch),
+            max_span,
+            num_threads,
+        )
+    }
+
+    fn new_with_parts(
+        db: &dyn DeviceView,
+        delay_table: DelayTable,
+        max_fabric_span: i64,
+        num_threads: usize,
+    ) -> Self {
         let (owned_graph, num_wires, fabric_h_per_tile, global_h_per_tile) =
             if let Some(fg) = db.fast_router_graph() {
                 (
@@ -2031,7 +2062,7 @@ impl RouterCtx {
                     fg.global_h_per_tile,
                 )
             } else {
-                let g = PreparedGraph::new(db);
+                let g = PreparedGraph::new_with_max_span(db, max_fabric_span);
                 let nw = g.wire_coords.len();
                 let fh = g.fabric_h_per_tile;
                 let gh = g.global_h_per_tile;
@@ -2054,7 +2085,8 @@ impl RouterCtx {
             delay_table,
             fabric_h_per_tile,
             global_h_per_tile,
-            state: RouteState::new(num_wires),
+            max_fabric_span,
+            state: RouteState::new(num_wires, max_fabric_span),
             scratch: Scratch::new(num_wires),
             worker_scratches,
             batch_wire_stamp: vec![0u32; num_wires],
@@ -2078,6 +2110,7 @@ impl RouterCtx {
             self.class_lookahead = Some(ClassLookahead::build(
                 graph,
                 &self.state.wires,
+                self.max_fabric_span,
                 self.pool.as_ref(),
             ));
         }
@@ -2425,6 +2458,7 @@ impl RouterCtx {
                     pres_fac_fp,
                     fabric_h_per_tile: graph.fabric_h_per_tile,
                     crit_cap,
+                    max_fabric_span: self.max_fabric_span,
                 };
                 let nets_ref = &nets;
                 let uphill_ref = self.uphill_graph.as_ref();
@@ -3987,7 +4021,7 @@ mod tests {
         let pg = PreparedGraph::new(&db);
         let fg = pg.as_fast();
         let up = UphillGraph::build(&fg);
-        let mut st = RouteState::new(db.wires.len());
+        let mut st = RouteState::new(db.wires.len(), FABRIC_PIP_MAX_SPAN);
         st.init_static_meta(&fg, &up);
 
         // `local_bridge` reaches `exit_w` intra-tile, so it CAN exit tile 0.

@@ -34,7 +34,12 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                 .iter()
                 .map(|s| match s {
                     Signal::Net(n) => json!(n.0 + 2),
-                    Signal::Const(c) => json!(format!("{c:?}")),
+                    Signal::Const(c) => json!(match c {
+                        siloom_ir::ConstBit::Zero => "0",
+                        siloom_ir::ConstBit::One => "1",
+                        siloom_ir::ConstBit::X => "x",
+                        siloom_ir::ConstBit::Z => "z",
+                    }),
                 })
                 .collect();
             ports_obj.insert(tp.name.clone(), json!({ "direction": dir, "bits": bits }));

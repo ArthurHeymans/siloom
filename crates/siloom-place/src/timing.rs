@@ -9,15 +9,6 @@ use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{Arch, DelayTable, TileCoord};
 use std::collections::{BTreeMap, VecDeque};
 
-#[inline]
-fn is_dedicated_wire(drv_kind: Option<&str>, sink_kind: &str, sink_port: &str) -> bool {
-    sink_port == "CIN"
-        || (sink_kind.starts_with("MUX2_LUT") && matches!(sink_port, "I0" | "I1"))
-        || (sink_port == "D"
-            && sink_kind.starts_with("DFF")
-            && matches!(drv_kind, Some(k) if k.starts_with("LUT") || k == "ALU"))
-}
-
 type CritEdge = (CellId, CellId, u32);
 type SinkCritMap = BTreeMap<(CellId, String), u32>;
 
@@ -153,7 +144,7 @@ impl PlacementTiming {
                             let in_drv = in_drv_ref.map(|d| d.cell);
                             let in_drv_kind = in_drv_ref
                                 .map(|d| nl.interner.resolve(nl.cells[d.cell.0 as usize].kind));
-                            let dedicated = is_dedicated_wire(in_drv_kind, dkind, in_port);
+                            let dedicated = arch.is_dedicated_wire(in_drv_kind, dkind, in_port);
                             comb_fanin[ni].push(CombFanin {
                                 in_net: in_nid,
                                 in_drv,
@@ -196,7 +187,7 @@ impl PlacementTiming {
                 } else {
                     None
                 };
-                let dedicated = is_dedicated_wire(drv_kind, ukind, uport);
+                let dedicated = arch.is_dedicated_wire(drv_kind, ukind, uport);
                 if is_reg_ep {
                     cell_reg_inputs[u.cell.0 as usize].push(RegInputArc {
                         in_net: net.id,

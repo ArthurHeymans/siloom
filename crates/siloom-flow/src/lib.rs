@@ -188,8 +188,8 @@ fn incremental_timing_repair(
     const CRIT_THRESHOLD: u32 = 800;
     const MAX_REPAIR_NETS: usize = 32;
     const MAX_REPAIR_FANOUT: usize = 64;
-    const MAX_FALLBACK_NETS: usize = 8;
-    const MAX_PASSES: usize = 5;
+    const MAX_FALLBACK_NETS: usize = 4;
+    const MAX_PASSES: usize = 2;
 
     if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
         return Ok((report, 0));
@@ -355,7 +355,7 @@ pub fn place_route_and_refine(
 ) -> FlowResult<PnrOutcome> {
     let placer = AnalyticalPlacer::default();
     let parallel = threads > 1;
-    let mut router_ctx = RouterCtx::new(view, threads);
+    let mut router_ctx = RouterCtx::new_for_arch(view, arch, threads);
     let mut sta = StaEngine::default();
     let mut timings = StageTimings::default();
 
@@ -390,10 +390,6 @@ pub fn place_route_and_refine(
         .into_iter()
         .filter(|&(_, c)| c >= 600)
         .collect();
-    let init_sink_crit: BTreeMap<_, u32> = raw_sink_crit
-        .into_iter()
-        .filter(|&(_, c)| c >= 600)
-        .collect();
     let init_free_pins =
         pre_swapper.collect_free_lut_pins(view, arch, &best_packed, &best_pr, &init_net_crit, 700);
     router_ctx.route_with_sink_criticality_and_free_pins(
@@ -402,7 +398,7 @@ pub fn place_route_and_refine(
         &best_packed,
         &mut best_pr,
         &init_net_crit,
-        &init_sink_crit,
+        &raw_sink_crit,
         &init_free_pins,
         32,
         parallel,
@@ -575,7 +571,10 @@ pub fn place_route_and_refine(
                 .map(|net| net.id)
                 .collect();
             let mut routed_ok = false;
-            if !dirty_nets.is_empty() && dirty_nets.len() * 4 < cand_packed.netlist.nets.len() {
+            if !dirty_nets.is_empty()
+                && dirty_nets.len() <= 256
+                && dirty_nets.len() * 4 < cand_packed.netlist.nets.len()
+            {
                 let dirty_set: std::collections::BTreeSet<NetId> =
                     dirty_nets.iter().copied().collect();
                 let mut inc_pr = cand_pr.clone();
@@ -593,7 +592,7 @@ pub fn place_route_and_refine(
                         &dirty_nets,
                         &report.net_criticality,
                         route_sink_crit,
-                        24,
+                        12,
                     )
                     .is_ok()
                     && archcheck(view, arch, &cand_packed, &inc_pr).is_ok()
@@ -623,56 +622,9 @@ pub fn place_route_and_refine(
                     };
             }
             if routed_ok
-                && let Ok(mut cand_report) =
-                    sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
+                && let Ok(cand_report) = sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
             {
-                let mut cand_swaps = cand_pre_swaps;
-                if cand_report.wns_ps < 0
-                    && let Ok((rep, extra_passes)) = incremental_timing_repair(
-                        view,
-                        arch,
-                        &cand_packed,
-                        &mut cand_pr,
-                        &mut router_ctx,
-                        &mut sta,
-                        sdc,
-                        cand_report.clone(),
-                    )
-                    && extra_passes > 0
-                {
-                    cand_report = rep;
-                }
-                if cand_report.wns_ps < 0 {
-                    let mut sw_packed = cand_packed.clone();
-                    let mut sw_pr = cand_pr.clone();
-                    let mut sw_sta = StaEngine::default();
-                    if let Ok(rs) = pin_swapper.run_routed_aware_with_ctx(
-                        view,
-                        arch,
-                        &mut sw_packed,
-                        &mut sw_pr,
-                        sdc,
-                        &mut sw_sta,
-                        &mut router_ctx,
-                    ) && rs > 0
-                        && archcheck(view, arch, &sw_packed, &sw_pr).is_ok()
-                        && let Ok(sw_report) =
-                            sw_sta.full_analyze(view, arch, &sw_packed, &sw_pr, sdc)
-                        && td_candidate_better(
-                            &sw_report,
-                            total_pips(&sw_pr),
-                            0,
-                            &cand_report,
-                            total_pips(&cand_pr),
-                            0,
-                        )
-                    {
-                        cand_packed = sw_packed;
-                        cand_pr = sw_pr;
-                        cand_report = sw_report;
-                        cand_swaps += rs;
-                    }
-                }
+                let cand_swaps = cand_pre_swaps;
                 let cand_hpwl = cand_state.hpwl(view, &cand_packed.netlist);
                 if td_candidate_better(
                     &cand_report,
@@ -929,7 +881,7 @@ fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &Tec
         .map(|p| i64::from(arch.cell_delay(spec.kind, p, spec.output_port).max.0))
         .sum::<i64>()
         / (n as i64);
-    let dt = siloom_physdb::DelayTable::build(view);
+    let dt = siloom_physdb::DelayTable::build_for_arch(view, arch);
     let hop_ps = i64::from(dt.est_delay_ps(
         siloom_physdb::TileCoord { x: 0, y: 0 },
         siloom_physdb::TileCoord { x: 1, y: 1 },
