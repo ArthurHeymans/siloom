@@ -9,7 +9,6 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 mod bsram;
 mod dff_opt;
-pub mod gowin_stubs;
 mod inout;
 
 use std::path::{Path, PathBuf};
@@ -38,6 +37,28 @@ pub enum FrontendError {
     Netlist(String),
 }
 
+/// Target-architecture lowering capabilities opted into by the caller.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TargetCapabilities {
+    /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry chains.
+    pub alu_carry_chains: bool,
+    /// Emit extended flip-flop primitives (`DFFN`/`DFFC`/`DFFP`/`DFFE`/`DFFR`/`DFFS`…).
+    pub extended_dffs: bool,
+    /// Infer synchronous 18Kbit SDP block RAMs (`SDPB`/`SDPX9B`) before memory blasting.
+    pub infer_block_ram: bool,
+}
+
+impl TargetCapabilities {
+    /// Enable all optional target-assisted lowering passes (carry ALU, extended DFFs, block RAM).
+    pub const fn all() -> Self {
+        Self {
+            alu_carry_chains: true,
+            extended_dffs: true,
+            infer_block_ram: true,
+        }
+    }
+}
+
 /// Configuration for SystemVerilog elaboration and bit-blasting into [`siloom_ir::Netlist`].
 #[derive(Debug, Clone)]
 pub struct FrontendOptions {
@@ -58,9 +79,8 @@ pub struct FrontendOptions {
     pub iobuf_kind: Option<String>,
     /// Maximum memory depth (words) to blast into registers before failing closed.
     pub blast_memories_up_to: usize,
-    /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to Gowin `ALU` carry chains
-    /// and support Gowin `DFFN`/`DFFC`/`DFFP`/`DFFNC`/`DFFNP` flip-flop primitives.
-    pub use_gowin_alu: bool,
+    /// Target-architecture lowering capabilities (carry chains, extended DFFs, block RAM).
+    pub target: TargetCapabilities,
     /// Optional `(module_name, verilog_stub)` vendor primitive stubs; only stubs
     /// referenced by the design are injected and preserved as black-box cells.
     pub black_box_stubs: Vec<(String, String)>,
@@ -77,7 +97,7 @@ impl Default for FrontendOptions {
             io_buffers: None,
             iobuf_kind: None,
             blast_memories_up_to: 64,
-            use_gowin_alu: false,
+            target: TargetCapabilities::default(),
             black_box_stubs: Vec::new(),
         }
     }
@@ -206,7 +226,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         // When Gowin primitives are enabled, keep memories unblasted until after
         // BSRAM inference so eligible sync RAMs map to SDPB/SDPX9B and only
         // remaining small/multi-port arrays fall back to register blasting.
-        blast_memories_up_to: (!opts.use_gowin_alu).then_some(opts.blast_memories_up_to),
+        blast_memories_up_to: (!opts.target.infer_block_ram).then_some(opts.blast_memories_up_to),
         black_box_modules: active_blackboxes.clone(),
         ..LowerConfig::default()
     };
@@ -229,10 +249,10 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
             return Err(FrontendError::Lower(msg));
         }
     };
-    if opts.use_gowin_alu && !sv_nl.memories.is_empty() {
+    if opts.target.infer_block_ram && !sv_nl.memories.is_empty() {
         // Temporarily mark BSRAM-eligible memories with sentinel depth so
         // `blast_memories` blasts only non-BSRAM memories and remaps MemIds cleanly.
-        let pre_plans = bsram::analyze_gowin_bsrams(&sv_nl);
+        let pre_plans = bsram::analyze_sdp_bsrams(&sv_nl);
         let kept_depths: FxHashMap<String, u32> = pre_plans
             .iter()
             .map(|p| (p.mem_name.clone(), p.depth))
@@ -310,8 +330,8 @@ fn lower_sv_netlist_with_elab(
     active_blackboxes: &[String],
     opts: &FrontendOptions,
 ) -> Result<Netlist, FrontendError> {
-    let bsram_plans = if opts.use_gowin_alu && !sv.memories.is_empty() {
-        bsram::analyze_gowin_bsrams(sv)
+    let bsram_plans = if opts.target.infer_block_ram && !sv.memories.is_empty() {
+        bsram::analyze_sdp_bsrams(sv)
     } else {
         Vec::new()
     };
@@ -331,7 +351,7 @@ fn lower_sv_netlist_with_elab(
         .iter()
         .flat_map(|p| p.reads.iter().map(|r| r.mem_read_vid))
         .collect();
-    let mut b = Blaster::new(&sv.top, &opts.lib, opts.use_gowin_alu)?;
+    let mut b = Blaster::new(&sv.top, &opts.lib, opts.target.alu_carry_chains)?;
 
     // 0. Identify synthetic top-level `inout` triples (`P__siloom_{in,out,oe}`)
     //    rewritten by `inout::rewrite_inout_source`.
@@ -409,7 +429,7 @@ fn lower_sv_netlist_with_elab(
         .enumerate()
         .map(|(si, _)| {
             let sid = svlang::netlist::StateId(si as u32);
-            (opts.use_gowin_alu && !bsram_states.contains(&sid))
+            (opts.target.extended_dffs && !bsram_states.contains(&sid))
                 .then(|| dff_opt::extract_dff_ctrl(sv, sid))
         })
         .collect();
@@ -488,7 +508,7 @@ fn lower_sv_netlist_with_elab(
                 st.name
             )));
         }
-        if st.async_reset.is_some() && !opts.use_gowin_alu {
+        if st.async_reset.is_some() && !opts.target.extended_dffs {
             return Err(FrontendError::Unsupported(format!(
                 "asynchronous reset on `{}` is not yet supported in generic lowering",
                 st.name
@@ -500,7 +520,7 @@ fn lower_sv_netlist_with_elab(
                 st.name
             )));
         };
-        if clk.edge != Edge::Posedge && !opts.use_gowin_alu {
+        if clk.edge != Edge::Posedge && !opts.target.extended_dffs {
             return Err(FrontendError::Unsupported(format!(
                 "negedge clock on `{}` is not yet supported in generic lowering",
                 st.name
@@ -798,7 +818,7 @@ fn lower_sv_netlist_with_elab(
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
                 b.connect(cid, "CE", PortDir::Input, ce_sig)?;
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
-            } else if opts.use_gowin_alu
+            } else if opts.target.extended_dffs
                 && let Some((peeled_d, peeled_ce)) = b.try_peel_lut_ce(d_sig, q_sig)?
             {
                 let kind = if negedge { "DFFNE" } else { "DFFE" };
@@ -1043,11 +1063,11 @@ struct Blaster<'a> {
     nl: Netlist,
     lib: &'a TechLibrary,
     next_id: u32,
-    use_gowin_alu: bool,
+    alu_carry_chains: bool,
 }
 
 impl<'a> Blaster<'a> {
-    fn new(top: &str, lib: &'a TechLibrary, use_gowin_alu: bool) -> Result<Self, FrontendError> {
+    fn new(top: &str, lib: &'a TechLibrary, alu_carry_chains: bool) -> Result<Self, FrontendError> {
         if lib.luts.is_empty() || lib.flops.is_empty() {
             return Err(FrontendError::Unsupported(
                 "TechLibrary must define at least one LUT and one flip-flop".into(),
@@ -1057,7 +1077,7 @@ impl<'a> Blaster<'a> {
             nl: Netlist::new(top),
             lib,
             next_id: 0,
-            use_gowin_alu,
+            alu_carry_chains,
         })
     }
 
@@ -1290,7 +1310,7 @@ impl<'a> Blaster<'a> {
     }
 
     /// Emit a Gowin `ALU` carry chain (`alu_mode = "0"` for ADD, `"1"` for SUB).
-    fn gowin_alu_chain(
+    fn alu_carry_chain(
         &mut self,
         a: &[Signal],
         b: &[Signal],
@@ -1337,7 +1357,7 @@ impl<'a> Blaster<'a> {
     }
 
     fn use_alu_for(&self, a: &[Signal], b: &[Signal]) -> bool {
-        if !self.use_gowin_alu || !(5..=24).contains(&a.len()) {
+        if !self.alu_carry_chains || !(5..=24).contains(&a.len()) {
             return false;
         }
         let non_const = a
@@ -1387,7 +1407,7 @@ impl<'a> Blaster<'a> {
             } else if matches!(carry, Signal::Const(ConstBit::Zero)) && Self::all_zero(bslice) {
                 (aslice.to_vec(), Signal::Const(ConstBit::Zero))
             } else if self.use_alu_for(aslice, bslice) {
-                self.gowin_alu_chain(aslice, bslice, carry, "0")?
+                self.alu_carry_chain(aslice, bslice, carry, "0")?
             } else {
                 let mut mid = Vec::with_capacity(aslice.len());
                 for (&ab, &bb) in aslice.iter().zip(bslice.iter()) {
@@ -1427,7 +1447,7 @@ impl<'a> Blaster<'a> {
         let aslice = &a[lo..hi];
         let bslice = &b[lo..hi];
         let (mid, mid_cout) = if self.use_alu_for(aslice, bslice) {
-            self.gowin_alu_chain(aslice, bslice, Signal::Const(ConstBit::One), "1")?
+            self.alu_carry_chain(aslice, bslice, Signal::Const(ConstBit::One), "1")?
         } else {
             let nb: Vec<Signal> = bslice
                 .iter()

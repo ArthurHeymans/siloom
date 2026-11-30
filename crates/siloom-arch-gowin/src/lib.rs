@@ -11,6 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 mod apycula;
 mod cst;
 mod legality;
+pub mod stubs;
 mod timing;
 
 pub use cst::GowinCst;
@@ -19,6 +20,7 @@ pub use legality::{
     check_gowin_cls_legality, check_gowin_dsp_legality, check_gowin_placement_legality,
     check_gowin_slice_legality,
 };
+pub use stubs::{gowin_blackbox_module_names, gowin_primitive_stub_list};
 pub use timing::GowinTiming;
 
 use serde_json::{Map, Value, json};

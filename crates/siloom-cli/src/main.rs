@@ -532,8 +532,8 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
             io_buffers: Some(("IBUF".into(), "OBUF".into())),
             iobuf_kind: Some("IOBUF".into()),
             blast_memories_up_to: 256,
-            use_gowin_alu: true,
-            black_box_stubs: siloom_frontend::gowin_stubs::gowin_primitive_stub_list()
+            target: siloom_frontend::TargetCapabilities::all(),
+            black_box_stubs: siloom_arch_gowin::gowin_primitive_stub_list()
                 .iter()
                 .map(|&(n, s)| (n.to_owned(), s.to_owned()))
                 .collect(),

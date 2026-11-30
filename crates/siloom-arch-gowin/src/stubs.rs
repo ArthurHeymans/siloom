@@ -1,6 +1,7 @@
 //! Built-in Verilog black-box declarations for Gowin vendor primitives so
-//! [`svlang`] can elaborate designs that instantiate `rPLL`, `PLLVR`, `BUFG`,
-//! `OSC*`, or `GSR` directly without external vendor simulation libraries.
+//! the SystemVerilog frontend can elaborate designs that instantiate `rPLL`,
+//! `PLLVR`, `PLLA`, `BUFG`, `OSC*`, or `GSR` directly without external vendor
+//! simulation libraries.
 
 /// Return `(module_name, verilog_stub)` pairs for Gowin hard primitives so
 /// callers can inject only the stubs actually referenced by a design.

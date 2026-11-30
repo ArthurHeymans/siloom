@@ -1,4 +1,4 @@
-use siloom_frontend::{FrontendError, FrontendOptions, elaborate_sv_source};
+use siloom_frontend::{FrontendError, FrontendOptions, TargetCapabilities, elaborate_sv_source};
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, FlopSchema, LogicPass,
     LutSpec, TechLibrary,
@@ -227,15 +227,37 @@ fn gowin_blackbox_rpll_inout_iobuf_and_async_negedge_dffs() {
             assign q_out = {r1, r0};
         endmodule
     "#;
+    const RPLL_STUB: &str = r#"module rPLL #(
+        parameter FCLKIN = "100.0",
+        parameter DYN_IDIV_SEL = "false",
+        parameter IDIV_SEL = 0,
+        parameter FBDIV_SEL = 0,
+        parameter ODIV_SEL = 8,
+        parameter DEVICE = "GW1N-1"
+    ) (
+        output wire CLKOUT,
+        output wire LOCK,
+        output wire CLKOUTP,
+        output wire CLKOUTD,
+        output wire CLKOUTD3,
+        input wire RESET,
+        input wire RESET_P,
+        input wire CLKIN,
+        input wire CLKFB,
+        input wire [5:0] FBDSEL,
+        input wire [5:0] IDSEL,
+        input wire [5:0] ODSEL,
+        input wire [3:0] PSDA,
+        input wire [3:0] DUTYDA,
+        input wire [3:0] FDLY
+    );
+    endmodule"#;
     let opts = FrontendOptions {
         top: Some("top".into()),
         io_buffers: Some(("IBUF".into(), "OBUF".into())),
         iobuf_kind: Some("IOBUF".into()),
-        use_gowin_alu: true,
-        black_box_stubs: siloom_frontend::gowin_stubs::gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
+        target: TargetCapabilities::all(),
+        black_box_stubs: vec![("rPLL".into(), RPLL_STUB.into())],
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate gowin features");
@@ -290,7 +312,7 @@ fn gowin_infers_sdpb_bsram_for_sync_fifo_memory() {
         top: Some("fifo_ram".into()),
         io_buffers: Some(("IBUF".into(), "OBUF".into())),
         blast_memories_up_to: 256,
-        use_gowin_alu: true,
+        target: TargetCapabilities::all(),
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("fifo_ram.v", sv, &opts).expect("infer SDPB");
@@ -338,7 +360,7 @@ fn gowin_extracts_dffe_dffre_and_sweeps_dead_registers() {
     let opts = FrontendOptions {
         top: Some("ctrl_ffs".into()),
         io_buffers: Some(("IBUF".into(), "OBUF".into())),
-        use_gowin_alu: true,
+        target: TargetCapabilities::all(),
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("ctrl_ffs.v", sv, &opts).expect("elaborate ctrl_ffs");
@@ -422,15 +444,49 @@ fn gowin_plla_stub_and_hierarchical_inout_passthrough() {
             );
         endmodule
     "#;
+    const PLLA_STUB: &str = r#"module PLLA #(
+        parameter FCLKIN = "100.0",
+        parameter IDIV_SEL = 1,
+        parameter FBDIV_SEL = 1,
+        parameter MDIV_SEL = 8,
+        parameter ODIV0_SEL = 8,
+        parameter CLKOUT0_EN = "TRUE"
+    ) (
+        output wire LOCK,
+        output wire CLKOUT0,
+        output wire CLKOUT1,
+        output wire CLKOUT2,
+        output wire CLKOUT3,
+        output wire CLKOUT4,
+        output wire CLKOUT5,
+        output wire CLKOUT6,
+        output wire CLKFBOUT,
+        output wire [7:0] MDRDO,
+        input wire CLKIN,
+        input wire CLKFB,
+        input wire RESET,
+        input wire PLLPWD,
+        input wire RESET_I,
+        input wire RESET_O,
+        input wire [2:0] PSSEL,
+        input wire PSDIR,
+        input wire PSPULSE,
+        input wire SSCPOL,
+        input wire SSCON,
+        input wire [6:0] SSCMDSEL,
+        input wire [2:0] SSCMDSEL_FRAC,
+        input wire MDCLK,
+        input wire [1:0] MDOPC,
+        input wire MDAINC,
+        input wire [7:0] MDWDI
+    );
+    endmodule"#;
     let opts = FrontendOptions {
         top: Some("top".into()),
         io_buffers: Some(("IBUF".into(), "OBUF".into())),
         iobuf_kind: Some("IOBUF".into()),
-        use_gowin_alu: true,
-        black_box_stubs: siloom_frontend::gowin_stubs::gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
+        target: TargetCapabilities::all(),
+        black_box_stubs: vec![("PLLA".into(), PLLA_STUB.into())],
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate PLLA + hier inout");

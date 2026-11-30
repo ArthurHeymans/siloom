@@ -101,8 +101,8 @@ fn unwrap_mem_read(sv: &SvNetlist, use_count: &[usize], vid: ValueId) -> Option<
 
 type ReadStateBinding = (StateId, ValueId, Option<(ValueId, bool)>);
 
-/// Inspect `sv` and return all memories eligible for Gowin `SDPB`/`SDPX9B` inference.
-pub(crate) fn analyze_gowin_bsrams(sv: &SvNetlist) -> Vec<InferredBsram> {
+/// Inspect `sv` and return all memories eligible for SDP 18Kbit block-RAM inference.
+pub(crate) fn analyze_sdp_bsrams(sv: &SvNetlist) -> Vec<InferredBsram> {
     if sv.memories.is_empty() {
         return Vec::new();
     }
