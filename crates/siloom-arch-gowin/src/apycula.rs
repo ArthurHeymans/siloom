@@ -486,32 +486,39 @@ impl GowinDevice {
         let mut class_delay: HashMap<String, DelayPair> = HashMap::new();
         let sg_timing = map_get(&root, "timing")
             .and_then(|t| map_get(t, &speed).or_else(|| map_get(t, "C6/I5")));
-        if let Some(wire_tbl) = sg_timing
-            .and_then(|sg| map_get(sg, "wire"))
-            .and_then(Value::as_map)
-        {
-            for (k, v) in wire_tbl {
-                if let (Some(cls), Some(arr)) = (k.as_str(), v.as_array())
-                    && let Some((min_ps, max_ps)) = parse_timing_quad(arr)
-                {
-                    class_delay.insert(
-                        cls.to_owned(),
-                        DelayPair {
-                            min: DelayPs(min_ps),
-                            max: DelayPs(max_ps),
-                        },
-                    );
+        if let Some(sg) = sg_timing {
+            for cat in ["wire", "glbsrc", "hclk"] {
+                if let Some(tbl) = map_get(sg, cat).and_then(Value::as_map) {
+                    for (k, v) in tbl {
+                        if let (Some(cls), Some(arr)) = (k.as_str(), v.as_array())
+                            && let Some((min_ps, max_ps)) = parse_timing_quad(arr)
+                        {
+                            let dp = DelayPair {
+                                min: DelayPs(min_ps),
+                                max: DelayPs(max_ps),
+                            };
+                            class_delay.insert(cls.to_owned(), dp);
+                            if cat == "glbsrc" && cls == "BRANCH_PCLK" {
+                                class_delay.insert("GCLK_BRANCH".to_owned(), dp);
+                            }
+                        }
+                    }
                 }
             }
         }
         // Match `nextpnr-himbaechel` (`gowin_arch_gen.py`): cell output pins
-        // (`LUT_OUT`, `FF_OUT`) are strictly intra-tile and have fanout-only
-        // delay (~10 ps, since cell arcs already include output driver delay),
-        // rather than falling back to `X0` (142–327 ps).
-        for cls in ["LUT_OUT", "FF_OUT"] {
+        // (`LUT_OUT`, `FF_OUT`, `OF`) have fanout-only delay (~10 ps, since cell
+        // arcs already include output driver delay), and local input/mux classes
+        // (`LUT_IN`, `DI`, `SEL`) have 0 ps base delay instead of 142–300 ps fallback.
+        for cls in ["LUT_OUT", "FF_OUT", "OF"] {
             class_delay
                 .entry(cls.to_owned())
                 .or_insert(DelayPair::uniform(10));
+        }
+        for cls in ["LUT_IN", "DI", "SEL"] {
+            class_delay
+                .entry(cls.to_owned())
+                .or_insert(DelayPair::uniform(0));
         }
         // Extract real per-speed-grade cell & setup/hold timing from Apycula `timing[speed]`.
         let mut cell_timing = GowinTiming::gw1n9c_c6i5();
@@ -573,13 +580,24 @@ impl GowinDevice {
                 cell_timing.bram_clk_q = (reg_p.0, reg_p.1.max(bypass_max));
             }
         }
-        let pip_delay_for = |src_w: &str| -> DelayPair {
+        let pip_delay_for = |src_w: &str, is_clock_pip: bool| -> DelayPair {
+            // Apycula's `wire_delay` classifies `F0` as `LUT_IN` rather than `LUT_OUT`
+            // (which lists `F1..F7`); handle `F0` explicitly as a 10 ps LUT output.
+            if src_w == "F0" {
+                return DelayPair::uniform(10);
+            }
             if let Some(cls) = wire_class.get(src_w) {
                 if let Some(&dp) = class_delay.get(cls) {
                     return dp;
                 }
             }
-            // Fallback for wires without an explicit class (e.g. clock spine / local).
+            if is_clock_pip {
+                // Dedicated global clock tree PIPs (`SPINE`/`GT`/`GBO`/`GB`) must stay
+                // cheaper than general-fabric `X2` wires (~178 ps) so clock nets stay on
+                // the global clock network instead of spilling onto general routing.
+                return DelayPair::uniform(25);
+            }
+            // Fallback for wires without an explicit class (e.g. local muxes).
             if src_w.starts_with("X0") || src_w.starts_with('F') || src_w.starts_with('Q') {
                 class_delay.get("X0").copied().unwrap_or(DelayPair {
                     min: DelayPs(229),
@@ -910,7 +928,7 @@ impl GowinDevice {
                             &format!("BUFG{i}"),
                             pins,
                         );
-                        for pip_map in [&t.pips, &t.clock_pips] {
+                        for (pip_map, is_clk) in [(&t.pips, false), (&t.clock_pips, true)] {
                             if let Some(srcs) = pip_map.get(wire) {
                                 for src_w in srcs {
                                     let src_id = get_wire(r, c, src_w);
@@ -924,7 +942,7 @@ impl GowinDevice {
                                             },
                                             dst_local: wire.clone(),
                                             src_local: src_w.clone(),
-                                            delay: pip_delay_for(src_w),
+                                            delay: pip_delay_for(src_w, is_clk),
                                         });
                                     }
                                 }
@@ -966,9 +984,13 @@ impl GowinDevice {
                 }
 
                 let bufg_gate_wires = bufg_bels.get(&(r, c));
-                for pip_map in [Some(&t.pips), Some(&t.clock_pips), hclk_pips.get(&(r, c))]
-                    .into_iter()
-                    .flatten()
+                for (pip_map, is_clk) in [
+                    (Some(&t.pips), false),
+                    (Some(&t.clock_pips), true),
+                    (hclk_pips.get(&(r, c)), true),
+                ]
+                .into_iter()
+                .filter_map(|(m, is_clk)| m.map(|m| (m, is_clk)))
                 {
                     for (dst_w, srcs) in pip_map {
                         if dst_w == "VCC" || dst_w == "VSS" {
@@ -992,7 +1014,7 @@ impl GowinDevice {
                                     },
                                     dst_local: dst_w.clone(),
                                     src_local: src_w.clone(),
-                                    delay: pip_delay_for(src_w),
+                                    delay: pip_delay_for(src_w, is_clk),
                                 });
                             }
                         }

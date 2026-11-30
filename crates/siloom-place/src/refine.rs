@@ -549,7 +549,7 @@ impl RelocCtx<'_, '_> {
         ext_crits: &BTreeMap<NetId, u32>,
     ) -> Result<(), PlaceError> {
         const STAGES: usize = 24;
-        const MAX_MOVES: usize = 500_000;
+        const MAX_MOVES: usize = 1_500_000;
         if self.netted.is_empty() || moves_per_unit == 0 {
             return Ok(());
         }
@@ -566,9 +566,9 @@ impl RelocCtx<'_, '_> {
         // calibration so early wide-radius SA stages preserve and improve global
         // timing instead of undoing it for pure unweighted HPWL.
         let refresh_timing = |state: &PhysState,
-                                  weights: &mut [u64],
-                                  costs: &mut [u64],
-                                  crit_edges: &mut CritEdges| {
+                              weights: &mut [u64],
+                              costs: &mut [u64],
+                              crit_edges: &mut CritEdges| {
             let Some(pt) = timing else {
                 return false;
             };
@@ -613,9 +613,9 @@ impl RelocCtx<'_, '_> {
         let mut best_cost = total_cost;
         let mut best_state = state.clone();
         for stage in 0..STAGES {
-            // Refresh timing weights + per-edge critical delay terms every 1/4
-            // of annealing as critical cones reorganize.
-            if timing.is_some() && stage > 0 && stage % (STAGES / 4) == 0 {
+            // Refresh timing weights + per-edge critical delay terms every 3 stages
+            // (8x per anneal) so SA tracks shifting critical cones without churning.
+            if timing.is_some() && stage > 0 && stage % 3 == 0 {
                 if total_cost > best_cost {
                     state.cell_to_bel.copy_from_slice(&best_state.cell_to_bel);
                     state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);

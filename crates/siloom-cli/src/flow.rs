@@ -170,84 +170,104 @@ fn incremental_timing_repair(
     const MAX_REPAIR_NETS: usize = 32;
     const MAX_REPAIR_FANOUT: usize = 64;
     const MAX_FALLBACK_NETS: usize = 8;
+    const MAX_PASSES: usize = 2;
 
     if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
         return Ok((report, 0));
     }
-    let mut crit_nets: Vec<(u32, NetId)> = report
-        .net_criticality
-        .iter()
-        .filter_map(|(&nid, &c)| {
-            let fanout = packed.netlist.nets[nid.0 as usize].users.len();
-            (c >= CRIT_THRESHOLD && fanout <= MAX_REPAIR_FANOUT).then_some((c, nid))
-        })
-        .collect();
-    if crit_nets.is_empty() {
-        return Ok((report, 0));
-    }
-    crit_nets.sort_by_key(|&(c, nid)| (std::cmp::Reverse(c), nid));
-    crit_nets.truncate(MAX_REPAIR_NETS);
-    let dirty: Vec<NetId> = crit_nets.into_iter().map(|(_, nid)| nid).collect();
+    let mut total_accepted = 0usize;
+    for _pass in 0..MAX_PASSES {
+        let mut crit_nets: Vec<(u32, NetId)> = report
+            .net_criticality
+            .iter()
+            .filter_map(|(&nid, &c)| {
+                let fanout = packed.netlist.nets[nid.0 as usize].users.len();
+                (c >= CRIT_THRESHOLD && fanout <= MAX_REPAIR_FANOUT).then_some((c, nid))
+            })
+            .collect();
+        if crit_nets.is_empty() {
+            break;
+        }
+        crit_nets.sort_by_key(|&(c, nid)| (std::cmp::Reverse(c), nid));
+        crit_nets.truncate(MAX_REPAIR_NETS);
+        let dirty: Vec<NetId> = crit_nets.into_iter().map(|(_, nid)| nid).collect();
 
-    // Tier 1: reroute all critical candidates as a single batch.
-    let mut cand = pr.clone();
-    if router_ctx
-        .reroute_nets(
-            view,
-            arch,
-            packed,
-            &mut cand,
-            &dirty,
-            &report.net_criticality,
-            &report.sink_criticality,
-            6,
-        )
-        .is_ok()
-        && archcheck(view, arch, packed, &cand).is_ok()
-        && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &cand, sdc)
-        && timing_not_worse(&cand_report, &report)
-    {
-        *pr = cand;
-        return Ok((cand_report, 1));
-    }
-
-    // Tier 2: batch was rejected; try the most critical nets individually so
-    // clean single-net wire wins are still captured.
-    let mut accepted = 0usize;
-    for &nid in dirty.iter().take(MAX_FALLBACK_NETS) {
-        let mut single = pr.clone();
+        // Tier 1: reroute all critical candidates as a single batch.
+        let mut cand = pr.clone();
         if router_ctx
             .reroute_nets(
                 view,
                 arch,
                 packed,
-                &mut single,
-                std::slice::from_ref(&nid),
+                &mut cand,
+                &dirty,
                 &report.net_criticality,
                 &report.sink_criticality,
                 6,
             )
             .is_ok()
-            && archcheck(view, arch, packed, &single).is_ok()
-            && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &single, sdc)
+            && archcheck(view, arch, packed, &cand).is_ok()
+            && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &cand, sdc)
             && td_candidate_better(
                 &cand_report,
-                total_pips(&single),
+                total_pips(&cand),
                 0,
                 &report,
                 total_pips(pr),
                 0,
             )
         {
-            *pr = single;
+            *pr = cand;
             report = cand_report;
-            accepted += 1;
+            total_accepted += 1;
             if report.wns_ps >= 0 {
                 break;
             }
+            continue;
+        }
+
+        // Tier 2: batch did not strictly improve; try the most critical nets
+        // individually so clean single-net wire wins are still captured.
+        let mut pass_accepted = 0usize;
+        for &nid in dirty.iter().take(MAX_FALLBACK_NETS) {
+            let mut single = pr.clone();
+            if router_ctx
+                .reroute_nets(
+                    view,
+                    arch,
+                    packed,
+                    &mut single,
+                    std::slice::from_ref(&nid),
+                    &report.net_criticality,
+                    &report.sink_criticality,
+                    6,
+                )
+                .is_ok()
+                && archcheck(view, arch, packed, &single).is_ok()
+                && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &single, sdc)
+                && td_candidate_better(
+                    &cand_report,
+                    total_pips(&single),
+                    0,
+                    &report,
+                    total_pips(pr),
+                    0,
+                )
+            {
+                *pr = single;
+                report = cand_report;
+                pass_accepted += 1;
+                if report.wns_ps >= 0 {
+                    break;
+                }
+            }
+        }
+        total_accepted += pass_accepted;
+        if pass_accepted == 0 || report.wns_ps >= 0 {
+            break;
         }
     }
-    Ok((report, accepted))
+    Ok((report, total_accepted))
 }
 
 /// Full timing-driven reroute pass (used in `Effort::High`).
@@ -332,6 +352,8 @@ pub fn place_route_and_refine(
         &clock_periods,
     )?;
     let mut best_pr = best_state.to_placed_routed();
+    let preroute_swaps = PhysicalPinSwapper::with_library(lib.clone())
+        .assign_pins_preroute(view, arch, &mut best_packed, &best_pr);
     let mut best_hpwl = best_state.hpwl(view, &best_packed.netlist);
     timings.place_ms = t_place.elapsed().as_millis();
 
@@ -387,7 +409,7 @@ pub fn place_route_and_refine(
     }
 
     let t_ref = Instant::now();
-    let mut best_pin_swaps = 0usize;
+    let mut best_pin_swaps = preroute_swaps;
     let mut td_place = false;
 
     if effort == Effort::Default {

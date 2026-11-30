@@ -3,12 +3,13 @@ use crate::mapper::is_keep_attr;
 use crate::{AigLutMapper, SynthError, TechLibrary};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{
-    Arch, BelId, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, WireId, archcheck,
+    Arch, BelId, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, TileCoord,
+    WireId, archcheck,
 };
 use siloom_route::RouterCtx;
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Placement-aware critical-path LUT remapper.
 ///
@@ -207,6 +208,192 @@ pub struct PhysicalPinSwapper {
 impl PhysicalPinSwapper {
     pub fn with_library(library: TechLibrary) -> Self {
         Self { library }
+    }
+
+    /// Fast O(V + E) topological pre-route LUT pin assignment using calibrated
+    /// `(dx, dy)` interconnect delay estimates.
+    ///
+    /// Visits all combinational LUTs in topological order before routing and
+    /// permutes connected `I0..I{k-1}` inputs (updating `INIT`) so latest-arriving
+    /// inputs land on the fastest physical LUT pins (e.g. `I3` on Gowin).
+    pub fn assign_pins_preroute(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &mut PackedDesign,
+        pr: &PlacedRouted,
+    ) -> usize {
+        let num_cells = packed.netlist.cells.len();
+        let num_nets = packed.netlist.nets.len();
+        if num_cells == 0 || num_nets == 0 {
+            return 0;
+        }
+        let delay_table = DelayTable::build(db);
+        let cell_coord: Vec<Option<TileCoord>> = (0..num_cells)
+            .map(|ci| {
+                pr.cell_to_bel
+                    .get(&CellId(ci as u32))
+                    .and_then(|&b| db.bel_coord(b))
+            })
+            .collect();
+
+        // Build topological order over nets for single-pass arrival propagation.
+        let mut net_drv_cell: Vec<Option<CellId>> = vec![None; num_nets];
+        let mut indeg = vec![0u32; num_nets];
+        let mut succs: Vec<Vec<NetId>> = vec![Vec::new(); num_nets];
+        let mut net_arr: Vec<i64> = vec![0; num_nets];
+
+        for net in &packed.netlist.nets {
+            let ni = net.id.0 as usize;
+            let Some(drv) = &net.driver else {
+                continue;
+            };
+            net_drv_cell[ni] = Some(drv.cell);
+            let cell = &packed.netlist.cells[drv.cell.0 as usize];
+            let kind = packed.netlist.interner.resolve(cell.kind);
+            let out_port = packed.netlist.interner.resolve(drv.port);
+            if arch.is_timing_endpoint(&packed.netlist, cell) {
+                if !arch.is_io_endpoint(&packed.netlist, cell) {
+                    net_arr[ni] = i64::from(arch.cell_delay(kind, "CLK", out_port).max.0);
+                }
+            } else {
+                for p in &cell.ports {
+                    if p.dir == PortDir::Input
+                        && let Signal::Net(in_nid) = p.signal
+                    {
+                        succs[in_nid.0 as usize].push(net.id);
+                        indeg[ni] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut q = VecDeque::new();
+        for (ni, &deg) in indeg.iter().enumerate() {
+            if deg == 0 {
+                q.push_back(NetId(ni as u32));
+            }
+        }
+        let mut topo = Vec::with_capacity(num_nets);
+        while let Some(nid) = q.pop_front() {
+            topo.push(nid);
+            for &s in &succs[nid.0 as usize] {
+                indeg[s.0 as usize] -= 1;
+                if indeg[s.0 as usize] == 0 {
+                    q.push_back(s);
+                }
+            }
+        }
+        if topo.len() != num_nets {
+            return 0;
+        }
+
+        let mut total_swaps = 0usize;
+        for nid in topo {
+            let ni = nid.0 as usize;
+            let Some(cid) = net_drv_cell[ni] else {
+                continue;
+            };
+            let cell = &packed.netlist.cells[cid.0 as usize];
+            if arch.is_timing_endpoint(&packed.netlist, cell) {
+                continue;
+            }
+            let c_coord = cell_coord[cid.0 as usize];
+            let parsed = parse_lut_partial(&packed.netlist, cell, &self.library)
+                .ok()
+                .flatten();
+
+            if let Some((spec_idx, gate)) = parsed
+                && gate.inputs.len() >= 2
+                && let Some(&bel) = pr.cell_to_bel.get(&cid)
+            {
+                let n = gate.inputs.len();
+                let spec = &self.library.luts[spec_idx];
+                let kind = packed.netlist.interner.resolve(cell.kind);
+                let mut delays = [0; 4];
+                for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
+                    *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
+                }
+                if !delays[..n].iter().all(|&d| d == delays[0]) {
+                    let wires =
+                        INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin(cid, pin)));
+                    let mut arrivals = [None; 4];
+                    let mut net_ids = [None; 4];
+                    for (slot, pin) in INPUTS[..n].iter().enumerate() {
+                        if let Some(ip) = InputPin::find(&packed.netlist, cid, pin)
+                            && !packed.netlist.nets[ip.net.0 as usize].is_clock
+                        {
+                            let w_ps = match (
+                                net_drv_cell[ip.net.0 as usize]
+                                    .and_then(|dc| cell_coord[dc.0 as usize]),
+                                c_coord,
+                            ) {
+                                (Some(a), Some(b)) => i64::from(delay_table.est_delay_ps(a, b)),
+                                _ => 0,
+                            };
+                            arrivals[slot] = Some(net_arr[ip.net.0 as usize] + w_ps);
+                            net_ids[slot] = Some(ip.net);
+                        }
+                    }
+                    let (swaps, _) = plan_local_swaps(n, arrivals, delays, wires, net_ids);
+                    if !swaps.is_empty() {
+                        let width = 1 << n;
+                        let init_key = spec.init_param;
+                        let mut table = gate.table;
+                        let mut applied = 0usize;
+                        for &(a, b) in &swaps {
+                            let (Some(pin_a), Some(pin_b)) = (
+                                InputPin::find(&packed.netlist, cid, INPUTS[a]),
+                                InputPin::find(&packed.netlist, cid, INPUTS[b]),
+                            ) else {
+                                continue;
+                            };
+                            if pin_a.net == pin_b.net {
+                                continue;
+                            }
+                            table = swap_table(table, width, a, b);
+                            swap_inputs(&mut packed.netlist, cid, pin_a, pin_b);
+                            applied += 1;
+                        }
+                        if applied > 0 {
+                            packed.netlist.cells[cid.0 as usize]
+                                .params
+                                .insert(init_key.into(), format!("{table:0width$b}"));
+                            total_swaps += applied;
+                        }
+                    }
+                }
+            }
+
+            // Propagate updated arrival time to `nid`.
+            let cell = &packed.netlist.cells[cid.0 as usize];
+            let kind = packed.netlist.interner.resolve(cell.kind);
+            let out_port = packed
+                .netlist
+                .nets[ni]
+                .driver
+                .as_ref()
+                .map_or("", |d| packed.netlist.interner.resolve(d.port));
+            let mut best = 0i64;
+            for p in &cell.ports {
+                if p.dir == PortDir::Input
+                    && let Signal::Net(in_nid) = p.signal
+                {
+                    let in_port = packed.netlist.interner.resolve(p.port);
+                    let w_ps = match (
+                        net_drv_cell[in_nid.0 as usize].and_then(|dc| cell_coord[dc.0 as usize]),
+                        c_coord,
+                    ) {
+                        (Some(a), Some(b)) => i64::from(delay_table.est_delay_ps(a, b)),
+                        _ => 0,
+                    };
+                    let cd = i64::from(arch.cell_delay(kind, in_port, out_port).max.0);
+                    best = best.max(net_arr[in_nid.0 as usize] + w_ps + cd);
+                }
+            }
+            net_arr[ni] = best;
+        }
+        total_swaps
     }
 
     /// Return the number of accepted swaps. Call after placement and before

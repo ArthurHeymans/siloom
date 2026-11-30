@@ -27,10 +27,10 @@ const CRITICALITY_CAP: i64 = 980;
 fn full_crit_cap(iter: usize) -> i64 {
     match iter {
         0 => CRITICALITY_CAP,
-        1 => 960,
-        2 => 940,
-        3 => 920,
-        _ => (920 - 20 * (iter as i64 - 3)).max(800),
+        1 => 970,
+        2 => 960,
+        3 => 950,
+        _ => (950 - 10 * (iter as i64 - 3)).max(900),
     }
 }
 
@@ -415,8 +415,13 @@ impl CostModel<'_> {
             return cong;
         }
         let s = i64::from(CRITICALITY_SCALE);
-        let mixed = (i128::from(eff_crit) * i128::from(delay)
-            + i128::from(s - eff_crit) * i128::from(cong))
+        // Quadratic congestion scaling (`max(0.05, 1 - crit^2)`, nextpnr router2 style)
+        // so high-criticality nets hold fast direct wires while low-criticality nets
+        // yield contested wires quickly.
+        let cong_w = ((s * s - eff_crit * eff_crit) / s).max(50);
+        let delay_w = s - cong_w;
+        let mixed = (i128::from(delay_w) * i128::from(delay)
+            + i128::from(cong_w) * i128::from(cong))
             / i128::from(s);
         i64::try_from(mixed).unwrap_or(i64::MAX)
     }
@@ -473,6 +478,7 @@ fn astar_to_target(
     h_scale_q8: i64,
     bbox: Option<(i32, i32, i32, i32)>,
     seed_all_tree: bool,
+    max_edge_delay: Option<i32>,
 ) -> bool {
     s.reset_dist();
     let tc = graph.wire_coords[target.0 as usize];
@@ -539,6 +545,11 @@ fn astar_to_target(
         }
         let uc = graph.wire_coords[u.0 as usize];
         for &edge in graph_downhill(graph, u) {
+            if let Some(max_d) = max_edge_delay
+                && edge.delay_max > max_d
+            {
+                continue;
+            }
             let v = edge.dst;
             if s.tree_stamp[v.0 as usize] == stamp {
                 continue;
@@ -636,23 +647,29 @@ fn route_net(
         };
         let fallback_h = base_h.saturating_mul(2);
         let fallback_h_scale_q8 = if spec.is_clock { 0 } else { 256 };
-        let restricted = bbox.is_some() || tree.len() > MAX_ZERO_CRIT_SEEDS * 2;
-        let found = astar_to_target(
-            graph,
-            spec,
-            cost,
-            s,
-            &tree,
-            stamp,
-            target,
-            eff_sink_crit,
-            edge_crit,
-            h_per_tile,
-            h_scale_q8,
-            bbox,
-            false,
-        ) || (restricted
-            && astar_to_target(
+        // For clock nets, first try a dedicated global-clock-only search
+        // (edges with delay <= 100 ps, which covers SPINE/GT/GBO/GB/HCLK while
+        // excluding general-fabric X2/X8 wires >= 142 ps) seeding the full tree
+        // so every sink taps the global clock network instead of spilling onto
+        // general fabric. Fabric-driven clocks (e.g. LUT-generated clocks)
+        // seamlessly fall back to the full graph.
+        let found = if spec.is_clock {
+            astar_to_target(
+                graph,
+                spec,
+                cost,
+                s,
+                &tree,
+                stamp,
+                target,
+                eff_sink_crit,
+                edge_crit,
+                h_per_tile,
+                h_scale_q8,
+                None,
+                true,
+                Some(100),
+            ) || astar_to_target(
                 graph,
                 spec,
                 cost,
@@ -666,7 +683,43 @@ fn route_net(
                 fallback_h_scale_q8,
                 None,
                 true,
-            ));
+                None,
+            )
+        } else {
+            let restricted = bbox.is_some() || tree.len() > MAX_ZERO_CRIT_SEEDS * 2;
+            astar_to_target(
+                graph,
+                spec,
+                cost,
+                s,
+                &tree,
+                stamp,
+                target,
+                eff_sink_crit,
+                edge_crit,
+                h_per_tile,
+                h_scale_q8,
+                bbox,
+                false,
+                None,
+            ) || (restricted
+                && astar_to_target(
+                    graph,
+                    spec,
+                    cost,
+                    s,
+                    &tree,
+                    stamp,
+                    target,
+                    eff_sink_crit,
+                    edge_crit,
+                    fallback_h,
+                    fallback_h_scale_q8,
+                    None,
+                    true,
+                    None,
+                ))
+        };
         if !found {
             s.reset_dist();
             return None;
@@ -971,20 +1024,44 @@ impl RouterCtx {
     ) -> Result<(), RouteError> {
         let mut pres_fac_fp: i64 = COST_SCALE / 2;
         let mut routed_count = 0usize;
+        let mut conflict_order: Vec<&NetSpec> = nets.iter().collect();
+        conflict_order.sort_by_key(|s| (s.crit, s.id));
         for iter in 0..max_iters {
             let crit_cap = full_crit_cap(iter);
-            for spec in nets {
-                if self.state.needs_reroute(spec.id) {
-                    self.state.reroute(
-                        graph,
-                        &self.delay_table,
-                        spec,
-                        pres_fac_fp,
-                        crit_cap,
-                        &mut self.scratch,
-                        iter,
-                    )?;
-                    routed_count += 1;
+            // On iter 0 route most-critical first so critical nets claim ideal
+            // direct wires; on conflict-resolution iterations (`iter > 0`) reroute
+            // least-critical first (preserving ascending NetId tie-breaks) so
+            // non-critical nets yield contested wires and critical nets stay put.
+            let order: &[&NetSpec] = if iter == 0 { &[] } else { &conflict_order };
+            if iter == 0 {
+                for spec in nets {
+                    if self.state.needs_reroute(spec.id) {
+                        self.state.reroute(
+                            graph,
+                            &self.delay_table,
+                            spec,
+                            pres_fac_fp,
+                            crit_cap,
+                            &mut self.scratch,
+                            iter,
+                        )?;
+                        routed_count += 1;
+                    }
+                }
+            } else {
+                for &spec in order {
+                    if self.state.needs_reroute(spec.id) {
+                        self.state.reroute(
+                            graph,
+                            &self.delay_table,
+                            spec,
+                            pres_fac_fp,
+                            crit_cap,
+                            &mut self.scratch,
+                            iter,
+                        )?;
+                        routed_count += 1;
+                    }
                 }
             }
             if self.state.update_history() == 0 {
@@ -1169,8 +1246,13 @@ impl RouterCtx {
                         .is_some_and(|ws| ws.iter().any(|w| self.state.present_use[w.0 as usize] > 1))
                 })
                 .collect();
-            conflicted.sort_by_key(|s| route_order(s));
+            // Resolve cross-quadrant conflicts least-critical first so non-critical
+            // nets vacate contested wires and critical nets keep their direct paths.
+            conflicted.sort_by_key(|s| (s.crit, s.id));
             for spec in conflicted {
+                if !self.state.needs_reroute(spec.id) {
+                    continue;
+                }
                 self.state.reroute(
                     graph,
                     &self.delay_table,
