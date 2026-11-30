@@ -641,6 +641,30 @@ mod physical {
             after.reg_to_reg_fmax_mhz
         );
     }
+
+    #[test]
+    fn parse_lut_partial_accepts_promoted_lut4_with_disconnected_pins_and_hex_init() {
+        let mut nl = Netlist::new("promoted_lut4");
+        let a = nl.add_net("a");
+        let b = nl.add_net("b");
+        let out = nl.add_net("out");
+        let lut = nl.add_cell("l", "LUT4");
+        // Promoted LUT2 -> LUT4: I0/I1 disconnected, binary-looking 4-digit hex INIT.
+        nl.cells[lut.0 as usize]
+            .params
+            .insert("INIT".into(), "1010".into());
+        nl.connect(lut, "I2", PortDir::Input, a).unwrap();
+        nl.connect(lut, "I3", PortDir::Input, b).unwrap();
+        nl.connect(lut, "F", PortDir::Output, out).unwrap();
+
+        let lib = TechLibrary::generic();
+        let (_, gate) = crate::cone::parse_lut_partial(&nl, &nl.cells[lut.0 as usize], &lib)
+            .unwrap()
+            .expect("promoted LUT4 should parse");
+        assert_eq!(gate.table, 0x1010);
+        assert_eq!(gate.output, out);
+        assert_eq!(gate.inputs.len(), 4);
+    }
 }
 
 #[test]

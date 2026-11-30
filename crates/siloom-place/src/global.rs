@@ -238,6 +238,7 @@ pub(crate) fn relax(
         .collect();
 
     let outer_iters = (iterations / 5).clamp(4, 8);
+    let mut crit_springs: Vec<(usize, usize, f64)> = Vec::new();
     let mut anchor_x = vec![cx; n_vars];
     let mut anchor_y = vec![cy; n_vars];
     let mut sol_x = vec![cx; n_vars];
@@ -309,6 +310,31 @@ pub(crate) fn relax(
                     }
                 }
             }
+            // Per-edge critical springs (HeAP-style): pull critical `(drv, sink)`
+            // pairs directly together using a sub-linear `1/sqrt(d)` denominator
+            // so long cross-chip critical hops attract their cones without
+            // distorting non-critical sinks or inflating global HPWL.
+            for &(du, su, w_edge) in &crit_springs {
+                let d = (coords[du] - coords[su]).abs().max(1.0);
+                let w = 2.0 * w_edge / d.sqrt();
+                match (unit_to_var[du], unit_to_var[su]) {
+                    (Some(va), Some(vb)) => {
+                        diag[va] += w;
+                        diag[vb] += w;
+                        off[va].push((vb, w));
+                        off[vb].push((va, w));
+                    }
+                    (Some(va), None) => {
+                        diag[va] += w;
+                        rhs[va] += w * coords[su];
+                    }
+                    (None, Some(vb)) => {
+                        diag[vb] += w;
+                        rhs[vb] += w * coords[du];
+                    }
+                    (None, None) => {}
+                }
+            }
             let sol = if axis == 0 { &mut sol_x } else { &mut sol_y };
             solve_pcg(&diag, &off, &rhs, sol, 40);
             let limit = if axis == 0 { max_x } else { max_y };
@@ -343,23 +369,32 @@ pub(crate) fn relax(
             sol_x[vi] = anchor_x[vi];
             sol_y[vi] = anchor_y[vi];
         }
-        // Timing-weighted B2B: refresh per-net criticalities from current
+        // Timing-weighted B2B + per-edge critical springs: refresh from current
         // spread coordinates so subsequent CG solves pull critical paths tight.
         if let Some(pt) = timing
             && outer + 1 < outer_iters
         {
-            let crits = pt.point_criticality(&pos, SCALE);
+            let (crits, edges) = pt.point_critical_edges(&pos, SCALE, 750);
             if !crits.is_empty() {
                 for (nid, upins, base_w, eff_w) in &mut unit_nets {
                     let c = f64::from(crits.get(nid).copied().unwrap_or(0)) / 1000.0;
-                    // Attenuate timing boost on higher-fanout nets so they
-                    // don't collapse unrelated logic into one region.
+                    // Mild net boost; per-edge springs carry the strong timing pull.
                     let fo_atten = if upins.len() > 8 {
                         8.0 / (upins.len() as f64)
                     } else {
                         1.0
                     };
-                    *eff_w = *base_w * (1.0 + 4.0 * c * c * fo_atten);
+                    *eff_w = *base_w * (1.0 + 1.5 * c * c * fo_atten);
+                }
+            }
+            crit_springs.clear();
+            for (drv, sink, crit) in edges {
+                let du = cell_to_unit[drv.0 as usize];
+                let su = cell_to_unit[sink.0 as usize];
+                if du != su {
+                    let t = (f64::from(crit.saturating_sub(700)) / 300.0).clamp(0.0, 1.0);
+                    let w = 0.5 + 8.0 * t * t * t;
+                    crit_springs.push((du, su, w));
                 }
             }
         }

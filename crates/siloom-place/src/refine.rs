@@ -292,10 +292,11 @@ impl RelocCtx<'_, '_> {
                 continue;
             }
             let c = u64::from(crit.min(1000));
-            // Smooth quadratic edge weight above c=700: ~333 at c=800, ~3000 at c=1000,
-            // strong enough to pull critical sinks toward drivers without inflating global HPWL.
+            // Steep cubic per-edge weight above c=700 (~588 at c=800, ~4,700 at c=900,
+            // ~15,900 at c=1000) so critical `(drv, sink)` pairs pull tight even on
+            // multi-sink nets without inflating global HPWL on non-critical sinks.
             let excess = c.saturating_sub(700);
-            let w = ((excess * excess) / 30).max(200);
+            let w = ((excess * excess * excess) / 1_700).max(200);
             let ei = crit_edges.edges.len();
             crit_edges.edges.push((drv, sink, w));
             crit_edges.costs.push(self.edge_cost(state, drv, sink, w));
@@ -561,6 +562,34 @@ impl RelocCtx<'_, '_> {
         let total = n.saturating_mul(moves_per_unit).saturating_mul(scale) / 4;
         let per_stage = total.min(MAX_MOVES).div_ceil(STAGES);
 
+        // Seed timing weights + per-edge critical delay terms before temperature
+        // calibration so early wide-radius SA stages preserve and improve global
+        // timing instead of undoing it for pure unweighted HPWL.
+        let refresh_timing = |state: &PhysState,
+                                  weights: &mut [u64],
+                                  costs: &mut [u64],
+                                  crit_edges: &mut CritEdges| {
+            let Some(pt) = timing else {
+                return false;
+            };
+            let (crits, raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 750);
+            if crits.is_empty() && ext_crits.is_empty() {
+                return false;
+            }
+            for (ni, net) in self.nets.nets.iter().enumerate() {
+                let c = crits
+                    .get(&net.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(ext_crits.get(&net.id).copied().unwrap_or(0));
+                weights[ni] = smooth_crit_weight(c, net.pins.len());
+                costs[ni] = self.net_cost(state, ni, weights[ni]);
+            }
+            self.rebuild_crit_edges(state, &raw_edges, crit_edges);
+            true
+        };
+        refresh_timing(state, weights, costs, crit_edges);
+
         // Sample random *legal* proposals at the starting placement without
         // applying a greedy pass or otherwise biasing the sample by acceptance.
         let (mut sum, mut samples) = (0u64, 0u64);
@@ -579,32 +608,19 @@ impl RelocCtx<'_, '_> {
             }
         }
         let mut temp_q8 = (sum / samples.max(1)).saturating_mul(384).max(1);
-        let mut total_cost: i64 = costs.iter().map(|&c| c as i64).sum();
+        let mut total_cost: i64 = costs.iter().map(|&c| c as i64).sum::<i64>()
+            + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
         let mut best_cost = total_cost;
         let mut best_state = state.clone();
         for stage in 0..STAGES {
-            // Refresh timing weights + per-edge critical delay terms at 1/3 and 2/3
-            // of annealing while temperature is still warm enough to reorganize
-            // multi-sink and high-fanout critical cones.
-            if let Some(pt) = timing
-                && (stage == STAGES / 3 || stage == (STAGES * 2) / 3)
-            {
+            // Refresh timing weights + per-edge critical delay terms every 1/4
+            // of annealing as critical cones reorganize.
+            if timing.is_some() && stage > 0 && stage % (STAGES / 4) == 0 {
                 if total_cost > best_cost {
                     state.cell_to_bel.copy_from_slice(&best_state.cell_to_bel);
                     state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);
                 }
-                let (crits, raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 800);
-                if !crits.is_empty() || !ext_crits.is_empty() {
-                    for (ni, net) in self.nets.nets.iter().enumerate() {
-                        let c = crits
-                            .get(&net.id)
-                            .copied()
-                            .unwrap_or(0)
-                            .max(ext_crits.get(&net.id).copied().unwrap_or(0));
-                        weights[ni] = smooth_crit_weight(c, net.pins.len());
-                        costs[ni] = self.net_cost(state, ni, weights[ni]);
-                    }
-                    self.rebuild_crit_edges(state, &raw_edges, crit_edges);
+                if refresh_timing(state, weights, costs, crit_edges) {
                     total_cost = costs.iter().map(|&c| c as i64).sum::<i64>()
                         + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
                     best_cost = total_cost;
@@ -677,13 +693,13 @@ impl RelocCtx<'_, '_> {
             py.clear();
             for &n in &self.unit_nets[i] {
                 let net = &self.nets.nets[n];
-                let w = weights[n];
+                let pin_w = (weights[n] / (net.pins.len().saturating_sub(1).max(1) as u64)).max(1);
                 for &pin in &net.pins {
                     if !unit.cells().any(|c| c == pin)
                         && let Some(p) = self.coord(state, pin)
                     {
-                        px.push((p.x, w));
-                        py.push((p.y, w));
+                        px.push((p.x, pin_w));
+                        py.push((p.y, pin_w));
                     }
                 }
             }
@@ -794,8 +810,8 @@ impl RelocCtx<'_, '_> {
         ext_edges: &[(CellId, CellId, u32)],
     ) -> Result<(), PlaceError> {
         const CRIT_MIN: u32 = 750;
-        const PASSES: usize = 5;
-        const MAX_CANDIDATES: usize = 48;
+        const PASSES: usize = 8;
+        const MAX_CANDIDATES: usize = 64;
 
         let (mut px, mut py) = (Vec::new(), Vec::new());
         for _ in 0..PASSES {
@@ -851,13 +867,13 @@ impl RelocCtx<'_, '_> {
                 py.clear();
                 for &n in &self.unit_nets[i] {
                     let net = &self.nets.nets[n];
-                    let w = weights[n];
+                    let pin_w = (weights[n] / (net.pins.len().saturating_sub(1).max(1) as u64)).max(1);
                     for &pin in &net.pins {
                         if !unit.cells().any(|c| c == pin)
                             && let Some(p) = self.coord(state, pin)
                         {
-                            px.push((p.x, w));
-                            py.push((p.y, w));
+                            px.push((p.x, pin_w));
+                            py.push((p.y, pin_w));
                         }
                     }
                 }
@@ -884,7 +900,7 @@ impl RelocCtx<'_, '_> {
                 };
                 let mut scanned = 0usize;
                 let mut best: Option<(i64, BelId, Option<usize>)> = None;
-                for bel in self.nearby_bels(target, 4) {
+                for bel in self.nearby_bels(target, 6) {
                     let partner = self.root_at(state, bel);
                     let tried = if let Some(j) = partner {
                         self.try_swap(state, crit_edges, trial, i, j)?
@@ -945,14 +961,15 @@ impl RelocCtx<'_, '_> {
     }
 }
 
-/// Smooth, cliff-free criticality weight (`1.0x` at `c=0` up to `11x` at `c=1000`,
-/// attenuated by `1/sqrt(fanout)` for high-fanout nets). Avoiding step discontinuities
-/// prevents `c=805` nets from displacing `c=795` neighbors onto worse paths.
+/// Mild, cliff-free net HPWL criticality weight (`1.0x` at `c=0` up to `3.0x` at
+/// `c=1000`, attenuated by `1/sqrt(fanout)` for multi-sink nets). Per-edge
+/// `CritEdges` carries the strong timing pull for critical `(drv, sink)` pairs
+/// so non-critical sinks on multi-fanout nets do not drag drivers off-path.
 #[inline]
 fn smooth_crit_weight(crit: u32, pin_count: usize) -> u64 {
     let c = u64::from(crit.min(1000));
-    let base = 1000 + (c * c * c) / 100_000;
-    let fanout_div = if pin_count > 8 {
+    let base = 1000 + (c * c) / 500;
+    let fanout_div = if pin_count > 4 {
         ((pin_count as u64 - 1).isqrt()).max(1)
     } else {
         1

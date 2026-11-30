@@ -1,4 +1,4 @@
-use crate::cone::{INPUTS, parse_lut};
+use crate::cone::{INPUTS, parse_lut, parse_lut_partial};
 use crate::mapper::is_keep_attr;
 use crate::{AigLutMapper, SynthError, TechLibrary};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
@@ -414,127 +414,142 @@ impl PhysicalPinSwapper {
         router_ctx: &mut RouterCtx,
     ) -> Result<usize, SynthError> {
         const ROUTED_CRIT_THRESHOLD: u32 = 700;
-        const MAX_SWAP_NET_FANOUT: usize = 16;
-        const MAX_BATCH_LUTS: usize = 16;
-        const MAX_FALLBACK_LUTS: usize = 4;
+        const MAX_SWAP_NET_FANOUT: usize = 64;
+        const MAX_BATCH_LUTS: usize = 32;
+        const MAX_FALLBACK_LUTS: usize = 6;
+        const MAX_PASSES: usize = 2;
 
         let sta_error = |err: siloom_sta::StaError| SynthError::Failed(err.to_string());
         let mut report = sta
             .full_analyze(db, arch, packed, pr, sdc)
             .map_err(sta_error)?;
 
-        let mut candidates = Vec::new();
-        for idx in 0..packed.netlist.cells.len() {
-            let cell = &packed.netlist.cells[idx];
-            let id = cell.id;
-            let Some(&bel) = pr.cell_to_bel.get(&id) else {
-                continue;
-            };
-            if arch.is_timing_endpoint(&packed.netlist, cell) {
-                continue;
-            }
-            let Ok(Some((spec_idx, gate))) = parse_lut(&packed.netlist, cell, &self.library) else {
-                continue;
-            };
-            let n = gate.inputs.len();
-            if n < 2 {
-                continue;
-            }
-            let out_crit = if report.net_criticality.is_empty() {
-                0
-            } else {
-                let crit = report
-                    .net_criticality
-                    .get(&gate.output)
-                    .copied()
-                    .unwrap_or(0);
-                if crit < ROUTED_CRIT_THRESHOLD {
+        let mut total_accepted = 0usize;
+        for _pass in 0..MAX_PASSES {
+            let mut candidates = Vec::new();
+            for idx in 0..packed.netlist.cells.len() {
+                let cell = &packed.netlist.cells[idx];
+                let id = cell.id;
+                let Some(&bel) = pr.cell_to_bel.get(&id) else {
+                    continue;
+                };
+                if arch.is_timing_endpoint(&packed.netlist, cell) {
                     continue;
                 }
-                crit
-            };
-            let spec = &self.library.luts[spec_idx];
-            let kind = packed.netlist.interner.resolve(cell.kind);
-            let mut delays = [0; 4];
-            for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
-                *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
+                let Ok(Some((spec_idx, gate))) =
+                    parse_lut_partial(&packed.netlist, cell, &self.library)
+                else {
+                    continue;
+                };
+                let n = gate.inputs.len();
+                if n < 2 {
+                    continue;
+                }
+                let out_crit = if report.net_criticality.is_empty() {
+                    0
+                } else {
+                    let crit = report
+                        .net_criticality
+                        .get(&gate.output)
+                        .copied()
+                        .unwrap_or(0);
+                    if crit < ROUTED_CRIT_THRESHOLD {
+                        continue;
+                    }
+                    crit
+                };
+                let spec = &self.library.luts[spec_idx];
+                let kind = packed.netlist.interner.resolve(cell.kind);
+                let mut delays = [0; 4];
+                for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
+                    *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
+                }
+                if delays[..n].iter().all(|&delay| delay == delays[0]) {
+                    continue;
+                }
+                let wires = INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin(id, pin)));
+                let arrivals = INPUTS.map(|pin| {
+                    report
+                        .sink_arrival_max
+                        .get(&(id, pin.into()))
+                        .map(|d| i64::from(d.0))
+                });
+                let net_ids = INPUTS.map(|pin| {
+                    InputPin::find(&packed.netlist, id, pin)
+                        .map(|p| p.net)
+                        .filter(|&net| {
+                            let info = &packed.netlist.nets[net.0 as usize];
+                            !info.is_clock && info.users.len() <= MAX_SWAP_NET_FANOUT
+                        })
+                });
+                let (swaps, gain_ps) = plan_local_swaps(n, arrivals, delays, wires, net_ids);
+                if swaps.is_empty() {
+                    continue;
+                }
+                candidates.push(LutSwapCandidate {
+                    cell_idx: idx,
+                    cell_id: id,
+                    out_crit,
+                    gain_ps,
+                    init_key: spec.init_param,
+                    width: 1 << n,
+                    table: gate.table,
+                    swaps,
+                });
             }
-            if delays[..n].iter().all(|&delay| delay == delays[0]) {
+
+            if candidates.is_empty() {
+                break;
+            }
+            candidates.sort_by_key(|c| (Reverse(c.out_crit), Reverse(c.gain_ps), c.cell_id));
+            candidates.truncate(MAX_BATCH_LUTS);
+
+            // Tier 1: apply all critical candidates in one batch + single partial reroute.
+            if let Some((cand_packed, cand_pr, cand_report, next_sta, swaps)) =
+                try_routed_swaps(db, arch, packed, pr, sdc, &report, &candidates, router_ctx)
+            {
+                *packed = cand_packed;
+                *pr = cand_pr;
+                *sta = next_sta;
+                report = cand_report;
+                total_accepted += swaps;
+                if report.wns_ps >= 0 {
+                    break;
+                }
                 continue;
             }
-            let wires = INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin(id, pin)));
-            let arrivals = INPUTS.map(|pin| {
-                report
-                    .sink_arrival_max
-                    .get(&(id, pin.into()))
-                    .map(|d| i64::from(d.0))
-            });
-            let net_ids = INPUTS.map(|pin| {
-                InputPin::find(&packed.netlist, id, pin)
-                    .map(|p| p.net)
-                    .filter(|&net| {
-                        let info = &packed.netlist.nets[net.0 as usize];
-                        !info.is_clock && info.users.len() <= MAX_SWAP_NET_FANOUT
-                    })
-            });
-            let (swaps, gain_ps) = plan_local_swaps(n, arrivals, delays, wires, net_ids);
-            if swaps.is_empty() {
-                continue;
-            }
-            candidates.push(LutSwapCandidate {
-                cell_idx: idx,
-                cell_id: id,
-                out_crit,
-                gain_ps,
-                init_key: spec.init_param,
-                width: 1 << n,
-                table: gate.table,
-                swaps,
-            });
-        }
 
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-        candidates.sort_by_key(|c| (Reverse(c.out_crit), Reverse(c.gain_ps), c.cell_id));
-        candidates.truncate(MAX_BATCH_LUTS);
-
-        // Tier 1: apply all critical candidates in one batch + single partial reroute.
-        if let Some((cand_packed, cand_pr, _cand_report, next_sta, swaps)) =
-            try_routed_swaps(db, arch, packed, pr, sdc, &report, &candidates, router_ctx)
-        {
-            *packed = cand_packed;
-            *pr = cand_pr;
-            *sta = next_sta;
-            return Ok(swaps);
-        }
-
-        // Tier 2: if a batch of >1 LUTs didn't improve or hit congestion, try
-        // the most critical LUTs individually so clean wins are still captured.
-        let mut accepted = 0;
-        if candidates.len() > 1 {
-            for cand in candidates.iter().take(MAX_FALLBACK_LUTS) {
-                if let Some((cand_packed, cand_pr, cand_report, next_sta, swaps)) =
-                    try_routed_swaps(
-                        db,
-                        arch,
-                        packed,
-                        pr,
-                        sdc,
-                        &report,
-                        std::slice::from_ref(cand),
-                        router_ctx,
-                    )
-                {
-                    *packed = cand_packed;
-                    *pr = cand_pr;
-                    report = cand_report;
-                    *sta = next_sta;
-                    accepted += swaps;
+            // Tier 2: if a batch of >1 LUTs didn't improve or hit congestion, try
+            // the most critical LUTs individually so clean wins are still captured.
+            let mut pass_accepted = 0;
+            if candidates.len() > 1 {
+                for cand in candidates.iter().take(MAX_FALLBACK_LUTS) {
+                    if let Some((cand_packed, cand_pr, cand_report, next_sta, swaps)) =
+                        try_routed_swaps(
+                            db,
+                            arch,
+                            packed,
+                            pr,
+                            sdc,
+                            &report,
+                            std::slice::from_ref(cand),
+                            router_ctx,
+                        )
+                    {
+                        *packed = cand_packed;
+                        *pr = cand_pr;
+                        report = cand_report;
+                        *sta = next_sta;
+                        pass_accepted += swaps;
+                    }
                 }
             }
+            total_accepted += pass_accepted;
+            if pass_accepted == 0 || report.wns_ps >= 0 {
+                break;
+            }
         }
-        Ok(accepted)
+        Ok(total_accepted)
     }
 }
 
@@ -612,6 +627,14 @@ fn plan_local_swaps(
 }
 
 fn routed_timing_improved(next: &TimingReport, prev: &TimingReport) -> bool {
+    if prev.wns_ps < 0 || next.wns_ps < 0 {
+        if next.wns_ps != prev.wns_ps {
+            return next.wns_ps > prev.wns_ps;
+        }
+        return next.worst_reg_period_ps < prev.worst_reg_period_ps
+            || (next.worst_reg_period_ps == prev.worst_reg_period_ps
+                && worst_arrival(next) < worst_arrival(prev));
+    }
     if next.worst_reg_period_ps > prev.worst_reg_period_ps || next.wns_ps < prev.wns_ps {
         return false;
     }
@@ -688,7 +711,7 @@ fn try_routed_swaps(
             &mut cand_pr,
             &dirty_vec,
             &prev_report.net_criticality,
-            &BTreeMap::new(),
+            &prev_report.sink_criticality,
             8,
         )
         .ok()?;

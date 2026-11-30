@@ -165,9 +165,9 @@ fn incremental_timing_repair(
     sdc: &SdcConstraints,
     report: TimingReport,
 ) -> FlowResult<(TimingReport, usize)> {
-    const CRIT_THRESHOLD: u32 = 850;
-    const MAX_REPAIR_NETS: usize = 16;
-    const MAX_REPAIR_FANOUT: usize = 16;
+    const CRIT_THRESHOLD: u32 = 800;
+    const MAX_REPAIR_NETS: usize = 32;
+    const MAX_REPAIR_FANOUT: usize = 64;
 
     if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
         return Ok((report, 0));
@@ -354,7 +354,7 @@ pub fn place_route_and_refine(
     let mut td_place = false;
 
     if effort == Effort::Default {
-        let (report, td_passes) = if initial.wns_ps < 0
+        let (mut report, td_passes) = if initial.wns_ps < 0
             || (initial.worst_reg_period_ps > 0 && best_packed.netlist.cells.len() <= 4000)
         {
             incremental_timing_repair(
@@ -370,6 +370,38 @@ pub fn place_route_and_refine(
         } else {
             (initial, 0)
         };
+        if report.wns_ps < 0 {
+            let pin_swapper = PhysicalPinSwapper::with_library(lib);
+            let mut post_packed = best_packed.clone();
+            let mut post_pr = best_pr.clone();
+            let mut post_sta = StaEngine::default();
+            if let Ok(routed_swaps) = pin_swapper.run_routed_aware_with_ctx(
+                view,
+                arch,
+                &mut post_packed,
+                &mut post_pr,
+                sdc,
+                &mut post_sta,
+                &mut router_ctx,
+            ) && routed_swaps > 0
+                && archcheck(view, arch, &post_packed, &post_pr).is_ok()
+                && let Ok(post_report) =
+                    post_sta.full_analyze(view, arch, &post_packed, &post_pr, sdc)
+                && td_candidate_better(
+                    &post_report,
+                    total_pips(&post_pr),
+                    best_hpwl,
+                    &report,
+                    total_pips(&best_pr),
+                    best_hpwl,
+                )
+            {
+                best_packed = post_packed;
+                best_pr = post_pr;
+                report = post_report;
+                best_pin_swaps += routed_swaps;
+            }
+        }
         route_stats = router_ctx.last_stats();
         timings.refine_ms = t_ref.elapsed().as_millis();
         return Ok(PnrOutcome {
@@ -379,7 +411,7 @@ pub fn place_route_and_refine(
             report,
             initial_reg_fmax,
             initial_wns,
-            pin_swaps: 0,
+            pin_swaps: best_pin_swaps,
             td_place: false,
             td_passes,
             timings,

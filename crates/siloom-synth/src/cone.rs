@@ -38,6 +38,69 @@ pub(crate) fn parse_lut(
     Ok(Some((spec_idx, gate)))
 }
 
+/// Like [`parse_lut`], but allows unused/disconnected `I0..I{n-1}` inputs
+/// (such as Gowin fast-pin-promoted `LUT4` cells where `I0`/`I1` are left
+/// unconnected and the truth table is independent of them).
+pub(crate) fn parse_lut_partial(
+    nl: &Netlist,
+    cell: &Cell,
+    lib: &TechLibrary,
+) -> Result<Option<(usize, Gate)>, String> {
+    let kind = nl.interner.resolve(cell.kind);
+    let Some(spec_idx) = lib.match_lut(kind, |port_name| {
+        cell.ports
+            .iter()
+            .any(|p| p.dir == PortDir::Output && nl.interner.resolve(p.port) == port_name)
+    }) else {
+        return Ok(None);
+    };
+    let spec = &lib.luts[spec_idx];
+    let n = spec.arity;
+    let err = |detail: &str| format!("{} `{}`: {detail}", kind, cell.hier_name);
+    let init = cell
+        .params
+        .get(spec.init_param)
+        .ok_or_else(|| err(&format!("missing {}", spec.init_param)))?;
+    if cell.params.len() != 1 {
+        return Err(err("unsupported LUT parameters"));
+    }
+    let table = parse_init(init, n).ok_or_else(|| err(&format!("invalid {}", spec.init_param)))?;
+    let mut inputs = vec![Signal::Const(ConstBit::Zero); n];
+    let mut seen = vec![false; n];
+    let mut output = None;
+    for pin in &cell.ports {
+        let name = nl.interner.resolve(pin.port);
+        match pin.dir {
+            PortDir::Input => {
+                let i = INPUTS[..n]
+                    .iter()
+                    .position(|&p| p == name)
+                    .ok_or_else(|| err(&format!("unexpected input `{name}`")))?;
+                if seen[i] {
+                    return Err(err(&format!("duplicate input `{name}`")));
+                }
+                seen[i] = true;
+                inputs[i] = pin.signal;
+            }
+            PortDir::Output if name == spec.output_port => {
+                let Signal::Net(net) = pin.signal else {
+                    return Err(err("output is connected to a literal"));
+                };
+                if output.replace(net).is_some() {
+                    return Err(err("duplicate output"));
+                }
+            }
+            _ => return Err(err(&format!("unexpected port `{name}`"))),
+        }
+    }
+    let gate = Gate {
+        inputs,
+        output: output.ok_or_else(|| err("missing output"))?,
+        table,
+    };
+    Ok(Some((spec_idx, gate)))
+}
+
 pub(crate) fn parse_gate(
     nl: &Netlist,
     cell: &Cell,
@@ -99,10 +162,7 @@ fn parse_init(raw: &str, n: usize) -> Option<u16> {
             "b" | "B" => (s, 2),
             _ => return None,
         }
-    } else if raw.bytes().all(|c| matches!(c, b'0' | b'1')) {
-        if raw.len() != width {
-            return None;
-        }
+    } else if raw.len() == width && raw.bytes().all(|c| matches!(c, b'0' | b'1')) {
         (raw, 2)
     } else {
         (raw, 16)

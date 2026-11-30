@@ -288,11 +288,17 @@ impl PlacementTiming {
         (net_crit, filtered)
     }
 
-    /// Compute per-net criticalities (`0..=1000`) from continuous global-placer
+    /// Compute per-net criticalities (`0..=1000`) and per-edge critical
+    /// `(drv_cell, sink_cell, crit)` tuples from continuous global-placer
     /// coordinates `(x * SCALE, y * SCALE)`.
-    pub fn point_criticality(&self, pos: &[(i64, i64)], scale: i64) -> BTreeMap<NetId, u32> {
+    pub fn point_critical_edges(
+        &self,
+        pos: &[(i64, i64)],
+        scale: i64,
+        min_edge_crit: u32,
+    ) -> (BTreeMap<NetId, u32>, Vec<CritEdge>) {
         let half = scale / 2;
-        self.compute_timing_with(
+        let (net_crit, _, edges) = self.compute_timing_with(
             |c| {
                 let &(px, py) = pos.get(c.0 as usize)?;
                 Some(TileCoord {
@@ -300,9 +306,13 @@ impl PlacementTiming {
                     y: ((py + half) / scale).clamp(0, i64::from(u16::MAX)) as u16,
                 })
             },
-            false,
-        )
-        .0
+            true,
+        );
+        let filtered = edges
+            .into_iter()
+            .filter(|&(_, _, c)| c >= min_edge_crit)
+            .collect();
+        (net_crit, filtered)
     }
 
     #[allow(clippy::type_complexity)]
