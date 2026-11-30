@@ -606,6 +606,8 @@ pub fn maybe_phys_remap(
     let mut remapped_nl = orig_nl.clone();
     let changed = PhysicalLutRemapper::default()
         .with_library(lib.clone())
+        .with_threshold(850)
+        .with_lut_delay_ps(950)
         .remap_critical_cones(&mut remapped_nl, &outcome.report)?;
     if !changed {
         return Ok(false);
