@@ -17,6 +17,7 @@ members = [
     "crates/siloom-arch-interchange",
     "crates/siloom-flow",
     "crates/siloom-mcp",
+    "crates/siloom-repro",
     "crates/siloom-cli",
     "xtask",
 ]
@@ -57,6 +58,7 @@ siloom-arch-ecp5 = { version = "0.1.0", path = "crates/siloom-arch-ecp5" }
 siloom-arch-interchange = { version = "0.1.0", path = "crates/siloom-arch-interchange" }
 siloom-flow = { version = "0.1.0", path = "crates/siloom-flow" }
 siloom-mcp = { version = "0.1.0", path = "crates/siloom-mcp" }
+siloom-repro = { version = "0.1.0", path = "crates/siloom-repro" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

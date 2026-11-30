@@ -726,6 +726,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "siloom-repro"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "siloom-ir",
+ "siloom-sta",
+ "thiserror",
+]
+
+[[package]]
 name = "siloom-route"
 version = "0.1.0"
 dependencies = [
