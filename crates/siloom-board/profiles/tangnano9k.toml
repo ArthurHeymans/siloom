@@ -1,0 +1,326 @@
+schema_version = 1
+
+[board]
+name = "tangnano9k"
+revision = "3672"
+part = "GW1NR-LV9QN88PC6/I5"
+package = "QN88P"
+family = "gowin"
+package_aliases = ["QFN88P"]
+
+[package]
+coverage = "complete"
+io_pins = [
+  "3", "4", "5", "6", "7", "8", "9", "10", "11", "13", "14", "15", "16",
+  "17", "18", "19", "20", "25", "26", "27", "28", "29", "30", "31", "32",
+  "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "47", "48",
+  "49", "50", "51", "52", "53", "54", "55", "56", "57", "59", "60", "61",
+  "62", "63", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77",
+  "79", "80", "81", "82", "83", "84", "85", "86", "87", "88",
+]
+non_io_pins = [
+  "1", "2", "12", "21", "22", "23", "24", "43", "44", "45", "46", "58",
+  "64", "65", "66", "67", "78", "89",
+]
+
+[[banks]]
+bank_id = "0"
+vcco_mv = 3300
+pins = []
+notes = "No bonded user I/O pins in QFN88P; carries internal SiP PSRAM pads."
+
+[[banks]]
+bank_id = "1"
+vcco_mv = 3300
+pins = [
+  "48", "49", "50", "51", "52", "53", "54", "55", "56", "57",
+  "59", "60", "61", "62", "63",
+  "68", "69", "70", "71", "72", "73", "74", "75", "76", "77",
+]
+notes = "3.3V rail (VCCO0_1_2_3V3): 27 MHz clock, SPI flash, HDMI TMDS, SPI/RGB LCD."
+
+[[banks]]
+bank_id = "2"
+vcco_mv = 3300
+pins = [
+  "17", "18", "19", "20",
+  "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36",
+  "37", "38", "39", "40", "41", "42", "47",
+]
+notes = "3.3V rail (VCCO0_1_2_3V3): UART, TF card, RGB/SPI LCD, header GPIO."
+
+[[banks]]
+bank_id = "3"
+vcco_mv = 1800
+pins = [
+  "3", "4", "5", "6", "7", "8", "9", "10", "11", "13", "14", "15", "16",
+  "79", "80", "81", "82", "83", "84", "85", "86", "87", "88",
+]
+notes = "1.8V rail (VCCO3_1V8): JTAG, MODE straps, buttons, onboard LEDs, LCD backlight."
+
+# Hard-reserved configuration / debugger pins
+[[reserved]]
+pin = "5"
+reason = "JTAG TMS driven by onboard BL702 debugger"
+severity = "error"
+board_drives = true
+
+[[reserved]]
+pin = "6"
+reason = "JTAG TCK driven by onboard BL702 debugger"
+severity = "error"
+board_drives = true
+
+[[reserved]]
+pin = "7"
+reason = "JTAG TDI driven by onboard BL702 debugger"
+severity = "error"
+board_drives = true
+
+[[reserved]]
+pin = "8"
+reason = "JTAG TDO connected to onboard BL702 debugger"
+severity = "error"
+
+[[reserved]]
+pin = "9"
+reason = "RECONFIG_N configuration reset pin"
+severity = "error"
+
+[[reserved]]
+pin = "87"
+reason = "MODE1 boot configuration strap"
+severity = "error"
+
+[[reserved]]
+pin = "88"
+reason = "MODE0 boot configuration strap"
+severity = "error"
+
+# Shared onboard peripherals (warnings unless explicitly opted in)
+[[reserved]]
+pin = "52"
+reason = "Onboard 27 MHz crystal oscillator input (GCLKT_3)"
+severity = "warning"
+board_drives = true
+
+[[reserved]]
+pin = "3"
+reason = "Onboard user button S1"
+severity = "warning"
+
+[[reserved]]
+pin = "4"
+reason = "Onboard user button S2 (dual-purpose JTAGSEL_N)"
+severity = "warning"
+
+[[reserved]]
+pin = "10"
+reason = "Onboard active-low user LED 0 (GCLKT_6)"
+severity = "warning"
+
+[[reserved]]
+pin = "11"
+reason = "Onboard active-low user LED 1"
+severity = "warning"
+
+[[reserved]]
+pin = "13"
+reason = "Onboard active-low user LED 2"
+severity = "warning"
+
+[[reserved]]
+pin = "14"
+reason = "Onboard active-low user LED 3"
+severity = "warning"
+
+[[reserved]]
+pin = "15"
+reason = "Onboard active-low user LED 4"
+severity = "warning"
+
+[[reserved]]
+pin = "16"
+reason = "Onboard active-low user LED 5"
+severity = "warning"
+
+[[reserved]]
+pin = "17"
+reason = "USB-UART TX to onboard BL702"
+severity = "warning"
+
+[[reserved]]
+pin = "18"
+reason = "USB-UART RX from onboard BL702"
+severity = "warning"
+board_drives = true
+
+[[reserved]]
+pin = "59"
+reason = "Onboard SPI flash CLK (MCLK)"
+severity = "warning"
+
+[[reserved]]
+pin = "60"
+reason = "Onboard SPI flash CS_N (MCS_N)"
+severity = "warning"
+
+[[reserved]]
+pin = "61"
+reason = "Onboard SPI flash MOSI (MO)"
+severity = "warning"
+
+[[reserved]]
+pin = "62"
+reason = "Onboard SPI flash MISO (MI)"
+severity = "warning"
+
+[[reserved]]
+pin = "36"
+reason = "Onboard microSD/TF card CLK"
+severity = "warning"
+
+[[reserved]]
+pin = "37"
+reason = "Onboard microSD/TF card MOSI"
+severity = "warning"
+
+[[reserved]]
+pin = "38"
+reason = "Onboard microSD/TF card CS_N"
+severity = "warning"
+
+[[reserved]]
+pin = "39"
+reason = "Onboard microSD/TF card MISO"
+severity = "warning"
+
+[[reserved]]
+pin = "68"
+reason = "HDMI TMDS CLK- (shared with RGB LCD)"
+severity = "warning"
+
+[[reserved]]
+pin = "69"
+reason = "HDMI TMDS CLK+ (shared with RGB LCD)"
+severity = "warning"
+
+[[reserved]]
+pin = "70"
+reason = "HDMI TMDS D0- (shared with RGB LCD)"
+severity = "warning"
+
+[[reserved]]
+pin = "71"
+reason = "HDMI TMDS D0+ (shared with RGB LCD)"
+severity = "warning"
+
+[[reserved]]
+pin = "72"
+reason = "HDMI TMDS D1- (shared with RGB LCD)"
+severity = "warning"
+
+[[reserved]]
+pin = "73"
+reason = "HDMI TMDS D1+ (shared with RGB LCD)"
+severity = "warning"
+
+[[reserved]]
+pin = "74"
+reason = "HDMI TMDS D2- (shared with RGB LCD)"
+severity = "warning"
+
+[[reserved]]
+pin = "75"
+reason = "HDMI TMDS D2+ (shared with RGB LCD)"
+severity = "warning"
+
+[[reserved]]
+pin = "33"
+reason = "RGB LCD DE control signal"
+severity = "warning"
+
+[[reserved]]
+pin = "34"
+reason = "RGB LCD VSYNC control signal"
+severity = "warning"
+
+[[reserved]]
+pin = "35"
+reason = "RGB LCD pixel clock"
+severity = "warning"
+
+[[reserved]]
+pin = "40"
+reason = "RGB LCD HSYNC control signal"
+severity = "warning"
+
+[[reserved]]
+pin = "41"
+reason = "RGB LCD blue data B4"
+severity = "warning"
+
+[[reserved]]
+pin = "42"
+reason = "RGB LCD blue data B3"
+severity = "warning"
+
+[[reserved]]
+pin = "51"
+reason = "RGB LCD red data R4"
+severity = "warning"
+
+[[reserved]]
+pin = "53"
+reason = "RGB LCD green data G7"
+severity = "warning"
+
+[[reserved]]
+pin = "54"
+reason = "RGB LCD green data G6"
+severity = "warning"
+
+[[reserved]]
+pin = "55"
+reason = "RGB LCD green data G5"
+severity = "warning"
+
+[[reserved]]
+pin = "56"
+reason = "RGB LCD green data G4"
+severity = "warning"
+
+[[reserved]]
+pin = "57"
+reason = "RGB LCD green data G3"
+severity = "warning"
+
+[[reserved]]
+pin = "47"
+reason = "SPI LCD reset"
+severity = "warning"
+
+[[reserved]]
+pin = "48"
+reason = "SPI LCD chip select"
+severity = "warning"
+
+[[reserved]]
+pin = "49"
+reason = "SPI LCD register select"
+severity = "warning"
+
+[[reserved]]
+pin = "76"
+reason = "SPI LCD clock"
+severity = "warning"
+
+[[reserved]]
+pin = "77"
+reason = "SPI LCD MOSI"
+severity = "warning"
+
+[[reserved]]
+pin = "86"
+reason = "LCD backlight PWM (1.8V bank 3)"
+severity = "warning"

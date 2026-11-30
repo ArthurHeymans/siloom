@@ -600,6 +600,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "siloom-board"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "siloom-cli"
 version = "0.1.0"
 dependencies = [

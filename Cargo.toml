@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/siloom-ir",
+    "crates/siloom-board",
     "crates/siloom-physdb",
     "crates/siloom-archive",
     "crates/siloom-sta",
@@ -40,6 +41,7 @@ syn = { version = "2", features = ["full", "visit"] }
 toml = "0.9"
 
 siloom-ir = { version = "0.1.0", path = "crates/siloom-ir" }
+siloom-board = { version = "0.1.0", path = "crates/siloom-board" }
 siloom-physdb = { version = "0.1.0", path = "crates/siloom-physdb" }
 siloom-archive = { version = "0.1.0", path = "crates/siloom-archive" }
 siloom-sta = { version = "0.1.0", path = "crates/siloom-sta" }
