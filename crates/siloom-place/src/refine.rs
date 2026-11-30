@@ -888,6 +888,7 @@ impl RelocCtx<'_, '_> {
                         }
                     }
                 }
+                let mut crit_box: Option<(u16, u16, u16, u16)> = None;
                 if !crit_edges.edges.is_empty() {
                     for &ei in &crit_edges.by_unit[i] {
                         let (drv, sink, w) = crit_edges.edges[ei];
@@ -899,6 +900,12 @@ impl RelocCtx<'_, '_> {
                         if let Some(p) = self.coord(state, other) {
                             px.push((p.x, w));
                             py.push((p.y, w));
+                            crit_box = Some(match crit_box {
+                                Some((x0, x1, y0, y1)) => {
+                                    (x0.min(p.x), x1.max(p.x), y0.min(p.y), y1.max(p.y))
+                                }
+                                None => (p.x, p.x, p.y, p.y),
+                            });
                         }
                     }
                 }
@@ -909,52 +916,65 @@ impl RelocCtx<'_, '_> {
                     x: weighted_median(&mut px),
                     y: weighted_median(&mut py),
                 };
-                let mut scanned = 0usize;
+                let crit_mid = crit_box.map(|(x0, x1, y0, y1)| TileCoord {
+                    x: u16::midpoint(x0, x1),
+                    y: u16::midpoint(y0, y1),
+                });
                 type TightenKey = (i64, i32, i64, i64);
                 let mut best: Option<(TightenKey, BelId, Option<usize>)> = None;
-                for bel in self.nearby_bels(target, 6) {
-                    let partner = self.root_at(state, bel);
-                    touched_cells.clear();
-                    touched_cells.extend(self.ctx.units[i].cells());
-                    if let Some(j) = partner {
-                        touched_cells.extend(self.ctx.units[j].cells());
-                    }
-                    let (before_wns, before_tns) =
-                        pt.local_cells_slack(&snap, state, &self.ctx.coords, &touched_cells);
-                    let tried = if let Some(j) = partner {
-                        self.try_swap(state, crit_edges, trial, i, j)?
-                    } else {
-                        self.try_move(state, crit_edges, trial, i, bel)?
-                    };
-                    if !tried {
+                let origins = [
+                    (Some(target), 6i32, MAX_CANDIDATES),
+                    (crit_mid.filter(|&m| m != target), 4i32, 32usize),
+                ];
+                for (origin_opt, radius, limit) in origins {
+                    let Some(origin) = origin_opt else {
                         continue;
-                    }
-                    scanned += 1;
-                    let delta = self.score_trial(state, trial, weights, costs, crit_edges);
-                    let (after_wns, after_tns) =
-                        pt.local_cells_slack(&snap, state, &self.ctx.coords, &touched_cells);
-                    let dwns = after_wns.saturating_sub(before_wns);
-                    let dtns = after_tns.saturating_sub(before_tns);
-                    let max_pos_delta = if before_wns < 500 && dwns > 0 {
-                        (i64::from(dwns) * 16).min(8_000)
-                    } else if before_wns < 500 && dwns == 0 && dtns > 0 {
-                        (dtns * 4).min(2_000)
-                    } else {
-                        -1
                     };
-                    let acceptable =
-                        (dwns >= 0 && dtns >= 0 && delta < 0) || (delta <= max_pos_delta);
-                    let score = i64::from(dwns) * 32 + dtns.clamp(-4_000, 4_000) * 4 - delta;
-                    let key = (score, dwns, dtns, -delta);
-                    if acceptable
-                        && best.is_none_or(|(bk, _, _)| key > bk)
-                        && self.legal_trial(state, trial)
-                    {
-                        best = Some((key, bel, partner));
-                    }
-                    state.rollback(&mut trial.journal);
-                    if scanned == MAX_CANDIDATES {
-                        break;
+                    let mut scanned = 0usize;
+                    for bel in self.nearby_bels(origin, radius) {
+                        let partner = self.root_at(state, bel);
+                        touched_cells.clear();
+                        touched_cells.extend(self.ctx.units[i].cells());
+                        if let Some(j) = partner {
+                            touched_cells.extend(self.ctx.units[j].cells());
+                        }
+                        let (before_wns, before_tns) =
+                            pt.local_cells_slack(&snap, state, &self.ctx.coords, &touched_cells);
+                        let tried = if let Some(j) = partner {
+                            self.try_swap(state, crit_edges, trial, i, j)?
+                        } else {
+                            self.try_move(state, crit_edges, trial, i, bel)?
+                        };
+                        if !tried {
+                            continue;
+                        }
+                        scanned += 1;
+                        let delta = self.score_trial(state, trial, weights, costs, crit_edges);
+                        let (after_wns, after_tns) =
+                            pt.local_cells_slack(&snap, state, &self.ctx.coords, &touched_cells);
+                        let dwns = after_wns.saturating_sub(before_wns);
+                        let dtns = after_tns.saturating_sub(before_tns);
+                        let max_pos_delta = if before_wns < 500 && dwns > 0 {
+                            (i64::from(dwns) * 16).min(8_000)
+                        } else if before_wns < 500 && dwns == 0 && dtns > 0 {
+                            (dtns * 4).min(2_000)
+                        } else {
+                            -1
+                        };
+                        let acceptable =
+                            (dwns >= 0 && dtns >= 0 && delta < 0) || (delta <= max_pos_delta);
+                        let score = i64::from(dwns) * 32 + dtns.clamp(-4_000, 4_000) * 4 - delta;
+                        let key = (score, dwns, dtns, -delta);
+                        if acceptable
+                            && best.is_none_or(|(bk, _, _)| key > bk)
+                            && self.legal_trial(state, trial)
+                        {
+                            best = Some((key, bel, partner));
+                        }
+                        state.rollback(&mut trial.journal);
+                        if scanned == limit {
+                            break;
+                        }
                     }
                 }
                 if let Some((_, bel, partner)) = best {

@@ -170,7 +170,7 @@ fn incremental_timing_repair(
     const MAX_REPAIR_NETS: usize = 32;
     const MAX_REPAIR_FANOUT: usize = 64;
     const MAX_FALLBACK_NETS: usize = 8;
-    const MAX_PASSES: usize = 2;
+    const MAX_PASSES: usize = 5;
 
     if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
         return Ok((report, 0));
@@ -203,7 +203,7 @@ fn incremental_timing_repair(
                 &dirty,
                 &report.net_criticality,
                 &report.sink_criticality,
-                6,
+                10,
             )
             .is_ok()
             && archcheck(view, arch, packed, &cand).is_ok()
@@ -240,7 +240,7 @@ fn incremental_timing_repair(
                     std::slice::from_ref(&nid),
                     &report.net_criticality,
                     &report.sink_criticality,
-                    6,
+                    10,
                 )
                 .is_ok()
                 && archcheck(view, arch, packed, &single).is_ok()
@@ -414,7 +414,7 @@ pub fn place_route_and_refine(
 
     if effort == Effort::Default {
         let pin_swapper = PhysicalPinSwapper::with_library(lib);
-        let (mut report, td_passes) = if initial.wns_ps < 0
+        let (mut report, mut td_passes) = if initial.wns_ps < 0
             || (initial.worst_reg_period_ps > 0 && best_packed.netlist.cells.len() <= 4000)
         {
             incremental_timing_repair(
@@ -459,6 +459,20 @@ pub fn place_route_and_refine(
                 best_pr = post_pr;
                 report = post_report;
                 best_pin_swaps += routed_swaps;
+                if report.wns_ps < 0 {
+                    let (rep, extra) = incremental_timing_repair(
+                        view,
+                        arch,
+                        &best_packed,
+                        &mut best_pr,
+                        &mut router_ctx,
+                        &mut sta,
+                        sdc,
+                        report,
+                    )?;
+                    report = rep;
+                    td_passes += extra;
+                }
             }
         }
         // If still failing timing, run a single closed-loop routed-timing

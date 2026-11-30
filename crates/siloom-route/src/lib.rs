@@ -37,7 +37,7 @@ fn full_crit_cap(iter: usize) -> i64 {
 /// Iteration-dependent criticality cap for bounded incremental repair.
 #[inline]
 fn incremental_crit_cap(iter: usize) -> i64 {
-    (950 - 30 * iter as i64).max(800)
+    (980 - 20 * iter as i64).max(860)
 }
 
 /// Expanding per-net bounding-box margin by PathFinder iteration.
@@ -1410,25 +1410,47 @@ impl RouterCtx {
             }
         }
 
-        // Start with a strong present-congestion penalty so incremental rip-up routes
-        // around already-committed (especially high-fanout/global) nets instead of
-        // triggering chip-wide rip-up cascades.
-        let mut pres_fac_fp: i64 = COST_SCALE * 8;
+        // Start with a moderate present-congestion penalty (`4x`) so `crit >= 950`
+        // dirty nets can step onto low-criticality occupants' `X0`/`X2` wires while
+        // still avoiding protected high-fanout nets (`256x` history). On `iter > 0`,
+        // reroute conflicted nets least-critical first so non-critical occupants
+        // vacate contested wires and critical nets keep their direct paths.
+        let mut pres_fac_fp: i64 = COST_SCALE * 4;
         let mut routed_count = 0usize;
+        let mut conflict_order: Vec<usize> = (0..nets.len()).collect();
+        conflict_order.sort_by_key(|&idx| (nets[idx].crit, nets[idx].id));
         for iter in 0..max_iters {
             let crit_cap = incremental_crit_cap(iter);
-            for spec in &nets {
-                if self.state.needs_reroute(spec.id) {
-                    self.state.reroute(
-                        &graph,
-                        &self.delay_table,
-                        spec,
-                        pres_fac_fp,
-                        crit_cap,
-                        &mut self.scratch,
-                        iter,
-                    )?;
-                    routed_count += 1;
+            if iter == 0 {
+                for spec in &nets {
+                    if self.state.needs_reroute(spec.id) {
+                        self.state.reroute(
+                            &graph,
+                            &self.delay_table,
+                            spec,
+                            pres_fac_fp,
+                            crit_cap,
+                            &mut self.scratch,
+                            iter,
+                        )?;
+                        routed_count += 1;
+                    }
+                }
+            } else {
+                for &idx in &conflict_order {
+                    let spec = &nets[idx];
+                    if self.state.needs_reroute(spec.id) {
+                        self.state.reroute(
+                            &graph,
+                            &self.delay_table,
+                            spec,
+                            pres_fac_fp,
+                            crit_cap,
+                            &mut self.scratch,
+                            iter,
+                        )?;
+                        routed_count += 1;
+                    }
                 }
             }
             if self.state.update_history() == 0 {
