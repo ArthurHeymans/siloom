@@ -66,14 +66,62 @@ impl TechLibrary {
     pub fn generic() -> Self {
         Self {
             luts: vec![
-                LutSpec { kind: "LUT1", arity: 1, output_port: "F", init_param: "INIT", family: "generic_f" },
-                LutSpec { kind: "LUT2", arity: 2, output_port: "F", init_param: "INIT", family: "generic_f" },
-                LutSpec { kind: "LUT3", arity: 3, output_port: "F", init_param: "INIT", family: "generic_f" },
-                LutSpec { kind: "LUT4", arity: 4, output_port: "F", init_param: "INIT", family: "generic_f" },
-                LutSpec { kind: "LUT1", arity: 1, output_port: "O", init_param: "INIT", family: "generic_o" },
-                LutSpec { kind: "LUT2", arity: 2, output_port: "O", init_param: "INIT", family: "generic_o" },
-                LutSpec { kind: "LUT3", arity: 3, output_port: "O", init_param: "INIT", family: "generic_o" },
-                LutSpec { kind: "LUT4", arity: 4, output_port: "O", init_param: "INIT", family: "generic_o" },
+                LutSpec {
+                    kind: "LUT1",
+                    arity: 1,
+                    output_port: "F",
+                    init_param: "INIT",
+                    family: "generic_f",
+                },
+                LutSpec {
+                    kind: "LUT2",
+                    arity: 2,
+                    output_port: "F",
+                    init_param: "INIT",
+                    family: "generic_f",
+                },
+                LutSpec {
+                    kind: "LUT3",
+                    arity: 3,
+                    output_port: "F",
+                    init_param: "INIT",
+                    family: "generic_f",
+                },
+                LutSpec {
+                    kind: "LUT4",
+                    arity: 4,
+                    output_port: "F",
+                    init_param: "INIT",
+                    family: "generic_f",
+                },
+                LutSpec {
+                    kind: "LUT1",
+                    arity: 1,
+                    output_port: "O",
+                    init_param: "INIT",
+                    family: "generic_o",
+                },
+                LutSpec {
+                    kind: "LUT2",
+                    arity: 2,
+                    output_port: "O",
+                    init_param: "INIT",
+                    family: "generic_o",
+                },
+                LutSpec {
+                    kind: "LUT3",
+                    arity: 3,
+                    output_port: "O",
+                    init_param: "INIT",
+                    family: "generic_o",
+                },
+                LutSpec {
+                    kind: "LUT4",
+                    arity: 4,
+                    output_port: "O",
+                    init_param: "INIT",
+                    family: "generic_o",
+                },
             ],
             flops: vec![FlopSchema {
                 kind_prefix: "DFF",
@@ -82,10 +130,30 @@ impl TechLibrary {
                 clk_port: "CLK",
             }],
             comb_cells: vec![
-                CombCellSpec { kind: "IBUF", inputs: &["I"], output: "O", table: 0b10 },
-                CombCellSpec { kind: "OBUF", inputs: &["I"], output: "O", table: 0b10 },
-                CombCellSpec { kind: "VCC", inputs: &[], output: "V", table: 1 },
-                CombCellSpec { kind: "GND", inputs: &[], output: "G", table: 0 },
+                CombCellSpec {
+                    kind: "IBUF",
+                    inputs: &["I"],
+                    output: "O",
+                    table: 0b10,
+                },
+                CombCellSpec {
+                    kind: "OBUF",
+                    inputs: &["I"],
+                    output: "O",
+                    table: 0b10,
+                },
+                CombCellSpec {
+                    kind: "VCC",
+                    inputs: &[],
+                    output: "V",
+                    table: 1,
+                },
+                CombCellSpec {
+                    kind: "GND",
+                    inputs: &[],
+                    output: "G",
+                    table: 0,
+                },
             ],
         }
     }

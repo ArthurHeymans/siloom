@@ -98,10 +98,7 @@ fn parse_inout_port_line(line: &str) -> Option<(&str, String, String, String)> {
         rest = rest[close + 1..].trim_start();
     }
 
-    let name_len = rest
-        .bytes()
-        .take_while(|&b| is_ident_char(b))
-        .count();
+    let name_len = rest.bytes().take_while(|&b| is_ident_char(b)).count();
     if name_len == 0 {
         return None;
     }
@@ -188,7 +185,9 @@ pub fn rewrite_inout_source_with_children(
             };
             out_lines.push(format!("{indent}input wire {r}{name}{IN_SUFFIX},"));
             out_lines.push(format!("{indent}output wire {r}{name}{OUT_SUFFIX},"));
-            out_lines.push(format!("{indent}output wire {r}{name}{OE_SUFFIX}{trailing}"));
+            out_lines.push(format!(
+                "{indent}output wire {r}{name}{OE_SUFFIX}{trailing}"
+            ));
             inout_ports.push(name);
             continue;
         }

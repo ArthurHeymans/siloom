@@ -128,7 +128,11 @@ impl InterchangeDevice {
                     pp.pin_name, pp.bel_id
                 )));
             }
-            if self.pin_to_bel.insert(pp.pin_name.clone(), pp.bel_id).is_some() {
+            if self
+                .pin_to_bel
+                .insert(pp.pin_name.clone(), pp.bel_id)
+                .is_some()
+            {
                 return Err(InterchangeError::InvalidDevice(format!(
                     "duplicate package pin `{}`",
                     pp.pin_name
@@ -317,11 +321,7 @@ impl InterchangeDevice {
         }
         let package = {
             let p = root.get_text(7)?;
-            if p.is_empty() {
-                "VSVA2197".into()
-            } else {
-                p
-            }
+            if p.is_empty() { "VSVA2197".into() } else { p }
         };
 
         let mut str_list: Vec<String> = Vec::new();
@@ -864,7 +864,8 @@ impl InterchangeDevice {
                             }
                             rpins.insert(p.into(), w);
                         }
-                        let dout = add_node(&mut nodes, &tile_name, "RAMB_DOUTADOUT0".into(), coord);
+                        let dout =
+                            add_node(&mut nodes, &tile_name, "RAMB_DOUTADOUT0".into(), coord);
                         for &t in &tracks {
                             add_pip(&mut nodes, &mut pips, &tile_name, dout, t, 75, 110);
                         }
@@ -945,7 +946,8 @@ impl InterchangeDevice {
             package_pins,
             pin_to_bel: HashMap::new(),
         };
-        dev.rebuild_indices().expect("synthetic grid has valid pins");
+        dev.rebuild_indices()
+            .expect("synthetic grid has valid pins");
         dev
     }
 }

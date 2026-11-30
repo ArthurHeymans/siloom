@@ -21,3 +21,6 @@ rmpv.workspace = true
 [dev-dependencies]
 siloom-place.workspace = true
 siloom-route.workspace = true
+
+[lints]
+workspace = true

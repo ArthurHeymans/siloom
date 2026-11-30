@@ -113,8 +113,7 @@ impl SdcConstraints {
                                 {
                                     return Err(SdcError::Malformed(line.to_owned()));
                                 }
-                                let clean = parts[1]
-                                    .trim_matches(|c| matches!(c, '{' | '}' | '"'));
+                                let clean = parts[1].trim_matches(|c| matches!(c, '{' | '}' | '"'));
                                 if clean.is_empty() {
                                     return Err(SdcError::Malformed(line.to_owned()));
                                 }
@@ -133,10 +132,9 @@ impl SdcConstraints {
                         }
                         i += 1;
                     }
-                    let period_ps = (period_ns
-                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?
-                        * 1000.0)
-                        .round() as i32;
+                    let period_ps =
+                        (period_ns.ok_or_else(|| SdcError::Malformed(line.to_owned()))? * 1000.0)
+                            .round() as i32;
                     let tgt = target.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
                     let clk_name = name.unwrap_or_else(|| tgt.clone());
                     out.clocks.insert(
@@ -241,21 +239,19 @@ impl StaEngine {
             return Ok(HashMap::new());
         };
         let drv_port = packed.physical_pin(drv.cell, netlist.interner.resolve(drv.port));
-        let drv_wire = db
-            .bel_pin_wire(drv_bel, drv_port)
-            .ok_or_else(|| StaError::MissingBelPin {
-                cell: drv.cell,
-                pin: drv_port.to_owned(),
-            })?;
+        let drv_wire =
+            db.bel_pin_wire(drv_bel, drv_port)
+                .ok_or_else(|| StaError::MissingBelPin {
+                    cell: drv.cell,
+                    pin: drv_port.to_owned(),
+                })?;
 
         let mut adj: HashMap<WireId, Vec<(WireId, DelayPair)>> = HashMap::new();
         if let Some(pips) = pr.net_pips.get(&net_id) {
             for &pip_id in pips {
-                if let (Some(src), Some(dst), Some(delay)) = (
-                    db.pip_src(pip_id),
-                    db.pip_dst(pip_id),
-                    db.pip_delay(pip_id),
-                ) {
+                if let (Some(src), Some(dst), Some(delay)) =
+                    (db.pip_src(pip_id), db.pip_dst(pip_id), db.pip_delay(pip_id))
+                {
                     adj.entry(src).or_default().push((dst, delay));
                 }
             }
@@ -419,7 +415,10 @@ fn resolve_clocks_internal(
             && let (Some(in_n), Some(out_n)) =
                 (find_port_net(cell, in_name), find_port_net(cell, out_name))
         {
-            clk_edges.entry(in_n).or_default().push((out_n, 1, 1, false));
+            clk_edges
+                .entry(in_n)
+                .or_default()
+                .push((out_n, 1, 1, false));
         }
         for (in_name, out_name, mul, den) in arch.generated_clocks(kind, &cell.params) {
             if mul == 0 || den == 0 {
@@ -562,7 +561,8 @@ impl StaEngine {
             let out_port = netlist.interner.resolve(drv.port);
             if arch.is_timing_endpoint(netlist, dcell) {
                 if !arch.is_io_endpoint(netlist, dcell) {
-                    reg_drv_arr[nid.0 as usize] = Some(arch.cell_delay(dkind, "CLK", out_port).max.0);
+                    reg_drv_arr[nid.0 as usize] =
+                        Some(arch.cell_delay(dkind, "CLK", out_port).max.0);
                 }
                 continue;
             }
@@ -631,9 +631,7 @@ impl StaEngine {
                         let eff_max = arr_max + setup;
                         worst_path_max = worst_path_max.max(eff_max);
                         let mut is_reg_to_reg = false;
-                        if !is_io
-                            && let Some(reg_drv) = reg_drv_arr[nid.0 as usize]
-                        {
+                        if !is_io && let Some(reg_drv) = reg_drv_arr[nid.0 as usize] {
                             let full_drv = self.driver_arrival_max.get(&nid).map_or(0, |d| d.0);
                             let wire_d = (arr_max - full_drv).max(0);
                             let reg_eff_max = reg_drv + wire_d + setup;
@@ -950,12 +948,12 @@ impl TimingEngine for StaEngine {
                 let lport = netlist.interner.resolve(user.port);
                 let pport = packed.physical_pin(user.cell, lport);
                 let route_d = if let Some(&u_bel) = pr.cell_to_bel.get(&user.cell) {
-                    let u_wire = db
-                        .bel_pin_wire(u_bel, pport)
-                        .ok_or_else(|| StaError::MissingBelPin {
-                            cell: user.cell,
-                            pin: pport.to_owned(),
-                        })?;
+                    let u_wire =
+                        db.bel_pin_wire(u_bel, pport)
+                            .ok_or_else(|| StaError::MissingBelPin {
+                                cell: user.cell,
+                                pin: pport.to_owned(),
+                            })?;
                     wire_delays.get(&u_wire).copied().unwrap_or_default()
                 } else {
                     DelayPair::default()
@@ -1007,7 +1005,9 @@ mod tests {
         let pr = PlacedRouted::default();
         let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
         let mut sta = StaEngine::default();
-        let err = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap_err();
+        let err = sta
+            .full_analyze(&db, &arch, &packed, &pr, &sdc)
+            .unwrap_err();
         assert!(matches!(err, StaError::CombinationalLoop(_)));
     }
 
@@ -1056,8 +1056,8 @@ mod tests {
 
         let packed = PackedDesign::from_netlist(nl);
         let pr = PlacedRouted::default();
-        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 definitely_not_clk")
-            .unwrap();
+        let sdc =
+            SdcConstraints::parse_subset("create_clock -period 10.0 definitely_not_clk").unwrap();
         let mut sta = StaEngine::default();
         let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
         assert_eq!(rep.unmatched_clocks, vec!["definitely_not_clk"]);
@@ -1331,8 +1331,8 @@ mod tests {
         let packed = PackedDesign::from_netlist(nl);
         let pr = PlacedRouted::default();
         // 20ns input clock -> 2x PLL -> 10ns (10_000 ps) derived clock.
-        let sdc = SdcConstraints::parse_subset("create_clock -period 20.0 -name sys clk_in")
-            .unwrap();
+        let sdc =
+            SdcConstraints::parse_subset("create_clock -period 20.0 -name sys clk_in").unwrap();
         let mut sta = StaEngine::default();
         let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
 
@@ -1423,7 +1423,11 @@ mod tests {
         let mut sta = StaEngine::default();
         let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
         // Zero mul/den must be ignored, leaving downstream DFF on z0/z1 unconstrained.
-        assert!(!rep.derived_clocks.keys().any(|k| k.ends_with("->z0") || k.ends_with("->z1")));
+        assert!(
+            !rep.derived_clocks
+                .keys()
+                .any(|k| k.ends_with("->z0") || k.ends_with("->z1"))
+        );
         assert!(rep.unconstrained_endpoints >= 1);
     }
 

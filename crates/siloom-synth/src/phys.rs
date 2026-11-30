@@ -111,11 +111,7 @@ impl PhysicalLutRemapper {
                     _ => None,
                 })
                 .collect();
-            let crit = report
-                .net_criticality
-                .get(&out_net)
-                .copied()
-                .unwrap_or(0);
+            let crit = report.net_criticality.get(&out_net).copied().unwrap_or(0);
             if crit >= self.criticality_threshold {
                 remappable[cell.id.0 as usize] = true;
                 worklist.push(cell.id);
@@ -144,7 +140,12 @@ impl PhysicalLutRemapper {
             .collect();
 
         let Some(mapped) = AigLutMapper::with_library(self.library.clone())
-            .map_with_arrivals_masked(netlist, &arrivals_ps, self.lut_delay_ps, Some(&remappable))?
+            .map_with_arrivals_masked(
+                netlist,
+                &arrivals_ps,
+                self.lut_delay_ps,
+                Some(&remappable),
+            )?
         else {
             return Ok(false);
         };
@@ -368,9 +369,7 @@ impl PhysicalPinSwapper {
             // Propagate updated arrival time to `nid`.
             let cell = &packed.netlist.cells[cid.0 as usize];
             let kind = packed.netlist.interner.resolve(cell.kind);
-            let out_port = packed
-                .netlist
-                .nets[ni]
+            let out_port = packed.netlist.nets[ni]
                 .driver
                 .as_ref()
                 .map_or("", |d| packed.netlist.interner.resolve(d.port));
@@ -763,7 +762,8 @@ impl PhysicalPinSwapper {
             let Some(&bel) = pr.cell_to_bel.get(&id) else {
                 continue;
             };
-            let Ok(Some((spec_idx, gate))) = parse_lut_partial(&packed.netlist, cell, &self.library)
+            let Ok(Some((spec_idx, gate))) =
+                parse_lut_partial(&packed.netlist, cell, &self.library)
             else {
                 continue;
             };
@@ -1145,8 +1145,13 @@ fn try_routed_swaps(
     let cand_report = trial_sta
         .full_analyze(db, arch, &cand_packed, &cand_pr, sdc)
         .ok()?;
-    routed_timing_improved(&cand_report, prev_report)
-        .then_some((cand_packed, cand_pr, cand_report, trial_sta, total_swaps))
+    routed_timing_improved(&cand_report, prev_report).then_some((
+        cand_packed,
+        cand_pr,
+        cand_report,
+        trial_sta,
+        total_swaps,
+    ))
 }
 
 fn worst_arrival(report: &TimingReport) -> i32 {

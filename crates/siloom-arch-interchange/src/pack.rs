@@ -2,7 +2,9 @@
 //! XDC `PACKAGE_PIN` constraints, locks top-level I/O buffers to `IOB` BELs,
 //! and packs `LUT` + `FDRE`/`FDSE`/`FDCE`/`FDPE` pairs into slice clusters.
 
-use crate::arch::{is_interchange_ff, is_interchange_io, is_interchange_lut, is_supported_primitive};
+use crate::arch::{
+    is_interchange_ff, is_interchange_io, is_interchange_lut, is_supported_primitive,
+};
 use crate::device::InterchangeDevice;
 use crate::xdc::InterchangeXdc;
 use siloom_ir::{CellId, NetId, Netlist, Signal};
@@ -77,9 +79,7 @@ impl Packer for InterchangePacker<'_> {
         let mut bel_claimed: HashMap<BelId, CellId> = HashMap::new();
         for (port_name, pin_name) in &self.xdc.port_to_pin {
             let bel_id = self.device.pin_bel(pin_name).map_err(|e| {
-                PackError::Failed(format!(
-                    "constraint for port `{port_name}` failed: {e}"
-                ))
+                PackError::Failed(format!("constraint for port `{port_name}` failed: {e}"))
             })?;
             if db.bel_kind(bel_id) != Some("IOB") {
                 return Err(PackError::Failed(format!(
@@ -124,7 +124,9 @@ impl Packer for InterchangePacker<'_> {
                 if clustered.contains(&u.cell) || packed.fixed_bels.contains_key(&u.cell) {
                     return None;
                 }
-                let uk = netlist.interner.resolve(netlist.cells[u.cell.0 as usize].kind);
+                let uk = netlist
+                    .interner
+                    .resolve(netlist.cells[u.cell.0 as usize].kind);
                 let up = netlist.interner.resolve(u.port);
                 (is_interchange_ff(uk) && up == "D").then_some(u.cell)
             });
@@ -173,9 +175,11 @@ fn find_io_cell_for_port(
     }
 
     // Fallback: match an I/O cell whose hierarchical name matches the port name.
-    if let Some(cell) = nl.cells.iter().find(|c| {
-        is_interchange_io(nl.interner.resolve(c.kind)) && c.hier_name == port_name
-    }) {
+    if let Some(cell) = nl
+        .cells
+        .iter()
+        .find(|c| is_interchange_io(nl.interner.resolve(c.kind)) && c.hier_name == port_name)
+    {
         return Ok(cell.id);
     }
 

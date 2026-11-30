@@ -486,7 +486,8 @@ impl PlacementTiming {
             let mut best: Option<i32> = None;
             for f in &self.comb_fanin[ni] {
                 if let Some(in_arr) = arr[f.in_net.0 as usize] {
-                    let w_ps = self.est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
+                    let w_ps =
+                        self.est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
                     let cand = in_arr + w_ps + f.cell_arc_ps;
                     best = Some(best.map_or(cand, |b| b.max(cand)));
                 }
@@ -536,7 +537,8 @@ impl PlacementTiming {
             req[ni] = r;
             if r < i32::MAX {
                 for f in &self.comb_fanin[ni] {
-                    let w_ps = self.est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
+                    let w_ps =
+                        self.est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
                     let in_req = r - f.cell_arc_ps - w_ps;
                     req[f.in_net.0 as usize] = req[f.in_net.0 as usize].min(in_req);
                 }

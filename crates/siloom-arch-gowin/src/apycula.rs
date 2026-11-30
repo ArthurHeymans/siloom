@@ -185,7 +185,15 @@ const fn wl(
     o: &'static str,
     s0: &'static str,
 ) -> WideLutBel {
-    WideLutBel { kind, name, z, i0, i1, o, s0 }
+    WideLutBel {
+        kind,
+        name,
+        z,
+        i0,
+        i1,
+        o,
+        s0,
+    }
 }
 
 /// Wide-LUT mux BELs, pins and `z` exactly as nextpnr `gowin_arch_gen.py`
@@ -216,7 +224,10 @@ fn dsp_bel_spec(bname: &str) -> Option<(&'static str, u16)> {
             let mac = u16::from(b[0] - b'0');
             let idx = u16::from(b[1] - b'0');
             if mac < 2 && idx < 4 {
-                return Some(("MULT9X9", crate::DSP_BASE_Z + mac * 32 + (idx / 2) * 4 + (idx % 2) + 1));
+                return Some((
+                    "MULT9X9",
+                    crate::DSP_BASE_Z + mac * 32 + (idx / 2) * 4 + (idx % 2) + 1,
+                ));
             }
         }
     } else if let Some(rest) = bname.strip_prefix("MULT18X18") {
@@ -304,12 +315,12 @@ impl GowinDevice {
         let pkg = as_str(&part_tup[0], "package")?.to_owned();
         let variant = as_str(&part_tup[1], "variant")?.to_owned();
         let speed = as_str(&part_tup[2], "speed")?.to_owned();
-        if let Some(exp) = expected_package {
-            if exp != pkg {
-                return Err(db_err(format!(
-                    "package mismatch for `{part}`: requested `{exp}`, db specifies `{pkg}`"
-                )));
-            }
+        if let Some(exp) = expected_package
+            && exp != pkg
+        {
+            return Err(db_err(format!(
+                "package mismatch for `{part}`: requested `{exp}`, db specifies `{pkg}`"
+            )));
         }
 
         // 3. Parse `pinout[variant][pkg]`
@@ -343,18 +354,17 @@ impl GowinDevice {
 
         // 4. Parse `corner_tiles_io` and `extra_func` (for disabled PLL tiles).
         let mut corner_tiles_io: HashMap<(usize, usize), String> = HashMap::new();
-        if let Some(ct_val) = map_get(&root, "corner_tiles_io") {
-            if let Some(ct_map) = ct_val.as_map() {
-                for (k, v) in ct_map {
-                    if let (Some(coord), Some(edge)) = (k.as_array(), v.as_str()) {
-                        if coord.len() == 2 {
-                            if let (Some(r), Some(c)) = (coord[0].as_i64(), coord[1].as_i64()) {
-                                if r >= 0 && c >= 0 {
-                                    corner_tiles_io.insert((r as usize, c as usize), edge.to_owned());
-                                }
-                            }
-                        }
-                    }
+        if let Some(ct_val) = map_get(&root, "corner_tiles_io")
+            && let Some(ct_map) = ct_val.as_map()
+        {
+            for (k, v) in ct_map {
+                if let (Some(coord), Some(edge)) = (k.as_array(), v.as_str())
+                    && coord.len() == 2
+                    && let (Some(r), Some(c)) = (coord[0].as_i64(), coord[1].as_i64())
+                    && r >= 0
+                    && c >= 0
+                {
+                    corner_tiles_io.insert((r as usize, c as usize), edge.to_owned());
                 }
             }
         }
@@ -380,7 +390,9 @@ impl GowinDevice {
                 let (ru, cu) = (r as usize, c as usize);
                 let pll_disabled = map_get(v, "disabled")
                     .and_then(|d| map_get(d, "PLL"))
-                    .is_some_and(|pv| pv.as_bool() == Some(true) || pv.as_i64().is_some_and(|n| n != 0));
+                    .is_some_and(|pv| {
+                        pv.as_bool() == Some(true) || pv.as_i64().is_some_and(|n| n != 0)
+                    });
                 if pll_disabled {
                     disabled_plls.insert((ru, cu));
                 }
@@ -526,7 +538,10 @@ impl GowinDevice {
             let read_pair = |cat: &str, key: &str| -> Option<(i32, i32)> {
                 let arr = map_get(sg, cat)?
                     .as_map()
-                    .and_then(|m| m.iter().find_map(|(k, v)| (k.as_str() == Some(key)).then_some(v)))?
+                    .and_then(|m| {
+                        m.iter()
+                            .find_map(|(k, v)| (k.as_str() == Some(key)).then_some(v))
+                    })?
                     .as_array()?;
                 parse_timing_quad(arr)
             };
@@ -586,10 +601,10 @@ impl GowinDevice {
             if src_w == "F0" {
                 return DelayPair::uniform(10);
             }
-            if let Some(cls) = wire_class.get(src_w) {
-                if let Some(&dp) = class_delay.get(cls) {
-                    return dp;
-                }
+            if let Some(cls) = wire_class.get(src_w)
+                && let Some(&dp) = class_delay.get(cls)
+            {
+                return dp;
             }
             if is_clock_pip {
                 // Dedicated global clock tree PIPs (`SPINE`/`GT`/`GBO`/`GB`) must stay
@@ -775,8 +790,10 @@ impl GowinDevice {
                 // `MUX2_LUT8.I0` (`X{x}/OF30`) is the `MUX2_LUT7` output of the next
                 // logic tile (`X{x+1}/OF3`), as in nextpnr `gowin_arch_gen.py`.
                 if is_logic(r, c + 1) {
-                    let a = wire2global(r as i32 + 1, c as i32 + 1, rows as i32, cols as i32, "OF30");
-                    let b = wire2global(r as i32 + 1, c as i32 + 2, rows as i32, cols as i32, "OF3");
+                    let a =
+                        wire2global(r as i32 + 1, c as i32 + 1, rows as i32, cols as i32, "OF30");
+                    let b =
+                        wire2global(r as i32 + 1, c as i32 + 2, rows as i32, cols as i32, "OF3");
                     uf.union(&a, &b);
                 }
             }
@@ -788,7 +805,13 @@ impl GowinDevice {
         let mut wire_names: Vec<String> = Vec::new();
 
         let mut get_wire = |row: usize, col: usize, wname: &str| -> WireId {
-            let gname = wire2global(row as i32 + 1, col as i32 + 1, rows as i32, cols as i32, wname);
+            let gname = wire2global(
+                row as i32 + 1,
+                col as i32 + 1,
+                rows as i32,
+                cols as i32,
+                wname,
+            );
             let canon = uf.find(&gname);
             if let Some(&wid) = node_id.get(&canon) {
                 return wid;
@@ -808,7 +831,13 @@ impl GowinDevice {
         let mut pips: Vec<GowinPip> = Vec::new();
         let mut io_loc_map: HashMap<String, BelId> = HashMap::new();
 
-        let mut push_bel = |x: u16, y: u16, z: u16, kind: &str, name: &str, pins: BTreeMap<String, WireId>| -> BelId {
+        let mut push_bel = |x: u16,
+                            y: u16,
+                            z: u16,
+                            kind: &str,
+                            name: &str,
+                            pins: BTreeMap<String, WireId>|
+         -> BelId {
             let id = BelId(bels.len() as u32);
             bel_by_loc_name.insert((x, y, name.to_owned()), id);
             bels.push(GowinBel {
@@ -822,9 +851,9 @@ impl GowinDevice {
             id
         };
 
-        for r in 0..rows {
-            for c in 0..cols {
-                let Some(t) = tiles.get(&grid[r][c]) else {
+        for (r, grid_row) in grid.iter().enumerate() {
+            for (c, tile_name) in grid_row.iter().enumerate() {
+                let Some(t) = tiles.get(tile_name) else {
                     continue;
                 };
                 let tbrl = if t.bels.contains_key("IOBA") || t.bels.contains_key("IOBB") {
@@ -1010,15 +1039,26 @@ impl GowinDevice {
                     for (pn, wn) in pm {
                         pins.insert(pn.clone(), get_wire(r, c, wn));
                     }
-                    push_bel(c as u16, r as u16, crate::PINCFG_Z, "PINCFG", "PINCFG", pins);
+                    push_bel(
+                        c as u16,
+                        r as u16,
+                        crate::PINCFG_Z,
+                        "PINCFG",
+                        "PINCFG",
+                        pins,
+                    );
                 }
 
                 // Wide-LUT muxes are not Apycula BELs: synthesize them once per logic
                 // tile (8 LUTs + ALUs), exactly as nextpnr `create_logic_tiletype`.
-                if t.bels.contains_key("ALU0") && (0..8).all(|i| t.bels.contains_key(&format!("LUT{i}"))) {
+                if t.bels.contains_key("ALU0")
+                    && (0..8).all(|i| t.bels.contains_key(&format!("LUT{i}")))
+                {
                     for wb in WIDE_LUT_BELS {
                         let mut pins = BTreeMap::new();
-                        for (pin, wire) in [("I0", wb.i0), ("I1", wb.i1), ("O", wb.o), ("S0", wb.s0)] {
+                        for (pin, wire) in
+                            [("I0", wb.i0), ("I1", wb.i1), ("O", wb.o), ("S0", wb.s0)]
+                        {
                             pins.insert(pin.to_owned(), get_wire(r, c, wire));
                         }
                         push_bel(c as u16, r as u16, wb.z, wb.kind, wb.name, pins);
@@ -1080,10 +1120,7 @@ impl GowinDevice {
         }
         if let Some((or, oc, ref otype)) = osc_bel {
             let mut osc_pins = BTreeMap::new();
-            if let Some(pm) = tiles
-                .get(&grid[or][oc])
-                .and_then(|t| t.bels.get(otype))
-            {
+            if let Some(pm) = tiles.get(&grid[or][oc]).and_then(|t| t.bels.get(otype)) {
                 for (pn, wn) in pm {
                     osc_pins.insert(pn.clone(), get_wire(or, oc, wn));
                 }

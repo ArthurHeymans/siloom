@@ -186,7 +186,11 @@ impl PreparedGraph {
             downhill_offsets.push(downhill_edges.len() as u32);
         }
 
-        let global_h_per_tile = if global_min == i64::MAX { 0 } else { global_min };
+        let global_h_per_tile = if global_min == i64::MAX {
+            0
+        } else {
+            global_min
+        };
         let fabric_h_per_tile = if fabric_min == i64::MAX {
             global_h_per_tile
         } else {
@@ -313,7 +317,9 @@ fn collect_nets(
             let u_bel = pr.cell_to_bel[&u.cell];
             let logical = netlist.interner.resolve(u.port);
             if !is_clock {
-                let ukind = netlist.interner.resolve(netlist.cells[u.cell.0 as usize].kind);
+                let ukind = netlist
+                    .interner
+                    .resolve(netlist.cells[u.cell.0 as usize].kind);
                 if arch.is_clock_port(ukind, logical) {
                     is_clock = true;
                 }
@@ -988,7 +994,8 @@ impl RouteState {
     fn update_history(&mut self) -> usize {
         self.overused.sort_unstable();
         self.overused.dedup();
-        self.overused.retain(|&w| self.present_use[w.0 as usize] > 1);
+        self.overused
+            .retain(|&w| self.present_use[w.0 as usize] > 1);
         for &w in &self.overused {
             let idx = w.0 as usize;
             let occ = self.present_use[idx];
@@ -1041,7 +1048,10 @@ impl RouterCtx {
             };
         let threads = num_threads.max(1);
         let pool = if threads > 1 {
-            rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .ok()
         } else {
             None
         };
@@ -1162,8 +1172,10 @@ impl RouterCtx {
             if out.is_ok() && !alt_records.is_empty() {
                 for rec in alt_records {
                     if let Some(ws) = self.state.net_wires.get(&rec.net_id)
-                        && let Some((chosen_port, _)) =
-                            rec.alts.into_iter().find(|&(_, aw)| ws.binary_search(&aw).is_ok())
+                        && let Some((chosen_port, _)) = rec
+                            .alts
+                            .into_iter()
+                            .find(|&(_, aw)| ws.binary_search(&aw).is_ok())
                         && chosen_port != rec.primary_port
                     {
                         self.last_pin_moves.insert(rec.key, chosen_port);
@@ -1337,15 +1349,9 @@ impl RouterCtx {
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
                                 crit_cap,
                             };
-                            let pips = route_net(
-                                graph,
-                                spec,
-                                &cost,
-                                local_scratch,
-                                bb_margin,
-                                iter == 0,
-                            )
-                            .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
+                            let pips =
+                                route_net(graph, spec, &cost, local_scratch, bb_margin, iter == 0)
+                                    .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
                             for w in net_used_wires(graph, spec.drv, &pips) {
                                 local_use[w.0 as usize] += 1;
                             }
@@ -1385,15 +1391,9 @@ impl RouterCtx {
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
                                 crit_cap,
                             };
-                            let pips = route_net(
-                                graph,
-                                spec,
-                                &cost,
-                                local_scratch,
-                                bb_margin,
-                                iter == 0,
-                            )
-                            .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
+                            let pips =
+                                route_net(graph, spec, &cost, local_scratch, bb_margin, iter == 0)
+                                    .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
                             for w in net_used_wires(graph, spec.drv, &pips) {
                                 local_use[w.0 as usize] += 1;
                             }
@@ -1415,10 +1415,9 @@ impl RouterCtx {
                 .iter()
                 .flatten()
                 .filter(|spec| {
-                    self.state
-                        .net_wires
-                        .get(&spec.id)
-                        .is_some_and(|ws| ws.iter().any(|w| self.state.present_use[w.0 as usize] > 1))
+                    self.state.net_wires.get(&spec.id).is_some_and(|ws| {
+                        ws.iter().any(|w| self.state.present_use[w.0 as usize] > 1)
+                    })
                 })
                 .collect();
             // Resolve cross-quadrant conflicts least-critical first so non-critical
@@ -1550,8 +1549,8 @@ impl RouterCtx {
                         if self.state.history_fp[idx] == 0 {
                             self.state.history_touched.push(w);
                         }
-                        self.state.history_fp[idx] = self.state.history_fp[idx]
-                            .saturating_add(COST_SCALE * 256);
+                        self.state.history_fp[idx] =
+                            self.state.history_fp[idx].saturating_add(COST_SCALE * 256);
                     }
                 }
             }
@@ -2715,8 +2714,10 @@ mod tests {
         let mut pr = PlacedRouted::default();
         pr.cell_to_bel.insert(b0, add_bel(&mut db, "IOB", "O", d0));
         pr.cell_to_bel.insert(b1, add_bel(&mut db, "IOB", "O", d1));
-        pr.cell_to_bel.insert(f0, add_bel(&mut db, "DFF", "CLK", s0));
-        pr.cell_to_bel.insert(f1, add_bel(&mut db, "DFF", "CLK", s1));
+        pr.cell_to_bel
+            .insert(f0, add_bel(&mut db, "DFF", "CLK", s0));
+        pr.cell_to_bel
+            .insert(f1, add_bel(&mut db, "DFF", "CLK", s1));
         let packed = PackedDesign::from_netlist(nl);
 
         PathFinderRouter::default()
@@ -2828,7 +2829,10 @@ mod tests {
         )
         .unwrap();
         let moves = ctx.take_pin_moves();
-        assert_eq!(moves.get(&(c_sink, "I3".into())).map(String::as_str), Some("I2"));
+        assert_eq!(
+            moves.get(&(c_sink, "I3".into())).map(String::as_str),
+            Some("I2")
+        );
         assert!(pr.net_pips[&net].iter().any(|&p| db.pip_dst(p) == Some(i2)));
     }
 }

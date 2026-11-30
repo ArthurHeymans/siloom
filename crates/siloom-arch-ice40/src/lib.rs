@@ -151,14 +151,18 @@ fn parse_usize(tok: &str, line: usize, ctx: &str) -> Result<usize, Ice40Error> {
 }
 
 fn parse_cbit(tok: &str, line: usize) -> Result<CBit, Ice40Error> {
-    let rest = tok.strip_prefix('B').ok_or_else(|| Ice40Error::ChipDbParse {
-        line,
-        msg: format!("expected B<row>[<col>], got `{tok}`"),
-    })?;
-    let (row_s, col_rest) = rest.split_once('[').ok_or_else(|| Ice40Error::ChipDbParse {
-        line,
-        msg: format!("missing `[` in cbit `{tok}`"),
-    })?;
+    let rest = tok
+        .strip_prefix('B')
+        .ok_or_else(|| Ice40Error::ChipDbParse {
+            line,
+            msg: format!("expected B<row>[<col>], got `{tok}`"),
+        })?;
+    let (row_s, col_rest) = rest
+        .split_once('[')
+        .ok_or_else(|| Ice40Error::ChipDbParse {
+            line,
+            msg: format!("missing `[` in cbit `{tok}`"),
+        })?;
     let col_s = col_rest
         .strip_suffix(']')
         .ok_or_else(|| Ice40Error::ChipDbParse {
@@ -424,16 +428,16 @@ impl Ice40Device {
                         });
                     }
                     let pkg_map = packages.get_mut(pkg).unwrap();
-                    if let Some(&prev) = pkg_map.get(&pin) {
-                        if prev != (x, y, z) {
-                            return Err(Ice40Error::ChipDbParse {
-                                line: line_no,
-                                msg: format!(
-                                    "conflicting duplicate pin `{pin}` in package `{pkg}`: {:?} vs ({x},{y},{z})",
-                                    prev
-                                ),
-                            });
-                        }
+                    if let Some(&prev) = pkg_map.get(&pin)
+                        && prev != (x, y, z)
+                    {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: format!(
+                                "conflicting duplicate pin `{pin}` in package `{pkg}`: {:?} vs ({x},{y},{z})",
+                                prev
+                            ),
+                        });
                     }
                     pkg_map.insert(pin, (x, y, z));
                 }
@@ -1078,10 +1082,9 @@ struct DffSpec {
 fn classify_sb_dff(kind: &str) -> Option<DffSpec> {
     let (base, neg_clk) = if let Some(rest) = kind.strip_prefix("SB_DFFN") {
         (rest, true)
-    } else if let Some(rest) = kind.strip_prefix("SB_DFF") {
-        (rest, false)
     } else {
-        return None;
+        let rest = kind.strip_prefix("SB_DFF")?;
+        (rest, false)
     };
     let spec = match base {
         "" => (false, false, false, false),
@@ -1141,7 +1144,11 @@ impl Packer for Ice40Packer<'_> {
         let mut const0_net: Option<NetId> = None;
         let mut const1_net: Option<NetId> = None;
         let mut get_const_net = |out: &mut Netlist, val: bool| -> Result<NetId, PackError> {
-            let slot = if val { &mut const1_net } else { &mut const0_net };
+            let slot = if val {
+                &mut const1_net
+            } else {
+                &mut const0_net
+            };
             if let Some(nid) = *slot {
                 return Ok(nid);
             }
@@ -1196,10 +1203,10 @@ impl Packer for Ice40Packer<'_> {
             // Map `I3 net -> SB_LUT4 CellId` for carry-sum LUT fusion.
             let mut lut_by_i3: HashMap<NetId, Vec<CellId>> = HashMap::new();
             for c in &netlist.cells {
-                if netlist.interner.resolve(c.kind) == "SB_LUT4" {
-                    if let Some(Signal::Net(i3)) = cell_port_signal(netlist, c, "I3") {
-                        lut_by_i3.entry(i3).or_default().push(c.id);
-                    }
+                if netlist.interner.resolve(c.kind) == "SB_LUT4"
+                    && let Some(Signal::Net(i3)) = cell_port_signal(netlist, c, "I3")
+                {
+                    lut_by_i3.entry(i3).or_default().push(c.id);
                 }
             }
 
@@ -1318,10 +1325,8 @@ impl Packer for Ice40Packer<'_> {
                         return Err(PackError::Failed("SB_CARRY CI cannot be X/Z".into()));
                     }
                     Signal::Net(ci_net) => {
-                        let entry_lc = out.add_cell(
-                            format!("$carry_entry_{}", head.0),
-                            "ICESTORM_LC",
-                        );
+                        let entry_lc =
+                            out.add_cell(format!("$carry_entry_{}", head.0), "ICESTORM_LC");
                         out.cells[entry_lc.0 as usize]
                             .params
                             .insert("LUT_INIT".into(), "0000000000000000".into());
@@ -1350,10 +1355,10 @@ impl Packer for Ice40Packer<'_> {
                 for (step_idx, &carry_cid) in chain.iter().enumerate() {
                     let c = &netlist.cells[carry_cid.0 as usize];
                     let ci_sig = cell_port_signal(netlist, c, "CI");
-                    let i0_sig = cell_port_signal(netlist, c, "I0")
-                        .unwrap_or(Signal::Const(ConstBit::Zero));
-                    let i1_sig = cell_port_signal(netlist, c, "I1")
-                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    let i0_sig =
+                        cell_port_signal(netlist, c, "I0").unwrap_or(Signal::Const(ConstBit::Zero));
+                    let i1_sig =
+                        cell_port_signal(netlist, c, "I1").unwrap_or(Signal::Const(ConstBit::Zero));
                     let co_net = match cell_port_signal(netlist, c, "CO") {
                         Some(Signal::Net(n)) => Some(n),
                         _ => None,
@@ -1378,15 +1383,15 @@ impl Packer for Ice40Packer<'_> {
                     out.cells[lc_cid.0 as usize]
                         .params
                         .insert("CARRY_ENABLE".into(), "1".into());
-                    if step_idx == 0 {
-                        if let Some(set_val) = initial_const_ci {
-                            out.cells[lc_cid.0 as usize]
-                                .params
-                                .insert("CIN_CONST".into(), "1".into());
-                            out.cells[lc_cid.0 as usize]
-                                .params
-                                .insert("CIN_SET".into(), if set_val { "1" } else { "0" }.into());
-                        }
+                    if step_idx == 0
+                        && let Some(set_val) = initial_const_ci
+                    {
+                        out.cells[lc_cid.0 as usize]
+                            .params
+                            .insert("CIN_CONST".into(), "1".into());
+                        out.cells[lc_cid.0 as usize]
+                            .params
+                            .insert("CIN_SET".into(), if set_val { "1" } else { "0" }.into());
                     }
 
                     let mut lut_init: u16 = 0;
@@ -1464,10 +1469,8 @@ impl Packer for Ice40Packer<'_> {
                             prev_ded_cout = Some(ded_co);
                             chain_lcs.push(lc_cid);
 
-                            let passout = out.add_cell(
-                                format!("$carry_passout_{}", carry_cid.0),
-                                "ICESTORM_LC",
-                            );
+                            let passout = out
+                                .add_cell(format!("$carry_passout_{}", carry_cid.0), "ICESTORM_LC");
                             // O = I3 -> 0xFF00
                             out.cells[passout.0 as usize]
                                 .params
@@ -1491,59 +1494,53 @@ impl Packer for Ice40Packer<'_> {
                 }
 
                 // Append final carry-sum SB_LUT4 consuming `last_co_net` on I3 (if any).
-                if let Some(co_n) = last_co_net {
-                    if let Some(cands) = lut_by_i3.get(&co_n) {
-                        if let Some(&tail_lcid) =
-                            cands.iter().find(|&&lcid| !consumed_cells.contains(&lcid))
-                        {
-                            consumed_cells.insert(tail_lcid);
-                            let lcell = &netlist.cells[tail_lcid.0 as usize];
-                            let raw_init = lcell.params.get("LUT_INIT").ok_or_else(|| {
-                                PackError::Failed(format!(
-                                    "SB_LUT4 `{}` missing LUT_INIT",
-                                    lcell.hier_name
-                                ))
-                            })?;
-                            let mut lut_init =
-                                parse_exact_bin_param(raw_init, 16, "LUT_INIT")? as u16;
-                            let tail_lc = out.add_cell(lcell.hier_name.clone(), "ICESTORM_LC");
-                            for p in &lcell.ports {
-                                let pname = netlist.interner.resolve(p.port);
-                                match p.signal {
-                                    Signal::Net(nid) => out
-                                        .connect(tail_lc, pname, p.dir, nid)
-                                        .map_err(|e| PackError::Failed(e.to_string()))?,
-                                    Signal::Const(ConstBit::Zero) => {
-                                        let idx = match pname {
-                                            "I0" => 0,
-                                            "I1" => 1,
-                                            "I2" => 2,
-                                            "I3" => 3,
-                                            _ => continue,
-                                        };
-                                        lut_init = fold_lut4_const(lut_init, idx, false);
-                                    }
-                                    Signal::Const(ConstBit::One) => {
-                                        let idx = match pname {
-                                            "I0" => 0,
-                                            "I1" => 1,
-                                            "I2" => 2,
-                                            "I3" => 3,
-                                            _ => continue,
-                                        };
-                                        lut_init = fold_lut4_const(lut_init, idx, true);
-                                    }
-                                    Signal::Const(ConstBit::X | ConstBit::Z) => {
-                                        return Err(PackError::Failed("X/Z on tail LUT".into()));
-                                    }
-                                }
+                if let Some(co_n) = last_co_net
+                    && let Some(cands) = lut_by_i3.get(&co_n)
+                    && let Some(&tail_lcid) =
+                        cands.iter().find(|&&lcid| !consumed_cells.contains(&lcid))
+                {
+                    consumed_cells.insert(tail_lcid);
+                    let lcell = &netlist.cells[tail_lcid.0 as usize];
+                    let raw_init = lcell.params.get("LUT_INIT").ok_or_else(|| {
+                        PackError::Failed(format!("SB_LUT4 `{}` missing LUT_INIT", lcell.hier_name))
+                    })?;
+                    let mut lut_init = parse_exact_bin_param(raw_init, 16, "LUT_INIT")? as u16;
+                    let tail_lc = out.add_cell(lcell.hier_name.clone(), "ICESTORM_LC");
+                    for p in &lcell.ports {
+                        let pname = netlist.interner.resolve(p.port);
+                        match p.signal {
+                            Signal::Net(nid) => out
+                                .connect(tail_lc, pname, p.dir, nid)
+                                .map_err(|e| PackError::Failed(e.to_string()))?,
+                            Signal::Const(ConstBit::Zero) => {
+                                let idx = match pname {
+                                    "I0" => 0,
+                                    "I1" => 1,
+                                    "I2" => 2,
+                                    "I3" => 3,
+                                    _ => continue,
+                                };
+                                lut_init = fold_lut4_const(lut_init, idx, false);
                             }
-                            out.cells[tail_lc.0 as usize]
-                                .params
-                                .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
-                            chain_lcs.push(tail_lc);
+                            Signal::Const(ConstBit::One) => {
+                                let idx = match pname {
+                                    "I0" => 0,
+                                    "I1" => 1,
+                                    "I2" => 2,
+                                    "I3" => 3,
+                                    _ => continue,
+                                };
+                                lut_init = fold_lut4_const(lut_init, idx, true);
+                            }
+                            Signal::Const(ConstBit::X | ConstBit::Z) => {
+                                return Err(PackError::Failed("X/Z on tail LUT".into()));
+                            }
                         }
                     }
+                    out.cells[tail_lc.0 as usize]
+                        .params
+                        .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
+                    chain_lcs.push(tail_lc);
                 }
 
                 if !chain_lcs.is_empty() {
@@ -1780,11 +1777,11 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
         let h = self.device.meta.height as usize;
 
         let mut grid: Vec<Vec<Vec<Vec<Option<bool>>>>> = vec![vec![Vec::new(); w]; h];
-        for y in 0..h {
-            for x in 0..w {
+        for (y, row) in grid.iter_mut().enumerate() {
+            for (x, cell) in row.iter_mut().enumerate() {
                 let tk = self.device.tiles[y * w + x];
                 if let Some(desc) = self.device.tile_bits.get(&tk) {
-                    grid[y][x] = vec![vec![None; desc.cols]; desc.rows];
+                    *cell = vec![vec![None; desc.cols]; desc.rows];
                 }
             }
         }
@@ -1807,13 +1804,13 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         cb.row, cb.col
                     ))
                 })?;
-            if let Some(prev) = *slot {
-                if prev != val {
-                    return Err(EmitError::Failed(format!(
-                        "config bit conflict at tile ({x},{y}) B{}[{}]: existing={prev}, new={val} ({ctx})",
-                        cb.row, cb.col
-                    )));
-                }
+            if let Some(prev) = *slot
+                && prev != val
+            {
+                return Err(EmitError::Failed(format!(
+                    "config bit conflict at tile ({x},{y}) B{}[{}]: existing={prev}, new={val} ({ctx})",
+                    cb.row, cb.col
+                )));
             }
             *slot = Some(val);
             Ok(())
@@ -1880,17 +1877,9 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                     {
                         for lc_idx in 0..8 {
                             let lc_name = format!("LC_{lc_idx}");
-                            for i in 0..16 {
+                            for (i, &perm) in LUT_PERM.iter().enumerate() {
                                 if (i % 8) >= 4 {
-                                    set_entry(
-                                        &mut grid,
-                                        x,
-                                        y,
-                                        tk,
-                                        &lc_name,
-                                        Some(LUT_PERM[i]),
-                                        true,
-                                    )?;
+                                    set_entry(&mut grid, x, y, tk, &lc_name, Some(perm), true)?;
                                 }
                             }
                             let casc = match tk {
@@ -1957,7 +1946,15 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         set_entry(&mut grid, x, y, TileKind::Logic, "NegClk", None, neg_clk)?;
                     }
                     if cin_const {
-                        set_entry(&mut grid, x, y, TileKind::Logic, "CarryInSet", None, cin_set)?;
+                        set_entry(
+                            &mut grid,
+                            x,
+                            y,
+                            TileKind::Logic,
+                            "CarryInSet",
+                            None,
+                            cin_set,
+                        )?;
                     }
                 }
                 "SB_IO" => {
@@ -1975,10 +1972,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         set_entry(&mut grid, x, y, TileKind::Io, &entry, None, val)?;
                     }
                     let input_en = cell.ports.iter().any(|p| {
-                        matches!(
-                            packed.netlist.interner.resolve(p.port),
-                            "D_IN_0" | "D_IN_1"
-                        )
+                        matches!(packed.netlist.interner.resolve(p.port), "D_IN_0" | "D_IN_1")
                     });
                     if let Some(&(ierx, iery, ierz)) =
                         self.device.ieren.get(&(bel.coord.x, bel.coord.y, bel.z))
@@ -2071,12 +2065,12 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
         let mut out = String::with_capacity(256 * 1024);
         writeln!(out, ".comment generated by siloom").unwrap();
         writeln!(out, ".device {}", self.device.device_code).unwrap();
-        for y in 0..h {
-            for x in 0..w {
+        for (y, grid_row) in grid.iter().enumerate() {
+            for (x, tile_grid) in grid_row.iter().enumerate() {
                 let tk = self.device.tiles[y * w + x];
                 if let Some(hdr) = tk.asc_header() {
                     writeln!(out, "{hdr} {x} {y}").unwrap();
-                    for row in &grid[y][x] {
+                    for row in tile_grid {
                         for &b in row {
                             out.push(if b.unwrap_or(false) { '1' } else { '0' });
                         }
@@ -2240,6 +2234,9 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
             .iter()
             .filter(|c| c.hier_name.starts_with("$carry_passout_"))
             .count();
-        assert_eq!(passouts, 2, "expected pass-out LCs for fork AND tail-to-DFF");
+        assert_eq!(
+            passouts, 2,
+            "expected pass-out LCs for fork AND tail-to-DFF"
+        );
     }
 }

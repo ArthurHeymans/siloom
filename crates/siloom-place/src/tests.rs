@@ -529,8 +529,12 @@ fn multi_clock_placement_timing_prioritizes_tighter_failing_domain() {
     let state = AnalyticalPlacer::default()
         .place_with_options(&db, &MockArch, &packed, 1, &BTreeMap::new(), &clock_periods)
         .unwrap();
-    let crits = placement_net_criticality_with_clocks(&db, &MockArch, &packed, &state, &clock_periods);
-    assert_eq!(crits[&f_l], 1000, "tighter fast clock path must be crit=1000");
+    let crits =
+        placement_net_criticality_with_clocks(&db, &MockArch, &packed, &state, &clock_periods);
+    assert_eq!(
+        crits[&f_l], 1000,
+        "tighter fast clock path must be crit=1000"
+    );
     assert!(
         crits.get(&s_l2).copied().unwrap_or(0) < crits[&f_l],
         "passing slow clock path must rank below failing fast clock path"
@@ -559,9 +563,20 @@ fn pure_combinational_anneal_restores_costs_when_timing_is_empty() {
 
     let packed = PackedDesign::from_netlist(nl);
     let state = AnalyticalPlacer::default()
-        .place_with_options(&db, &MockArch, &packed, 7, &BTreeMap::new(), &BTreeMap::new())
+        .place_with_options(
+            &db,
+            &MockArch,
+            &packed,
+            7,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
         .unwrap();
     let pr = state.to_placed_routed();
-    assert!(MockArch.check_placement_legality(&db, &packed, &pr.cell_to_bel).is_ok());
+    assert!(
+        MockArch
+            .check_placement_legality(&db, &packed, &pr.cell_to_bel)
+            .is_ok()
+    );
     assert!(state.hpwl(&db, &packed.netlist) < 20);
 }

@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
 use siloom_synth::TechLibrary;
-use svlang::netlist::{Edge, LowerConfig, LowerOutcome, NetOp, Netlist as SvNetlist, ValueId, ValueKind};
+use svlang::netlist::{
+    Edge, LowerConfig, LowerOutcome, NetOp, Netlist as SvNetlist, ValueId, ValueKind,
+};
 use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir as SvPortDir, SymbolId, SymbolKind};
 use svlang::{BitState, Compilation, Driver, Severity};
 use thiserror::Error;
@@ -344,9 +346,10 @@ fn lower_sv_netlist_with_elab(
         if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX) {
             let out_name = format!("{base}{}", inout::OUT_SUFFIX);
             let oe_name = format!("{base}{}", inout::OE_SUFFIX);
-            if let (Some(&oi), Some(&ei)) =
-                (out_by_name.get(out_name.as_str()), out_by_name.get(oe_name.as_str()))
-                && sv.outputs[oi].width == inp.width
+            if let (Some(&oi), Some(&ei)) = (
+                out_by_name.get(out_name.as_str()),
+                out_by_name.get(oe_name.as_str()),
+            ) && sv.outputs[oi].width == inp.width
                 && sv.outputs[ei].width == inp.width
             {
                 inout_bases.insert(base.to_owned());
@@ -368,8 +371,13 @@ fn lower_sv_netlist_with_elab(
             bb_insts.push(inst);
             for &sym_id in &inst.ports {
                 let sym = design.symbol(sym_id);
-                if matches!(sym.kind, SymbolKind::Port { dir: SvPortDir::Output, .. })
-                    && let Some(&vid) = sym_to_val.get(&sym_id)
+                if matches!(
+                    sym.kind,
+                    SymbolKind::Port {
+                        dir: SvPortDir::Output,
+                        ..
+                    }
+                ) && let Some(&vid) = sym_to_val.get(&sym_id)
                 {
                     let w = sv.values[vid.0 as usize].width as usize;
                     let mut nets = Vec::with_capacity(w);
@@ -563,8 +571,13 @@ fn lower_sv_netlist_with_elab(
         for inst in &bb_insts {
             for &sym_id in &inst.ports {
                 let sym = design.symbol(sym_id);
-                if matches!(sym.kind, SymbolKind::Port { dir: SvPortDir::Input, .. })
-                    && let Some(&vid) = sym_to_val.get(&sym_id)
+                if matches!(
+                    sym.kind,
+                    SymbolKind::Port {
+                        dir: SvPortDir::Input,
+                        ..
+                    }
+                ) && let Some(&vid) = sym_to_val.get(&sym_id)
                 {
                     mark_root(vid);
                 }
@@ -597,13 +610,7 @@ fn lower_sv_netlist_with_elab(
             let f_idx = args[2].0 as usize;
             if live_val[f_idx]
                 && val_uses[f_idx] == 1
-                && matches!(
-                    sv.values[f_idx].kind,
-                    ValueKind::Op {
-                        op: NetOp::Mux,
-                        ..
-                    }
-                )
+                && matches!(sv.values[f_idx].kind, ValueKind::Op { op: NetOp::Mux, .. })
             {
                 absorbed_mux[f_idx] = true;
             }
@@ -1135,7 +1142,11 @@ impl<'a> Blaster<'a> {
         q: Signal,
     ) -> Result<(), FrontendError> {
         let ff = &self.lib.flops[0];
-        let kind = format!("{}{}", ff.kind_prefix, ff.suffixes.first().copied().unwrap_or(""));
+        let kind = format!(
+            "{}{}",
+            ff.kind_prefix,
+            ff.suffixes.first().copied().unwrap_or("")
+        );
         let cid = self.nl.add_cell(name, &kind);
         let d_net = self.ensure_net(d)?;
         self.connect(cid, ff.clk_port, PortDir::Input, clk)?;
@@ -1154,7 +1165,13 @@ impl<'a> Blaster<'a> {
             .iter()
             .filter(|s| s.family == primary_family && s.arity >= k)
             .min_by_key(|s| s.arity)
-            .or_else(|| self.lib.luts.iter().filter(|s| s.arity >= k).min_by_key(|s| s.arity))
+            .or_else(|| {
+                self.lib
+                    .luts
+                    .iter()
+                    .filter(|s| s.arity >= k)
+                    .min_by_key(|s| s.arity)
+            })
             .ok_or_else(|| {
                 FrontendError::Unsupported(format!("TechLibrary has no LUT with >= {k} inputs"))
             })?;
@@ -1226,9 +1243,7 @@ impl<'a> Blaster<'a> {
     fn xnor2(&mut self, a: Signal, b: Signal) -> Result<Signal, FrontendError> {
         match (a, b) {
             (Signal::Const(ConstBit::One), x) | (x, Signal::Const(ConstBit::One)) => Ok(x),
-            (Signal::Const(ConstBit::Zero), x) | (x, Signal::Const(ConstBit::Zero)) => {
-                self.not1(x)
-            }
+            (Signal::Const(ConstBit::Zero), x) | (x, Signal::Const(ConstBit::Zero)) => self.not1(x),
             _ => Ok(Signal::Net(self.emit_lut(&[a, b], 0b1001)?)),
         }
     }
@@ -1306,7 +1321,8 @@ impl<'a> Blaster<'a> {
     }
 
     fn all_zero(bits: &[Signal]) -> bool {
-        bits.iter().all(|s| matches!(s, Signal::Const(ConstBit::Zero)))
+        bits.iter()
+            .all(|s| matches!(s, Signal::Const(ConstBit::Zero)))
     }
 
     fn active_hi(a: &[Signal], b: &[Signal]) -> usize {
@@ -1365,23 +1381,22 @@ impl<'a> Blaster<'a> {
         }
         let aslice = &a[lo..hi];
         let bslice = &b[lo..hi];
-        let (mid, mid_cout) = if matches!(carry, Signal::Const(ConstBit::Zero))
-            && Self::all_zero(aslice)
-        {
-            (bslice.to_vec(), Signal::Const(ConstBit::Zero))
-        } else if matches!(carry, Signal::Const(ConstBit::Zero)) && Self::all_zero(bslice) {
-            (aslice.to_vec(), Signal::Const(ConstBit::Zero))
-        } else if self.use_alu_for(aslice, bslice) {
-            self.gowin_alu_chain(aslice, bslice, carry, "0")?
-        } else {
-            let mut mid = Vec::with_capacity(aslice.len());
-            for (&ab, &bb) in aslice.iter().zip(bslice.iter()) {
-                let (s, c) = self.full_add(ab, bb, carry)?;
-                mid.push(s);
-                carry = c;
-            }
-            (mid, carry)
-        };
+        let (mid, mid_cout) =
+            if matches!(carry, Signal::Const(ConstBit::Zero)) && Self::all_zero(aslice) {
+                (bslice.to_vec(), Signal::Const(ConstBit::Zero))
+            } else if matches!(carry, Signal::Const(ConstBit::Zero)) && Self::all_zero(bslice) {
+                (aslice.to_vec(), Signal::Const(ConstBit::Zero))
+            } else if self.use_alu_for(aslice, bslice) {
+                self.gowin_alu_chain(aslice, bslice, carry, "0")?
+            } else {
+                let mut mid = Vec::with_capacity(aslice.len());
+                for (&ab, &bb) in aslice.iter().zip(bslice.iter()) {
+                    let (s, c) = self.full_add(ab, bb, carry)?;
+                    mid.push(s);
+                    carry = c;
+                }
+                (mid, carry)
+            };
         out[lo..hi].copy_from_slice(&mid);
         if hi < n {
             out[hi] = mid_cout;
@@ -1570,9 +1585,7 @@ impl<'a> Blaster<'a> {
                     break;
                 }
             }
-            if all_decoded
-                && let Some(idx_val) = decoded_idx
-            {
+            if all_decoded && let Some(idx_val) = decoded_idx {
                 let idx_bits = vals[idx_val.0 as usize].clone();
                 if !idx_bits.is_empty() {
                     let idx_cap = if idx_bits.len() >= 9 {
@@ -1804,10 +1817,7 @@ impl<'a> Blaster<'a> {
             }
             NetOp::SignExt { width: target_w } => {
                 let mut out = arg(0).clone();
-                let sign = out
-                    .last()
-                    .copied()
-                    .unwrap_or(Signal::Const(ConstBit::Zero));
+                let sign = out.last().copied().unwrap_or(Signal::Const(ConstBit::Zero));
                 out.resize(*target_w as usize, sign);
                 Ok(out)
             }
@@ -1816,10 +1826,7 @@ impl<'a> Blaster<'a> {
                 let mut cur = arg(0).clone();
                 let sh = arg(1).clone();
                 let fill = match op {
-                    NetOp::AShr => cur
-                        .last()
-                        .copied()
-                        .unwrap_or(Signal::Const(ConstBit::Zero)),
+                    NetOp::AShr => cur.last().copied().unwrap_or(Signal::Const(ConstBit::Zero)),
                     _ => Signal::Const(ConstBit::Zero),
                 };
                 for (stage, &sbit) in sh.iter().enumerate() {
@@ -1842,7 +1849,9 @@ impl<'a> Blaster<'a> {
                 for &bit in arg(0) {
                     let mut one = vec![Signal::Const(ConstBit::Zero); width];
                     one[0] = bit;
-                    acc = self.ripple_add(&acc, &one, Signal::Const(ConstBit::Zero))?.0;
+                    acc = self
+                        .ripple_add(&acc, &one, Signal::Const(ConstBit::Zero))?
+                        .0;
                 }
                 Ok(acc)
             }
@@ -1862,11 +1871,14 @@ impl<'a> Blaster<'a> {
                 };
                 Ok(vec![res])
             }
-            NetOp::UDiv | NetOp::SDiv | NetOp::UMod | NetOp::SMod | NetOp::Pow | NetOp::IsUnknown => {
-                Err(FrontendError::Unsupported(format!(
-                    "operator `{op:?}` is not supported for direct bit-blasting"
-                )))
-            }
+            NetOp::UDiv
+            | NetOp::SDiv
+            | NetOp::UMod
+            | NetOp::SMod
+            | NetOp::Pow
+            | NetOp::IsUnknown => Err(FrontendError::Unsupported(format!(
+                "operator `{op:?}` is not supported for direct bit-blasting"
+            ))),
         }
     }
 }

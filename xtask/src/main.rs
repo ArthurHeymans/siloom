@@ -1,4 +1,5 @@
 //! `cargo xtask bench [--fast]` — Oracle & QoR scoreboard harness.
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use serde::Serialize;
 use siloom_ir::{Netlist, PortDir};

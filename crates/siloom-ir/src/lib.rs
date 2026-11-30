@@ -284,7 +284,9 @@ pub enum IrError {
     Json(#[from] serde_json::Error),
     #[error("Yosys JSON contains no modules")]
     NoModules,
-    #[error("ambiguous top module (multiple modules without `top` attribute; specify `top` explicitly)")]
+    #[error(
+        "ambiguous top module (multiple modules without `top` attribute; specify `top` explicitly)"
+    )]
     AmbiguousTop,
     #[error("top module `{0}` not found in Yosys JSON")]
     MissingTop(String),
@@ -474,28 +476,27 @@ impl Netlist {
         let mut nl = Netlist::new(mod_name.clone());
         let mut bit_to_net: HashMap<u64, NetId> = HashMap::new();
 
-        let resolve_bit =
-            |bit_val: &serde_json::Value,
-             nl: &mut Netlist,
-             bit_to_net: &mut HashMap<u64, NetId>|
-             -> Result<Signal, IrError> {
-                if let Some(num) = bit_val.as_u64() {
-                    let nid = *bit_to_net
-                        .entry(num)
-                        .or_insert_with(|| nl.add_net(format!("$bit_{num}")));
-                    Ok(Signal::Net(nid))
-                } else if let Some(s) = bit_val.as_str() {
-                    match s {
-                        "0" => Ok(Signal::Const(ConstBit::Zero)),
-                        "1" => Ok(Signal::Const(ConstBit::One)),
-                        "x" | "X" => Ok(Signal::Const(ConstBit::X)),
-                        "z" | "Z" => Ok(Signal::Const(ConstBit::Z)),
-                        other => Err(IrError::InvalidBit(other.to_owned())),
-                    }
-                } else {
-                    Err(IrError::InvalidBit(bit_val.to_string()))
+        let resolve_bit = |bit_val: &serde_json::Value,
+                           nl: &mut Netlist,
+                           bit_to_net: &mut HashMap<u64, NetId>|
+         -> Result<Signal, IrError> {
+            if let Some(num) = bit_val.as_u64() {
+                let nid = *bit_to_net
+                    .entry(num)
+                    .or_insert_with(|| nl.add_net(format!("$bit_{num}")));
+                Ok(Signal::Net(nid))
+            } else if let Some(s) = bit_val.as_str() {
+                match s {
+                    "0" => Ok(Signal::Const(ConstBit::Zero)),
+                    "1" => Ok(Signal::Const(ConstBit::One)),
+                    "x" | "X" => Ok(Signal::Const(ConstBit::X)),
+                    "z" | "Z" => Ok(Signal::Const(ConstBit::Z)),
+                    other => Err(IrError::InvalidBit(other.to_owned())),
                 }
-            };
+            } else {
+                Err(IrError::InvalidBit(bit_val.to_string()))
+            }
+        };
 
         // 1. Register named nets first for readable names & provenance.
         for (net_name, info) in &module.netnames {
@@ -615,17 +616,22 @@ mod tests {
         assert_eq!(nl.top_module, "top");
         assert_eq!(nl.top_ports.len(), 2);
         assert_eq!(nl.cells[0].params["INIT"], "1010101010101010");
-        assert!(nl.cells[0]
-            .ports
-            .iter()
-            .any(|p| p.signal == Signal::Const(ConstBit::One)));
+        assert!(
+            nl.cells[0]
+                .ports
+                .iter()
+                .any(|p| p.signal == Signal::Const(ConstBit::One))
+        );
 
         // Verify deserialized interner & provenance rebuild lookup maps without duplicate IDs.
         let ser = serde_json::to_string(&nl).unwrap();
         let mut de: Netlist = serde_json::from_str(&ser).unwrap();
         let sym_before = de.cells[0].kind;
         assert_eq!(de.interner.intern("LUT4"), sym_before);
-        let fid_before = de.provenance.span(de.provenance.cell_spans(CellId(0))[0]).file;
+        let fid_before = de
+            .provenance
+            .span(de.provenance.cell_spans(CellId(0))[0])
+            .file;
         assert_eq!(de.provenance.intern_file("top.v"), fid_before);
     }
 

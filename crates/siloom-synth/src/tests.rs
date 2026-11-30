@@ -408,7 +408,14 @@ mod physical {
         assert_eq!(before_report.driver_arrival_max[&c_out].0, 3200);
         assert_eq!(before_report.driver_arrival_max[&nc_out].0, 1600);
         assert!(before_report.net_criticality[&c_out] >= 700);
-        assert!(before_report.net_criticality.get(&nc_out).copied().unwrap_or(0) < 700);
+        assert!(
+            before_report
+                .net_criticality
+                .get(&nc_out)
+                .copied()
+                .unwrap_or(0)
+                < 700
+        );
 
         let original = nl.clone();
         let nc_l1_before = original.cells[nc_l1_id.0 as usize].clone();
@@ -594,7 +601,10 @@ mod physical {
         let swaps = PhysicalPinSwapper::default()
             .run_routed_aware(&db, &FastI3Arch, &mut packed, &mut pr, &sdc, &mut sta)
             .unwrap();
-        assert!(swaps >= 1, "expected routed-aware pin swap to accept >= 1 swap");
+        assert!(
+            swaps >= 1,
+            "expected routed-aware pin swap to accept >= 1 swap"
+        );
         archcheck(&db, &FastI3Arch, &packed, &pr).unwrap();
 
         let after = StaEngine::default()
@@ -692,8 +702,12 @@ mod physical {
         pr.cell_to_bel.insert(lut, bel_at("LUT4", 7));
         let mut packed = PackedDesign::from_netlist(nl);
 
-        let swaps = PhysicalPinSwapper::with_library(lib.clone())
-            .assign_pins_preroute(&db, &FastI3Arch, &mut packed, &pr);
+        let swaps = PhysicalPinSwapper::with_library(lib.clone()).assign_pins_preroute(
+            &db,
+            &FastI3Arch,
+            &mut packed,
+            &pr,
+        );
         assert_eq!(swaps, 1);
         // Late net `n_far` must move onto fastest pin `I3`, and INIT must permute
         // `I2 & !I3` -> `!I2 & I3` (bits 8..11 = 1 -> `0000111100000000`).
@@ -1149,7 +1163,7 @@ fn deterministic_lut_network_fuzz() {
             );
         }
     }
-    eprintln!("100 fuzz networks: {before} -> {after} LUTs");
+    assert!(before > 0 && after > 0);
 }
 
 #[test]

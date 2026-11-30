@@ -34,9 +34,7 @@ mod tests {
     use siloom_archive::{LoadedArchive, fnv1a_bytes};
     use siloom_ir::{Netlist, PortDir, Signal};
     use siloom_pack::{BitstreamEmitter, PackError, Packer};
-    use siloom_physdb::{
-        Arch, BelId, DelayPs, DeviceView, PipId, TileBelIndex, WireId, archcheck,
-    };
+    use siloom_physdb::{Arch, BelId, DelayPs, DeviceView, PipId, TileBelIndex, WireId, archcheck};
     use siloom_place::{AnalyticalPlacer, Placer};
     use siloom_route::{PathFinderRouter, Router};
     use std::collections::BTreeMap;
@@ -136,7 +134,10 @@ mod tests {
         let bad_ptr: u64 = (50u64 << 2) | (1u64 << 32);
         oob.extend_from_slice(&bad_ptr.to_le_bytes());
         let msg = MessageReader::from_unpacked(&oob).unwrap();
-        assert!(matches!(msg.root_struct(), Err(CapnpError::OutOfBounds { .. })));
+        assert!(matches!(
+            msg.root_struct(),
+            Err(CapnpError::OutOfBounds { .. })
+        ));
     }
 
     #[test]
@@ -151,17 +152,17 @@ mod tests {
             0,
             root.ptr_word + 1,
             &[
-                "CLE_X0Y0", // 0
-                "CLE",      // 1
+                "CLE_X0Y0",   // 0
+                "CLE",        // 1
                 "SLICE_X0Y0", // 2
-                "SLICEL",   // 3
-                "A6LUT",    // 4
-                "LUT6",     // 5
-                "I0",       // 6
-                "O",        // 7
-                "W_I0",     // 8
-                "W_O",      // 9
-                "A1",       // 10
+                "SLICEL",     // 3
+                "A6LUT",      // 4
+                "LUT6",       // 5
+                "I0",         // 6
+                "O",          // 7
+                "W_I0",       // 8
+                "W_O",        // 9
+                "A1",         // 10
             ],
         );
         mb.set_text(0, root.ptr_word + 7, "VSVA2197");
@@ -231,11 +232,9 @@ mod tests {
         lmb.set_u32(lcells[0], 1, 1);
         lmb.set_u32_list(0, lroot.ptr_word + 3, &[2]);
 
-        let rec = InterchangeDevice::decode_logical_netlist_capnp(
-            &lmb.to_packed_bytes().unwrap(),
-            true,
-        )
-        .unwrap();
+        let rec =
+            InterchangeDevice::decode_logical_netlist_capnp(&lmb.to_packed_bytes().unwrap(), true)
+                .unwrap();
         assert_eq!(rec.name, "top");
         assert_eq!(rec.cells, vec![("u_lut".into(), "LUT6".into())]);
         assert_eq!(rec.nets, vec!["n_out".to_owned()]);
@@ -253,11 +252,11 @@ mod tests {
         let xdc = InterchangeXdc::parse(src).unwrap();
         assert_eq!(xdc.port_to_pin.get("clk").map(String::as_str), Some("A1"));
         assert_eq!(xdc.port_to_pin.get("in0").map(String::as_str), Some("A2"));
-        assert_eq!(xdc.port_to_pin.get("out[0]").map(String::as_str), Some("A3"));
         assert_eq!(
-            xdc.port_properties["in0"]["IOSTANDARD"],
-            "LVCMOS18"
+            xdc.port_to_pin.get("out[0]").map(String::as_str),
+            Some("A3")
         );
+        assert_eq!(xdc.port_properties["in0"]["IOSTANDARD"], "LVCMOS18");
 
         // Duplicate pin must fail closed.
         let dup_pin = "set_property PACKAGE_PIN A1 [get_ports a]\nset_property PACKAGE_PIN A1 [get_ports b]\n";
@@ -308,8 +307,15 @@ mod tests {
         bel_to_cell[tile11_ffs[0].0 as usize] = Some(ff0);
         bel_to_cell[tile11_ffs[1].0 as usize] = Some(ff1);
         assert!(
-            arch.check_move_legality(&dev, &packed, &cell_to_bel, &bel_to_cell, &tile_bels, &[ff1])
-                .is_err()
+            arch.check_move_legality(
+                &dev,
+                &packed,
+                &cell_to_bel,
+                &bel_to_cell,
+                &tile_bels,
+                &[ff1]
+            )
+            .is_err()
         );
     }
 
@@ -336,7 +342,10 @@ mod tests {
         });
         let bad_xdc = InterchangeXdc::parse("set_property PACKAGE_PIN Z99 [get_ports a]").unwrap();
         let bad_packer = InterchangePacker::new(&dev, bad_xdc);
-        assert!(matches!(bad_packer.pack(&io_nl, &dev), Err(PackError::Failed(_))));
+        assert!(matches!(
+            bad_packer.pack(&io_nl, &dev),
+            Err(PackError::Failed(_))
+        ));
     }
 
     #[test]
@@ -399,7 +408,8 @@ mod tests {
         });
 
         let c_ib_clk = nl.add_cell("ibuf_clk", "IBUF");
-        nl.connect(c_ib_clk, "O", PortDir::Output, n_clk_pad).unwrap();
+        nl.connect(c_ib_clk, "O", PortDir::Output, n_clk_pad)
+            .unwrap();
 
         let c_bufg = nl.add_cell("bufg_clk", "BUFGCE");
         nl.connect(c_bufg, "I", PortDir::Input, n_clk_pad).unwrap();
@@ -465,12 +475,12 @@ mod tests {
         let emitter = InterchangeEmitter::new(&dev);
         let out_json = emitter.emit_config(&dev, &packed, &pr).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&out_json).unwrap();
-        assert_eq!(
-            parsed["format"],
-            "fpga-interchange-physical-netlist-json"
-        );
+        assert_eq!(parsed["format"], "fpga-interchange-physical-netlist-json");
         assert_eq!(parsed["topModule"], "versal_top");
-        assert_eq!(parsed["placements"].as_array().unwrap().len(), nl.cells.len());
+        assert_eq!(
+            parsed["placements"].as_array().unwrap().len(),
+            nl.cells.len()
+        );
         assert_eq!(parsed["physNets"].as_array().unwrap().len(), nl.nets.len());
         // Every routed multi-pin net has at least one PIP.
         let routed_nets: usize = parsed["physNets"]

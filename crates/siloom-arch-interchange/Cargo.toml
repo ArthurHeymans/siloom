@@ -1,18 +1,21 @@
 [package]
 name = "siloom-arch-interchange"
-version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
-siloom-ir = { path = "../siloom-ir" }
-siloom-physdb = { path = "../siloom-physdb" }
-siloom-pack = { path = "../siloom-pack" }
-siloom-archive = { path = "../siloom-archive" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+siloom-ir.workspace = true
+siloom-physdb.workspace = true
+siloom-pack.workspace = true
+siloom-archive.workspace = true
 
 [dev-dependencies]
-siloom-place = { path = "../siloom-place" }
-siloom-route = { path = "../siloom-route" }
+siloom-place.workspace = true
+siloom-route.workspace = true
+
+[lints]
+workspace = true

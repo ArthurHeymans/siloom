@@ -77,9 +77,11 @@ pub fn unpack_stream(packed: &[u8]) -> Result<Vec<u8>, CapnpError> {
                 }
                 let extra_words = packed[i] as usize;
                 i += 1;
-                let extra_bytes = extra_words.checked_mul(8).ok_or(CapnpError::InvalidFraming(
-                    "packed literal-run overflow".into(),
-                ))?;
+                let extra_bytes = extra_words
+                    .checked_mul(8)
+                    .ok_or(CapnpError::InvalidFraming(
+                        "packed literal-run overflow".into(),
+                    ))?;
                 if i + extra_bytes > packed.len() {
                     return Err(CapnpError::Truncated("packed 0xFF literal-run payload"));
                 }
@@ -284,14 +286,11 @@ impl MessageReader {
     }
 
     fn word(&self, segment: usize, word: usize) -> Result<u64, CapnpError> {
-        let seg = self
-            .segments
-            .get(segment)
-            .ok_or(CapnpError::OutOfBounds {
-                segment,
-                word,
-                len: 0,
-            })?;
+        let seg = self.segments.get(segment).ok_or(CapnpError::OutOfBounds {
+            segment,
+            word,
+            len: 0,
+        })?;
         seg.get(word).copied().ok_or(CapnpError::OutOfBounds {
             segment,
             word,
@@ -300,14 +299,11 @@ impl MessageReader {
     }
 
     fn check_range(&self, segment: usize, start: usize, words: usize) -> Result<(), CapnpError> {
-        let seg = self
-            .segments
-            .get(segment)
-            .ok_or(CapnpError::OutOfBounds {
-                segment,
-                word: start,
-                len: 0,
-            })?;
+        let seg = self.segments.get(segment).ok_or(CapnpError::OutOfBounds {
+            segment,
+            word: start,
+            len: 0,
+        })?;
         let end = start.checked_add(words).ok_or(CapnpError::OutOfBounds {
             segment,
             word: start,
@@ -530,9 +526,9 @@ impl MessageReader {
                 let elem_count = ((tag_word >> 2) & 0x3fff_ffff) as usize;
                 let data_words = ((tag_word >> 32) & 0xffff) as usize;
                 let ptr_words = ((tag_word >> 48) & 0xffff) as usize;
-                let stride = data_words
-                    .checked_add(ptr_words)
-                    .ok_or_else(|| CapnpError::InvalidPointer("composite stride overflow".into()))?;
+                let stride = data_words.checked_add(ptr_words).ok_or_else(|| {
+                    CapnpError::InvalidPointer("composite stride overflow".into())
+                })?;
                 if stride == 0 && elem_count > 0 {
                     return Err(CapnpError::InvalidPointer(
                         "zero-stride composite list with non-zero element count".into(),
@@ -918,9 +914,8 @@ impl MessageBuilder {
         let total_elem_words = count * stride;
         let tag_pos = self.alloc_words(seg, 1 + total_elem_words);
         // Tag word: tag=0, elem_count in bits 2..32, data_words in 32..48, ptr_words in 48..64.
-        let tag_word = ((count as u64) << 2)
-            | ((data_words as u64) << 32)
-            | ((ptr_words as u64) << 48);
+        let tag_word =
+            ((count as u64) << 2) | ((data_words as u64) << 32) | ((ptr_words as u64) << 48);
         self.segments[seg][tag_pos] = tag_word;
         self.write_list_ptr(seg, ptr_word, tag_pos, 7, total_elem_words as u32);
 

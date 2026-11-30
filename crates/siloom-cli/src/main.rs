@@ -1,3 +1,5 @@
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
 mod flow;
 
 use clap::{Args, Parser, Subcommand};
@@ -22,7 +24,10 @@ use std::path::Path;
 use std::time::Instant;
 
 #[derive(Debug, Parser)]
-#[command(name = "siloom", about = "Pure-Rust FPGA synthesis, placement, routing, and STA")]
+#[command(
+    name = "siloom",
+    about = "Pure-Rust FPGA synthesis, placement, routing, and STA"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -746,9 +751,30 @@ mod tests {
     #[test]
     fn td_candidate_better_respects_timing_then_pips_then_hpwl() {
         let base = report(4000, 1000);
-        assert!(flow::td_candidate_better(&report(3900, 1000), 500, 500, &base, 100, 100));
-        assert!(!flow::td_candidate_better(&report(4100, 1000), 10, 10, &base, 100, 100));
-        assert!(!flow::td_candidate_better(&report(4000, 999), 10, 10, &base, 100, 100));
+        assert!(flow::td_candidate_better(
+            &report(3900, 1000),
+            500,
+            500,
+            &base,
+            100,
+            100
+        ));
+        assert!(!flow::td_candidate_better(
+            &report(4100, 1000),
+            10,
+            10,
+            &base,
+            100,
+            100
+        ));
+        assert!(!flow::td_candidate_better(
+            &report(4000, 999),
+            10,
+            10,
+            &base,
+            100,
+            100
+        ));
         assert!(flow::td_candidate_better(&base, 99, 200, &base, 100, 100));
         assert!(flow::td_candidate_better(&base, 100, 99, &base, 100, 100));
         assert!(!flow::td_candidate_better(&base, 100, 100, &base, 100, 100));

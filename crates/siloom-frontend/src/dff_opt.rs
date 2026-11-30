@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal, TopPort};
 use svlang::CVal;
 use svlang::netlist::{NetOp, Netlist as SvNetlist, StateId, ValueId, ValueKind};
-use svlang::semantic::elab_ir::{ElaboratedDesign, Instance, PortDir as SvPortDir, SymbolId, SymbolKind};
+use svlang::semantic::elab_ir::{
+    ElaboratedDesign, Instance, PortDir as SvPortDir, SymbolId, SymbolKind,
+};
 
 use crate::bsram::InferredBsram;
 
@@ -108,8 +110,13 @@ pub(crate) fn compute_liveness(
         for inst in bb_insts {
             for &sym_id in &inst.ports {
                 let sym = design.symbol(sym_id);
-                if matches!(sym.kind, SymbolKind::Port { dir: SvPortDir::Input, .. })
-                    && let Some(&vid) = sym_to_val.get(&sym_id)
+                if matches!(
+                    sym.kind,
+                    SymbolKind::Port {
+                        dir: SvPortDir::Input,
+                        ..
+                    }
+                ) && let Some(&vid) = sym_to_val.get(&sym_id)
                 {
                     enqueue(vid, &mut live_val, &mut q);
                 }
@@ -181,9 +188,8 @@ pub(crate) fn sweep_dead_cells(nl: &Netlist) -> Netlist {
     let mut live_net = vec![false; nl.nets.len()];
     let mut q: VecDeque<CellId> = VecDeque::new();
 
-    let is_sweepable = |kind: &str| {
-        kind.starts_with("LUT") || kind.starts_with("DFF") || kind == "ALU"
-    };
+    let is_sweepable =
+        |kind: &str| kind.starts_with("LUT") || kind.starts_with("DFF") || kind == "ALU";
 
     for tp in &nl.top_ports {
         for &sig in &tp.bits {

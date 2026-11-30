@@ -106,7 +106,8 @@ impl RelocCtx<'_, '_> {
             ext_crits,
         )?;
         for _ in 0..passes {
-            let relocated = self.relocate(state, &weights, &mut costs, &mut crit_edges, &mut trial)?;
+            let relocated =
+                self.relocate(state, &weights, &mut costs, &mut crit_edges, &mut trial)?;
             let swapped =
                 self.greedy_swaps(state, &weights, &mut costs, &mut crit_edges, &mut trial)?;
             if !relocated && !swapped {
@@ -250,8 +251,7 @@ impl RelocCtx<'_, '_> {
             }
             temp_q8 = (temp_q8.saturating_mul(3) / 4).max(1);
             let rate_pm = accepted * 1000 / proposed.max(1);
-            radius = ((radius * (560 + rate_pm) + 500) / 1000)
-                .clamp(1, 8);
+            radius = ((radius * (560 + rate_pm) + 500) / 1000).clamp(1, 8);
         }
         if best_cost < total_cost {
             state.cell_to_bel = best_state.cell_to_bel;
@@ -354,7 +354,9 @@ impl RelocCtx<'_, '_> {
         trial.touched.extend_from_slice(&self.unit_nets[i]);
         trial.moved.extend(self.ctx.units[i].cells());
         if !crit_edges.edges.is_empty() {
-            trial.touched_edges.extend_from_slice(&crit_edges.by_unit[i]);
+            trial
+                .touched_edges
+                .extend_from_slice(&crit_edges.by_unit[i]);
         }
         if let Some(j) = j {
             trial.touched.extend_from_slice(&self.unit_nets[j]);
@@ -362,7 +364,9 @@ impl RelocCtx<'_, '_> {
             trial.touched.dedup();
             trial.moved.extend(self.ctx.units[j].cells());
             if !crit_edges.edges.is_empty() {
-                trial.touched_edges.extend_from_slice(&crit_edges.by_unit[j]);
+                trial
+                    .touched_edges
+                    .extend_from_slice(&crit_edges.by_unit[j]);
                 trial.touched_edges.sort_unstable();
                 trial.touched_edges.dedup();
             }
@@ -493,7 +497,9 @@ impl RelocCtx<'_, '_> {
                 trial.touched.extend_from_slice(&self.unit_nets[u]);
                 trial.moved.push(self.ctx.units[u].root);
                 if !crit_edges.edges.is_empty() {
-                    trial.touched_edges.extend_from_slice(&crit_edges.by_unit[u]);
+                    trial
+                        .touched_edges
+                        .extend_from_slice(&crit_edges.by_unit[u]);
                 }
             }
         }
@@ -964,7 +970,8 @@ impl RelocCtx<'_, '_> {
                 py.clear();
                 for &n in &self.unit_nets[i] {
                     let net = &self.nets.nets[n];
-                    let pin_w = (weights[n] / (net.pins.len().saturating_sub(1).max(1) as u64)).max(1);
+                    let pin_w =
+                        (weights[n] / (net.pins.len().saturating_sub(1).max(1) as u64)).max(1);
                     for &pin in &net.pins {
                         if !unit.cells().any(|c| c == pin)
                             && let Some(p) = self.coord(state, pin)
@@ -1079,15 +1086,7 @@ impl RelocCtx<'_, '_> {
             // Coordinated chain moves: pull tightly-coupled critical unit chains
             // (2..=4 units with `dist <= 3`) together toward their external
             // critical-edge midpoint (or halfway) to escape local plateaus.
-            if self.tighten_critical_chains(
-                state,
-                weights,
-                costs,
-                crit_edges,
-                trial,
-                pt,
-                &snap,
-            )? {
+            if self.tighten_critical_chains(state, weights, costs, crit_edges, trial, pt, &snap)? {
                 improved = true;
             }
             if !improved {
@@ -1325,13 +1324,9 @@ impl RelocCtx<'_, '_> {
                             let (before_wns, before_tns) =
                                 pt.local_cells_slack(snap, state, &self.ctx.coords, &touched_cells);
 
-                            if !self.try_group_relocate(
-                                state,
-                                crit_edges,
-                                trial,
-                                &group,
-                                &cand_bels,
-                            )? {
+                            if !self
+                                .try_group_relocate(state, crit_edges, trial, &group, &cand_bels)?
+                            {
                                 continue;
                             }
                             let delta = self.score_trial(state, trial, weights, costs, crit_edges);

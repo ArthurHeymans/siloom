@@ -3,6 +3,7 @@
 //! Stores compact SoA + pre-baked CSR routing graphs with pinned schema version
 //! and upstream database digest. [`LoadedArchive::from_file`] memory-maps the
 //! archive directly and exposes zero-copy [`FastRouterGraph`] slices to the router.
+#![allow(unsafe_code)]
 
 use memmap2::Mmap;
 use rkyv::rancor::Error as RancorError;
@@ -180,7 +181,11 @@ impl ChipArchive {
                 }
             }
         }
-        let global_h_per_tile = if global_min == i64::MAX { 0 } else { global_min };
+        let global_h_per_tile = if global_min == i64::MAX {
+            0
+        } else {
+            global_min
+        };
         let fabric_h_per_tile = if fabric_min == i64::MAX {
             global_h_per_tile
         } else {
@@ -198,7 +203,11 @@ impl ChipArchive {
                     wire_downhill_pips.push(pid.0);
                     let idx = pid.0 as usize;
                     let (dst, dmax, flags) = if idx < num_pips {
-                        (pip_dst[idx], pip_delay_max[idx].max(1), u32::from(pip_flags[idx]))
+                        (
+                            pip_dst[idx],
+                            pip_delay_max[idx].max(1),
+                            u32::from(pip_flags[idx]),
+                        )
                     } else {
                         (0, 1, 0)
                     };
@@ -455,6 +464,8 @@ unsafe fn cast_slice<A, B>(s: &[A]) -> &[B] {
         assert!(std::mem::size_of::<A>() == std::mem::size_of::<B>());
         assert!(std::mem::align_of::<A>() >= std::mem::align_of::<B>());
     }
+    // SAFETY: Caller guarantees `A` and `B` have identical byte layout on little-endian
+    // targets; size and alignment compatibility are asserted at compile time above.
     unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<B>(), s.len()) }
 }
 

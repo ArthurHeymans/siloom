@@ -201,7 +201,10 @@ pub(crate) fn analyze_gowin_bsrams(sv: &SvNetlist) -> Vec<InferredBsram> {
     let mut mem_reads: HashMap<MemId, Vec<(ValueId, ValueId)>> = HashMap::new();
     for (vi, v) in sv.values.iter().enumerate() {
         if let ValueKind::MemRead { mem, addr } = v.kind {
-            mem_reads.entry(mem).or_default().push((ValueId(vi as u32), addr));
+            mem_reads
+                .entry(mem)
+                .or_default()
+                .push((ValueId(vi as u32), addr));
         }
     }
 

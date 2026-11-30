@@ -10,3 +10,6 @@ siloom-ir.workspace = true
 siloom-physdb.workspace = true
 siloom-pack.workspace = true
 siloom-synth.workspace = true
+
+[lints]
+workspace = true

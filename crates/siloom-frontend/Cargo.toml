@@ -9,3 +9,6 @@ siloom-ir.workspace = true
 siloom-synth.workspace = true
 svlang.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true

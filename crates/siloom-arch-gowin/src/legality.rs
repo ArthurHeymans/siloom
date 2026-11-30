@@ -77,9 +77,17 @@ pub(crate) fn dsp_subblock_mask(kind: &str, z: u16) -> u8 {
 
 /// True if a Gowin DSP cell has at least one pipeline/input/output register enabled.
 pub(crate) fn is_registered_dsp(cell: &Cell) -> bool {
-    ["AREG", "BREG", "CREG", "DREG", "PIPE_REG", "OUT_REG", "PREG"]
-        .iter()
-        .any(|k| cell.params.get(*k).and_then(|v| parse_int_param(v)).unwrap_or(0) != 0)
+    [
+        "AREG", "BREG", "CREG", "DREG", "PIPE_REG", "OUT_REG", "PREG",
+    ]
+    .iter()
+    .any(|k| {
+        cell.params
+            .get(*k)
+            .and_then(|v| parse_int_param(v))
+            .unwrap_or(0)
+            != 0
+    })
 }
 
 fn check_single_tile(
@@ -277,7 +285,10 @@ pub fn check_gowin_placement_legality(
         let coord = db
             .bel_coord(bid)
             .ok_or_else(|| format!("unknown BEL {:?}", bid))?;
-        by_tile.entry((coord.x, coord.y)).or_default().push((cid, bid));
+        by_tile
+            .entry((coord.x, coord.y))
+            .or_default()
+            .push((cid, bid));
         check_alu_carry(db, nl, cid, bid, |c| cell_to_bel.get(&c).copied())?;
     }
     for ((x, y), occ) in by_tile {

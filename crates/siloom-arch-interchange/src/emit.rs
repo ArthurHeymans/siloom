@@ -29,7 +29,10 @@ impl BitstreamEmitter for InterchangeEmitter<'_> {
         let mut placements: Vec<Value> = Vec::with_capacity(nl.cells.len());
         for cell in &nl.cells {
             let &bel_id = pr.cell_to_bel.get(&cell.id).ok_or_else(|| {
-                EmitError::Failed(format!("cell `{}` ({:?}) is unplaced", cell.hier_name, cell.id))
+                EmitError::Failed(format!(
+                    "cell `{}` ({:?}) is unplaced",
+                    cell.hier_name, cell.id
+                ))
             })?;
             let bel = self.device.bel_info(bel_id).ok_or_else(|| {
                 EmitError::Failed(format!("BEL {bel_id:?} not found in InterchangeDevice"))

@@ -9,3 +9,6 @@ memmap2.workspace = true
 rkyv.workspace = true
 thiserror.workspace = true
 siloom-physdb.workspace = true
+
+[lints]
+workspace = true

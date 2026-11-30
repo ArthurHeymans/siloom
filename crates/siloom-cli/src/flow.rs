@@ -374,14 +374,8 @@ pub fn place_route_and_refine(
         .into_iter()
         .filter(|&(_, c)| c >= 600)
         .collect();
-    let init_free_pins = pre_swapper.collect_free_lut_pins(
-        view,
-        arch,
-        &best_packed,
-        &best_pr,
-        &init_net_crit,
-        700,
-    );
+    let init_free_pins =
+        pre_swapper.collect_free_lut_pins(view, arch, &best_packed, &best_pr, &init_net_crit, 700);
     router_ctx.route_with_sink_criticality_and_free_pins(
         view,
         arch,
@@ -687,26 +681,20 @@ pub fn place_route_and_refine(
                                 pin_swapper.apply_chosen_pin_moves(&mut cand_packed, &chosen);
                             match archcheck(view, arch, &cand_packed, &cand_pr) {
                                 Ok(()) => {
-                                    match sta.full_analyze(
-                                        view,
-                                        arch,
-                                        &cand_packed,
-                                        &cand_pr,
-                                        sdc,
-                                    ) {
+                                    match sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
+                                    {
                                         Ok(mut cand_report) => {
                                             if cand_report.wns_ps < 0
-                                                && let Ok((rep, extra)) =
-                                                    incremental_timing_repair(
-                                                        view,
-                                                        arch,
-                                                        &cand_packed,
-                                                        &mut cand_pr,
-                                                        &mut router_ctx,
-                                                        &mut sta,
-                                                        sdc,
-                                                        cand_report.clone(),
-                                                    )
+                                                && let Ok((rep, extra)) = incremental_timing_repair(
+                                                    view,
+                                                    arch,
+                                                    &cand_packed,
+                                                    &mut cand_pr,
+                                                    &mut router_ctx,
+                                                    &mut sta,
+                                                    sdc,
+                                                    cand_report.clone(),
+                                                )
                                                 && extra > 0
                                             {
                                                 cand_report = rep;
@@ -897,7 +885,9 @@ pub fn maybe_phys_remap(
                 println!("siloom: physical LUT remapping equivalence verified");
             }
             EquivalenceResult::NotVerified(reason) => {
-                eprintln!("siloom: physical LUT remapping not verified ({reason}); keeping baseline");
+                eprintln!(
+                    "siloom: physical LUT remapping not verified ({reason}); keeping baseline"
+                );
                 return Ok(false);
             }
             EquivalenceResult::Counterexample(details) => {
@@ -912,21 +902,14 @@ pub fn maybe_phys_remap(
             return Ok(false);
         }
     };
-    let mut cand_outcome = match place_route_and_refine(
-        view,
-        arch,
-        cand_packed,
-        lib.clone(),
-        sdc,
-        effort,
-        threads,
-    ) {
-        Ok(o) => o,
-        Err(err) => {
-            eprintln!("siloom: phys-remap PnR failed ({err}); keeping baseline");
-            return Ok(false);
-        }
-    };
+    let mut cand_outcome =
+        match place_route_and_refine(view, arch, cand_packed, lib.clone(), sdc, effort, threads) {
+            Ok(o) => o,
+            Err(err) => {
+                eprintln!("siloom: phys-remap PnR failed ({err}); keeping baseline");
+                return Ok(false);
+            }
+        };
     if let Err(err) = archcheck(view, arch, &cand_outcome.packed, &cand_outcome.pr) {
         eprintln!("siloom: phys-remap archcheck failed ({err}); keeping baseline");
         return Ok(false);

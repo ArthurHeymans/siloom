@@ -75,7 +75,13 @@ impl SteeringNets {
 /// Solve a symmetric positive-definite sparse linear system `A x = rhs`
 /// (where `A[i, i] = diag[i]` and `A[i, j] = -w` for `(j, w)` in `off[i]`)
 /// using Jacobi-preconditioned Conjugate Gradient.
-fn solve_pcg(diag: &[f64], off: &[Vec<(usize, f64)>], rhs: &[f64], x: &mut [f64], max_iters: usize) {
+fn solve_pcg(
+    diag: &[f64],
+    off: &[Vec<(usize, f64)>],
+    rhs: &[f64],
+    x: &mut [f64],
+    max_iters: usize,
+) {
     let n = diag.len();
     if n == 0 {
         return;
@@ -349,7 +355,10 @@ pub(crate) fn relax(
         // Write unit positions to cells, then apply capacity spreading.
         for (ui, u) in ctx.units.iter().enumerate() {
             if !unit_fixed[ui] {
-                let pt = ((ux[ui] * SCALE as f64) as i64, (uy[ui] * SCALE as f64) as i64);
+                let pt = (
+                    (ux[ui] * SCALE as f64) as i64,
+                    (uy[ui] * SCALE as f64) as i64,
+                );
                 for c in u.cells() {
                     pos[c.0 as usize] = pt;
                 }

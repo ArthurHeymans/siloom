@@ -99,9 +99,7 @@ impl GowinCst {
                         if key.is_empty() || val.is_empty() {
                             return Err(GowinError::CstParse {
                                 line: line_no,
-                                msg: format!(
-                                    "empty key or value in IO_PORT `{kv}` for `{port}`"
-                                ),
+                                msg: format!("empty key or value in IO_PORT `{kv}` for `{port}`"),
                             });
                         }
                         if entry.insert(key.clone(), val).is_some() {
@@ -116,9 +114,7 @@ impl GowinCst {
                     if toks.len() < 3 {
                         return Err(GowinError::CstParse {
                             line: line_no,
-                            msg: format!(
-                                "expected `CLOCK_LOC \"<net>\" <target>;`, got `{line}`"
-                            ),
+                            msg: format!("expected `CLOCK_LOC \"<net>\" <target>;`, got `{line}`"),
                         });
                     }
                     let net = toks[1].trim_matches('"').to_owned();

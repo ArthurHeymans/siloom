@@ -113,7 +113,9 @@ fn sv_counter_with_sync_reset_and_io_buffers_maps_and_verifies() {
     assert_eq!(obuf_count, 6);
 
     let mut mapped = raw.clone();
-    AigLutMapper::default().run(&mut mapped).expect("map blinker");
+    AigLutMapper::default()
+        .run(&mut mapped)
+        .expect("map blinker");
     assert_eq!(
         ConeEquivOracle::default().check_combinational(&raw, &mapped),
         EquivalenceResult::Verified

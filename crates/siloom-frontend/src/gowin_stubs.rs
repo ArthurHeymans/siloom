@@ -210,7 +210,10 @@ endmodule
 endmodule
 "#,
         ),
-        ("BUFG", "module BUFG (output wire O, input wire I);\nendmodule\n"),
+        (
+            "BUFG",
+            "module BUFG (output wire O, input wire I);\nendmodule\n",
+        ),
         ("GSR", "module GSR (input wire GSRI);\nendmodule\n"),
         (
             "OSC",

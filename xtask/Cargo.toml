@@ -13,3 +13,6 @@ siloom-pack.workspace = true
 siloom-place.workspace = true
 siloom-route.workspace = true
 siloom-sta.workspace = true
+
+[lints]
+workspace = true

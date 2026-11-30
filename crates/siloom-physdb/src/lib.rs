@@ -26,7 +26,9 @@ pub struct TileCoord {
 }
 
 /// Delay in picoseconds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[repr(transparent)]
 pub struct DelayPs(pub i32);
 
@@ -745,9 +747,7 @@ pub fn archcheck(
             let mc = db
                 .bel_coord(m_bel)
                 .ok_or(ArchCheckError::InvalidBel(m_bel))?;
-            let mz = db
-                .bel_z(m_bel)
-                .ok_or(ArchCheckError::InvalidBel(m_bel))?;
+            let mz = db.bel_z(m_bel).ok_or(ArchCheckError::InvalidBel(m_bel))?;
             let exp_x = rc.x as i32 + dx as i32;
             let exp_y = rc.y as i32 + dy as i32;
             let exp_z = rz as i32 + dz as i32;
@@ -774,13 +774,13 @@ pub fn archcheck(
         }
         let drv_bel = pr.cell_to_bel[&driver.cell];
         let drv_port = packed.physical_pin(driver.cell, netlist.interner.resolve(driver.port));
-        let drv_wire = db.bel_pin_wire(drv_bel, drv_port).ok_or_else(|| {
-            ArchCheckError::MissingBelPin {
-                bel: drv_bel,
-                pin: drv_port.to_owned(),
-                cell: driver.cell,
-            }
-        })?;
+        let drv_wire =
+            db.bel_pin_wire(drv_bel, drv_port)
+                .ok_or_else(|| ArchCheckError::MissingBelPin {
+                    bel: drv_bel,
+                    pin: drv_port.to_owned(),
+                    cell: driver.cell,
+                })?;
 
         let pips = pr.net_pips.get(&net.id).map_or(&[][..], Vec::as_slice);
         let mut adj: HashMap<WireId, Vec<(WireId, PipId)>> = HashMap::new();
@@ -788,8 +788,12 @@ pub fn archcheck(
         used_wires.insert(drv_wire);
 
         for &pip_id in pips {
-            let src = db.pip_src(pip_id).ok_or(ArchCheckError::InvalidPip(pip_id))?;
-            let dst = db.pip_dst(pip_id).ok_or(ArchCheckError::InvalidPip(pip_id))?;
+            let src = db
+                .pip_src(pip_id)
+                .ok_or(ArchCheckError::InvalidPip(pip_id))?;
+            let dst = db
+                .pip_dst(pip_id)
+                .ok_or(ArchCheckError::InvalidPip(pip_id))?;
             adj.entry(src).or_default().push((dst, pip_id));
             used_wires.insert(src);
             used_wires.insert(dst);
@@ -833,13 +837,13 @@ pub fn archcheck(
         for user in &net.users {
             let u_bel = pr.cell_to_bel[&user.cell];
             let u_port = packed.physical_pin(user.cell, netlist.interner.resolve(user.port));
-            let u_wire = db.bel_pin_wire(u_bel, u_port).ok_or_else(|| {
-                ArchCheckError::MissingBelPin {
-                    bel: u_bel,
-                    pin: u_port.to_owned(),
-                    cell: user.cell,
-                }
-            })?;
+            let u_wire =
+                db.bel_pin_wire(u_bel, u_port)
+                    .ok_or_else(|| ArchCheckError::MissingBelPin {
+                        bel: u_bel,
+                        pin: u_port.to_owned(),
+                        cell: user.cell,
+                    })?;
             if !reachable.contains(&u_wire) {
                 return Err(ArchCheckError::UnroutedSink {
                     net: net.id,
@@ -908,7 +912,10 @@ impl DelayTable {
             let Some(coord) = db.bel_coord(bel) else {
                 continue;
             };
-            let Some(w) = db.bel_pin_wire(bel, "F").or_else(|| db.bel_pin_wire(bel, "O")) else {
+            let Some(w) = db
+                .bel_pin_wire(bel, "F")
+                .or_else(|| db.bel_pin_wire(bel, "O"))
+            else {
                 continue;
             };
             let has_downhill = if let Some(fg) = db.fast_router_graph() {
@@ -921,8 +928,8 @@ impl DelayTable {
             if !has_downhill {
                 continue;
             }
-            let dist = (i32::from(coord.x) - cx_target).abs()
-                + (i32::from(coord.y) - cy_target).abs();
+            let dist =
+                (i32::from(coord.x) - cx_target).abs() + (i32::from(coord.y) - cy_target).abs();
             if best_seed.is_none_or(|(bd, _, _)| dist < bd) {
                 best_seed = Some((dist, w, coord));
                 if dist == 0 {

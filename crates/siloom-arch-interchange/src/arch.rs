@@ -131,13 +131,34 @@ impl Arch for InterchangeArch {
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
         match cell_kind {
             k if is_interchange_lut(k) => match in_port {
-                "I0" => DelayPair { min: DelayPs(95), max: DelayPs(140) },
-                "I1" => DelayPair { min: DelayPs(90), max: DelayPs(135) },
-                "I2" => DelayPair { min: DelayPs(85), max: DelayPs(128) },
-                "I3" => DelayPair { min: DelayPs(78), max: DelayPs(118) },
-                "I4" => DelayPair { min: DelayPs(70), max: DelayPs(108) },
-                "I5" => DelayPair { min: DelayPs(62), max: DelayPs(95) },
-                _ => DelayPair { min: DelayPs(80), max: DelayPs(120) },
+                "I0" => DelayPair {
+                    min: DelayPs(95),
+                    max: DelayPs(140),
+                },
+                "I1" => DelayPair {
+                    min: DelayPs(90),
+                    max: DelayPs(135),
+                },
+                "I2" => DelayPair {
+                    min: DelayPs(85),
+                    max: DelayPs(128),
+                },
+                "I3" => DelayPair {
+                    min: DelayPs(78),
+                    max: DelayPs(118),
+                },
+                "I4" => DelayPair {
+                    min: DelayPs(70),
+                    max: DelayPs(108),
+                },
+                "I5" => DelayPair {
+                    min: DelayPs(62),
+                    max: DelayPs(95),
+                },
+                _ => DelayPair {
+                    min: DelayPs(80),
+                    max: DelayPs(120),
+                },
             },
             k if is_interchange_ff(k) => DelayPair {
                 min: DelayPs(115),
@@ -152,9 +173,18 @@ impl Arch for InterchangeArch {
                 max: DelayPs(490),
             },
             k if is_interchange_carry(k) => match (in_port, out_port) {
-                ("CI", "CO") => DelayPair { min: DelayPs(22), max: DelayPs(36) },
-                ("CI", _) => DelayPair { min: DelayPs(105), max: DelayPs(150) },
-                _ => DelayPair { min: DelayPs(120), max: DelayPs(175) },
+                ("CI", "CO") => DelayPair {
+                    min: DelayPs(22),
+                    max: DelayPs(36),
+                },
+                ("CI", _) => DelayPair {
+                    min: DelayPs(105),
+                    max: DelayPs(150),
+                },
+                _ => DelayPair {
+                    min: DelayPs(120),
+                    max: DelayPs(175),
+                },
             },
             "RAMB36E2" => DelayPair {
                 min: DelayPs(420),
