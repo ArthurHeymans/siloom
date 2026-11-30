@@ -229,7 +229,7 @@ impl PhysicalPinSwapper {
         if num_cells == 0 || num_nets == 0 {
             return 0;
         }
-        let delay_table = DelayTable::build(db);
+        let delay_table = DelayTable::build_for_arch(db, arch);
         let cell_coord: Vec<Option<TileCoord>> = (0..num_cells)
             .map(|ci| {
                 pr.cell_to_bel

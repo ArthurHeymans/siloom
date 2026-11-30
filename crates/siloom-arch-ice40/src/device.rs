@@ -1,7 +1,8 @@
 //! Lattice iCE40 IceStorm `chipdb-*.txt` device graph implementing [`DeviceView`].
 
+use crate::timing::Ice40SpeedGrade;
 use rustc_hash::FxHashMap;
-use siloom_physdb::{BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PipId, TileCoord, WireId};
+use siloom_physdb::{BelId, DelayPair, DeviceMeta, DeviceView, PipId, TileCoord, WireId};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -75,6 +76,7 @@ pub struct Ice40Pip {
     pub src: WireId,
     pub dst: WireId,
     pub delay: DelayPair,
+    pub is_clock: bool,
     pub tile: TileCoord,
     pub switch_id: u32,
     pub cbits: Vec<CBit>,
@@ -89,6 +91,132 @@ pub struct ExtraBit {
     pub addr_y: u16,
 }
 
+/// Configuration metadata resolved from an IceStorm `.extra_cell` section
+/// (`PLL`, `MAC16`, `SPRAM`, `HFOSC`, `LFOSC`, `WARMBOOT`, etc.).
+#[derive(Debug, Clone, Default)]
+pub struct ExtraCellMeta {
+    /// Named config bit references (`param_bit_name -> (tile_x, tile_y, cbit_name)`).
+    pub config_bits: BTreeMap<String, (u16, u16, String)>,
+    /// PLL Port A IO pad site `(x, y, z)` if present.
+    pub pllout_a: Option<(u16, u16, u8)>,
+    /// PLL Port B IO pad site `(x, y, z)` if present.
+    pub pllout_b: Option<(u16, u16, u8)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireClass {
+    Other,
+    Global,
+    Glb2Local,
+    Fabout,
+    Span4H,
+    Span4V,
+    Span12,
+    Local,
+    LcIn,
+    Clk,
+    IpClk,
+    Cen,
+    Sr,
+    IoOut,
+}
+
+impl WireClass {
+    fn from_segment(name: &str) -> Self {
+        if name.starts_with("glb_netwk_") {
+            Self::Global
+        } else if name.starts_with("glb2local_") {
+            Self::Glb2Local
+        } else if name == "fabout" {
+            Self::Fabout
+        } else if name.starts_with("sp12_")
+            || name.starts_with("span12_horz_")
+            || name.starts_with("span12_vert_")
+        {
+            Self::Span12
+        } else if name.starts_with("sp4_h_") || name.starts_with("span4_horz_") {
+            Self::Span4H
+        } else if name.starts_with("sp4_v_")
+            || name.starts_with("sp4_r_v_")
+            || name.starts_with("span4_vert_")
+        {
+            Self::Span4V
+        } else if name.starts_with("local_") {
+            Self::Local
+        } else if name == "clk" {
+            Self::IpClk
+        } else if name == "lutff_global/clk"
+            || name == "io_global/inclk"
+            || name == "io_global/outclk"
+            || name == "ram/RCLK"
+            || name == "ram/WCLK"
+        {
+            Self::Clk
+        } else if name == "lutff_global/cen"
+            || name == "io_global/cen"
+            || name == "ram/RCLKE"
+            || name == "ram/WCLKE"
+        {
+            Self::Cen
+        } else if name == "lutff_global/s_r"
+            || name == "io_global/latch"
+            || name == "ram/RE"
+            || name == "ram/WE"
+        {
+            Self::Sr
+        } else if (name.starts_with("lutff_") && name.contains("/in_"))
+            || name.starts_with("ram/MASK_")
+            || name.starts_with("ram/RADDR_")
+            || name.starts_with("ram/WADDR_")
+            || name.starts_with("ram/WDATA_")
+        {
+            Self::LcIn
+        } else if name.starts_with("io_")
+            && (name.contains("/D_OUT_") || name.ends_with("/OUT_ENB"))
+        {
+            Self::IoOut
+        } else {
+            Self::Other
+        }
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Other => 0,
+            Self::Local => 1,
+            Self::Span4H | Self::Span4V => 2,
+            Self::Span12 => 3,
+            Self::LcIn | Self::IoOut => 4,
+            Self::Cen | Self::Sr => 5,
+            Self::IpClk => 6,
+            Self::Clk => 7,
+            Self::Fabout => 8,
+            Self::Glb2Local => 9,
+            Self::Global => 10,
+        }
+    }
+}
+
+fn should_index_wire_name(wname: &str) -> bool {
+    !(wname.starts_with("sp4_")
+        || wname.starts_with("sp12_")
+        || wname.starts_with("span4_")
+        || wname.starts_with("span12_")
+        || wname.starts_with("local_")
+        || wname.starts_with("logic_op_"))
+}
+
+struct RawExtraCell {
+    x: u16,
+    y: u16,
+    z: u8,
+    cell_type: String,
+    locked_packages: Vec<String>,
+    pllout_a: Option<(u16, u16, u8)>,
+    pllout_b: Option<(u16, u16, u8)>,
+    entries: Vec<(String, u16, u16, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Ice40Device {
     pub meta: DeviceMeta,
@@ -97,6 +225,11 @@ pub struct Ice40Device {
     pub tile_bits: FxHashMap<TileKind, TileBitsDesc>,
     pub bels: Vec<Ice40Bel>,
     pub io_bel_at: FxHashMap<(u16, u16, u8), BelId>,
+    pub gb_bel_by_net: [Option<BelId>; 8],
+    pub gb_net_by_bel: FxHashMap<BelId, u8>,
+    pub glb_wire_to_net: FxHashMap<WireId, u8>,
+    pub ram_write_in_ramb: FxHashMap<BelId, bool>,
+    pub extra_cell_meta: FxHashMap<BelId, ExtraCellMeta>,
     pub packages: FxHashMap<String, FxHashMap<String, (u16, u16, u8)>>,
     pub ieren: FxHashMap<(u16, u16, u8), (u16, u16, u8)>,
     pub gbufin: FxHashMap<(u16, u16), u8>,
@@ -161,9 +294,60 @@ fn parse_cbit(tok: &str, line: usize) -> Result<CBit, Ice40Error> {
     })
 }
 
+fn format_part_name(device_code: &str) -> String {
+    match device_code {
+        "5k" => "iCE40UP5K".into(),
+        "3k" => "iCE40UP3K".into(),
+        "u4k" => "iCE40U4K".into(),
+        "384" => "iCE40LP384".into(),
+        "lm4k" => "iCE40LM4K".into(),
+        other => format!("iCE40{}", other.to_uppercase()),
+    }
+}
+
+fn is_config_bit_target(target: &str) -> bool {
+    target.starts_with("CBIT_")
+        || target.starts_with("PLLCONFIG_")
+        || target.starts_with("cbit2usealt_in_")
+        || target.starts_with("SDA_")
+}
+
+fn extra_cell_bel_kind(cell_type: &str) -> String {
+    match cell_type {
+        "PLL" => "ICESTORM_PLL".into(),
+        "SPRAM" => "SB_SPRAM256KA".into(),
+        "MAC16" => "SB_MAC16".into(),
+        "HFOSC" => "SB_HFOSC".into(),
+        "LFOSC" => "SB_LFOSC".into(),
+        "WARMBOOT" => "SB_WARMBOOT".into(),
+        "RGBA_DRV" => "SB_RGBA_DRV".into(),
+        other => other.to_owned(),
+    }
+}
+
 impl Ice40Device {
-    /// Strictly parse an IceStorm `chipdb-*.txt` file (e.g. `chipdb-5k.txt`).
+    /// Strictly parse an IceStorm `chipdb-*.txt` file (e.g. `chipdb-5k.txt`),
+    /// inferring the default speed grade from `.device`.
     pub fn from_icestorm_chipdb(src: &str, package: &str) -> Result<Self, Ice40Error> {
+        Self::parse_icestorm_chipdb(src, package, None)
+    }
+
+    /// Strictly parse an IceStorm `chipdb-*.txt` file with an explicit silicon
+    /// speed grade (e.g. [`Ice40SpeedGrade::Hx`] vs [`Ice40SpeedGrade::Lp`]
+    /// on `1k`/`8k` devices) for interconnect PIP timing.
+    pub fn from_icestorm_chipdb_with_speed(
+        src: &str,
+        package: &str,
+        speed: Ice40SpeedGrade,
+    ) -> Result<Self, Ice40Error> {
+        Self::parse_icestorm_chipdb(src, package, Some(speed))
+    }
+
+    fn parse_icestorm_chipdb(
+        src: &str,
+        package: &str,
+        speed_override: Option<Ice40SpeedGrade>,
+    ) -> Result<Self, Ice40Error> {
         let mut device_code = String::new();
         let mut width: u16 = 0;
         let mut height: u16 = 0;
@@ -176,13 +360,17 @@ impl Ice40Device {
         let mut gbufpin: FxHashMap<(u16, u16, u8), u8> = FxHashMap::default();
         let mut colbuf: FxHashMap<(u16, u16), (u16, u16)> = FxHashMap::default();
         let mut extra_bits: Vec<ExtraBit> = Vec::new();
+        let mut raw_extra_cells: Vec<RawExtraCell> = Vec::new();
         let mut wire_coords: Vec<TileCoord> = Vec::new();
         let mut wire_coord_set: Vec<bool> = Vec::new();
+        let mut wire_classes: Vec<WireClass> = Vec::new();
         let mut wire_downhill: Vec<Vec<PipId>> = Vec::new();
         let mut pips: Vec<Ice40Pip> = Vec::new();
         let mut next_switch_id: u32 = 0;
 
         let mut named_tile_wires: FxHashMap<(u16, u16, String), WireId> = FxHashMap::default();
+        let mut tile_ram_wires: FxHashMap<(u16, u16), Vec<(String, WireId)>> = FxHashMap::default();
+        let mut glb_wires: [Option<WireId>; 8] = [None; 8];
 
         enum Section {
             None,
@@ -194,6 +382,7 @@ impl Ice40Device {
             Gbufpin,
             Colbuf,
             ExtraBits,
+            ExtraCell(usize),
             Net(WireId),
             Switch {
                 tile: TileCoord,
@@ -246,6 +435,7 @@ impl Ice40Device {
                         tiles = vec![TileKind::Empty; width as usize * height as usize];
                         wire_coords = vec![TileCoord { x: 0, y: 0 }; num_wires];
                         wire_coord_set = vec![false; num_wires];
+                        wire_classes = vec![WireClass::Other; num_wires];
                         wire_downhill = vec![Vec::new(); num_wires];
                     }
                     ".pins" => {
@@ -322,8 +512,47 @@ impl Ice40Device {
                     ".gbufpin" => sec = Section::Gbufpin,
                     ".colbuf" => sec = Section::Colbuf,
                     ".extra_bits" => sec = Section::ExtraBits,
-                    // Explicitly allowlisted sections not yet consumed in Gate 1.
-                    ".extra_cell" | ".iolatch" => sec = Section::Ignored,
+                    ".extra_cell" => {
+                        // Two forms exist in IceStorm chipdb:
+                        //   .extra_cell <x> <y> <TYPE>       (e.g. PLL -> z=3, WARMBOOT -> z=0)
+                        //   .extra_cell <x> <y> <z> <TYPE>   (e.g. MAC16, SPRAM, HFOSC, LFOSC)
+                        let (x, y, z, cell_type) = match toks.len() {
+                            4 => {
+                                let x = parse_u16(toks[1], line_no, "extra_cell x")?;
+                                let y = parse_u16(toks[2], line_no, "extra_cell y")?;
+                                let cell_type = toks[3].to_owned();
+                                let z = if cell_type == "PLL" { 3 } else { 0 };
+                                (x, y, z, cell_type)
+                            }
+                            5 => {
+                                let x = parse_u16(toks[1], line_no, "extra_cell x")?;
+                                let y = parse_u16(toks[2], line_no, "extra_cell y")?;
+                                let z = parse_u8(toks[3], line_no, "extra_cell z")?;
+                                let cell_type = toks[4].to_owned();
+                                (x, y, z, cell_type)
+                            }
+                            _ => {
+                                return Err(Ice40Error::ChipDbParse {
+                                    line: line_no,
+                                    msg: "expected `.extra_cell <x> <y> [z] <TYPE>`".into(),
+                                });
+                            }
+                        };
+                        check_xy(x, y, width, height, line_no, ".extra_cell")?;
+                        let ec_idx = raw_extra_cells.len();
+                        raw_extra_cells.push(RawExtraCell {
+                            x,
+                            y,
+                            z,
+                            cell_type,
+                            locked_packages: Vec::new(),
+                            pllout_a: None,
+                            pllout_b: None,
+                            entries: Vec::new(),
+                        });
+                        sec = Section::ExtraCell(ec_idx);
+                    }
+                    ".iolatch" => sec = Section::Ignored,
                     ".net" => {
                         if toks.len() < 2 {
                             return Err(Ice40Error::ChipDbParse {
@@ -550,6 +779,36 @@ impl Ice40Device {
                         addr_y: parse_u16(toks[3], line_no, "extra_bit y")?,
                     });
                 }
+                Section::ExtraCell(ec_idx) => {
+                    let toks: Vec<&str> = line.split_whitespace().collect();
+                    let ec = &mut raw_extra_cells[*ec_idx];
+                    if toks[0] == "LOCKED" {
+                        for &pkg_name in &toks[1..] {
+                            ec.locked_packages.push(pkg_name.to_owned());
+                        }
+                    } else if toks.len() == 4 && matches!(toks[0], "PLLOUT_A" | "PLLOUT_B") {
+                        let px = parse_u16(toks[1], line_no, "pllout x")?;
+                        let py = parse_u16(toks[2], line_no, "pllout y")?;
+                        let pz = parse_u8(toks[3], line_no, "pllout z")?;
+                        check_xy(px, py, width, height, line_no, toks[0])?;
+                        if toks[0] == "PLLOUT_A" {
+                            ec.pllout_a = Some((px, py, pz));
+                        } else {
+                            ec.pllout_b = Some((px, py, pz));
+                        }
+                    } else if toks.len() == 4 {
+                        let ex = parse_u16(toks[1], line_no, "extra_cell entry x")?;
+                        let ey = parse_u16(toks[2], line_no, "extra_cell entry y")?;
+                        check_xy(ex, ey, width, height, line_no, ".extra_cell entry")?;
+                        ec.entries
+                            .push((toks[0].to_owned(), ex, ey, toks[3].to_owned()));
+                    } else {
+                        return Err(Ice40Error::ChipDbParse {
+                            line: line_no,
+                            msg: format!("malformed .extra_cell line: `{line}`"),
+                        });
+                    }
+                }
                 Section::Net(wid) => {
                     let toks: Vec<&str> = line.split_whitespace().collect();
                     if toks.len() != 3 {
@@ -567,7 +826,23 @@ impl Ice40Device {
                         wire_coords[widx] = TileCoord { x, y };
                         wire_coord_set[widx] = true;
                     }
-                    if wname.starts_with("lutff_") || wname.starts_with("io_") {
+                    let wclass = WireClass::from_segment(wname);
+                    if wclass.priority() > wire_classes[widx].priority() {
+                        wire_classes[widx] = wclass;
+                    }
+                    if let Some(rest) = wname.strip_prefix("glb_netwk_")
+                        && let Ok(g) = rest.parse::<usize>()
+                        && g < 8
+                    {
+                        glb_wires[g] = Some(*wid);
+                    }
+                    if let Some(ram_pin) = wname.strip_prefix("ram/") {
+                        tile_ram_wires
+                            .entry((x, y))
+                            .or_default()
+                            .push((ram_pin.to_owned(), *wid));
+                    }
+                    if should_index_wire_name(wname) {
                         named_tile_wires.insert((x, y, wname.to_owned()), *wid);
                     }
                 }
@@ -615,15 +890,61 @@ impl Ice40Device {
                             msg: format!("switch src_wire {} out of bounds", src_w.0),
                         });
                     }
-                    let delay_ps = if *is_buffer { 220 } else { 320 };
+                    let speed = speed_override
+                        .unwrap_or_else(|| Ice40SpeedGrade::from_device_code(&device_code));
+                    let timing = speed.timing();
+                    let src_cls = wire_classes[src_w.0 as usize];
+                    let dst_cls = wire_classes[dst.0 as usize];
+                    let tile_kind = tiles[tile.y as usize * width as usize + tile.x as usize];
+                    let is_clock = matches!(src_cls, WireClass::Global)
+                        || matches!(
+                            dst_cls,
+                            WireClass::Global
+                                | WireClass::Glb2Local
+                                | WireClass::Clk
+                                | WireClass::IpClk
+                        );
+                    let delay_ps = match (src_cls, dst_cls) {
+                        (_, WireClass::Fabout | WireClass::IpClk) => 0,
+                        (WireClass::Global, WireClass::Glb2Local) => 0,
+                        (WireClass::Span12, WireClass::Span4H | WireClass::Span4V) => {
+                            timing.pip_sp12_to_4
+                        }
+                        (_, WireClass::Span4H) => {
+                            if tile_kind == TileKind::Io {
+                                timing.pip_io_span4
+                            } else {
+                                timing.pip_span4_h
+                            }
+                        }
+                        (_, WireClass::Span4V) => {
+                            if tile_kind == TileKind::Io {
+                                timing.pip_io_span4
+                            } else {
+                                timing.pip_span4_v
+                            }
+                        }
+                        (_, WireClass::Span12) => timing.pip_span12,
+                        (_, WireClass::Local | WireClass::Glb2Local) => timing.pip_local_mux,
+                        (_, WireClass::LcIn) => timing.pip_in_mux,
+                        (_, WireClass::Clk) => timing.pip_clk_mux,
+                        (_, WireClass::Cen) => timing.pip_ce_mux,
+                        (_, WireClass::Sr) => timing.pip_sr_mux,
+                        (_, WireClass::IoOut) => timing.pip_io_in,
+                        _ => {
+                            if *is_buffer {
+                                timing.pip_in_mux
+                            } else {
+                                timing.pip_local_mux
+                            }
+                        }
+                    };
                     let pid = PipId(pips.len() as u32);
                     pips.push(Ice40Pip {
                         src: src_w,
                         dst: *dst,
-                        delay: DelayPair {
-                            min: DelayPs((delay_ps * 7) / 10),
-                            max: DelayPs(delay_ps),
-                        },
+                        delay: crate::timing::Ice40Timing::pip_pair(delay_ps),
+                        is_clock,
                         tile: *tile,
                         switch_id: *switch_id,
                         cbits: cbits.clone(),
@@ -640,7 +961,12 @@ impl Ice40Device {
 
         let mut bels: Vec<Ice40Bel> = Vec::new();
         let mut io_bel_at: FxHashMap<(u16, u16, u8), BelId> = FxHashMap::default();
+        let mut gb_bel_by_net: [Option<BelId>; 8] = [None; 8];
+        let mut gb_net_by_bel: FxHashMap<BelId, u8> = FxHashMap::default();
+        let mut ram_write_in_ramb: FxHashMap<BelId, bool> = FxHashMap::default();
+        let mut extra_cell_meta: FxHashMap<BelId, ExtraCellMeta> = FxHashMap::default();
 
+        // 1. Tile-resident BELs: ICESTORM_LC, SB_IO, ICESTORM_RAM.
         for y in 0..height {
             for x in 0..width {
                 let kind = tiles[y as usize * width as usize + x as usize];
@@ -684,6 +1010,10 @@ impl Ice40Device {
                                 ("D_OUT_0", format!("io_{z}/D_OUT_0")),
                                 ("D_OUT_1", format!("io_{z}/D_OUT_1")),
                                 ("OUTPUT_ENABLE", format!("io_{z}/OUT_ENB")),
+                                ("CLOCK_ENABLE", "io_global/cen".to_owned()),
+                                ("INPUT_CLK", "io_global/inclk".to_owned()),
+                                ("OUTPUT_CLK", "io_global/outclk".to_owned()),
+                                ("LATCH_INPUT_VALUE", "io_global/latch".to_owned()),
                             ] {
                                 if let Some(&w) = named_tile_wires.get(&(x, y, w_suffix)) {
                                     pins.insert(p_logical.to_owned(), w);
@@ -700,17 +1030,141 @@ impl Ice40Device {
                             io_bel_at.insert((x, y, z), id);
                         }
                     }
+                    TileKind::RamB
+                        if y + 1 < height
+                            && tiles[(y as usize + 1) * width as usize + x as usize]
+                                == TileKind::RamT =>
+                    {
+                        let mut pins = BTreeMap::new();
+                        let mut write_in_ramb = false;
+                        if let Some(bot_wires) = tile_ram_wires.get(&(x, y)) {
+                            for (pname, wid) in bot_wires {
+                                if matches!(pname.as_str(), "WE" | "WCLK") {
+                                    write_in_ramb = true;
+                                }
+                                pins.insert(pname.clone(), *wid);
+                            }
+                        }
+                        if let Some(top_wires) = tile_ram_wires.get(&(x, y + 1)) {
+                            for (pname, wid) in top_wires {
+                                pins.insert(pname.clone(), *wid);
+                            }
+                        }
+                        let id = BelId(bels.len() as u32);
+                        bels.push(Ice40Bel {
+                            id,
+                            kind: "ICESTORM_RAM".into(),
+                            coord,
+                            z: 0,
+                            pins,
+                        });
+                        ram_write_in_ramb.insert(id, write_in_ramb);
+                    }
                     _ => {}
                 }
             }
         }
 
+        // 2. Global buffer BELs (`SB_GB`) from `.gbufin` (deterministic order by glb index).
+        let mut gbufin_sorted: Vec<(u8, u16, u16)> =
+            gbufin.iter().map(|(&(x, y), &g)| (g, x, y)).collect();
+        gbufin_sorted.sort();
+        for (glb, x, y) in gbufin_sorted {
+            let mut pins = BTreeMap::new();
+            if let Some(&w) = named_tile_wires.get(&(x, y, "fabout".to_owned())) {
+                pins.insert("USER_SIGNAL_TO_GLOBAL_BUFFER".to_owned(), w);
+            }
+            if let Some(w) = glb_wires[glb as usize] {
+                pins.insert("GLOBAL_BUFFER_OUTPUT".to_owned(), w);
+                pins.insert("PACKAGE_PIN".to_owned(), w);
+            }
+            let id = BelId(bels.len() as u32);
+            bels.push(Ice40Bel {
+                id,
+                kind: "SB_GB".into(),
+                coord: TileCoord { x, y },
+                z: 2,
+                pins,
+            });
+            gb_bel_by_net[glb as usize] = Some(id);
+            gb_net_by_bel.insert(id, glb);
+        }
+
+        // 3. Hard IP BELs from `.extra_cell` (`ICESTORM_PLL`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_HFOSC`, ...).
+        for ec in raw_extra_cells {
+            if ec.locked_packages.iter().any(|p| p == package) {
+                continue;
+            }
+            let bel_kind = extra_cell_bel_kind(&ec.cell_type);
+            let mut pins = BTreeMap::new();
+            let mut meta = ExtraCellMeta {
+                config_bits: BTreeMap::new(),
+                pllout_a: ec.pllout_a,
+                pllout_b: ec.pllout_b,
+            };
+
+            for (name, ex, ey, target) in ec.entries {
+                if let Some(&w) = named_tile_wires.get(&(ex, ey, target.clone())) {
+                    pins.insert(name, w);
+                } else if is_config_bit_target(&target) {
+                    meta.config_bits.insert(name, (ex, ey, target));
+                }
+            }
+
+            if bel_kind == "ICESTORM_PLL" {
+                if let Some((ax, ay, az)) = ec.pllout_a {
+                    if let Some(&w) = named_tile_wires.get(&(ax, ay, format!("io_{az}/D_IN_0"))) {
+                        pins.insert("PLLOUT_A".to_owned(), w);
+                        pins.insert("PACKAGEPIN".to_owned(), w);
+                    }
+                    if let Some(&g) = gbufpin.get(&(ax, ay, az))
+                        && let Some(gw) = glb_wires[g as usize]
+                    {
+                        pins.insert("PLLOUT_A_GLOBAL".to_owned(), gw);
+                    }
+                }
+                if let Some((bx, by, bz)) = ec.pllout_b {
+                    if let Some(&w) = named_tile_wires.get(&(bx, by, format!("io_{bz}/D_IN_0"))) {
+                        pins.insert("PLLOUT_B".to_owned(), w);
+                    }
+                    if let Some(&g) = gbufpin.get(&(bx, by, bz))
+                        && let Some(gw) = glb_wires[g as usize]
+                    {
+                        pins.insert("PLLOUT_B_GLOBAL".to_owned(), gw);
+                    }
+                }
+            }
+
+            let id = BelId(bels.len() as u32);
+            bels.push(Ice40Bel {
+                id,
+                kind: bel_kind,
+                coord: TileCoord { x: ec.x, y: ec.y },
+                z: ec.z,
+                pins,
+            });
+            extra_cell_meta.insert(id, meta);
+        }
+
+        let glb_wire_to_net: FxHashMap<WireId, u8> = glb_wires
+            .iter()
+            .enumerate()
+            .filter_map(|(g, w)| w.map(|wid| (wid, g as u8)))
+            .collect();
+        let resolved_speed =
+            speed_override.unwrap_or_else(|| Ice40SpeedGrade::from_device_code(&device_code));
+        let speed_grade_str = match resolved_speed {
+            Ice40SpeedGrade::Hx => "hx",
+            Ice40SpeedGrade::Lp => "lp",
+            Ice40SpeedGrade::Up5k => "up5k",
+        };
+
         Ok(Self {
             meta: DeviceMeta {
                 family: "ice40".into(),
-                part: format!("iCE40UP{}", device_code.to_uppercase()),
+                part: format_part_name(&device_code),
                 package: package.to_owned(),
-                speed_grade: "default".into(),
+                speed_grade: speed_grade_str.into(),
                 source_version: "icestorm-chipdb".into(),
                 width,
                 height,
@@ -720,6 +1174,11 @@ impl Ice40Device {
             tile_bits,
             bels,
             io_bel_at,
+            gb_bel_by_net,
+            gb_net_by_bel,
+            glb_wire_to_net,
+            ram_write_in_ramb,
+            extra_cell_meta,
             packages,
             ieren,
             gbufin,
@@ -732,17 +1191,22 @@ impl Ice40Device {
         })
     }
 
-    pub fn pin_bel(&self, pin: &str) -> Result<BelId, Ice40Error> {
+    /// Resolve a package pin name to its `(x, y, z)` IO site coordinates.
+    pub fn pin_loc(&self, pin: &str) -> Result<(u16, u16, u8), Ice40Error> {
         let pkg = &self.meta.package;
-        let loc = self
-            .packages
+        self.packages
             .get(pkg)
             .and_then(|m| m.get(pin))
             .copied()
             .ok_or_else(|| Ice40Error::UnknownPin {
                 pin: pin.to_owned(),
                 pkg: pkg.clone(),
-            })?;
+            })
+    }
+
+    pub fn pin_bel(&self, pin: &str) -> Result<BelId, Ice40Error> {
+        let pkg = &self.meta.package;
+        let loc = self.pin_loc(pin)?;
         self.io_bel_at
             .get(&loc)
             .copied()
@@ -750,6 +1214,23 @@ impl Ice40Device {
                 pin: pin.to_owned(),
                 pkg: pkg.clone(),
             })
+    }
+
+    /// Find an unlocked `ICESTORM_PLL` BEL whose `PLLOUT_A` pad site matches `loc`.
+    pub fn find_pll_bel_for_pad(&self, loc: (u16, u16, u8)) -> Option<BelId> {
+        self.bels.iter().find_map(|b| {
+            if b.kind == "ICESTORM_PLL"
+                && self
+                    .extra_cell_meta
+                    .get(&b.id)
+                    .and_then(|m| m.pllout_a)
+                    .is_some_and(|a| a == loc)
+            {
+                Some(b.id)
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -800,5 +1281,8 @@ impl DeviceView for Ice40Device {
     }
     fn pip_delay(&self, pip: PipId) -> Option<DelayPair> {
         self.pips.get(pip.0 as usize).map(|p| p.delay)
+    }
+    fn pip_is_clock(&self, pip: PipId) -> bool {
+        self.pips.get(pip.0 as usize).is_some_and(|p| p.is_clock)
     }
 }

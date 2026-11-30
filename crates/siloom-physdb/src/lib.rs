@@ -480,6 +480,27 @@ pub trait Arch: Send + Sync {
         DelayPs(0)
     }
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool;
+    /// Maximum Manhattan span (tiles) of a general-purpose fabric routing PIP
+    /// (excluding chip-spanning clock spines). Defaults to 8; architectures with
+    /// longer fabric wires (e.g. iCE40/ECP5 span-12, Xilinx span-18) override this.
+    fn max_fabric_pip_span(&self) -> u16 {
+        8
+    }
+    /// Whether the connection `(drv_kind -> sink_kind.sink_port)` traverses a
+    /// dedicated zero-fabric-hop intra-slice/carry wire for placement timing estimation.
+    fn is_dedicated_wire(
+        &self,
+        _drv_kind: Option<&str>,
+        _sink_kind: &str,
+        sink_port: &str,
+    ) -> bool {
+        sink_port == "CIN"
+    }
+    /// If `bel_kind` is a representative interior logic BEL suitable for calibrating
+    /// [`DelayTable`], return the output pin name whose wire enters the fabric switchbox.
+    fn delay_seed_pin(&self, bel_kind: &str) -> Option<&'static str> {
+        matches!(bel_kind, "LUT4" | "LUT" | "LUT1" | "LUT2" | "LUT3").then_some("F")
+    }
     /// Optional architecture-specific placement legality check (e.g. shared
     /// tile clock/CEN/SR control sets). Checked by independent [`archcheck`].
     fn check_placement_legality(
@@ -893,30 +914,62 @@ impl DelayTable {
     /// Calibrate a `(dx, dy)` delay table from `db` via one bounded Dijkstra
     /// from an interior logic BEL output pin (~5–15 ms on a 25k-LUT FPGA).
     pub fn build(db: &dyn DeviceView) -> Self {
+        Self::build_with(db, None, 8)
+    }
+
+    /// Calibrate a `(dx, dy)` delay table using `arch`'s logic-BEL seed pin and
+    /// maximum fabric PIP span.
+    pub fn build_for_arch(db: &dyn DeviceView, arch: &dyn Arch) -> Self {
+        Self::build_with(db, Some(arch), u32::from(arch.max_fabric_pip_span().max(1)))
+    }
+
+    fn build_with(db: &dyn DeviceView, arch: Option<&dyn Arch>, fabric_max_hop: u32) -> Self {
         const MAX_SPAN: usize = 48;
-        const FABRIC_MAX_HOP: u32 = 8;
         const MAX_DIST_PS: i32 = 20_000;
 
         let meta = db.meta();
         let (cx_target, cy_target) = (i32::from(meta.width / 2), i32::from(meta.height / 2));
 
-        // Pick an interior LUT output pin with fabric downhill PIPs.
+        // Pick an interior logic BEL output pin with fabric downhill PIPs.
         let mut best_seed: Option<(i32, WireId, TileCoord)> = None;
         for bi in 0..db.num_bels() {
             let bel = BelId(bi as u32);
             let Some(kind) = db.bel_kind(bel) else {
                 continue;
             };
-            if !matches!(kind, "LUT4" | "LUT" | "SB_LUT4" | "LUT1" | "LUT2" | "LUT3") {
-                continue;
-            }
-            let Some(coord) = db.bel_coord(bel) else {
-                continue;
+            let w = if let Some(a) = arch {
+                let Some(pin) = a.delay_seed_pin(kind) else {
+                    continue;
+                };
+                match db.bel_pin_wire(bel, pin) {
+                    Some(w) => w,
+                    None => continue,
+                }
+            } else {
+                if !matches!(
+                    kind,
+                    "LUT4"
+                        | "LUT6"
+                        | "LUT"
+                        | "LUT1"
+                        | "LUT2"
+                        | "LUT3"
+                        | "ICESTORM_LC"
+                        | "TRELLIS_SLICE"
+                ) {
+                    continue;
+                }
+                match db
+                    .bel_pin_wire(bel, "F")
+                    .or_else(|| db.bel_pin_wire(bel, "O"))
+                    .or_else(|| db.bel_pin_wire(bel, "O6"))
+                    .or_else(|| db.bel_pin_wire(bel, "F0"))
+                {
+                    Some(w) => w,
+                    None => continue,
+                }
             };
-            let Some(w) = db
-                .bel_pin_wire(bel, "F")
-                .or_else(|| db.bel_pin_wire(bel, "O"))
-            else {
+            let Some(coord) = db.bel_coord(bel) else {
                 continue;
             };
             let has_downhill = if let Some(fg) = db.fast_router_graph() {
@@ -979,7 +1032,7 @@ impl DelayTable {
                     let v = edge.dst;
                     let vc = fg.wire_coords[v.0 as usize];
                     let hop = u32::from(uc.x.abs_diff(vc.x)) + u32::from(uc.y.abs_diff(vc.y));
-                    if hop > FABRIC_MAX_HOP {
+                    if hop > fabric_max_hop {
                         continue;
                     }
                     let dx = usize::from(vc.x.abs_diff(seed_coord.x));
@@ -1027,7 +1080,7 @@ impl DelayTable {
                         continue;
                     };
                     let hop = u32::from(uc.x.abs_diff(vc.x)) + u32::from(uc.y.abs_diff(vc.y));
-                    if hop > FABRIC_MAX_HOP {
+                    if hop > fabric_max_hop {
                         continue;
                     }
                     let dx = usize::from(vc.x.abs_diff(seed_coord.x));
