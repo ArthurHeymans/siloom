@@ -7,7 +7,6 @@
 
 use crate::pack::{net_driven_by, parse_int_param, port_net};
 use crate::{ALU0_Z, DSP_BASE_Z};
-use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, TileBelIndex};
 use std::collections::BTreeMap;
@@ -282,7 +281,7 @@ pub fn check_gowin_placement_legality(
     nl: &Netlist,
     cell_to_bel: &BTreeMap<CellId, BelId>,
 ) -> Result<(), String> {
-    let mut by_tile: FxHashMap<(u16, u16), Vec<(CellId, BelId)>> = FxHashMap::default();
+    let mut by_tile: BTreeMap<(u16, u16), Vec<(CellId, BelId)>> = BTreeMap::new();
     for (&cid, &bid) in cell_to_bel {
         let coord = db
             .bel_coord(bid)

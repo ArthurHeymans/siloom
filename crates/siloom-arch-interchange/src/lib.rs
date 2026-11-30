@@ -490,5 +490,18 @@ mod tests {
             .filter(|n| !n["pips"].as_array().unwrap().is_empty())
             .count();
         assert_eq!(routed_nets, nl.nets.len());
+
+        // 9. Run the shared architecture conformance contract (determinism, 1T vs 4T, inc STA).
+        let sdc =
+            siloom_sta::SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+        siloom_flow::conformance::assert_arch_conformance(
+            &loaded,
+            &arch,
+            &packer,
+            &emitter,
+            &nl,
+            siloom_synth::TechLibrary::generic(),
+            &sdc,
+        );
     }
 }

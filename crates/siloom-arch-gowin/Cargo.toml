@@ -19,8 +19,11 @@ lzma-rs.workspace = true
 rmpv.workspace = true
 
 [dev-dependencies]
+siloom-flow.workspace = true
+siloom-frontend.workspace = true
 siloom-place.workspace = true
 siloom-route.workspace = true
+siloom-sta.workspace = true
 
 [lints]
 workspace = true

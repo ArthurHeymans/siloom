@@ -15,8 +15,11 @@ siloom-pack.workspace = true
 siloom-archive.workspace = true
 
 [dev-dependencies]
+siloom-flow.workspace = true
 siloom-place.workspace = true
 siloom-route.workspace = true
+siloom-sta.workspace = true
+siloom-synth.workspace = true
 
 [lints]
 workspace = true

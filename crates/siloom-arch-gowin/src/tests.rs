@@ -2114,3 +2114,127 @@ fn small_luts_promote_to_fast_upper_lut4_pins_preserving_truth_tables() {
     assert_eq!(port_net(&nl, l3, "I2"), Some(b));
     assert_eq!(port_net(&nl, l3, "I3"), Some(c));
 }
+
+#[test]
+fn gowin_conformance_contract_passes() {
+    // Minimal routable Gowin device: 2 IOBs (pin 3, pin 10), 1 LUT4 (z=0), 1 DFF (z=1),
+    // plus CLK/data wires and PIPs connecting IOB -> LUT4 -> DFF -> IOB.
+    let gwdb = "\
+DEVICE GW1N-9C P QFN88P C6/I5 3 2 8 5 4
+W 0 0 R1C1_IOBA_O
+W 1 0 R1C2_A0
+W 1 0 R1C2_F0
+W 1 0 R1C2_Q0
+W 2 0 R1C3_IOBA_I
+W 0 1 R2C1_CLK_O
+W 1 0 R1C2_CLK0
+W 1 0 R1C2_D0
+B 0 0 0 IOB IOBA O=0
+B 1 0 0 LUT4 LUT0 I0=1 F=2
+B 1 0 1 DFF DFF0 CLK=6 D=7 Q=3
+B 2 0 0 IOB IOBA I=4
+B 0 1 0 IOB IOBB O=5
+P 0 1 1 0 R1C2_A0 R1C1_IOBA_O
+P 2 7 1 0 R1C2_D0 R1C2_F0
+P 3 4 2 0 R1C3_IOBA_I R1C2_Q0
+P 5 6 1 0 R1C2_CLK0 R2C1_CLK_O
+PIN 3 0 0 IOBA
+PIN 10 2 0 IOBA
+PIN 4 0 1 IOBB
+";
+    let db = GowinDevice::from_gwdb(gwdb).unwrap();
+    let cst = GowinCst::parse("IO_LOC \"a\" 3;\nIO_LOC \"clk\" 4;\nIO_LOC \"y\" 10;").unwrap();
+    let arch = GowinArch::from_device(&db);
+    let packer = GowinPacker {
+        device: &db,
+        cst: &cst,
+    };
+    let emitter = GowinEmitter { device: &db };
+
+    let mut nl = Netlist::new("gowin_conf");
+    let n_a_pad = nl.add_net("a");
+    let n_a = nl.add_net("a_int");
+    let n_clk_pad = nl.add_net("clk");
+    let n_clk = nl.add_net("clk_int");
+    let n_f = nl.add_net("f");
+    let n_y = nl.add_net("y_int");
+    let n_y_pad = nl.add_net("y");
+    nl.top_ports.push(siloom_ir::TopPort {
+        name: "a".into(),
+        dir: PortDir::Input,
+        bits: vec![Signal::Net(n_a_pad)],
+    });
+    nl.top_ports.push(siloom_ir::TopPort {
+        name: "clk".into(),
+        dir: PortDir::Input,
+        bits: vec![Signal::Net(n_clk_pad)],
+    });
+    nl.top_ports.push(siloom_ir::TopPort {
+        name: "y".into(),
+        dir: PortDir::Output,
+        bits: vec![Signal::Net(n_y_pad)],
+    });
+
+    let ib_a = nl.add_cell("ib_a", "IBUF");
+    nl.connect(ib_a, "I", PortDir::Input, n_a_pad).unwrap();
+    nl.connect(ib_a, "O", PortDir::Output, n_a).unwrap();
+    let ib_clk = nl.add_cell("ib_clk", "IBUF");
+    nl.connect(ib_clk, "I", PortDir::Input, n_clk_pad).unwrap();
+    nl.connect(ib_clk, "O", PortDir::Output, n_clk).unwrap();
+    let lut = nl.add_cell("u_lut", "LUT4");
+    nl.cells[lut.0 as usize]
+        .params
+        .insert("INIT".into(), "0101010101010101".into());
+    nl.connect(lut, "I0", PortDir::Input, n_a).unwrap();
+    nl.connect(lut, "F", PortDir::Output, n_f).unwrap();
+    let dff = nl.add_cell("u_dff", "DFF");
+    nl.connect(dff, "CLK", PortDir::Input, n_clk).unwrap();
+    nl.connect(dff, "D", PortDir::Input, n_f).unwrap();
+    nl.connect(dff, "Q", PortDir::Output, n_y).unwrap();
+    let ob_y = nl.add_cell("ob_y", "OBUF");
+    nl.connect(ob_y, "I", PortDir::Input, n_y).unwrap();
+    nl.connect(ob_y, "O", PortDir::Output, n_y_pad).unwrap();
+
+    let sdc = siloom_sta::SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+    siloom_flow::conformance::assert_arch_conformance(
+        &db,
+        &arch,
+        &packer,
+        &emitter,
+        &nl,
+        gowin_tech_library(),
+        &sdc,
+    );
+}
+
+#[test]
+fn gowin_production_stubs_elaborate_with_frontend() {
+    let sv = r#"
+        module top(input wire clk_in, input wire d, output reg q);
+            wire clk_fast, locked;
+            rPLL #(.FCLKIN("27"), .IDIV_SEL(0), .FBDIV_SEL(1), .ODIV_SEL(8)) u_pll (
+                .CLKOUT(clk_fast), .LOCK(locked), .CLKOUTP(), .CLKOUTD(), .CLKOUTD3(),
+                .RESET(1'b0), .RESET_P(1'b0), .CLKIN(clk_in), .CLKFB(1'b0),
+                .FBDSEL(6'd0), .IDSEL(6'd0), .ODSEL(6'd0), .PSDA(4'd0), .DUTYDA(4'd0), .FDLY(4'd0)
+            );
+            always @(posedge clk_fast) q <= d & locked;
+        endmodule
+    "#;
+    let opts = siloom_frontend::FrontendOptions {
+        top: Some("top".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        target: siloom_frontend::TargetCapabilities::all(),
+        black_box_stubs: gowin_primitive_stub_list()
+            .iter()
+            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
+            .collect(),
+        ..Default::default()
+    };
+    let nl = siloom_frontend::elaborate_sv_source("top.v", sv, &opts)
+        .expect("production Gowin stubs must elaborate cleanly with siloom-frontend");
+    assert!(
+        nl.cells
+            .iter()
+            .any(|c| nl.interner.resolve(c.kind) == "rPLL")
+    );
+}
