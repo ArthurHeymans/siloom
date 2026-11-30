@@ -9,6 +9,8 @@
 //!   determinism (1T vs 4T), and incremental-STA oracle suite.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod hw_selftest;
+
 use serde::Serialize;
 use serde_json::Value;
 use siloom_ir::{Netlist, PortDir};
@@ -525,6 +527,7 @@ fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     check_workspace()?;
     run_bench(true)?;
+    hw_selftest::run_hw_selftest(std::iter::once("--dry-run".to_owned()))?;
     println!("==> CI OK");
     Ok(())
 }
@@ -548,8 +551,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "check-workspace" => check_workspace(),
         "ci" => run_ci(),
+        "hw-selftest" => hw_selftest::run_hw_selftest(args),
         other => {
-            eprintln!("Usage: cargo xtask <ci | check-workspace | bench [--fast]> (got `{other}`)");
+            eprintln!(
+                "Usage: cargo xtask <ci | check-workspace | bench [--fast] | hw-selftest --dry-run | --port <dev>> (got `{other}`)"
+            );
             std::process::exit(2);
         }
     }

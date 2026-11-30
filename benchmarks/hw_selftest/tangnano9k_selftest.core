@@ -1,0 +1,48 @@
+CAPI=2:
+name: siloom:hw:tangnano9k_selftest:0.1.0
+description: Tang Nano 9K UART + BSRAM hardware release-gate self-test
+
+filesets:
+  rtl:
+    files:
+      - tangnano9k_selftest.sv: {file_type: systemVerilogSource}
+  constraints:
+    files:
+      - tangnano9k_selftest.cst: {file_type: CST}
+      - tangnano9k_selftest.sdc: {file_type: SDC}
+
+targets:
+  default: &base
+    filesets:
+      - rtl
+      - constraints
+    toplevel: tangnano9k_selftest
+
+  # Reference open-source flow: Yosys -> nextpnr-himbaechel -> gowin_pack
+  nextpnr:
+    <<: *base
+    flow: apicula
+    flow_options:
+      board: tangnano9k
+
+  # Drop-in PnR replacement: Yosys -> siloom gowin --json -> gowin_pack
+  siloom:
+    <<: *base
+    flow: siloom
+    flow_options:
+      arch: gowin
+      board: tangnano9k
+      frontend: yosys
+      siloom_threads: 4
+      siloom_report_timing: 5
+
+  # Pure-Rust end-to-end flow: siloom gowin --sv -> gowin_pack
+  siloom_sv:
+    <<: *base
+    flow: siloom
+    flow_options:
+      arch: gowin
+      board: tangnano9k
+      frontend: sv
+      siloom_threads: 4
+      siloom_report_timing: 5
