@@ -247,7 +247,7 @@ endmodule
     ]
 }
 
-/// Module names in [`GOWIN_PRIMITIVE_STUBS`] that should be preserved as
+/// Module names in [`gowin_primitive_stub_list`] that should be preserved as
 /// black-box cells during `svlang` netlist lowering.
 pub fn gowin_blackbox_module_names() -> Vec<String> {
     [

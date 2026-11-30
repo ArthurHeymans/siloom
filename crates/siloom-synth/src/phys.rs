@@ -568,7 +568,7 @@ impl PhysicalPinSwapper {
     /// Uses real routed arrival times from `sta.full_analyze` to permute
     /// `I0..I{k-1}` inputs (and update `INIT`) on critical standalone LUTs so
     /// late-arriving routed nets move onto faster physical LUT pins, then
-    /// reroutes ONLY the swapped nets via [`PathFinderRouter::reroute_nets`].
+    /// reroutes ONLY the swapped nets via [`siloom_route::PathFinderRouter::reroute_nets`].
     ///
     /// First tries all locally-improving critical LUT swaps as a single batch
     /// (handling parallel critical paths in one reroute); if the batch fails

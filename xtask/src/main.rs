@@ -1,13 +1,25 @@
-//! `cargo xtask bench [--fast]` — Oracle & QoR scoreboard harness.
+//! `cargo xtask` — Workspace hygiene, CI, and QoR oracle harness.
+//!
+//! Subcommands:
+//! - `cargo xtask ci`: run the full local/CI gate (fmt, clippy, test, doc, workspace checks, bench).
+//! - `cargo xtask check-workspace`: verify manifest inheritance, crate dependency layering,
+//!   uniform `siloom-arch-*` module skeletons, frontend target-neutrality, and `unsafe` quarantine.
+//! - `cargo xtask bench [--fast]`: run the synthetic QoR, `archcheck`, determinism (1T vs 4T),
+//!   and incremental-STA oracle suite.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use serde::Serialize;
+use serde_json::Value;
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{MockPacker, Packer};
 use siloom_physdb::{ChipDb, MockArch, PlacedRouted, archcheck};
 use siloom_place::{BaselinePlacer, Placer};
-use siloom_route::{PathFinderRouter, Router};
+use siloom_route::{PathFinderRouter, Router, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 #[derive(Debug, Serialize)]
@@ -19,6 +31,7 @@ struct BenchRow {
     wns_ps: i32,
     fmax_mhz: u32,
     archcheck_ok: bool,
+    thread_deterministic_ok: bool,
     inc_sta_mutated_ok: bool,
     canonical_fnv1a_hash: String,
     hardware_oracle: &'static str,
@@ -87,13 +100,23 @@ fn run_case(name: &str, depth: usize, db: &ChipDb) -> Result<BenchRow, Box<dyn s
     // Oracle 1: independent archcheck.
     let archcheck_ok = archcheck(db, &arch, &packed, &pr).is_ok();
 
-    // Oracle 2: canonical determinism across an independent second run.
+    // Oracle 2: canonical determinism across an independent second run (1T vs 4T).
     let state2 = BaselinePlacer.place(db, &arch, &packed, 42)?;
     let mut pr2 = state2.to_placed_routed();
-    PathFinderRouter::default().route(db, &arch, &packed, &mut pr2)?;
+    let mut router_4t = RouterCtx::new(db, 4);
+    router_4t.route_with_sink_criticality(
+        db,
+        &arch,
+        &packed,
+        &mut pr2,
+        &Default::default(),
+        &Default::default(),
+        64,
+        true,
+    )?;
     let h1 = fnv1a_placed_routed(&pr);
     let h2 = fnv1a_placed_routed(&pr2);
-    assert_eq!(h1, h2, "non-deterministic PnR output on {name}");
+    let thread_deterministic_ok = h1 == h2;
 
     // Oracle 3: incremental STA matches fresh full STA after a REAL route mutation (decrease + restore).
     let mut sta = StaEngine::default();
@@ -115,6 +138,7 @@ fn run_case(name: &str, depth: usize, db: &ChipDb) -> Result<BenchRow, Box<dyn s
         wns_ps: full.wns_ps,
         fmax_mhz: full.fmax_mhz,
         archcheck_ok,
+        thread_deterministic_ok,
         inc_sta_mutated_ok,
         canonical_fnv1a_hash: format!("{h1:016x}"),
         hardware_oracle: "not_verified",
@@ -122,24 +146,7 @@ fn run_case(name: &str, depth: usize, db: &ChipDb) -> Result<BenchRow, Box<dyn s
     })
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    let cmd = args.next().unwrap_or_else(|| "bench".into());
-    if cmd != "bench" {
-        eprintln!("Usage: cargo xtask bench [--fast]");
-        std::process::exit(2);
-    }
-    let mut fast = false;
-    for arg in args {
-        match arg.as_str() {
-            "--fast" => fast = true,
-            other => {
-                eprintln!("unknown flag `{other}` (expected `--fast`)");
-                std::process::exit(2);
-            }
-        }
-    }
-
+fn run_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>> {
     let db = ChipDb::mock_grid(8, 8);
     let mut rows = vec![run_case("chain_2", 2, &db)?];
     if !fast {
@@ -151,10 +158,306 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for r in &rows {
         assert!(r.archcheck_ok, "archcheck failed on {}", r.design);
         assert!(
+            r.thread_deterministic_ok,
+            "non-deterministic 1T vs 4T output on {}",
+            r.design
+        );
+        assert!(
             r.inc_sta_mutated_ok,
             "incremental STA diverged on {}",
             r.design
         );
     }
     Ok(())
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives directly under workspace root")
+        .to_path_buf()
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Mechanically enforce workspace structure, dependency layering, and hygiene.
+fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
+    let root = workspace_root();
+    let mut violations: Vec<String> = Vec::new();
+
+    // 1. Query `cargo metadata --no-deps` for authoritative workspace graph.
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(&root)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let meta: Value = serde_json::from_slice(&output.stdout)?;
+    let packages = meta["packages"]
+        .as_array()
+        .ok_or("cargo metadata missing packages array")?;
+
+    let member_names: BTreeSet<String> = packages
+        .iter()
+        .filter_map(|p| p["name"].as_str().map(str::to_owned))
+        .collect();
+
+    let core_crates: BTreeSet<&str> = [
+        "siloom-ir",
+        "siloom-physdb",
+        "siloom-archive",
+        "siloom-pack",
+        "siloom-place",
+        "siloom-route",
+        "siloom-sta",
+        "siloom-synth",
+        "siloom-frontend",
+        "siloom-flow",
+    ]
+    .into_iter()
+    .collect();
+
+    for pkg in packages {
+        let name = pkg["name"].as_str().unwrap_or("");
+        let manifest_path = PathBuf::from(pkg["manifest_path"].as_str().unwrap_or(""));
+        let manifest_txt = fs::read_to_string(&manifest_path)?;
+
+        // 1a. Manifest inheritance: version, edition, license, [lints] workspace = true.
+        for required in [
+            "version.workspace = true",
+            "edition.workspace = true",
+            "license.workspace = true",
+        ] {
+            if !manifest_txt.contains(required) {
+                violations.push(format!("{name}: Cargo.toml missing `{required}`"));
+            }
+        }
+        if !manifest_txt.contains("[lints]") || !manifest_txt.contains("workspace = true") {
+            violations.push(format!(
+                "{name}: Cargo.toml missing `[lints] workspace = true`"
+            ));
+        }
+        if manifest_txt.contains("path = \"../siloom-") {
+            violations.push(format!(
+                "{name}: Cargo.toml uses relative `path = \"../siloom-...\"` instead of `.workspace = true`"
+            ));
+        }
+
+        // 1b. Dependency layering rules (normal dependencies only).
+        let normal_internal_deps: Vec<&str> = pkg["dependencies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["kind"].is_null())
+            .filter_map(|d| d["name"].as_str())
+            .filter(|d| member_names.contains(*d))
+            .collect();
+
+        if name == "siloom-ir" && !normal_internal_deps.is_empty() {
+            violations.push(format!(
+                "siloom-ir must be the leaf IR crate, but depends on: {normal_internal_deps:?}"
+            ));
+        }
+        if name == "siloom-physdb" {
+            for dep in &normal_internal_deps {
+                if *dep != "siloom-ir" {
+                    violations.push(format!(
+                        "siloom-physdb may only depend on siloom-ir, not `{dep}`"
+                    ));
+                }
+            }
+        }
+        if core_crates.contains(name) {
+            for dep in &normal_internal_deps {
+                if dep.starts_with("siloom-arch-") {
+                    violations.push(format!(
+                        "core crate `{name}` must not depend on architecture crate `{dep}`"
+                    ));
+                }
+            }
+        }
+        if name.starts_with("siloom-arch-") {
+            for dep in &normal_internal_deps {
+                if dep.starts_with("siloom-arch-")
+                    || *dep == "siloom-cli"
+                    || *dep == "siloom-frontend"
+                {
+                    violations.push(format!(
+                        "architecture crate `{name}` must not depend on `{dep}`"
+                    ));
+                }
+            }
+
+            // 1c. Uniform `siloom-arch-*` module skeleton.
+            let crate_dir = manifest_path.parent().expect("manifest has parent dir");
+            for required_mod in [
+                "src/lib.rs",
+                "src/device.rs",
+                "src/arch.rs",
+                "src/pack.rs",
+                "src/emit.rs",
+            ] {
+                if !crate_dir.join(required_mod).exists() {
+                    violations.push(format!(
+                        "architecture crate `{name}` missing standard module `{required_mod}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Frontend must stay free of vendor-specific modules or flags.
+    let mut frontend_files = Vec::new();
+    collect_rs_files(
+        &root.join("crates/siloom-frontend/src"),
+        &mut frontend_files,
+    )?;
+    for file in &frontend_files {
+        let rel = file.strip_prefix(&root).unwrap_or(file);
+        let fname = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if fname.contains("gowin") || fname.contains("ice40") {
+            violations.push(format!(
+                "siloom-frontend must not contain vendor-specific file `{}`",
+                rel.display()
+            ));
+        }
+        let body = fs::read_to_string(file)?;
+        for forbidden in ["use_gowin_", "gowin_stubs", "analyze_gowin_"] {
+            if body.contains(forbidden) {
+                violations.push(format!(
+                    "{} references vendor-specific identifier `{forbidden}`",
+                    rel.display()
+                ));
+            }
+        }
+    }
+
+    // 3. `unsafe_code` quarantine: only `crates/siloom-archive/src/lib.rs` may allow unsafe_code.
+    let mut all_rs = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut all_rs)?;
+    collect_rs_files(&root.join("xtask/src"), &mut all_rs)?;
+    for file in &all_rs {
+        let rel = file.strip_prefix(&root).unwrap_or(file);
+        let body = fs::read_to_string(file)?;
+        let has_unsafe_allow = body.lines().any(|line| {
+            let t = line.trim();
+            (t.starts_with("#![") || t.starts_with("#[")) && t.contains("allow(unsafe_code)")
+        });
+        if has_unsafe_allow && rel != Path::new("crates/siloom-archive/src/lib.rs") {
+            violations.push(format!(
+                "`allow(unsafe_code)` is only permitted in crates/siloom-archive/src/lib.rs, found in {}",
+                rel.display()
+            ));
+        }
+    }
+
+    if !violations.is_empty() {
+        eprintln!(
+            "workspace hygiene check failed ({} violation(s)):",
+            violations.len()
+        );
+        for v in &violations {
+            eprintln!("  - {v}");
+        }
+        return Err("workspace hygiene violations found".into());
+    }
+
+    println!(
+        "workspace hygiene check: OK ({} crates verified)",
+        packages.len()
+    );
+    Ok(())
+}
+
+fn run_cmd(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("==> {program} {}", args.join(" "));
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(workspace_root());
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(format!(
+            "command `{program} {}` exited with {status}",
+            args.join(" ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
+    run_cmd("cargo", &["fmt", "--all", "--", "--check"], &[])?;
+    run_cmd(
+        "cargo",
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &[],
+    )?;
+    run_cmd("cargo", &["test", "--workspace", "--locked"], &[])?;
+    run_cmd(
+        "cargo",
+        &["doc", "--workspace", "--no-deps", "--locked"],
+        &[("RUSTDOCFLAGS", "-D warnings")],
+    )?;
+    check_workspace()?;
+    run_bench(true)?;
+    println!("==> CI OK");
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let cmd = args.next().unwrap_or_else(|| "bench".into());
+    match cmd.as_str() {
+        "bench" => {
+            let mut fast = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--fast" => fast = true,
+                    other => {
+                        eprintln!("unknown flag `{other}` (expected `--fast`)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            run_bench(fast)
+        }
+        "check-workspace" => check_workspace(),
+        "ci" => run_ci(),
+        other => {
+            eprintln!("Usage: cargo xtask <ci | check-workspace | bench [--fast]> (got `{other}`)");
+            std::process::exit(2);
+        }
+    }
 }

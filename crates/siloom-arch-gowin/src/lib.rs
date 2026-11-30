@@ -1,9 +1,9 @@
 //! Gowin FPGA architecture support (`GW1N`, `GW2A`, `GW5A`):
-//! - [`device`]: `.gwdb` / Apycula device graph (`GowinDevice`) and zero-copy `rkyv` view (`GowinArchivedDevice`).
-//! - [`cst`]: Strict `.cst` constraint parser (`IO_LOC "port" pin;`).
-//! - [`arch`]: `GowinArch` timing, legality, and tech library.
-//! - [`pack`]: `GowinPacker` (`LUT1..4`, `DFF*`, `ALU`, `MUX2_LUT5..8`, `BSRAM`, `PLL`, `DSP`, `IOB`).
-//! - [`emit`]: `GowinEmitter` emitting `gowin_pack`-compatible PNR JSON.
+//! - `device`: `.gwdb` / Apycula device graph ([`GowinDevice`]) and zero-copy `rkyv` view ([`GowinArchivedDevice`]).
+//! - `cst`: Strict `.cst` constraint parser (`IO_LOC "port" pin;`).
+//! - `arch`: [`GowinArch`] timing, legality, and tech library.
+//! - `pack`: [`GowinPacker`] (`LUT1..4`, `DFF*`, `ALU`, `MUX2_LUT5..8`, `BSRAM`, `PLL`, `DSP`, `IOB`).
+//! - `emit`: [`GowinEmitter`] emitting `gowin_pack`-compatible PNR JSON.
 //! - [`stubs`]: Built-in Verilog black-box declarations for Gowin vendor primitives.
 
 mod apycula;

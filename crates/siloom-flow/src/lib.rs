@@ -1,5 +1,7 @@
 //! Reusable PnR + STA flow orchestration shared by CLI, benchmarks, and embedding callers.
 
+pub mod conformance;
+
 use siloom_ir::{NetId, Netlist};
 use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted, archcheck};

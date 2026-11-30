@@ -1,9 +1,9 @@
 //! Lattice iCE40 architecture support (`iCE40UP5K-SG48` / MCH2022 badge):
-//! - [`device`]: Strict line-numbered IceStorm `chipdb-5k.txt` parser implementing `DeviceView`.
-//! - [`pcf`]: Strict `.pcf` constraint parser (`set_io`) rejecting duplicates and typos.
-//! - [`arch`]: `Ice40Arch` (shared tile `CLK`/`CEN`/`SR`/`NegClk` legality) and tech library.
-//! - [`pack`]: `Ice40Packer` (`SB_LUT4` constant folding, `SB_DFF*` lowering, `SB_CARRY` chains, `SB_IO`).
-//! - [`emit`]: `Ice40Emitter` (UP5K defaults + full `0/1` mux-bit conflict checking).
+//! - `device`: Strict line-numbered IceStorm `chipdb-5k.txt` parser implementing `DeviceView`.
+//! - `pcf`: Strict `.pcf` constraint parser (`set_io`) rejecting duplicates and typos.
+//! - `arch`: [`Ice40Arch`] (shared tile `CLK`/`CEN`/`SR`/`NegClk` legality) and tech library.
+//! - `pack`: [`Ice40Packer`] (`SB_LUT4` constant folding, `SB_DFF*` lowering, `SB_CARRY` chains, `SB_IO`).
+//! - `emit`: [`Ice40Emitter`] (UP5K defaults + full `0/1` mux-bit conflict checking).
 
 mod arch;
 mod device;

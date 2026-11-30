@@ -421,8 +421,8 @@ impl DeviceView for GowinDevice {
     }
 }
 
-/// Gowin device graph plus the vendor naming needed by [`GowinPacker`] and
-/// [`GowinEmitter`] (package pins, BEL names, `gowin_pack` wire/PIP names).
+/// Gowin device graph plus the vendor naming needed by [`crate::GowinPacker`] and
+/// [`crate::GowinEmitter`] (package pins, BEL names, `gowin_pack` wire/PIP names).
 ///
 /// Implemented by the text-parsed [`GowinDevice`] and by the zero-copy
 /// [`GowinArchivedDevice`] (`rkyv` [`LoadedArchive`] + [`GowinNamesArchive`]).
