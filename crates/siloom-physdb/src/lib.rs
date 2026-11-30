@@ -832,6 +832,320 @@ pub fn archcheck(
     Ok(())
 }
 
+/// Per-device `(dx, dy)` fabric interconnect delay & A* lookahead table
+/// calibrated by a single uncongested Dijkstra from a representative interior
+/// logic tile.
+#[derive(Debug, Clone)]
+pub struct DelayTable {
+    max_dx: usize,
+    max_dy: usize,
+    /// Estimated BEL-to-BEL wire delay (ps) indexed by `dy * (max_dx + 1) + dx`.
+    est_ps: Vec<i32>,
+    /// Monotonic lower-bound fabric routing delay (ps) for A* heuristic.
+    lookahead_ps: Vec<i32>,
+    /// Extrapolated per-tile delay (ps) beyond `max_dx` / `max_dy`.
+    slope_x_ps: i32,
+    slope_y_ps: i32,
+    /// True when calibrated from real device PIPs (false on synthetic fallback).
+    calibrated: bool,
+}
+
+impl DelayTable {
+    /// Fallback heuristic table when no device graph is available.
+    pub fn fallback() -> Self {
+        Self {
+            max_dx: 0,
+            max_dy: 0,
+            est_ps: vec![150],
+            lookahead_ps: vec![0],
+            slope_x_ps: 280,
+            slope_y_ps: 280,
+            calibrated: false,
+        }
+    }
+
+    /// Calibrate a `(dx, dy)` delay table from `db` via one bounded Dijkstra
+    /// from an interior logic BEL output pin (~5–15 ms on a 25k-LUT FPGA).
+    pub fn build(db: &dyn DeviceView) -> Self {
+        const MAX_SPAN: usize = 48;
+        const FABRIC_MAX_HOP: u32 = 8;
+        const MAX_DIST_PS: i32 = 20_000;
+
+        let meta = db.meta();
+        let (cx_target, cy_target) = (i32::from(meta.width / 2), i32::from(meta.height / 2));
+
+        // Pick an interior LUT output pin with fabric downhill PIPs.
+        let mut best_seed: Option<(i32, WireId, TileCoord)> = None;
+        for bi in 0..db.num_bels() {
+            let bel = BelId(bi as u32);
+            let Some(kind) = db.bel_kind(bel) else {
+                continue;
+            };
+            if !matches!(kind, "LUT4" | "LUT" | "SB_LUT4" | "LUT1" | "LUT2" | "LUT3") {
+                continue;
+            }
+            let Some(coord) = db.bel_coord(bel) else {
+                continue;
+            };
+            let Some(w) = db.bel_pin_wire(bel, "F").or_else(|| db.bel_pin_wire(bel, "O")) else {
+                continue;
+            };
+            let has_downhill = if let Some(fg) = db.fast_router_graph() {
+                let s = fg.downhill_offsets[w.0 as usize];
+                let e = fg.downhill_offsets[w.0 as usize + 1];
+                e > s
+            } else {
+                db.wire_downhill_pips(w).is_some_and(|p| !p.is_empty())
+            };
+            if !has_downhill {
+                continue;
+            }
+            let dist = (i32::from(coord.x) - cx_target).abs()
+                + (i32::from(coord.y) - cy_target).abs();
+            if best_seed.is_none_or(|(bd, _, _)| dist < bd) {
+                best_seed = Some((dist, w, coord));
+                if dist == 0 {
+                    break;
+                }
+            }
+        }
+
+        let Some((_, seed_w, seed_coord)) = best_seed else {
+            return Self::fallback();
+        };
+
+        let max_dx = usize::from(meta.width.saturating_sub(1)).min(MAX_SPAN);
+        let max_dy = usize::from(meta.height.saturating_sub(1)).min(MAX_SPAN);
+        let stride = max_dx + 1;
+        let grid_len = stride * (max_dy + 1);
+        let mut raw_min = vec![i32::MAX; grid_len];
+        let mut first_hop = i32::MAX;
+
+        let num_wires = db.num_wires();
+        let mut dist = vec![i32::MAX; num_wires];
+        let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<i32>, WireId)> =
+            std::collections::BinaryHeap::new();
+        dist[seed_w.0 as usize] = 0;
+        heap.push((std::cmp::Reverse(0), seed_w));
+
+        if let Some(fg) = db.fast_router_graph() {
+            while let Some((std::cmp::Reverse(d), u)) = heap.pop() {
+                if d > dist[u.0 as usize] || d > MAX_DIST_PS {
+                    continue;
+                }
+                let uc = fg.wire_coords[u.0 as usize];
+                if u != seed_w {
+                    let dx = usize::from(uc.x.abs_diff(seed_coord.x));
+                    let dy = usize::from(uc.y.abs_diff(seed_coord.y));
+                    if dx <= max_dx && dy <= max_dy {
+                        let slot = &mut raw_min[dy * stride + dx];
+                        if d < *slot {
+                            *slot = d;
+                        }
+                    }
+                }
+                let start = fg.downhill_offsets[u.0 as usize] as usize;
+                let end = fg.downhill_offsets[u.0 as usize + 1] as usize;
+                for &edge in &fg.downhill_edges[start..end] {
+                    let v = edge.dst;
+                    let vc = fg.wire_coords[v.0 as usize];
+                    let hop = u32::from(uc.x.abs_diff(vc.x)) + u32::from(uc.y.abs_diff(vc.y));
+                    if hop > FABRIC_MAX_HOP {
+                        continue;
+                    }
+                    let dx = usize::from(vc.x.abs_diff(seed_coord.x));
+                    let dy = usize::from(vc.y.abs_diff(seed_coord.y));
+                    if dx > max_dx || dy > max_dy {
+                        continue;
+                    }
+                    let step = edge.delay_max.max(1);
+                    if u == seed_w && step < first_hop {
+                        first_hop = step;
+                    }
+                    let nd = d.saturating_add(step);
+                    if nd < dist[v.0 as usize] && nd <= MAX_DIST_PS {
+                        dist[v.0 as usize] = nd;
+                        heap.push((std::cmp::Reverse(nd), v));
+                    }
+                }
+            }
+        } else {
+            while let Some((std::cmp::Reverse(d), u)) = heap.pop() {
+                if d > dist[u.0 as usize] || d > MAX_DIST_PS {
+                    continue;
+                }
+                let Some(uc) = db.wire_coord(u) else {
+                    continue;
+                };
+                if u != seed_w {
+                    let dx = usize::from(uc.x.abs_diff(seed_coord.x));
+                    let dy = usize::from(uc.y.abs_diff(seed_coord.y));
+                    if dx <= max_dx && dy <= max_dy {
+                        let slot = &mut raw_min[dy * stride + dx];
+                        if d < *slot {
+                            *slot = d;
+                        }
+                    }
+                }
+                let Some(pips) = db.wire_downhill_pips(u) else {
+                    continue;
+                };
+                for &pid in pips {
+                    let Some(v) = db.pip_dst(pid) else {
+                        continue;
+                    };
+                    let Some(vc) = db.wire_coord(v) else {
+                        continue;
+                    };
+                    let hop = u32::from(uc.x.abs_diff(vc.x)) + u32::from(uc.y.abs_diff(vc.y));
+                    if hop > FABRIC_MAX_HOP {
+                        continue;
+                    }
+                    let dx = usize::from(vc.x.abs_diff(seed_coord.x));
+                    let dy = usize::from(vc.y.abs_diff(seed_coord.y));
+                    if dx > max_dx || dy > max_dy {
+                        continue;
+                    }
+                    let step = db.pip_delay(pid).map_or(1, |dp| dp.max.0.max(1));
+                    if u == seed_w && step < first_hop {
+                        first_hop = step;
+                    }
+                    let nd = d.saturating_add(step);
+                    if nd < dist[v.0 as usize] && nd <= MAX_DIST_PS {
+                        dist[v.0 as usize] = nd;
+                        heap.push((std::cmp::Reverse(nd), v));
+                    }
+                }
+            }
+        }
+
+        if first_hop == i32::MAX {
+            return Self::fallback();
+        }
+
+        // Fill unreached (dx, dy) cells (e.g. BRAM/DSP columns) from neighbors.
+        let mut filled = raw_min.clone();
+        if filled[0] == i32::MAX {
+            filled[0] = first_hop;
+        }
+        // Estimate average per-tile slope along X and Y from reached entries.
+        let mut slope_x_ps = 120i32;
+        for dx in (1..=max_dx).rev() {
+            if filled[dx] < i32::MAX {
+                slope_x_ps = ((filled[dx] - first_hop).max(0) / dx as i32).max(20);
+                break;
+            }
+        }
+        let mut slope_y_ps = 120i32;
+        for dy in (1..=max_dy).rev() {
+            if filled[dy * stride] < i32::MAX {
+                slope_y_ps = ((filled[dy * stride] - first_hop).max(0) / dy as i32).max(20);
+                break;
+            }
+        }
+        for dy in 0..=max_dy {
+            for dx in 0..=max_dx {
+                let idx = dy * stride + dx;
+                if filled[idx] == i32::MAX {
+                    let from_x = if dx > 0 {
+                        filled[idx - 1].saturating_add(slope_x_ps)
+                    } else {
+                        i32::MAX
+                    };
+                    let from_y = if dy > 0 {
+                        filled[idx - stride].saturating_add(slope_y_ps)
+                    } else {
+                        i32::MAX
+                    };
+                    filled[idx] = from_x.min(from_y);
+                }
+            }
+        }
+
+        // Build `est_ps` (BEL-to-BEL) and strictly monotonic `lookahead_ps` (admissible lower bound).
+        let mut est_ps = vec![0i32; grid_len];
+        let mut lookahead_ps = vec![0i32; grid_len];
+        for dy in 0..=max_dy {
+            for dx in 0..=max_dx {
+                let idx = dy * stride + dx;
+                est_ps[idx] = if dx == 0 && dy == 0 {
+                    filled[0]
+                } else {
+                    filled[idx].saturating_add(first_hop)
+                };
+                lookahead_ps[idx] = if dx == 0 && dy == 0 {
+                    0
+                } else {
+                    (filled[idx] - first_hop).max(0)
+                };
+            }
+        }
+        // Reverse sweep ensures `lookahead_ps[dx][dy] <= lookahead_ps[dx'][dy']` for all `dx' >= dx, dy' >= dy`.
+        for dy in (0..=max_dy).rev() {
+            for dx in (0..=max_dx).rev() {
+                let idx = dy * stride + dx;
+                if dx < max_dx {
+                    lookahead_ps[idx] = lookahead_ps[idx].min(lookahead_ps[idx + 1]);
+                }
+                if dy < max_dy {
+                    lookahead_ps[idx] = lookahead_ps[idx].min(lookahead_ps[idx + stride]);
+                }
+            }
+        }
+        lookahead_ps[0] = 0;
+
+        Self {
+            max_dx,
+            max_dy,
+            est_ps,
+            lookahead_ps,
+            slope_x_ps,
+            slope_y_ps,
+            calibrated: true,
+        }
+    }
+
+    #[inline]
+    pub fn is_calibrated(&self) -> bool {
+        self.calibrated
+    }
+
+    /// Estimated BEL-to-BEL fabric wire delay (ps) between two tiles.
+    #[inline]
+    pub fn est_delay_ps(&self, a: TileCoord, b: TileCoord) -> i32 {
+        let dx = usize::from(a.x.abs_diff(b.x));
+        let dy = usize::from(a.y.abs_diff(b.y));
+        if !self.calibrated {
+            let d = (dx + dy) as i32;
+            return if d == 0 { 150 } else { 250 + 280 * d };
+        }
+        let cx = dx.min(self.max_dx);
+        let cy = dy.min(self.max_dy);
+        let base = self.est_ps[cy * (self.max_dx + 1) + cx];
+        let ex = (dx - cx) as i32;
+        let ey = (dy - cy) as i32;
+        base.saturating_add(ex.saturating_mul(self.slope_x_ps))
+            .saturating_add(ey.saturating_mul(self.slope_y_ps))
+    }
+
+    /// Lower-bound fabric routing delay (ps) for A* heuristic between `(dx, dy)`.
+    #[inline]
+    pub fn lookahead_delay_ps(&self, dx: u32, dy: u32) -> i64 {
+        if !self.calibrated || (dx == 0 && dy == 0) {
+            return 0;
+        }
+        let dx = dx as usize;
+        let dy = dy as usize;
+        let cx = dx.min(self.max_dx);
+        let cy = dy.min(self.max_dy);
+        let base = i64::from(self.lookahead_ps[cy * (self.max_dx + 1) + cx]);
+        let ex = (dx - cx) as i64;
+        let ey = (dy - cy) as i64;
+        base.saturating_add(ex.saturating_mul(i64::from(self.slope_x_ps)))
+            .saturating_add(ey.saturating_mul(i64::from(self.slope_y_ps)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,6 +1157,18 @@ mod tests {
         assert_eq!(view.meta().width, 4);
         assert!(view.num_bels() >= 4 * 4 * 3);
         assert!(view.num_pips() > 0);
+    }
+
+    #[test]
+    fn delay_table_calibrates_monotonically_on_mock_grid() {
+        let db = ChipDb::mock_grid(6, 6);
+        let dt = DelayTable::build(&db);
+        assert!(dt.is_calibrated());
+        assert_eq!(dt.lookahead_delay_ps(0, 0), 0);
+        let d1 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 3, y: 2 });
+        let d3 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 5, y: 2 });
+        assert!(d1 > 0 && d3 >= d1, "expected d3 ({d3}) >= d1 ({d1}) > 0");
+        assert!(dt.lookahead_delay_ps(3, 0) >= dt.lookahead_delay_ps(1, 0));
     }
 
     #[test]

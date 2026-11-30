@@ -122,8 +122,150 @@ impl RelocCtx<'_, '_> {
                 &mut trial,
                 pt,
                 ext_crits,
+                &[],
             )?;
         }
+        Ok(())
+    }
+
+    /// Low-temperature incremental timing-driven refinement starting from an
+    /// already-placed `state`, guided by real routed STA criticalities and
+    /// per-sink critical edges (`ext_edges`). Preserves global HPWL while
+    /// pulling critical cones together.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_incremental_timing(
+        &self,
+        state: &mut PhysState,
+        seed: u64,
+        pt: &PlacementTiming,
+        ext_crits: &BTreeMap<NetId, u32>,
+        ext_edges: &[(CellId, CellId, u32)],
+    ) -> Result<(), PlaceError> {
+        const STAGES: usize = 10;
+        const MAX_MOVES: usize = 80_000;
+        if self.netted.is_empty() {
+            return Ok(());
+        }
+        let (live, mut raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 700);
+        raw_edges.extend_from_slice(ext_edges);
+
+        let mut weights: Vec<u64> = self
+            .nets
+            .nets
+            .iter()
+            .map(|net| {
+                let c = live
+                    .get(&net.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(ext_crits.get(&net.id).copied().unwrap_or(0));
+                smooth_crit_weight(c, net.pins.len())
+            })
+            .collect();
+        let mut costs: Vec<u64> = (0..self.nets.nets.len())
+            .map(|n| self.net_cost(state, n, weights[n]))
+            .collect();
+        let mut crit_edges = CritEdges::default();
+        self.rebuild_crit_edges(state, &raw_edges, &mut crit_edges);
+
+        // Focus proposals on movable units touching critical nets or critical edges.
+        let focus_units: Vec<usize> = self
+            .movable
+            .iter()
+            .copied()
+            .filter(|&i| {
+                crit_edges.by_unit.get(i).is_some_and(|v| !v.is_empty())
+                    || self.unit_nets[i].iter().any(|&ni| {
+                        let nid = self.nets.nets[ni].id;
+                        live.get(&nid).copied().unwrap_or(0) >= 650
+                            || ext_crits.get(&nid).copied().unwrap_or(0) >= 650
+                    })
+            })
+            .collect();
+        let pool = if focus_units.is_empty() {
+            &self.netted
+        } else {
+            &focus_units
+        };
+
+        let meta = self.ctx.db.meta();
+        let mut radius = 6i32.min(i32::from(meta.width.max(meta.height) / 3).max(2));
+        let mut rng = XorShift64::new(seed);
+        let mut trial = Trial::default();
+        let per_stage = (pool.len().saturating_mul(24)).clamp(4_000, MAX_MOVES).div_ceil(STAGES);
+
+        let (mut sum, mut samples) = (0u64, 0u64);
+        for _ in 0..(per_stage / 2).clamp(64, 512) {
+            let i = pool[rng.below(pool.len() as u64) as usize];
+            if self.random_trial_for(state, &crit_edges, &mut trial, &mut rng, i, radius)? {
+                if self.legal_trial(state, &mut trial) {
+                    let mag = self
+                        .score_trial(state, &mut trial, &weights, &costs, &crit_edges)
+                        .unsigned_abs();
+                    if mag != 0 {
+                        sum = sum.saturating_add(mag);
+                        samples += 1;
+                    }
+                }
+                state.rollback(&mut trial.journal);
+            }
+        }
+        // Low initial temperature (1/6 of normal SA) to preserve global placement.
+        let mut temp_q8 = (sum / samples.max(1)).saturating_mul(64).max(1);
+        let mut total_cost: i64 = costs.iter().map(|&c| c as i64).sum::<i64>()
+            + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
+        let mut best_cost = total_cost;
+        let mut best_state = state.clone();
+
+        for stage in 0..STAGES {
+            let greedy = stage + 1 == STAGES;
+            let (mut proposed, mut accepted) = (0, 0);
+            for _ in 0..per_stage {
+                let i = pool[rng.below(pool.len() as u64) as usize];
+                if !self.random_trial_for(state, &crit_edges, &mut trial, &mut rng, i, radius)? {
+                    continue;
+                }
+                proposed += 1;
+                let delta = self.score_trial(state, &mut trial, &weights, &costs, &crit_edges);
+                let accept = delta < 0
+                    || (!greedy
+                        && (delta == 0 || {
+                            let ratio_q8 = (delta as u64).saturating_mul(1 << 16) / temp_q8;
+                            u64::from(rng.next_u32()) < exp_neg_q8(ratio_q8)
+                        }));
+                if accept && self.legal_trial(state, &mut trial) {
+                    self.accept_trial(&mut trial, &mut costs, &mut crit_edges);
+                    total_cost += delta;
+                    accepted += 1;
+                } else {
+                    state.rollback(&mut trial.journal);
+                }
+            }
+            if total_cost < best_cost {
+                best_cost = total_cost;
+                best_state.cell_to_bel.copy_from_slice(&state.cell_to_bel);
+                best_state.bel_to_cell.copy_from_slice(&state.bel_to_cell);
+            }
+            temp_q8 = (temp_q8.saturating_mul(3) / 4).max(1);
+            let rate_pm = accepted * 1000 / proposed.max(1);
+            radius = ((radius * (560 + rate_pm) + 500) / 1000)
+                .clamp(1, 8);
+        }
+        if best_cost < total_cost {
+            state.cell_to_bel = best_state.cell_to_bel;
+            state.bel_to_cell = best_state.bel_to_cell;
+            state.revision += 1;
+        }
+        self.tighten_critical(
+            state,
+            &mut weights,
+            &mut costs,
+            &mut crit_edges,
+            &mut trial,
+            pt,
+            ext_crits,
+            ext_edges,
+        )?;
         Ok(())
     }
 
@@ -356,6 +498,18 @@ impl RelocCtx<'_, '_> {
         radius: i32,
     ) -> Result<bool, PlaceError> {
         let i = self.netted[rng.below(self.netted.len() as u64) as usize];
+        self.random_trial_for(state, crit_edges, trial, rng, i, radius)
+    }
+
+    fn random_trial_for(
+        &self,
+        state: &mut PhysState,
+        crit_edges: &CritEdges,
+        trial: &mut Trial,
+        rng: &mut XorShift64,
+        i: usize,
+        radius: i32,
+    ) -> Result<bool, PlaceError> {
         let Some(cur) = self.coord(state, self.ctx.units[i].root) else {
             return Ok(false);
         };
@@ -394,7 +548,7 @@ impl RelocCtx<'_, '_> {
         ext_crits: &BTreeMap<NetId, u32>,
     ) -> Result<(), PlaceError> {
         const STAGES: usize = 24;
-        const MAX_MOVES: usize = 300_000;
+        const MAX_MOVES: usize = 500_000;
         if self.netted.is_empty() || moves_per_unit == 0 {
             return Ok(());
         }
@@ -637,15 +791,17 @@ impl RelocCtx<'_, '_> {
         trial: &mut Trial,
         pt: &PlacementTiming,
         ext_crits: &BTreeMap<NetId, u32>,
+        ext_edges: &[(CellId, CellId, u32)],
     ) -> Result<(), PlaceError> {
         const CRIT_MIN: u32 = 750;
-        const PASSES: usize = 4;
+        const PASSES: usize = 5;
         const MAX_CANDIDATES: usize = 48;
 
         let (mut px, mut py) = (Vec::new(), Vec::new());
         for _ in 0..PASSES {
-            let (live, raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 650);
-            if live.is_empty() && ext_crits.is_empty() {
+            let (live, mut raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 650);
+            raw_edges.extend_from_slice(ext_edges);
+            if live.is_empty() && ext_crits.is_empty() && raw_edges.is_empty() {
                 break;
             }
             for (ni, net) in self.nets.nets.iter().enumerate() {

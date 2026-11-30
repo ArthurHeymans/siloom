@@ -6,7 +6,7 @@
 
 use crate::PhysState;
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
-use siloom_physdb::{Arch, TileCoord};
+use siloom_physdb::{Arch, DelayTable, TileCoord};
 use std::collections::{BTreeMap, VecDeque};
 
 #[inline]
@@ -59,13 +59,16 @@ pub(crate) struct PlacementTiming {
     net_comb_sinks: Vec<Vec<CombSink>>,
     /// Maximum constrained clock period (ps) seen across endpoints, if any.
     max_clock_period_ps: i32,
+    /// Per-device `(dx, dy)` fabric wire delay table.
+    delay_table: DelayTable,
 }
 
 impl PlacementTiming {
-    pub fn with_clock_periods(
+    pub fn with_clock_periods_and_delay(
         arch: &dyn Arch,
         nl: &Netlist,
         clock_periods: &BTreeMap<NetId, i32>,
+        delay_table: DelayTable,
     ) -> Self {
         let num_nets = nl.nets.len();
         let mut net_drv_cell = vec![None; num_nets];
@@ -212,20 +215,17 @@ impl PlacementTiming {
             net_sinks,
             net_comb_sinks,
             max_clock_period_ps,
+            delay_table,
         }
     }
 
     #[inline]
-    fn est_wire_ps(a: Option<TileCoord>, b: Option<TileCoord>, dedicated: bool) -> i32 {
+    fn est_wire_ps(&self, a: Option<TileCoord>, b: Option<TileCoord>, dedicated: bool) -> i32 {
         if dedicated {
             return 0;
         }
         match (a, b) {
-            (Some(ca), Some(cb)) => {
-                let d = i32::from((i32::from(ca.x) - i32::from(cb.x)).unsigned_abs() as u16)
-                    + i32::from((i32::from(ca.y) - i32::from(cb.y)).unsigned_abs() as u16);
-                if d == 0 { 150 } else { 250 + 280 * d }
-            }
+            (Some(ca), Some(cb)) => self.delay_table.est_delay_ps(ca, cb),
             _ => 0,
         }
     }
@@ -331,7 +331,7 @@ impl PlacementTiming {
             let mut best: Option<i32> = None;
             for f in &self.comb_fanin[ni] {
                 if let Some(in_arr) = arr[f.in_net.0 as usize] {
-                    let w_ps = Self::est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
+                    let w_ps = self.est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
                     let cand = in_arr + w_ps + f.cell_arc_ps;
                     best = Some(best.map_or(cand, |b| b.max(cand)));
                 }
@@ -352,7 +352,7 @@ impl PlacementTiming {
             let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
             for s in &self.net_sinks[ni] {
                 if s.is_reg_ep {
-                    let w_ps = Self::est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
+                    let w_ps = self.est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
                     let total = drv_arr + w_ps + s.setup_ps;
                     worst_reg = worst_reg.max(total);
                     if let Some(per) = s.period_ps {
@@ -373,7 +373,7 @@ impl PlacementTiming {
             let mut r = req[ni];
             for s in &self.net_sinks[ni] {
                 if s.is_reg_ep {
-                    let w_ps = Self::est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
+                    let w_ps = self.est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
                     let target_per = s.period_ps.unwrap_or(worst_reg);
                     r = r.min(target_per - s.setup_ps - w_ps);
                 }
@@ -381,7 +381,7 @@ impl PlacementTiming {
             req[ni] = r;
             if r < i32::MAX {
                 for f in &self.comb_fanin[ni] {
-                    let w_ps = Self::est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
+                    let w_ps = self.est_wire_ps(f.in_drv.and_then(&cell_coord), dcoord, f.dedicated);
                     let in_req = r - f.cell_arc_ps - w_ps;
                     req[f.in_net.0 as usize] = req[f.in_net.0 as usize].min(in_req);
                 }
@@ -423,7 +423,7 @@ impl PlacementTiming {
                 // Register endpoint sinks on this net.
                 for s in &self.net_sinks[i] {
                     if s.is_reg_ep {
-                        let w_ps = Self::est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
+                        let w_ps = self.est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
                         let target_per = s.period_ps.unwrap_or(worst_reg);
                         let s_slack = (target_per - s.setup_ps) - (drv_arr + w_ps);
                         let crit = slack_to_crit(s_slack);
@@ -445,7 +445,7 @@ impl PlacementTiming {
                 for cs in &self.net_comb_sinks[i] {
                     let out_req = req[cs.out_net.0 as usize];
                     if out_req < i32::MAX {
-                        let w_ps = Self::est_wire_ps(dcoord, cell_coord(cs.cell), cs.dedicated);
+                        let w_ps = self.est_wire_ps(dcoord, cell_coord(cs.cell), cs.dedicated);
                         let s_slack = (out_req - cs.cell_arc_ps) - (drv_arr + w_ps);
                         let crit = slack_to_crit(s_slack);
                         if crit > 0 {

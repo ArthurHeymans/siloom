@@ -4,8 +4,8 @@
 
 use siloom_ir::{CellId, NetId};
 use siloom_physdb::{
-    Arch, DeviceView, FastEdge, FastRouterGraph, PackedDesign, PipId, PlacedRouted, TileCoord,
-    WireId,
+    Arch, DelayTable, DeviceView, FastEdge, FastRouterGraph, PackedDesign, PipId, PlacedRouted,
+    TileCoord, WireId,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -392,6 +392,7 @@ impl Scratch {
 struct CostModel<'a> {
     present_use: &'a [u32],
     history_fp: &'a [i64],
+    delay_table: &'a DelayTable,
     pres_fac_fp: i64,
     fabric_h_per_tile: i64,
     crit_cap: i64,
@@ -420,10 +421,20 @@ impl CostModel<'_> {
     }
 
     #[inline]
-    fn heuristic(h_per_tile: i64, c: TileCoord, tx: i32, ty: i32) -> i64 {
-        let d = i64::from((i32::from(c.x) - tx).unsigned_abs())
-            + i64::from((i32::from(c.y) - ty).unsigned_abs());
-        d.saturating_mul(h_per_tile)
+    fn heuristic(&self, h_per_tile: i64, h_scale_q8: i64, c: TileCoord, tx: i32, ty: i32) -> i64 {
+        let dx = (i32::from(c.x) - tx).unsigned_abs();
+        let dy = (i32::from(c.y) - ty).unsigned_abs();
+        let linear = i64::from(dx + dy).saturating_mul(h_per_tile);
+        if h_scale_q8 == 0 {
+            return linear;
+        }
+        let table = (self
+            .delay_table
+            .lookahead_delay_ps(dx, dy)
+            .saturating_mul(COST_SCALE)
+            .saturating_mul(h_scale_q8))
+            >> 8;
+        linear.max(table)
     }
 }
 
@@ -458,6 +469,7 @@ fn astar_to_target(
     sink_crit: i64,
     edge_crit: i64,
     h_per_tile: i64,
+    h_scale_q8: i64,
     bbox: Option<(i32, i32, i32, i32)>,
     seed_all_tree: bool,
 ) -> bool {
@@ -469,8 +481,9 @@ fn astar_to_target(
         for &tw in tree {
             let g = tree_seed_cost(spec.is_clock, sink_crit, s.delay_from_drv[tw.0 as usize]);
             if s.relax(tw, g) {
-                let f = g.saturating_add(CostModel::heuristic(
+                let f = g.saturating_add(cost.heuristic(
                     h_per_tile,
+                    h_scale_q8,
                     graph.wire_coords[tw.0 as usize],
                     tx,
                     ty,
@@ -486,8 +499,9 @@ fn astar_to_target(
             .iter()
             .map(|&tw| {
                 let g = tree_seed_cost(spec.is_clock, sink_crit, s.delay_from_drv[tw.0 as usize]);
-                let f = g.saturating_add(CostModel::heuristic(
+                let f = g.saturating_add(cost.heuristic(
                     h_per_tile,
+                    h_scale_q8,
                     graph.wire_coords[tw.0 as usize],
                     tx,
                     ty,
@@ -503,7 +517,13 @@ fn astar_to_target(
             }
         }
         if s.relax(spec.drv, 0) {
-            let f = CostModel::heuristic(h_per_tile, graph.wire_coords[spec.drv.0 as usize], tx, ty);
+            let f = cost.heuristic(
+                h_per_tile,
+                h_scale_q8,
+                graph.wire_coords[spec.drv.0 as usize],
+                tx,
+                ty,
+            );
             s.heap.push((Reverse(f), Reverse(spec.drv), 0));
         }
     }
@@ -539,7 +559,7 @@ fn astar_to_target(
             if s.relax(v, cand) {
                 s.edges_relaxed += 1;
                 s.parent[v.0 as usize] = (u, edge.pip);
-                let f = cand.saturating_add(CostModel::heuristic(h_per_tile, vc, tx, ty));
+                let f = cand.saturating_add(cost.heuristic(h_per_tile, h_scale_q8, vc, tx, ty));
                 s.heap.push((Reverse(f), Reverse(v), cand));
             }
         }
@@ -585,11 +605,12 @@ fn route_net(
     for idx in 0..spec.sinks.len() {
         let target = spec.sinks[idx];
         let raw_sink_crit = spec.sink_crit[idx];
-        // On high-fanout nets (> 64 sinks), keep timing-driven tree branching for
-        // genuinely critical sinks (`>= 750`) while letting slack-rich sinks tap
-        // the existing Steiner tree freely for fast routing.
+        // On high-fanout non-clock nets (> 64 sinks), keep full timing-driven
+        // branching for critical sinks (`>= 750`) and a small shallow-tree
+        // delay floor (`150`) for slack-rich sinks so 1,000+-sink synchronous
+        // resets/CEs form shallow ~2–3 ns trees instead of 9+ ns daisy chains.
         let eff_sink_crit = if spec.sinks.len() > 64 && raw_sink_crit < 750 {
-            0
+            if spec.is_clock { 0 } else { 150 }
         } else {
             raw_sink_crit.min(cost.crit_cap)
         };
@@ -602,16 +623,17 @@ fn route_net(
         // keeps paths near-optimal while cutting search pops dramatically.
         // Only genuinely critical sinks need the tighter heuristic; slack-rich
         // and high-fanout sinks route at full speed.
-        let h_per_tile = if spec.is_clock {
-            cost.fabric_h_per_tile.saturating_mul(2)
+        let (h_per_tile, h_scale_q8) = if spec.is_clock {
+            (cost.fabric_h_per_tile.saturating_mul(2), 0)
         } else if eff_sink_crit >= 800 {
-            cost.fabric_h_per_tile.saturating_mul(3) / 2
+            (cost.fabric_h_per_tile.saturating_mul(3) / 2, 256)
         } else if eff_sink_crit >= 500 {
-            cost.fabric_h_per_tile.saturating_mul(2)
+            (cost.fabric_h_per_tile.saturating_mul(2), 294)
         } else {
-            cost.fabric_h_per_tile.saturating_mul(3)
+            (cost.fabric_h_per_tile.saturating_mul(3), 346)
         };
         let fallback_h = cost.fabric_h_per_tile.saturating_mul(2);
+        let fallback_h_scale_q8 = if spec.is_clock { 0 } else { 256 };
         let restricted = bbox.is_some() || tree.len() > MAX_ZERO_CRIT_SEEDS * 2;
         let found = astar_to_target(
             graph,
@@ -624,6 +646,7 @@ fn route_net(
             eff_sink_crit,
             edge_crit,
             h_per_tile,
+            h_scale_q8,
             bbox,
             false,
         ) || (restricted
@@ -638,6 +661,7 @@ fn route_net(
                 eff_sink_crit,
                 edge_crit,
                 fallback_h,
+                fallback_h_scale_q8,
                 None,
                 true,
             ));
@@ -746,10 +770,17 @@ impl RouteState {
         self.staged_pips.insert(spec.id, pips);
     }
 
-    fn cost(&self, graph: &FastRouterGraph<'_>, pres_fac_fp: i64, crit_cap: i64) -> CostModel<'_> {
+    fn cost<'a>(
+        &'a self,
+        graph: &FastRouterGraph<'_>,
+        delay_table: &'a DelayTable,
+        pres_fac_fp: i64,
+        crit_cap: i64,
+    ) -> CostModel<'a> {
         CostModel {
             present_use: &self.present_use,
             history_fp: &self.history_fp,
+            delay_table,
             pres_fac_fp,
             fabric_h_per_tile: graph.fabric_h_per_tile,
             crit_cap,
@@ -757,9 +788,11 @@ impl RouteState {
     }
 
     /// Serially rip up and reroute `spec` against the live state.
+    #[allow(clippy::too_many_arguments)]
     fn reroute(
         &mut self,
         graph: &FastRouterGraph<'_>,
+        delay_table: &DelayTable,
         spec: &NetSpec,
         pres_fac_fp: i64,
         crit_cap: i64,
@@ -771,7 +804,7 @@ impl RouteState {
         let pips = route_net(
             graph,
             spec,
-            &self.cost(graph, pres_fac_fp, crit_cap),
+            &self.cost(graph, delay_table, pres_fac_fp, crit_cap),
             scratch,
             bb_margin,
         )
@@ -810,6 +843,7 @@ impl RouteState {
 /// `db` does not expose a zero-copy [`FastRouterGraph`].
 pub struct RouterCtx {
     owned_graph: Option<PreparedGraph>,
+    delay_table: DelayTable,
     fabric_h_per_tile: i64,
     global_h_per_tile: i64,
     state: RouteState,
@@ -824,6 +858,7 @@ pub struct RouterCtx {
 impl RouterCtx {
     /// Prepare a reusable routing context for `db` with `num_threads` worker threads.
     pub fn new(db: &dyn DeviceView, num_threads: usize) -> Self {
+        let delay_table = DelayTable::build(db);
         let (owned_graph, num_wires, fabric_h_per_tile, global_h_per_tile) =
             if let Some(fg) = db.fast_router_graph() {
                 (
@@ -847,6 +882,7 @@ impl RouterCtx {
         };
         Self {
             owned_graph,
+            delay_table,
             fabric_h_per_tile,
             global_h_per_tile,
             state: RouteState::new(num_wires),
@@ -939,6 +975,7 @@ impl RouterCtx {
                 if self.state.needs_reroute(spec.id) {
                     self.state.reroute(
                         graph,
+                        &self.delay_table,
                         spec,
                         pres_fac_fp,
                         crit_cap,
@@ -1029,6 +1066,7 @@ impl RouterCtx {
 
             let pres_snap = &self.state.present_use;
             let hist_snap = &self.state.history_fp;
+            let delay_table = &self.delay_table;
             let quad_scratches = &mut self.quad_scratches;
             let quad_uses = &mut self.quad_uses;
 
@@ -1054,6 +1092,7 @@ impl RouterCtx {
                             let cost = CostModel {
                                 present_use: local_use,
                                 history_fp: hist_snap,
+                                delay_table,
                                 pres_fac_fp,
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
                                 crit_cap,
@@ -1094,6 +1133,7 @@ impl RouterCtx {
                             let cost = CostModel {
                                 present_use: local_use,
                                 history_fp: hist_snap,
+                                delay_table,
                                 pres_fac_fp,
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
                                 crit_cap,
@@ -1131,6 +1171,7 @@ impl RouterCtx {
             for spec in conflicted {
                 self.state.reroute(
                     graph,
+                    &self.delay_table,
                     spec,
                     pres_fac_fp,
                     crit_cap,
@@ -1144,6 +1185,7 @@ impl RouterCtx {
                 if self.state.needs_reroute(spec.id) {
                     self.state.reroute(
                         graph,
+                        &self.delay_table,
                         spec,
                         pres_fac_fp,
                         crit_cap,
@@ -1266,6 +1308,7 @@ impl RouterCtx {
                 if self.state.needs_reroute(spec.id) {
                     self.state.reroute(
                         &graph,
+                        &self.delay_table,
                         spec,
                         pres_fac_fp,
                         crit_cap,

@@ -13,8 +13,8 @@ mod tests;
 pub use state::{PhysState, PlaceError, UndoJournal};
 
 use legalize::PlacementCtx;
-use siloom_ir::NetId;
-use siloom_physdb::{Arch, DeviceView, PackedDesign};
+use siloom_ir::{CellId, NetId};
+use siloom_physdb::{Arch, DelayTable, DeviceView, PackedDesign};
 use std::collections::BTreeMap;
 
 /// Placer interface.
@@ -94,7 +94,13 @@ impl AnalyticalPlacer {
         clock_periods: &BTreeMap<NetId, i32>,
     ) -> Result<PhysState, PlaceError> {
         let ctx = PlacementCtx::new(db, arch, packed);
-        let pt = timing::PlacementTiming::with_clock_periods(arch, &packed.netlist, clock_periods);
+        let delay_table = DelayTable::build(db);
+        let pt = timing::PlacementTiming::with_clock_periods_and_delay(
+            arch,
+            &packed.netlist,
+            clock_periods,
+            delay_table,
+        );
         let nets = global::SteeringNets::new(arch, &packed.netlist, net_weights);
         let positions = global::relax(
             &ctx,
@@ -112,6 +118,60 @@ impl AnalyticalPlacer {
             net_weights,
         )?;
         Ok(state)
+    }
+
+    /// Low-temperature incremental timing-driven placement refinement starting
+    /// from an existing legal placement `state`, guided by real routed STA
+    /// per-net and per-sink criticalities (`0..=1000`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_timing(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        state: &PhysState,
+        seed: u64,
+        net_crits: &BTreeMap<NetId, u32>,
+        sink_crits: &BTreeMap<(CellId, String), u32>,
+        clock_periods: &BTreeMap<NetId, i32>,
+    ) -> Result<PhysState, PlaceError> {
+        let ctx = PlacementCtx::new(db, arch, packed);
+        let delay_table = DelayTable::build(db);
+        let pt = timing::PlacementTiming::with_clock_periods_and_delay(
+            arch,
+            &packed.netlist,
+            clock_periods,
+            delay_table,
+        );
+        let nets = global::SteeringNets::new(arch, &packed.netlist, net_crits);
+        // Extract per-edge critical pairs `(drv_cell, sink_cell, crit)` directly
+        // from routed STA `sink_crits` (including >64-pin high-fanout nets).
+        let mut ext_edges: Vec<(CellId, CellId, u32)> = Vec::new();
+        for net in &packed.netlist.nets {
+            let Some(drv) = &net.driver else {
+                continue;
+            };
+            for u in &net.users {
+                if u.cell == drv.cell {
+                    continue;
+                }
+                let port = packed.netlist.interner.resolve(u.port);
+                if let Some(&c) = sink_crits.get(&(u.cell, port.to_owned()))
+                    && c >= 700
+                {
+                    ext_edges.push((drv.cell, u.cell, c));
+                }
+            }
+        }
+        let mut refined = state.clone();
+        refine::RelocCtx::new(&ctx, &nets).run_incremental_timing(
+            &mut refined,
+            seed,
+            &pt,
+            net_crits,
+            &ext_edges,
+        )?;
+        Ok(refined)
     }
 }
 
@@ -140,8 +200,14 @@ pub fn placement_net_criticality_with_clocks(
     let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
         .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
         .collect();
-    timing::PlacementTiming::with_clock_periods(arch, &packed.netlist, clock_periods)
-        .placement_criticality(state, &coords)
+    let delay_table = DelayTable::build(db);
+    timing::PlacementTiming::with_clock_periods_and_delay(
+        arch,
+        &packed.netlist,
+        clock_periods,
+        delay_table,
+    )
+    .placement_criticality(state, &coords)
 }
 
 /// Multi-clock-aware per-net and per-sink criticalities (`0..=1000`) directly
@@ -161,8 +227,14 @@ pub fn placement_sink_criticality_with_clocks(
     let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
         .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
         .collect();
-    timing::PlacementTiming::with_clock_periods(arch, &packed.netlist, clock_periods)
-        .placement_criticality_with_sinks(state, &coords)
+    let delay_table = DelayTable::build(db);
+    timing::PlacementTiming::with_clock_periods_and_delay(
+        arch,
+        &packed.netlist,
+        clock_periods,
+        delay_table,
+    )
+    .placement_criticality_with_sinks(state, &coords)
 }
 
 impl Placer for AnalyticalPlacer {

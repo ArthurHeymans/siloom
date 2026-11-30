@@ -98,9 +98,18 @@ pub fn total_pips(pr: &PlacedRouted) -> usize {
     pr.net_pips.values().map(Vec::len).sum()
 }
 
-/// Whether `new` is at least as good as `old`: neither exact reg-to-reg period
-/// nor setup WNS may regress.
+/// Whether `new` is at least as good as `old`.
+///
+/// When either report has negative setup slack (`wns_ps < 0`), WNS is the
+/// primary objective so an improvement on a failing fast clock domain is never
+/// rejected by a small shift on a passing slower clock domain.
 pub fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
+    if old.wns_ps < 0 || new.wns_ps < 0 {
+        if new.wns_ps != old.wns_ps {
+            return new.wns_ps > old.wns_ps;
+        }
+        return new.worst_reg_period_ps <= old.worst_reg_period_ps;
+    }
     new.worst_reg_period_ps <= old.worst_reg_period_ps && new.wns_ps >= old.wns_ps
 }
 
@@ -113,18 +122,33 @@ pub fn td_candidate_better(
     best_pips: usize,
     best_hpwl: u64,
 ) -> bool {
-    timing_not_worse(cand_report, best_report)
-        && (
-            std::cmp::Reverse(cand_report.worst_reg_period_ps),
+    if !timing_not_worse(cand_report, best_report) {
+        return false;
+    }
+    if best_report.wns_ps < 0 || cand_report.wns_ps < 0 {
+        return (
             cand_report.wns_ps,
+            std::cmp::Reverse(cand_report.worst_reg_period_ps),
             std::cmp::Reverse(cand_pips),
             std::cmp::Reverse(cand_hpwl),
         ) > (
-            std::cmp::Reverse(best_report.worst_reg_period_ps),
             best_report.wns_ps,
+            std::cmp::Reverse(best_report.worst_reg_period_ps),
             std::cmp::Reverse(best_pips),
             std::cmp::Reverse(best_hpwl),
-        )
+        );
+    }
+    (
+        std::cmp::Reverse(cand_report.worst_reg_period_ps),
+        cand_report.wns_ps,
+        std::cmp::Reverse(cand_pips),
+        std::cmp::Reverse(cand_hpwl),
+    ) > (
+        std::cmp::Reverse(best_report.worst_reg_period_ps),
+        best_report.wns_ps,
+        std::cmp::Reverse(best_pips),
+        std::cmp::Reverse(best_hpwl),
+    )
 }
 
 /// Incremental timing-driven repair: rip up and reroute only the most critical
@@ -258,11 +282,11 @@ pub fn place_route_and_refine(
     let mut sta = StaEngine::default();
     let mut timings = StageTimings::default();
 
-    let mut best_packed = packed_base.clone();
+    let mut best_packed = packed_base;
     let clock_periods = siloom_sta::resolve_clock_periods(arch, &best_packed.netlist, sdc);
 
     let t_place = Instant::now();
-    let state = placer.place_with_options(
+    let mut best_state = placer.place_with_options(
         view,
         arch,
         &best_packed,
@@ -270,8 +294,8 @@ pub fn place_route_and_refine(
         &BTreeMap::new(),
         &clock_periods,
     )?;
-    let mut best_pr = state.to_placed_routed();
-    let mut best_hpwl = state.hpwl(view, &best_packed.netlist);
+    let mut best_pr = best_state.to_placed_routed();
+    let mut best_hpwl = best_state.hpwl(view, &best_packed.netlist);
     timings.place_ms = t_place.elapsed().as_millis();
 
     let t_route = Instant::now();
@@ -279,7 +303,7 @@ pub fn place_route_and_refine(
         view,
         arch,
         &best_packed,
-        &state,
+        &best_state,
         &clock_periods,
     );
     let init_net_crit: BTreeMap<NetId, u32> = raw_net_crit
@@ -381,56 +405,79 @@ pub fn place_route_and_refine(
     };
 
     if best_report.worst_reg_period_ps > 0 && !best_report.net_criticality.is_empty() {
-        match placer.place_with_options(
-            view,
-            arch,
-            &packed_base,
-            1,
-            &best_report.net_criticality,
-            &clock_periods,
-        ) {
-            Ok(cand_state) => {
-                let cand_packed = packed_base;
-                let mut cand_pr = cand_state.to_placed_routed();
-                match router_ctx.route_with_sink_criticality(
-                    view,
-                    arch,
-                    &cand_packed,
-                    &mut cand_pr,
-                    &best_report.net_criticality,
-                    &best_report.sink_criticality,
-                    32,
-                    parallel,
-                ) {
-                    Ok(()) => match archcheck(view, arch, &cand_packed, &cand_pr) {
-                        Ok(()) => match sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc) {
-                            Ok(cand_report) => {
-                                let cand_pips = total_pips(&cand_pr);
-                                let best_pips = total_pips(&best_pr);
-                                let cand_hpwl = cand_state.hpwl(view, &cand_packed.netlist);
-                                if td_candidate_better(
-                                    &cand_report,
-                                    cand_pips,
-                                    cand_hpwl,
-                                    &best_report,
-                                    best_pips,
-                                    best_hpwl,
-                                ) {
-                                    best_packed = cand_packed;
-                                    best_pr = cand_pr;
-                                    best_report = cand_report;
-                                    best_hpwl = cand_hpwl;
-                                    td_place = true;
+        for pass in 0..2usize {
+            match placer.refine_timing(
+                view,
+                arch,
+                &best_packed,
+                &best_state,
+                10 + pass as u64,
+                &best_report.net_criticality,
+                &best_report.sink_criticality,
+                &clock_periods,
+            ) {
+                Ok(cand_state) => {
+                    let mut cand_pr = cand_state.to_placed_routed();
+                    match router_ctx.route_with_sink_criticality(
+                        view,
+                        arch,
+                        &best_packed,
+                        &mut cand_pr,
+                        &best_report.net_criticality,
+                        &best_report.sink_criticality,
+                        32,
+                        parallel,
+                    ) {
+                        Ok(()) => match archcheck(view, arch, &best_packed, &cand_pr) {
+                            Ok(()) => {
+                                match sta.full_analyze(view, arch, &best_packed, &cand_pr, sdc) {
+                                    Ok(cand_report) => {
+                                        let cand_pips = total_pips(&cand_pr);
+                                        let best_pips = total_pips(&best_pr);
+                                        let cand_hpwl =
+                                            cand_state.hpwl(view, &best_packed.netlist);
+                                        if td_candidate_better(
+                                            &cand_report,
+                                            cand_pips,
+                                            cand_hpwl,
+                                            &best_report,
+                                            best_pips,
+                                            best_hpwl,
+                                        ) {
+                                            best_state = cand_state;
+                                            best_pr = cand_pr;
+                                            best_report = cand_report;
+                                            best_hpwl = cand_hpwl;
+                                            td_place = true;
+                                            if best_report.wns_ps >= 0 {
+                                                break;
+                                            }
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        eprintln!("siloom: TD refine STA failed ({err})");
+                                        break;
+                                    }
                                 }
                             }
-                            Err(err) => eprintln!("siloom: TD re-place STA failed ({err})"),
+                            Err(err) => {
+                                eprintln!("siloom: TD refine archcheck failed ({err})");
+                                break;
+                            }
                         },
-                        Err(err) => eprintln!("siloom: TD re-place archcheck failed ({err})"),
-                    },
-                    Err(err) => eprintln!("siloom: TD re-place route failed ({err})"),
+                        Err(err) => {
+                            eprintln!("siloom: TD refine route failed ({err})");
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("siloom: TD refine failed ({err})");
+                    break;
                 }
             }
-            Err(err) => eprintln!("siloom: TD re-place failed ({err})"),
         }
     }
 
