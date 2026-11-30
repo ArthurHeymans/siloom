@@ -13,6 +13,7 @@ members = [
     "crates/siloom-frontend",
     "crates/siloom-arch-ice40",
     "crates/siloom-arch-gowin",
+    "crates/siloom-arch-ecp5",
     "crates/siloom-arch-interchange",
     "crates/siloom-flow",
     "crates/siloom-mcp",
@@ -52,6 +53,7 @@ siloom-synth = { version = "0.1.0", path = "crates/siloom-synth" }
 siloom-frontend = { version = "0.1.0", path = "crates/siloom-frontend" }
 siloom-arch-ice40 = { version = "0.1.0", path = "crates/siloom-arch-ice40" }
 siloom-arch-gowin = { version = "0.1.0", path = "crates/siloom-arch-gowin" }
+siloom-arch-ecp5 = { version = "0.1.0", path = "crates/siloom-arch-ecp5" }
 siloom-arch-interchange = { version = "0.1.0", path = "crates/siloom-arch-interchange" }
 siloom-flow = { version = "0.1.0", path = "crates/siloom-flow" }
 siloom-mcp = { version = "0.1.0", path = "crates/siloom-mcp" }

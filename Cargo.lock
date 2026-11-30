@@ -533,6 +533,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "siloom-arch-ecp5"
+version = "0.1.0"
+dependencies = [
+ "rkyv",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "siloom-archive",
+ "siloom-flow",
+ "siloom-ir",
+ "siloom-pack",
+ "siloom-physdb",
+ "siloom-place",
+ "siloom-route",
+ "siloom-sta",
+ "siloom-synth",
+ "thiserror",
+]
+
+[[package]]
 name = "siloom-arch-gowin"
 version = "0.1.0"
 dependencies = [

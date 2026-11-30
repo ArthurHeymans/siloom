@@ -1,0 +1,26 @@
+[package]
+name = "siloom-arch-ecp5"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rkyv.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+siloom-ir.workspace = true
+siloom-physdb.workspace = true
+siloom-archive.workspace = true
+siloom-pack.workspace = true
+siloom-synth.workspace = true
+siloom-sta.workspace = true
+
+[dev-dependencies]
+siloom-flow.workspace = true
+siloom-place.workspace = true
+siloom-route.workspace = true
+
+[lints]
+workspace = true
