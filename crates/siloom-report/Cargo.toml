@@ -1,0 +1,19 @@
+[package]
+name = "siloom-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+siloom-ir.workspace = true
+siloom-physdb.workspace = true
+siloom-sta.workspace = true
+siloom-pack.workspace = true
+siloom-place.workspace = true
+siloom-route.workspace = true
+
+[lints]
+workspace = true
