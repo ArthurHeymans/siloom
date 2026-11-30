@@ -352,8 +352,9 @@ pub fn place_route_and_refine(
         &clock_periods,
     )?;
     let mut best_pr = best_state.to_placed_routed();
-    let preroute_swaps = PhysicalPinSwapper::with_library(lib.clone())
-        .assign_pins_preroute(view, arch, &mut best_packed, &best_pr);
+    let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
+    let mut preroute_swaps =
+        pre_swapper.assign_pins_preroute(view, arch, &mut best_packed, &best_pr);
     let mut best_hpwl = best_state.hpwl(view, &best_packed.netlist);
     timings.place_ms = t_place.elapsed().as_millis();
 
@@ -373,16 +374,20 @@ pub fn place_route_and_refine(
         .into_iter()
         .filter(|&(_, c)| c >= 600)
         .collect();
-    router_ctx.route_with_sink_criticality(
+    let init_free_pins = pre_swapper.collect_free_lut_pins(view, arch, &best_packed, &best_pr);
+    router_ctx.route_with_sink_criticality_and_free_pins(
         view,
         arch,
         &best_packed,
         &mut best_pr,
         &init_net_crit,
         &init_sink_crit,
+        &init_free_pins,
         32,
         parallel,
     )?;
+    let init_pin_moves = router_ctx.take_pin_moves();
+    preroute_swaps += pre_swapper.apply_chosen_pin_moves(&mut best_packed, &init_pin_moves);
     archcheck(view, arch, &best_packed, &best_pr)?;
     timings.route_ms = t_route.elapsed().as_millis();
     let mut route_stats = router_ctx.last_stats();
@@ -506,19 +511,26 @@ pub fn place_route_and_refine(
             } else {
                 &report.sink_criticality
             };
+            let cand_free_pins =
+                pin_swapper.collect_free_lut_pins(view, arch, &cand_packed, &cand_pr);
             if router_ctx
-                .route_with_sink_criticality(
+                .route_with_sink_criticality_and_free_pins(
                     view,
                     arch,
                     &cand_packed,
                     &mut cand_pr,
                     &report.net_criticality,
                     route_sink_crit,
+                    &cand_free_pins,
                     32,
                     parallel,
                 )
                 .is_ok()
-                && archcheck(view, arch, &cand_packed, &cand_pr).is_ok()
+                && {
+                    let chosen = router_ctx.take_pin_moves();
+                    let _ = pin_swapper.apply_chosen_pin_moves(&mut cand_packed, &chosen);
+                    archcheck(view, arch, &cand_packed, &cand_pr).is_ok()
+                }
                 && let Ok(mut cand_report) =
                     sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
             {

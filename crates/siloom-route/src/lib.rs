@@ -84,6 +84,15 @@ pub trait Router: Send + Sync {
 /// Per-sink criticality key: `(sink cell, logical port name)` (matches the STA's `SinkPinKey`).
 pub type SinkCritKey = (CellId, String);
 
+/// Alternative equivalent free LUT input pin `(port_name, wire_id, extra_cell_delay_ps)`
+/// that the router may target instead of a sink's nominal pin when switchbox
+/// congestion makes the nominal pin slower.
+pub type AltSinkPin = (String, WireId, i32);
+
+/// Map from a sink's `(cell, logical_port)` to disjoint unused equivalent input pins
+/// on the same BEL.
+pub type FreePinAlts = BTreeMap<SinkCritKey, Vec<AltSinkPin>>;
+
 /// Summary statistics from the most recent routing call on a [`RouterCtx`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RouteStats {
@@ -231,6 +240,8 @@ struct NetSpec {
     is_clock: bool,
     /// Sink wires, sorted by descending sink criticality (ties keep pin order).
     sinks: Vec<WireId>,
+    /// Optional alternative free input-pin `(wire, extra_cell_delay_ps)` targets per sink.
+    alt_targets: Vec<Vec<(WireId, i32)>>,
     /// Fixed-point sink criticality (`0..=CRITICALITY_SCALE`) for tree seeding.
     sink_crit: Vec<i64>,
     /// Fixed-point edge criticality (`0..=CRITICALITY_CAP`) for A* step cost.
@@ -247,7 +258,17 @@ fn route_order(a: &NetSpec) -> (Reverse<bool>, Reverse<i64>, NetId) {
     (Reverse(a.is_clock), Reverse(a.crit), a.id)
 }
 
+/// Metadata for sinks that offered alternative free pins, used after convergence
+/// to report which sinks actually routed to an alternative pin wire.
+struct AltPinRecord {
+    net_id: NetId,
+    key: SinkCritKey,
+    primary_wire: WireId,
+    alts: Vec<(String, WireId)>,
+}
+
 /// Collect routable nets in `NetId` order.
+#[allow(clippy::too_many_arguments)]
 fn collect_nets(
     db: &dyn DeviceView,
     arch: &dyn Arch,
@@ -256,10 +277,13 @@ fn collect_nets(
     pr: &PlacedRouted,
     net_criticality: &BTreeMap<NetId, u32>,
     sink_criticality: &BTreeMap<SinkCritKey, u32>,
-) -> Result<Vec<NetSpec>, RouteError> {
+    free_pins: &FreePinAlts,
+) -> Result<(Vec<NetSpec>, Vec<AltPinRecord>), RouteError> {
     let netlist = &packed.netlist;
     let has_sink_crit = !sink_criticality.is_empty();
+    let has_free_pins = !free_pins.is_empty();
     let mut out = Vec::new();
+    let mut alt_records = Vec::new();
     for net in &netlist.nets {
         let Some(drv) = &net.driver else {
             continue;
@@ -283,7 +307,8 @@ fn collect_nets(
             .get(&net.id)
             .map_or(0, |&c| i64::from(c.min(CRITICALITY_SCALE)));
         let mut is_clock = net.is_clock;
-        let mut sinks: Vec<(i64, WireId)> = Vec::with_capacity(net.users.len());
+        type SinkEntry = (i64, WireId, Vec<(WireId, i32)>);
+        let mut sinks: Vec<SinkEntry> = Vec::with_capacity(net.users.len());
         for u in &net.users {
             let u_bel = pr.cell_to_bel[&u.cell];
             let logical = netlist.interner.resolve(u.port);
@@ -312,32 +337,60 @@ fn collect_nets(
             max_x = max_x.max(i32::from(uc.x));
             min_y = min_y.min(i32::from(uc.y));
             max_y = max_y.max(i32::from(uc.y));
-            sinks.push((sc, u_wire));
+            let mut alts_for_sink = Vec::new();
+            if has_free_pins && !is_clock {
+                let key = (u.cell, logical.to_owned());
+                if let Some(alt_list) = free_pins.get(&key) {
+                    let mut meta_alts = Vec::with_capacity(alt_list.len());
+                    for (ap, aw, extra_ps) in alt_list {
+                        if *aw != u_wire {
+                            alts_for_sink.push((*aw, *extra_ps));
+                            meta_alts.push((ap.clone(), *aw));
+                        }
+                    }
+                    if !meta_alts.is_empty() {
+                        alt_records.push(AltPinRecord {
+                            net_id: net.id,
+                            key,
+                            primary_wire: u_wire,
+                            alts: meta_alts,
+                        });
+                    }
+                }
+            }
+            sinks.push((sc, u_wire, alts_for_sink));
         }
-        let max_sink = sinks.iter().map(|&(c, _)| c).max().unwrap_or(0);
+        let max_sink = sinks.iter().map(|&(c, _, _)| c).max().unwrap_or(0);
         let crit = net_criticality
             .get(&net.id)
             .map_or(max_sink, |&c| i64::from(c.min(CRITICALITY_SCALE)))
             .min(CRITICALITY_CAP);
-        sinks.sort_by_key(|&(c, _)| Reverse(c));
-        let sink_crit: Vec<i64> = sinks.iter().map(|&(c, _)| c).collect();
+        sinks.sort_by_key(|&(c, _, _)| Reverse(c));
+        let sink_crit: Vec<i64> = sinks.iter().map(|&(c, _, _)| c).collect();
         let edge_crit: Vec<i64> = if has_sink_crit {
             sink_crit.iter().map(|&c| c.min(CRITICALITY_CAP)).collect()
         } else {
             vec![crit; sink_crit.len()]
         };
+        let mut sink_wires = Vec::with_capacity(sinks.len());
+        let mut alt_targets = Vec::with_capacity(sinks.len());
+        for (_, w, alts) in sinks {
+            sink_wires.push(w);
+            alt_targets.push(alts);
+        }
         out.push(NetSpec {
             id: net.id,
             drv: drv_wire,
             is_clock,
             sink_crit,
             edge_crit,
-            sinks: sinks.into_iter().map(|(_, w)| w).collect(),
+            sinks: sink_wires,
+            alt_targets,
             crit,
             bbox: (min_x, max_x, min_y, max_y),
         });
     }
-    Ok(out)
+    Ok((out, alt_records))
 }
 
 /// Per-search dense scratch arrays (reset lazily via a touched list / stamps).
@@ -485,6 +538,7 @@ fn astar_to_target(
     tree: &[WireId],
     stamp: u32,
     target: WireId,
+    alt_targets: &[(WireId, i32)],
     sink_crit: i64,
     edge_crit: i64,
     h_per_tile: i64,
@@ -492,7 +546,7 @@ fn astar_to_target(
     bbox: Option<(i32, i32, i32, i32)>,
     seed_all_tree: bool,
     clock_only: bool,
-) -> bool {
+) -> Option<WireId> {
     s.reset_dist();
     let tc = graph.wire_coords[target.0 as usize];
     let (tx, ty) = (i32::from(tc.x), i32::from(tc.y));
@@ -548,13 +602,33 @@ fn astar_to_target(
         }
     }
 
-    while let Some((_, Reverse(u), g_u)) = s.heap.pop() {
+    let mut best_alt: Option<(i64, WireId)> = None;
+    while let Some((Reverse(f_u), Reverse(u), g_u)) = s.heap.pop() {
         s.heap_pops += 1;
+        if let Some((best_cost, best_w)) = best_alt
+            && f_u >= best_cost
+        {
+            return Some(best_w);
+        }
         if g_u > s.dist[u.0 as usize] {
             continue;
         }
         if u == target {
-            return true;
+            if let Some((best_cost, best_w)) = best_alt
+                && best_cost < g_u
+            {
+                return Some(best_w);
+            }
+            return Some(target);
+        }
+        if !alt_targets.is_empty()
+            && let Some(&(_, extra_ps)) = alt_targets.iter().find(|&&(w, _)| w == u)
+        {
+            let total = g_u.saturating_add(i64::from(extra_ps).saturating_mul(COST_SCALE));
+            if best_alt.is_none_or(|(bc, _)| total < bc) {
+                best_alt = Some((total, u));
+            }
+            continue;
         }
         let uc = graph.wire_coords[u.0 as usize];
         for &edge in graph_downhill(graph, u) {
@@ -587,7 +661,7 @@ fn astar_to_target(
             }
         }
     }
-    false
+    best_alt.map(|(_, w)| w)
 }
 
 /// Route one net as a Steiner tree of per-sink A* searches (sinks in descending
@@ -665,9 +739,10 @@ fn route_net(
         // conflict retries (`iter > 0`) or unreachable sinks (e.g. LUT-driven clocks
         // or two-clock bottlenecks), fall back to the full graph with A* heuristic
         // guidance so routability is never lost without full-chip Dijkstra floods.
+        let alts = spec.alt_targets[idx].as_slice();
         let found = if spec.is_clock {
-            (allow_clock_restricted
-                && astar_to_target(
+            if allow_clock_restricted {
+                astar_to_target(
                     graph,
                     spec,
                     cost,
@@ -675,6 +750,7 @@ fn route_net(
                     &tree,
                     stamp,
                     target,
+                    alts,
                     eff_sink_crit,
                     edge_crit,
                     h_per_tile,
@@ -682,8 +758,12 @@ fn route_net(
                     None,
                     true,
                     true,
-                ))
-                || astar_to_target(
+                )
+            } else {
+                None
+            }
+            .or_else(|| {
+                astar_to_target(
                     graph,
                     spec,
                     cost,
@@ -691,6 +771,7 @@ fn route_net(
                     &tree,
                     stamp,
                     target,
+                    alts,
                     eff_sink_crit,
                     edge_crit,
                     fallback_h,
@@ -699,6 +780,7 @@ fn route_net(
                     false,
                     false,
                 )
+            })
         } else {
             let restricted = bbox.is_some() || tree.len() > MAX_ZERO_CRIT_SEEDS * 2;
             astar_to_target(
@@ -709,6 +791,7 @@ fn route_net(
                 &tree,
                 stamp,
                 target,
+                alts,
                 eff_sink_crit,
                 edge_crit,
                 h_per_tile,
@@ -716,33 +799,40 @@ fn route_net(
                 bbox,
                 false,
                 false,
-            ) || (restricted
-                && astar_to_target(
-                    graph,
-                    spec,
-                    cost,
-                    s,
-                    &tree,
-                    stamp,
-                    target,
-                    eff_sink_crit,
-                    edge_crit,
-                    fallback_h,
-                    fallback_h_scale_q8,
-                    None,
-                    true,
-                    false,
-                ))
+            )
+            .or_else(|| {
+                if restricted {
+                    astar_to_target(
+                        graph,
+                        spec,
+                        cost,
+                        s,
+                        &tree,
+                        stamp,
+                        target,
+                        alts,
+                        eff_sink_crit,
+                        edge_crit,
+                        fallback_h,
+                        fallback_h_scale_q8,
+                        None,
+                        true,
+                        false,
+                    )
+                } else {
+                    None
+                }
+            })
         };
-        if !found {
+        let Some(hit_wire) = found else {
             s.reset_dist();
             return None;
-        }
+        };
 
         // Backtrack to the tree attach point, then stamp forward so every new
         // wire records its accumulated delay from the driver.
         path.clear();
-        let mut cur = target;
+        let mut cur = hit_wire;
         while s.tree_stamp[cur.0 as usize] != stamp {
             let (prev, pip_id) = s.parent[cur.0 as usize];
             path.push((cur, pip_id));
@@ -923,6 +1013,7 @@ pub struct RouterCtx {
     pool: Option<rayon::ThreadPool>,
     num_threads: usize,
     last_stats: RouteStats,
+    last_pin_moves: BTreeMap<SinkCritKey, String>,
 }
 
 impl RouterCtx {
@@ -962,11 +1053,18 @@ impl RouterCtx {
             pool,
             num_threads: threads,
             last_stats: RouteStats::default(),
+            last_pin_moves: BTreeMap::new(),
         }
     }
 
     pub fn last_stats(&self) -> RouteStats {
         self.last_stats
+    }
+
+    /// Take the `(cell, old_port) -> new_port` reassignments chosen by the router's
+    /// multi-target free-pin A* during the most recent routing call.
+    pub fn take_pin_moves(&mut self) -> BTreeMap<SinkCritKey, String> {
+        std::mem::take(&mut self.last_pin_moves)
     }
 
     pub fn fabric_heuristic_per_tile(&self) -> i64 {
@@ -991,6 +1089,36 @@ impl RouterCtx {
         max_iters: usize,
         parallel: bool,
     ) -> Result<(), RouteError> {
+        self.route_with_sink_criticality_and_free_pins(
+            db,
+            arch,
+            packed,
+            pr,
+            net_criticality,
+            sink_criticality,
+            &BTreeMap::new(),
+            max_iters,
+            parallel,
+        )
+    }
+
+    /// Full timing-driven PathFinder route with optional multi-target free-pin
+    /// alternatives (`free_pins`). After a successful route, call
+    /// [`Self::take_pin_moves`] to retrieve any `(cell, old_port) -> new_port`
+    /// pin reassignments chosen by A*.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_with_sink_criticality_and_free_pins(
+        &mut self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &mut PlacedRouted,
+        net_criticality: &BTreeMap<NetId, u32>,
+        sink_criticality: &BTreeMap<SinkCritKey, u32>,
+        free_pins: &FreePinAlts,
+        max_iters: usize,
+        parallel: bool,
+    ) -> Result<(), RouteError> {
         let owned = self.owned_graph.take();
         let fallback;
         let graph = if let Some(fg) = db.fast_router_graph() {
@@ -1001,8 +1129,9 @@ impl RouterCtx {
             fallback = PreparedGraph::new(db);
             fallback.as_fast()
         };
+        self.last_pin_moves.clear();
         let res = (|| {
-            let mut nets = collect_nets(
+            let (mut nets, alt_records) = collect_nets(
                 db,
                 arch,
                 &graph,
@@ -1010,6 +1139,7 @@ impl RouterCtx {
                 pr,
                 net_criticality,
                 sink_criticality,
+                free_pins,
             )?;
             self.state.clear();
             self.scratch.heap_pops = 0;
@@ -1019,12 +1149,24 @@ impl RouterCtx {
                 qs.edges_relaxed = 0;
             }
 
-            if parallel {
+            let out = if parallel {
                 self.run_parallel(&graph, nets, pr, max_iters)
             } else {
                 nets.sort_by_key(route_order);
                 self.run_serial(&graph, &nets, pr, max_iters)
+            };
+            if out.is_ok() && !alt_records.is_empty() {
+                for rec in alt_records {
+                    if let Some(ws) = self.state.net_wires.get(&rec.net_id)
+                        && ws.binary_search(&rec.primary_wire).is_err()
+                        && let Some((alt_port, _)) =
+                            rec.alts.into_iter().find(|&(_, aw)| ws.binary_search(&aw).is_ok())
+                    {
+                        self.last_pin_moves.insert(rec.key, alt_port);
+                    }
+                }
             }
+            out
         })();
         self.owned_graph = owned;
         res
@@ -1371,7 +1513,7 @@ impl RouterCtx {
             fallback = PreparedGraph::new(db);
             fallback.as_fast()
         };
-        let mut nets = collect_nets(
+        let (mut nets, _) = collect_nets(
             db,
             arch,
             &graph,
@@ -1379,6 +1521,7 @@ impl RouterCtx {
             pr,
             net_criticality,
             sink_criticality,
+            &BTreeMap::new(),
         )?;
         nets.sort_by_key(route_order);
         let dirty_set: BTreeSet<NetId> = dirty_nets.iter().copied().collect();
@@ -2576,5 +2719,109 @@ mod tests {
             .route(&db, &MockArch, &packed, &mut pr)
             .unwrap();
         archcheck(&db, &MockArch, &packed, &pr).unwrap();
+    }
+
+    #[test]
+    fn multi_target_free_pin_astar_avoids_detour_and_reports_move() {
+        use siloom_physdb::{BelInfo, DelayPair, DeviceMeta, PipInfo, WireInfo};
+        let mut db = ChipDb {
+            meta: DeviceMeta {
+                family: "mock".into(),
+                part: "mock".into(),
+                package: "mock".into(),
+                speed_grade: "0".into(),
+                source_version: "test".into(),
+                width: 3,
+                height: 1,
+            },
+            bels: Vec::new(),
+            wires: Vec::new(),
+            pips: Vec::new(),
+        };
+        let add_w = |db: &mut ChipDb, x: u16, name: &str| -> WireId {
+            let id = WireId(db.wires.len() as u32);
+            db.wires.push(WireInfo {
+                id,
+                name: name.into(),
+                coord: TileCoord { x, y: 0 },
+                uphill: Vec::new(),
+                downhill: Vec::new(),
+            });
+            id
+        };
+        let add_p = |db: &mut ChipDb, src: WireId, dst: WireId, delay_ps: i32| {
+            let id = PipId(db.pips.len() as u32);
+            db.pips.push(PipInfo {
+                id,
+                src,
+                dst,
+                delay: DelayPair::uniform(delay_ps),
+                is_clock: false,
+            });
+            db.wires[src.0 as usize].downhill.push(id);
+            db.wires[dst.0 as usize].uphill.push(id);
+        };
+
+        let drv = add_w(&mut db, 0, "drv");
+        let mid_slow = add_w(&mut db, 1, "mid_slow");
+        let mid_fast = add_w(&mut db, 1, "mid_fast");
+        let i3 = add_w(&mut db, 2, "i3");
+        let i2 = add_w(&mut db, 2, "i2");
+        // Nominal I3 path takes 1,000 ps; free alt I2 path takes 200 ps (+90 ps cell diff = 290 ps).
+        add_p(&mut db, drv, mid_slow, 500);
+        add_p(&mut db, mid_slow, i3, 500);
+        add_p(&mut db, drv, mid_fast, 100);
+        add_p(&mut db, mid_fast, i2, 100);
+
+        let drv_bel = BelId(0);
+        db.bels.push(BelInfo {
+            id: drv_bel,
+            name: "DRV".into(),
+            kind: "LUT4".into(),
+            coord: TileCoord { x: 0, y: 0 },
+            z: 0,
+            pins: BTreeMap::from([("F".into(), drv)]),
+        });
+        let sink_bel = BelId(1);
+        db.bels.push(BelInfo {
+            id: sink_bel,
+            name: "SINK".into(),
+            kind: "LUT4".into(),
+            coord: TileCoord { x: 2, y: 0 },
+            z: 0,
+            pins: BTreeMap::from([("I3".into(), i3), ("I2".into(), i2)]),
+        });
+
+        let mut nl = Netlist::new("free_pin_test");
+        let net = nl.add_net("n");
+        let c_drv = nl.add_cell("drv", "LUT4");
+        let c_sink = nl.add_cell("sink", "LUT4");
+        nl.connect(c_drv, "F", PortDir::Output, net).unwrap();
+        nl.connect(c_sink, "I3", PortDir::Input, net).unwrap();
+
+        let mut pr = PlacedRouted::default();
+        pr.cell_to_bel.insert(c_drv, drv_bel);
+        pr.cell_to_bel.insert(c_sink, sink_bel);
+        let packed = PackedDesign::from_netlist(nl);
+
+        let mut free_pins = FreePinAlts::new();
+        free_pins.insert((c_sink, "I3".into()), vec![("I2".into(), i2, 90)]);
+
+        let mut ctx = RouterCtx::new(&db, 1);
+        ctx.route_with_sink_criticality_and_free_pins(
+            &db,
+            &MockArch,
+            &packed,
+            &mut pr,
+            &BTreeMap::from([(net, 1000)]),
+            &BTreeMap::new(),
+            &free_pins,
+            8,
+            false,
+        )
+        .unwrap();
+        let moves = ctx.take_pin_moves();
+        assert_eq!(moves.get(&(c_sink, "I3".into())).map(String::as_str), Some("I2"));
+        assert!(pr.net_pips[&net].iter().any(|&p| db.pip_dst(p) == Some(i2)));
     }
 }

@@ -141,8 +141,8 @@ impl RelocCtx<'_, '_> {
         ext_crits: &BTreeMap<NetId, u32>,
         ext_edges: &[(CellId, CellId, u32)],
     ) -> Result<(), PlaceError> {
-        const STAGES: usize = 10;
-        const MAX_MOVES: usize = 80_000;
+        const STAGES: usize = 12;
+        const MAX_MOVES: usize = 400_000;
         if self.netted.is_empty() {
             return Ok(());
         }
@@ -189,10 +189,12 @@ impl RelocCtx<'_, '_> {
         };
 
         let meta = self.ctx.db.meta();
-        let mut radius = 6i32.min(i32::from(meta.width.max(meta.height) / 3).max(2));
+        let mut radius = 10i32.min(i32::from(meta.width.max(meta.height) / 3).max(2));
         let mut rng = XorShift64::new(seed);
         let mut trial = Trial::default();
-        let per_stage = (pool.len().saturating_mul(24)).clamp(4_000, MAX_MOVES).div_ceil(STAGES);
+        let per_stage = (pool.len().saturating_mul(120))
+            .clamp(8_000, MAX_MOVES)
+            .div_ceil(STAGES);
 
         let (mut sum, mut samples) = (0u64, 0u64);
         for _ in 0..(per_stage / 2).clamp(64, 512) {
@@ -549,7 +551,7 @@ impl RelocCtx<'_, '_> {
         ext_crits: &BTreeMap<NetId, u32>,
     ) -> Result<(), PlaceError> {
         const STAGES: usize = 24;
-        const MAX_MOVES: usize = 1_500_000;
+        const MAX_MOVES: usize = 4_000_000;
         if self.netted.is_empty() || moves_per_unit == 0 {
             return Ok(());
         }

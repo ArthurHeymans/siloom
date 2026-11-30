@@ -6,7 +6,7 @@ use siloom_physdb::{
     Arch, BelId, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, TileCoord,
     WireId, archcheck,
 };
-use siloom_route::RouterCtx;
+use siloom_route::{FreePinAlts, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -738,6 +738,127 @@ impl PhysicalPinSwapper {
         }
         Ok(total_accepted)
     }
+
+    /// Collect disjoint unused equivalent LUT input pins (`I0..I3`) per connected
+    /// sink so the router's multi-target A* can transparently route around
+    /// switchbox-blocked pins (e.g. `$pass_lut` or promoted `LUT2`/`LUT3` cells).
+    pub fn collect_free_lut_pins(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &PlacedRouted,
+    ) -> FreePinAlts {
+        let mut out = FreePinAlts::new();
+        for cell in &packed.netlist.cells {
+            let id = cell.id;
+            let Some(&bel) = pr.cell_to_bel.get(&id) else {
+                continue;
+            };
+            let Ok(Some((spec_idx, gate))) = parse_lut_partial(&packed.netlist, cell, &self.library)
+            else {
+                continue;
+            };
+            let n = gate.inputs.len();
+            if n < 2 {
+                continue;
+            }
+            let spec = &self.library.luts[spec_idx];
+            let kind = packed.netlist.interner.resolve(cell.kind);
+            let mut used = Vec::new();
+            let mut free = Vec::new();
+            for i in (0..n).rev() {
+                if InputPin::find(&packed.netlist, id, INPUTS[i]).is_some() {
+                    used.push(i);
+                } else if !has_input_port(&packed.netlist, id, INPUTS[i])
+                    && let Some(w) = db.bel_pin_wire(bel, packed.physical_pin(id, INPUTS[i]))
+                {
+                    free.push((i, w));
+                }
+            }
+            if used.is_empty() || free.is_empty() {
+                continue;
+            }
+            let mut add_alts = |u_idx: usize, alts: &[(usize, WireId)]| {
+                let base_d = arch.cell_delay(kind, INPUTS[u_idx], spec.output_port).max.0;
+                let list: Vec<(String, WireId, i32)> = alts
+                    .iter()
+                    .map(|&(f_idx, fw)| {
+                        let alt_d = arch.cell_delay(kind, INPUTS[f_idx], spec.output_port).max.0;
+                        (INPUTS[f_idx].to_owned(), fw, (alt_d - base_d).max(0))
+                    })
+                    .collect();
+                if !list.is_empty() {
+                    out.insert((id, INPUTS[u_idx].to_owned()), list);
+                }
+            };
+            if used.len() == 1 {
+                add_alts(used[0], &free);
+            } else {
+                for (&u_idx, &f_pair) in used.iter().zip(free.iter()) {
+                    add_alts(u_idx, &[f_pair]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Apply `(cell, old_port) -> new_port` free-pin reassignments chosen by
+    /// the router's multi-target A*, updating each LUT's `INIT` truth table.
+    pub fn apply_chosen_pin_moves(
+        &self,
+        packed: &mut PackedDesign,
+        moves: &BTreeMap<(CellId, String), String>,
+    ) -> usize {
+        if moves.is_empty() {
+            return 0;
+        }
+        let mut by_cell: BTreeMap<CellId, Vec<(&str, &str)>> = BTreeMap::new();
+        for ((cid, old_p), new_p) in moves {
+            by_cell
+                .entry(*cid)
+                .or_default()
+                .push((old_p.as_str(), new_p.as_str()));
+        }
+        let mut total = 0usize;
+        for (cid, cell_moves) in by_cell {
+            let Ok(Some((spec_idx, gate))) = parse_lut_partial(
+                &packed.netlist,
+                &packed.netlist.cells[cid.0 as usize],
+                &self.library,
+            ) else {
+                continue;
+            };
+            let spec = &self.library.luts[spec_idx];
+            let width = 1usize << gate.inputs.len();
+            let mut table = gate.table;
+            let mut changed = 0usize;
+            for (old_p, new_p) in cell_moves {
+                let (Some(a), Some(b)) = (
+                    INPUTS.iter().position(|&p| p == old_p),
+                    INPUTS.iter().position(|&p| p == new_p),
+                ) else {
+                    continue;
+                };
+                if a == b || has_input_port(&packed.netlist, cid, new_p) {
+                    continue;
+                }
+                let Some(pin_a) = InputPin::find(&packed.netlist, cid, old_p) else {
+                    continue;
+                };
+                table = swap_table(table, width, a, b);
+                move_input_port(&mut packed.netlist, cid, pin_a, new_p);
+                changed += 1;
+            }
+            if changed > 0 {
+                packed.netlist.cells[cid.0 as usize]
+                    .params
+                    .insert(spec.init_param.into(), format!("{table:0width$b}"));
+                total += changed;
+            }
+        }
+        total
+    }
 }
 
 struct LutSwapCandidate {
@@ -959,6 +1080,19 @@ impl InputPin {
             .position(|u| u.cell == id && u.port == ports[slot].port)?;
         Some(Self { slot, net, user })
     }
+}
+
+fn has_input_port(nl: &Netlist, id: CellId, name: &str) -> bool {
+    nl.cells[id.0 as usize]
+        .ports
+        .iter()
+        .any(|p| p.dir == PortDir::Input && nl.interner.resolve(p.port) == name)
+}
+
+fn move_input_port(nl: &mut Netlist, id: CellId, pin: InputPin, new_name: &str) {
+    let sym = nl.interner.intern(new_name);
+    nl.cells[id.0 as usize].ports[pin.slot].port = sym;
+    nl.nets[pin.net.0 as usize].users[pin.user].port = sym;
 }
 
 // Keep port and backlink order intact, so applying the same transposition
