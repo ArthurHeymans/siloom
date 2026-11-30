@@ -6,7 +6,6 @@
 //!   `gowin_pack`-compatible PNR JSON (`NEXTPNR_BEL` + `ROUTING`).
 //! - [`GowinDb`]: device + vendor naming, implemented by the text-parsed
 //!   [`GowinDevice`] and the zero-copy `rkyv` [`GowinArchivedDevice`].
-#![allow(unsafe_code)]
 
 mod apycula;
 mod cst;
@@ -590,38 +589,20 @@ impl GowinNamesArchive {
     }
 }
 
-enum NamesBacking {
-    Owned(rkyv::util::AlignedVec<16>),
-    Mmap(memmap2::Mmap),
-}
-
-impl NamesBacking {
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::Owned(v) => v.as_slice(),
-            Self::Mmap(m) => m.as_ref(),
-        }
-    }
-}
-
 /// Zero-copy validated view over a serialized [`GowinNamesArchive`].
 ///
 /// [`LoadedGowinNames::from_file`] memory-maps the `.gwnames` file with O(1)
 /// startup cost instead of allocating and deserializing millions of PIP symbols.
 pub struct LoadedGowinNames {
-    backing: NamesBacking,
+    backing: siloom_archive::MappedRkyv<ArchivedGowinNamesArchive>,
     timing: GowinTiming,
 }
 
 impl LoadedGowinNames {
-    /// Validate (`bytecheck`) and wrap raw `.gwnames` bytes without heap-deserializing
-    /// the symbol tables.
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, GowinError> {
-        let mut bytes = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
-        bytes.extend_from_slice(raw);
-        let root = rkyv::access::<ArchivedGowinNamesArchive, rkyv::rancor::Error>(&bytes)
-            .map_err(|e| GowinError::Archive(e.to_string()))?;
+    fn from_mapped(
+        backing: siloom_archive::MappedRkyv<ArchivedGowinNamesArchive>,
+    ) -> Result<Self, GowinError> {
+        let root = backing.root();
         let ver = root.schema_version.to_native();
         if ver != GOWIN_NAMES_SCHEMA_VERSION {
             return Err(GowinError::Archive(format!(
@@ -631,49 +612,27 @@ impl LoadedGowinNames {
         let timing: GowinTiming =
             rkyv::deserialize::<GowinTiming, rkyv::rancor::Error>(&root.timing)
                 .map_err(|e| GowinError::Archive(e.to_string()))?;
-        Ok(Self {
-            backing: NamesBacking::Owned(bytes),
-            timing,
-        })
+        Ok(Self { backing, timing })
+    }
+
+    /// Validate (`bytecheck`) and wrap raw `.gwnames` bytes without heap-deserializing
+    /// the symbol tables.
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, GowinError> {
+        let backing = siloom_archive::MappedRkyv::from_bytes(raw)
+            .map_err(|e| GowinError::Archive(e.to_string()))?;
+        Self::from_mapped(backing)
     }
 
     /// Memory-map a trusted `.gwnames` cache file with O(1) startup cost.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, GowinError> {
-        let file = std::fs::File::open(path.as_ref())
-            .map_err(|e| GowinError::Archive(format!("cannot open names archive: {e}")))?;
-        // SAFETY: Read-only mapping of a local cache file; caller owns the file handle.
-        let mmap = unsafe {
-            memmap2::Mmap::map(&file)
-                .map_err(|e| GowinError::Archive(format!("cannot mmap names archive: {e}")))?
-        };
-        let bytes = mmap.as_ref();
-        if bytes.len() < core::mem::size_of::<ArchivedGowinNamesArchive>()
-            || !(bytes.as_ptr() as usize)
-                .is_multiple_of(core::mem::align_of::<ArchivedGowinNamesArchive>())
-        {
-            return Self::from_bytes(bytes);
-        }
-        // SAFETY: Size and alignment were checked above on a trusted cache file.
-        let root = unsafe { rkyv::access_unchecked::<ArchivedGowinNamesArchive>(bytes) };
-        let ver = root.schema_version.to_native();
-        if ver != GOWIN_NAMES_SCHEMA_VERSION {
-            return Err(GowinError::Archive(format!(
-                "unsupported names schema version {ver} (expected {GOWIN_NAMES_SCHEMA_VERSION})"
-            )));
-        }
-        let timing: GowinTiming =
-            rkyv::deserialize::<GowinTiming, rkyv::rancor::Error>(&root.timing)
-                .map_err(|e| GowinError::Archive(e.to_string()))?;
-        Ok(Self {
-            backing: NamesBacking::Mmap(mmap),
-            timing,
-        })
+        let backing = siloom_archive::MappedRkyv::from_file(path)
+            .map_err(|e| GowinError::Archive(e.to_string()))?;
+        Self::from_mapped(backing)
     }
 
     #[inline]
     fn root(&self) -> &ArchivedGowinNamesArchive {
-        // SAFETY: `self.backing` was validated in `from_bytes` or `from_file` and is never mutated.
-        unsafe { rkyv::access_unchecked::<ArchivedGowinNamesArchive>(self.backing.as_bytes()) }
+        self.backing.root()
     }
 }
 

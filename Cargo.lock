@@ -522,7 +522,6 @@ name = "siloom-arch-gowin"
 version = "0.1.0"
 dependencies = [
  "lzma-rs",
- "memmap2",
  "rkyv",
  "rmpv",
  "serde",

@@ -277,6 +277,64 @@ impl Deref for ArchiveBacking {
     }
 }
 
+/// Zero-copy `rkyv` archive view backed by either an owned 16-byte-aligned buffer
+/// or a read-only memory-mapped cache file.
+///
+/// Centralizes all `memmap2` and `rkyv::access_unchecked` `unsafe` operations in
+/// `siloom-archive` so architecture crates stay 100% safe Rust.
+pub struct MappedRkyv<A> {
+    backing: ArchiveBacking,
+    _marker: std::marker::PhantomData<fn() -> A>,
+}
+
+impl<A> MappedRkyv<A>
+where
+    A: rkyv::Portable
+        + for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RancorError>>,
+{
+    /// Validate (`bytecheck`) and wrap raw archive bytes in a 16-byte-aligned buffer.
+    pub fn from_bytes(raw: &[u8]) -> Result<Self, ArchiveError> {
+        let mut bytes = AlignedVec::<16>::with_capacity(raw.len());
+        bytes.extend_from_slice(raw);
+        let _ = rkyv::access::<A, RancorError>(&bytes)
+            .map_err(|e| ArchiveError::Validate(e.to_string()))?;
+        Ok(Self {
+            backing: ArchiveBacking::Owned(bytes),
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    /// Memory-map a trusted archive cache file with O(1) startup cost.
+    ///
+    /// Falls back to [`Self::from_bytes`] if the mapped buffer is shorter or
+    /// less aligned than `A`.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
+        let file = std::fs::File::open(path.as_ref())
+            .map_err(|e| ArchiveError::Corrupt(format!("cannot open archive: {e}")))?;
+        // SAFETY: Archive cache files are immutable once written.
+        let mmap = unsafe { Mmap::map(&file) }
+            .map_err(|e| ArchiveError::Corrupt(format!("cannot mmap archive: {e}")))?;
+        let bytes = mmap.as_ref();
+        if bytes.len() < core::mem::size_of::<A>()
+            || !(bytes.as_ptr() as usize).is_multiple_of(core::mem::align_of::<A>())
+        {
+            return Self::from_bytes(bytes);
+        }
+        Ok(Self {
+            backing: ArchiveBacking::Mmap(mmap),
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    /// Borrow the archived root struct with zero copies.
+    #[inline]
+    pub fn root(&self) -> &A {
+        // SAFETY: `self.backing` was validated or checked for size/alignment on
+        // construction and is never mutated.
+        unsafe { rkyv::access_unchecked::<A>(&self.backing) }
+    }
+}
+
 /// Validated zero-copy `rkyv` archive implementing [`DeviceView`].
 pub struct LoadedArchive {
     backing: ArchiveBacking,
