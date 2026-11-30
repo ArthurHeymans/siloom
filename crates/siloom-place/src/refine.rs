@@ -436,6 +436,99 @@ impl RelocCtx<'_, '_> {
         Ok(true)
     }
 
+    /// Atomically relocate two single-cell units `(ua, ub)` to two distinct
+    /// BELs `(bel_a, bel_b)` (each either empty or occupied by a movable
+    /// single-cell partner outside `{ua, ub}`), populating `trial` for scoring
+    /// and rollback.
+    #[allow(clippy::too_many_arguments)]
+    fn try_pair_relocate(
+        &self,
+        state: &mut PhysState,
+        crit_edges: &CritEdges,
+        trial: &mut Trial,
+        ua: usize,
+        ub: usize,
+        bel_a: BelId,
+        bel_b: BelId,
+    ) -> Result<bool, PlaceError> {
+        if ua == ub || bel_a == bel_b {
+            return Ok(false);
+        }
+        let (unit_a, unit_b) = (&self.ctx.units[ua], &self.ctx.units[ub]);
+        if !unit_a.members.is_empty() || !unit_b.members.is_empty() {
+            return Ok(false);
+        }
+        let (Some(cur_a), Some(cur_b)) = (
+            state.cell_to_bel[unit_a.root.0 as usize],
+            state.cell_to_bel[unit_b.root.0 as usize],
+        ) else {
+            return Ok(false);
+        };
+        if !self.ctx.root_fits(unit_a, bel_a) || !self.ctx.root_fits(unit_b, bel_b) {
+            return Ok(false);
+        }
+        let resolve_partner = |bel: BelId, src_bel: BelId| -> Option<Option<usize>> {
+            match state.bel_to_cell[bel.0 as usize] {
+                None => Some(None),
+                Some(occ) => {
+                    let j = self.root_to_unit[occ.0 as usize]?;
+                    if j == ua || j == ub || !self.ctx.units[j].members.is_empty() {
+                        return None;
+                    }
+                    if !self.ctx.root_fits(&self.ctx.units[j], src_bel) {
+                        return None;
+                    }
+                    Some(Some(j))
+                }
+            }
+        };
+        let (Some(ja), Some(jb)) = (
+            resolve_partner(bel_a, cur_a),
+            resolve_partner(bel_b, cur_b),
+        ) else {
+            return Ok(false);
+        };
+        if ja.is_some() && ja == jb {
+            return Ok(false);
+        }
+
+        trial.moved.clear();
+        trial.sources.clear();
+        trial.touched.clear();
+        trial.touched_edges.clear();
+        let all_units = [Some(ua), Some(ub), ja, jb];
+        for u in all_units.into_iter().flatten() {
+            trial.touched.extend_from_slice(&self.unit_nets[u]);
+            trial.moved.push(self.ctx.units[u].root);
+            if !crit_edges.edges.is_empty() {
+                trial.touched_edges.extend_from_slice(&crit_edges.by_unit[u]);
+            }
+        }
+        trial.touched.sort_unstable();
+        trial.touched.dedup();
+        trial.touched_edges.sort_unstable();
+        trial.touched_edges.dedup();
+        for &cell in &trial.moved {
+            if let Some(c) = self.coord(state, cell)
+                && !trial.sources.contains(&c)
+            {
+                trial.sources.push(c);
+            }
+        }
+
+        if let Some(j) = ja {
+            state.swap_cells(unit_a.root, self.ctx.units[j].root, Some(&mut trial.journal))?;
+        } else {
+            state.place_cell(unit_a.root, bel_a, Some(&mut trial.journal))?;
+        }
+        if let Some(j) = jb {
+            state.swap_cells(unit_b.root, self.ctx.units[j].root, Some(&mut trial.journal))?;
+        } else {
+            state.place_cell(unit_b.root, bel_b, Some(&mut trial.journal))?;
+        }
+        Ok(true)
+    }
+
     fn legal_trial(&self, state: &PhysState, trial: &mut Trial) -> bool {
         // The architecture indexes checked tiles by post-move BEL. Include a
         // remaining resident on a vacated source tile so removal is checked too.
@@ -991,11 +1084,247 @@ impl RelocCtx<'_, '_> {
                     improved = true;
                 }
             }
+
+            // Coordinated pair moves: pull tightly-coupled critical unit pairs
+            // (`dist <= 3`) together toward their external critical-edge midpoint
+            // to escape single-unit local plateaus.
+            if self.tighten_critical_pairs(
+                state,
+                weights,
+                costs,
+                crit_edges,
+                trial,
+                pt,
+                &snap,
+            )? {
+                improved = true;
+            }
             if !improved {
                 break;
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tighten_critical_pairs(
+        &self,
+        state: &mut PhysState,
+        weights: &[u64],
+        costs: &mut [u64],
+        crit_edges: &mut CritEdges,
+        trial: &mut Trial,
+        pt: &PlacementTiming,
+        snap: &crate::timing::TimingSnapshot,
+    ) -> Result<bool, PlaceError> {
+        const MIN_PAIR_EDGE_W: u64 = 3_500;
+        const MAX_PAIRS: usize = 64;
+        const MAX_TILES: usize = 16;
+
+        if crit_edges.edges.is_empty() || snap.worst_reg <= 0 {
+            return Ok(false);
+        }
+        let mut pairs: Vec<(u64, usize, usize)> = Vec::new();
+        for &(drv, sink, w) in &crit_edges.edges {
+            if w < MIN_PAIR_EDGE_W {
+                continue;
+            }
+            let (Some(ua), Some(ub)) = (
+                self.cell_to_unit[drv.0 as usize],
+                self.cell_to_unit[sink.0 as usize],
+            ) else {
+                continue;
+            };
+            if ua == ub
+                || !self.ctx.units[ua].members.is_empty()
+                || !self.ctx.units[ub].members.is_empty()
+            {
+                continue;
+            }
+            let (Some(ca), Some(cb)) = (
+                self.coord(state, self.ctx.units[ua].root),
+                self.coord(state, self.ctx.units[ub].root),
+            ) else {
+                continue;
+            };
+            let dist = ca.x.abs_diff(cb.x) + ca.y.abs_diff(cb.y);
+            if dist <= 3 {
+                let (lo, hi) = if ua < ub { (ua, ub) } else { (ub, ua) };
+                pairs.push((w, lo, hi));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(false);
+        }
+        pairs.sort_unstable_by_key(|&(w, lo, hi)| (std::cmp::Reverse(w), lo, hi));
+        let mut seen = Vec::with_capacity(MAX_PAIRS);
+        let mut unique_pairs = Vec::with_capacity(MAX_PAIRS);
+        for (_, lo, hi) in pairs {
+            if !seen.contains(&(lo, hi)) {
+                seen.push((lo, hi));
+                unique_pairs.push((lo, hi));
+                if unique_pairs.len() == MAX_PAIRS {
+                    break;
+                }
+            }
+        }
+
+        let mut improved = false;
+        let mut touched_cells: Vec<CellId> = Vec::new();
+        for (ua, ub) in unique_pairs {
+            let (Some(ca), Some(cb)) = (
+                self.coord(state, self.ctx.units[ua].root),
+                self.coord(state, self.ctx.units[ub].root),
+            ) else {
+                continue;
+            };
+            // External critical-edge bounding-box midpoint (excluding internal ua <-> ub edges).
+            let mut ext_box: Option<(u16, u16, u16, u16)> = None;
+            for u in [ua, ub] {
+                for &ei in &crit_edges.by_unit[u] {
+                    let (drv, sink, _) = crit_edges.edges[ei];
+                    let other = if self.cell_to_unit[drv.0 as usize] == Some(u) {
+                        sink
+                    } else {
+                        drv
+                    };
+                    let other_u = self.cell_to_unit[other.0 as usize];
+                    if other_u == Some(ua) || other_u == Some(ub) {
+                        continue;
+                    }
+                    if let Some(p) = self.coord(state, other) {
+                        ext_box = Some(match ext_box {
+                            Some((x0, x1, y0, y1)) => {
+                                (x0.min(p.x), x1.max(p.x), y0.min(p.y), y1.max(p.y))
+                            }
+                            None => (p.x, p.x, p.y, p.y),
+                        });
+                    }
+                }
+            }
+            let Some((x0, x1, y0, y1)) = ext_box else {
+                continue;
+            };
+            let ext_mid = TileCoord {
+                x: u16::midpoint(x0, x1),
+                y: u16::midpoint(y0, y1),
+            };
+            let cur_mid = TileCoord {
+                x: u16::midpoint(ca.x, cb.x),
+                y: u16::midpoint(ca.y, cb.y),
+            };
+            if ext_mid.x.abs_diff(cur_mid.x) + ext_mid.y.abs_diff(cur_mid.y) < 2 {
+                continue;
+            }
+
+            type PairKey = (i64, i32, i64, i64);
+            let mut best: Option<(PairKey, BelId, BelId)> = None;
+            let mut tiles_checked = 0usize;
+            for r in 0..=4i32 {
+                if tiles_checked >= MAX_TILES {
+                    break;
+                }
+                for dy in -r..=r {
+                    let dx_abs = r - dy.abs();
+                    for dx in [Some(-dx_abs), (dx_abs != 0).then_some(dx_abs)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if tiles_checked >= MAX_TILES {
+                            break;
+                        }
+                        let (Ok(tx), Ok(ty)) = (
+                            u16::try_from(i32::from(ext_mid.x) + dx),
+                            u16::try_from(i32::from(ext_mid.y) + dy),
+                        ) else {
+                            continue;
+                        };
+                        let tile_bels = self.ctx.tiles.tile_bels(tx, ty);
+                        if tile_bels.len() < 2 {
+                            continue;
+                        }
+                        // Pick first compatible BEL for ua, then distinct compatible BEL for ub
+                        // (preferring empty slots over occupied swaps).
+                        let pick_bel = |u: usize, exclude: Option<BelId>| -> Option<BelId> {
+                            let unit = &self.ctx.units[u];
+                            tile_bels
+                                .iter()
+                                .copied()
+                                .find(|&b| {
+                                    Some(b) != exclude
+                                        && state.bel_to_cell[b.0 as usize].is_none()
+                                        && self.ctx.root_fits(unit, b)
+                                })
+                                .or_else(|| {
+                                    tile_bels.iter().copied().find(|&b| {
+                                        Some(b) != exclude
+                                            && self.ctx.root_fits(unit, b)
+                                            && self.root_at(state, b).is_some_and(|j| {
+                                                j != ua
+                                                    && j != ub
+                                                    && self.ctx.units[j].members.is_empty()
+                                            })
+                                    })
+                                })
+                        };
+                        let Some(bel_a) = pick_bel(ua, None) else {
+                            continue;
+                        };
+                        let Some(bel_b) = pick_bel(ub, Some(bel_a)) else {
+                            continue;
+                        };
+                        tiles_checked += 1;
+
+                        touched_cells.clear();
+                        touched_cells.push(self.ctx.units[ua].root);
+                        touched_cells.push(self.ctx.units[ub].root);
+                        if let Some(j) = self.root_at(state, bel_a) {
+                            touched_cells.push(self.ctx.units[j].root);
+                        }
+                        if let Some(j) = self.root_at(state, bel_b) {
+                            touched_cells.push(self.ctx.units[j].root);
+                        }
+                        let (before_wns, before_tns) =
+                            pt.local_cells_slack(snap, state, &self.ctx.coords, &touched_cells);
+
+                        if !self.try_pair_relocate(state, crit_edges, trial, ua, ub, bel_a, bel_b)?
+                        {
+                            continue;
+                        }
+                        let delta = self.score_trial(state, trial, weights, costs, crit_edges);
+                        let (after_wns, after_tns) =
+                            pt.local_cells_slack(snap, state, &self.ctx.coords, &touched_cells);
+                        let dwns = after_wns.saturating_sub(before_wns);
+                        let dtns = after_tns.saturating_sub(before_tns);
+                        let max_pos_delta = if before_wns < 500 && dwns > 0 {
+                            (i64::from(dwns) * 20).min(12_000)
+                        } else {
+                            -1
+                        };
+                        let acceptable =
+                            (dwns >= 0 && dtns >= 0 && delta < 0) || (delta <= max_pos_delta);
+                        let score = i64::from(dwns) * 32 + dtns.clamp(-4_000, 4_000) * 4 - delta;
+                        let key = (score, dwns, dtns, -delta);
+                        if acceptable
+                            && best.is_none_or(|(bk, _, _)| key > bk)
+                            && self.legal_trial(state, trial)
+                        {
+                            best = Some((key, bel_a, bel_b));
+                        }
+                        state.rollback(&mut trial.journal);
+                    }
+                }
+            }
+            if let Some((_, bel_a, bel_b)) = best {
+                let applied =
+                    self.try_pair_relocate(state, crit_edges, trial, ua, ub, bel_a, bel_b)?;
+                debug_assert!(applied);
+                self.score_trial(state, trial, weights, costs, crit_edges);
+                self.accept_trial(trial, costs, crit_edges);
+                improved = true;
+            }
+        }
+        Ok(improved)
     }
 
     fn nearby_bels(&self, origin: TileCoord, radius: i32) -> impl Iterator<Item = BelId> + '_ {
