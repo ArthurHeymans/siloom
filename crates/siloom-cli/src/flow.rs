@@ -374,7 +374,14 @@ pub fn place_route_and_refine(
         .into_iter()
         .filter(|&(_, c)| c >= 600)
         .collect();
-    let init_free_pins = pre_swapper.collect_free_lut_pins(view, arch, &best_packed, &best_pr);
+    let init_free_pins = pre_swapper.collect_free_lut_pins(
+        view,
+        arch,
+        &best_packed,
+        &best_pr,
+        &init_net_crit,
+        700,
+    );
     router_ctx.route_with_sink_criticality_and_free_pins(
         view,
         arch,
@@ -511,8 +518,14 @@ pub fn place_route_and_refine(
             } else {
                 &report.sink_criticality
             };
-            let cand_free_pins =
-                pin_swapper.collect_free_lut_pins(view, arch, &cand_packed, &cand_pr);
+            let cand_free_pins = pin_swapper.collect_free_lut_pins(
+                view,
+                arch,
+                &cand_packed,
+                &cand_pr,
+                &report.net_criticality,
+                700,
+            );
             if router_ctx
                 .route_with_sink_criticality_and_free_pins(
                     view,
@@ -649,8 +662,14 @@ pub fn place_route_and_refine(
                 Ok(cand_state) => {
                     let mut cand_packed = best_packed.clone();
                     let mut cand_pr = cand_state.to_placed_routed();
-                    let cand_free_pins =
-                        pin_swapper.collect_free_lut_pins(view, arch, &cand_packed, &cand_pr);
+                    let cand_free_pins = pin_swapper.collect_free_lut_pins(
+                        view,
+                        arch,
+                        &cand_packed,
+                        &cand_pr,
+                        &best_report.net_criticality,
+                        700,
+                    );
                     match router_ctx.route_with_sink_criticality_and_free_pins(
                         view,
                         arch,

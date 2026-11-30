@@ -739,15 +739,23 @@ impl PhysicalPinSwapper {
         Ok(total_accepted)
     }
 
-    /// Collect disjoint unused equivalent LUT input pins (`I0..I3`) per connected
-    /// sink so the router's multi-target A* can transparently route around
-    /// switchbox-blocked pins (e.g. `$pass_lut` or promoted `LUT2`/`LUT3` cells).
+    /// Collect equivalent LUT input pin targets `(port_name, wire_id, delay_offset_ps)`
+    /// for multi-target A* routing:
+    /// - For critical LUTs (`out_crit >= full_perm_crit`), every connected non-clock
+    ///   input receives ALL non-constant pins `I0..I{n-1}` so PathFinder arbitrates
+    ///   both cell-arc asymmetry and switchbox reachability across occupied & free pins.
+    /// - For non-critical LUTs with unused pins (`$pass_lut`, promoted `LUT2`/`LUT3`),
+    ///   connected pins receive disjoint unused pins (zero PathFinder pin contention).
+    ///
+    /// Offsets are relative to the fastest candidate pin (`>= 0`) so A* stays admissible.
     pub fn collect_free_lut_pins(
         &self,
         db: &dyn DeviceView,
         arch: &dyn Arch,
         packed: &PackedDesign,
         pr: &PlacedRouted,
+        net_crit: &BTreeMap<NetId, u32>,
+        full_perm_crit: u32,
     ) -> FreePinAlts {
         let mut out = FreePinAlts::new();
         for cell in &packed.netlist.cells {
@@ -765,46 +773,76 @@ impl PhysicalPinSwapper {
             }
             let spec = &self.library.luts[spec_idx];
             let kind = packed.netlist.interner.resolve(cell.kind);
-            let mut used = Vec::new();
-            let mut free = Vec::new();
+            let out_crit = net_crit.get(&gate.output).copied().unwrap_or(0);
+
+            let mut used: Vec<(usize, WireId, NetId)> = Vec::new();
+            let mut free: Vec<(usize, WireId)> = Vec::new();
+            let mut seen_nets: Vec<NetId> = Vec::new();
+            let mut has_dup_net = false;
+            let mut has_clock_in = false;
             for i in (0..n).rev() {
-                if InputPin::find(&packed.netlist, id, INPUTS[i]).is_some() {
-                    used.push(i);
-                } else if !has_input_port(&packed.netlist, id, INPUTS[i])
-                    && let Some(w) = db.bel_pin_wire(bel, packed.physical_pin(id, INPUTS[i]))
-                {
+                let Some(w) = db.bel_pin_wire(bel, packed.physical_pin(id, INPUTS[i])) else {
+                    continue;
+                };
+                if let Some(pin) = InputPin::find(&packed.netlist, id, INPUTS[i]) {
+                    if packed.netlist.nets[pin.net.0 as usize].is_clock {
+                        has_clock_in = true;
+                        break;
+                    }
+                    if seen_nets.contains(&pin.net) {
+                        has_dup_net = true;
+                        break;
+                    }
+                    seen_nets.push(pin.net);
+                    used.push((i, w, pin.net));
+                } else if !has_input_port(&packed.netlist, id, INPUTS[i]) {
                     free.push((i, w));
                 }
             }
-            if used.is_empty() || free.is_empty() {
+            if has_dup_net || has_clock_in || used.is_empty() {
                 continue;
             }
-            let mut add_alts = |u_idx: usize, alts: &[(usize, WireId)]| {
-                let base_d = arch.cell_delay(kind, INPUTS[u_idx], spec.output_port).max.0;
-                let list: Vec<(String, WireId, i32)> = alts
+
+            let build_list = |pins: &[(usize, WireId)]| -> Vec<(String, WireId, i32)> {
+                let delays: Vec<i32> = pins
                     .iter()
-                    .map(|&(f_idx, fw)| {
-                        let alt_d = arch.cell_delay(kind, INPUTS[f_idx], spec.output_port).max.0;
-                        (INPUTS[f_idx].to_owned(), fw, (alt_d - base_d).max(0))
-                    })
+                    .map(|&(p_idx, _)| arch.cell_delay(kind, INPUTS[p_idx], spec.output_port).max.0)
                     .collect();
-                if !list.is_empty() {
-                    out.insert((id, INPUTS[u_idx].to_owned()), list);
-                }
+                let min_d = delays.iter().copied().min().unwrap_or(0);
+                pins.iter()
+                    .zip(delays)
+                    .map(|(&(p_idx, pw), d)| (INPUTS[p_idx].to_owned(), pw, (d - min_d).max(0)))
+                    .collect()
             };
-            if used.len() == 1 {
-                add_alts(used[0], &free);
-            } else {
-                for (&u_idx, &f_pair) in used.iter().zip(free.iter()) {
-                    add_alts(u_idx, &[f_pair]);
+
+            if out_crit >= full_perm_crit && used.len() + free.len() >= 2 {
+                let mut all_pins: Vec<(usize, WireId)> =
+                    used.iter().map(|&(i, w, _)| (i, w)).collect();
+                all_pins.extend_from_slice(&free);
+                let list = build_list(&all_pins);
+                for &(u_idx, _, _) in &used {
+                    out.insert((id, INPUTS[u_idx].to_owned()), list.clone());
+                }
+            } else if !free.is_empty() {
+                if used.len() == 1 {
+                    let mut all_pins = vec![(used[0].0, used[0].1)];
+                    all_pins.extend_from_slice(&free);
+                    out.insert((id, INPUTS[used[0].0].to_owned()), build_list(&all_pins));
+                } else {
+                    for (&(u_idx, uw, _), &(f_idx, fw)) in used.iter().zip(free.iter()) {
+                        out.insert(
+                            (id, INPUTS[u_idx].to_owned()),
+                            build_list(&[(u_idx, uw), (f_idx, fw)]),
+                        );
+                    }
                 }
             }
         }
         out
     }
 
-    /// Apply `(cell, old_port) -> new_port` free-pin reassignments chosen by
-    /// the router's multi-target A*, updating each LUT's `INIT` truth table.
+    /// Apply arbitrary `(cell, old_port) -> new_port` LUT pin permutations chosen
+    /// by the router's multi-target A*, updating ports and `INIT` truth tables atomically.
     pub fn apply_chosen_pin_moves(
         &self,
         packed: &mut PackedDesign,
@@ -829,31 +867,94 @@ impl PhysicalPinSwapper {
             ) else {
                 continue;
             };
+            let n = gate.inputs.len();
             let spec = &self.library.luts[spec_idx];
-            let width = 1usize << gate.inputs.len();
-            let mut table = gate.table;
-            let mut changed = 0usize;
+            let width = 1usize << n;
+
+            // Snapshot original connected pins before mutating any port names.
+            let mut orig_pins: [Option<InputPin>; 4] = [None; 4];
+            for i in 0..n {
+                orig_pins[i] = InputPin::find(&packed.netlist, cid, INPUTS[i]);
+            }
+
+            let mut old_to_new: [Option<usize>; 4] = [None; 4];
+            let mut valid = true;
             for (old_p, new_p) in cell_moves {
                 let (Some(a), Some(b)) = (
-                    INPUTS.iter().position(|&p| p == old_p),
-                    INPUTS.iter().position(|&p| p == new_p),
+                    INPUTS[..n].iter().position(|&p| p == old_p),
+                    INPUTS[..n].iter().position(|&p| p == new_p),
                 ) else {
-                    continue;
+                    valid = false;
+                    break;
                 };
-                if a == b || has_input_port(&packed.netlist, cid, new_p) {
-                    continue;
+                if orig_pins[a].is_none()
+                    || (orig_pins[b].is_none() && has_input_port(&packed.netlist, cid, new_p))
+                {
+                    valid = false;
+                    break;
                 }
-                let Some(pin_a) = InputPin::find(&packed.netlist, cid, old_p) else {
-                    continue;
-                };
-                table = swap_table(table, width, a, b);
-                move_input_port(&mut packed.netlist, cid, pin_a, new_p);
-                changed += 1;
+                old_to_new[a] = Some(b);
+            }
+            if !valid {
+                continue;
+            }
+            for i in 0..n {
+                if orig_pins[i].is_some() && old_to_new[i].is_none() {
+                    old_to_new[i] = Some(i);
+                }
+            }
+            let mut used_old = [false; 4];
+            let mut used_new = [false; 4];
+            let mut new_to_old = [0usize; 4];
+            for a in 0..n {
+                if let Some(b) = old_to_new[a] {
+                    if used_new[b] {
+                        valid = false;
+                        break;
+                    }
+                    used_old[a] = true;
+                    used_new[b] = true;
+                    new_to_old[b] = a;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            // Complete the bijection on unused bits (the truth table is independent of them).
+            for b in 0..n {
+                if !used_new[b]
+                    && let Some(a) = (0..n).find(|&a| !used_old[a])
+                {
+                    used_old[a] = true;
+                    used_new[b] = true;
+                    new_to_old[b] = a;
+                }
+            }
+
+            let mut new_table = 0u16;
+            for new_row in 0..width {
+                let mut old_row = 0usize;
+                for (new_b, &old_b) in new_to_old.iter().enumerate().take(n) {
+                    if ((new_row >> new_b) & 1) != 0 {
+                        old_row |= 1 << old_b;
+                    }
+                }
+                new_table |= ((gate.table >> old_row) & 1) << new_row;
+            }
+
+            let mut changed = 0usize;
+            for a in 0..n {
+                if let (Some(pin_a), Some(b)) = (orig_pins[a], old_to_new[a])
+                    && a != b
+                {
+                    move_input_port(&mut packed.netlist, cid, pin_a, INPUTS[b]);
+                    changed += 1;
+                }
             }
             if changed > 0 {
                 packed.netlist.cells[cid.0 as usize]
                     .params
-                    .insert(spec.init_param.into(), format!("{table:0width$b}"));
+                    .insert(spec.init_param.into(), format!("{new_table:0width$b}"));
                 total += changed;
             }
         }

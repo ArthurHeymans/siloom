@@ -258,12 +258,12 @@ fn route_order(a: &NetSpec) -> (Reverse<bool>, Reverse<i64>, NetId) {
     (Reverse(a.is_clock), Reverse(a.crit), a.id)
 }
 
-/// Metadata for sinks that offered alternative free pins, used after convergence
-/// to report which sinks actually routed to an alternative pin wire.
+/// Metadata for sinks that offered alternative LUT pins, used after convergence
+/// to report which sinks routed to a non-nominal pin wire.
 struct AltPinRecord {
     net_id: NetId,
     key: SinkCritKey,
-    primary_wire: WireId,
+    primary_port: String,
     alts: Vec<(String, WireId)>,
 }
 
@@ -340,22 +340,20 @@ fn collect_nets(
             let mut alts_for_sink = Vec::new();
             if has_free_pins && !is_clock {
                 let key = (u.cell, logical.to_owned());
-                if let Some(alt_list) = free_pins.get(&key) {
+                if let Some(alt_list) = free_pins.get(&key)
+                    && !alt_list.is_empty()
+                {
                     let mut meta_alts = Vec::with_capacity(alt_list.len());
                     for (ap, aw, extra_ps) in alt_list {
-                        if *aw != u_wire {
-                            alts_for_sink.push((*aw, *extra_ps));
-                            meta_alts.push((ap.clone(), *aw));
-                        }
+                        alts_for_sink.push((*aw, *extra_ps));
+                        meta_alts.push((ap.clone(), *aw));
                     }
-                    if !meta_alts.is_empty() {
-                        alt_records.push(AltPinRecord {
-                            net_id: net.id,
-                            key,
-                            primary_wire: u_wire,
-                            alts: meta_alts,
-                        });
-                    }
+                    alt_records.push(AltPinRecord {
+                        net_id: net.id,
+                        key,
+                        primary_port: logical.to_owned(),
+                        alts: meta_alts,
+                    });
                 }
             }
             sinks.push((sc, u_wire, alts_for_sink));
@@ -613,22 +611,16 @@ fn astar_to_target(
         if g_u > s.dist[u.0 as usize] {
             continue;
         }
-        if u == target {
-            if let Some((best_cost, best_w)) = best_alt
-                && best_cost < g_u
-            {
-                return Some(best_w);
+        if !alt_targets.is_empty() {
+            if let Some(&(_, extra_ps)) = alt_targets.iter().find(|&&(w, _)| w == u) {
+                let total = g_u.saturating_add(i64::from(extra_ps).saturating_mul(COST_SCALE));
+                if best_alt.is_none_or(|(bc, _)| total < bc) {
+                    best_alt = Some((total, u));
+                }
+                continue;
             }
+        } else if u == target {
             return Some(target);
-        }
-        if !alt_targets.is_empty()
-            && let Some(&(_, extra_ps)) = alt_targets.iter().find(|&&(w, _)| w == u)
-        {
-            let total = g_u.saturating_add(i64::from(extra_ps).saturating_mul(COST_SCALE));
-            if best_alt.is_none_or(|(bc, _)| total < bc) {
-                best_alt = Some((total, u));
-            }
-            continue;
         }
         let uc = graph.wire_coords[u.0 as usize];
         for &edge in graph_downhill(graph, u) {
@@ -1158,11 +1150,11 @@ impl RouterCtx {
             if out.is_ok() && !alt_records.is_empty() {
                 for rec in alt_records {
                     if let Some(ws) = self.state.net_wires.get(&rec.net_id)
-                        && ws.binary_search(&rec.primary_wire).is_err()
-                        && let Some((alt_port, _)) =
+                        && let Some((chosen_port, _)) =
                             rec.alts.into_iter().find(|&(_, aw)| ws.binary_search(&aw).is_ok())
+                        && chosen_port != rec.primary_port
                     {
-                        self.last_pin_moves.insert(rec.key, alt_port);
+                        self.last_pin_moves.insert(rec.key, chosen_port);
                     }
                 }
             }
@@ -2805,7 +2797,10 @@ mod tests {
         let packed = PackedDesign::from_netlist(nl);
 
         let mut free_pins = FreePinAlts::new();
-        free_pins.insert((c_sink, "I3".into()), vec![("I2".into(), i2, 90)]);
+        free_pins.insert(
+            (c_sink, "I3".into()),
+            vec![("I3".into(), i3, 0), ("I2".into(), i2, 90)],
+        );
 
         let mut ctx = RouterCtx::new(&db, 1);
         ctx.route_with_sink_criticality_and_free_pins(

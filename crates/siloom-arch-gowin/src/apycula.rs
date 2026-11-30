@@ -718,6 +718,25 @@ impl GowinDevice {
             }
         }
 
+        // Bidirectional 1-hop `SN{1,2}0` / `EW{1,2}0` wires: Apycula's `nodes` table
+        // omits these, so union each tile's `SN{i}0` with its `N1{i}`/`S1{i}` roots and
+        // `EW{i}0` with its `W1{i}`/`E1{i}` roots (matching nextpnr `create_nodes`,
+        // with `wire2global` already handling edge U-turns).
+        for r in 0..rows {
+            let row1 = r + 1;
+            for c in 0..cols {
+                let col1 = c + 1;
+                for i in [1u8, 2u8] {
+                    let sn = format!("R{row1}C{col1}_SN{i}0");
+                    uf.union(&sn, &format!("R{row1}C{col1}_N1{i}"));
+                    uf.union(&sn, &format!("R{row1}C{col1}_S1{i}"));
+                    let ew = format!("R{row1}C{col1}_EW{i}0");
+                    uf.union(&ew, &format!("R{row1}C{col1}_W1{i}"));
+                    uf.union(&ew, &format!("R{row1}C{col1}_E1{i}"));
+                }
+            }
+        }
+
         // Dedicated ALU carry-chain nodes (`COUT{i}`/`CIN{i+1}` and `X{x-1}/COUT5` -> `X{x}/CIN0`)
         let is_logic = |r: usize, c: usize| -> bool {
             c < cols

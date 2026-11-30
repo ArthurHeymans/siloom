@@ -443,7 +443,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         }
         Some(ap) => {
             let raw = fs::read(&args.db)?;
-            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v10-gw5a-sel-site";
+            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v11-gw5a-snew-nodes";
             let digest = if is_apycula {
                 let mut key = Vec::with_capacity(
                     raw.len() + GOWIN_IMPORTER_REV.len() + family_code.len() + args.part.len() + 3,

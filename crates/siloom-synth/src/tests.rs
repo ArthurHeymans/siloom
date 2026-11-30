@@ -1151,3 +1151,22 @@ fn deterministic_lut_network_fuzz() {
     }
     eprintln!("100 fuzz networks: {before} -> {after} LUTs");
 }
+
+#[test]
+fn apply_chosen_pin_moves_preserves_truth_table_across_full_4pin_cycle() {
+    let (mut nl, x) = design(4);
+    let (cid, y) = lut(&mut nl, "u0", &x, "1010110001100011");
+    port(&mut nl, "y", PortDir::Output, &[y]);
+    let orig = nl.clone();
+
+    let mut packed = siloom_physdb::PackedDesign::from_netlist(nl);
+    let mut moves = std::collections::BTreeMap::new();
+    moves.insert((cid, "I0".to_owned()), "I1".to_owned());
+    moves.insert((cid, "I1".to_owned()), "I2".to_owned());
+    moves.insert((cid, "I2".to_owned()), "I3".to_owned());
+    moves.insert((cid, "I3".to_owned()), "I0".to_owned());
+
+    let applied = PhysicalPinSwapper::default().apply_chosen_pin_moves(&mut packed, &moves);
+    assert_eq!(applied, 4);
+    assert_eq!(compare(&orig, &packed.netlist), EquivalenceResult::Verified);
+}
