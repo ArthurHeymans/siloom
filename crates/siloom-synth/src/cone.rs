@@ -162,7 +162,10 @@ fn parse_init(raw: &str, n: usize) -> Option<u16> {
             "b" | "B" => (s, 2),
             _ => return None,
         }
-    } else if raw.len() == width && raw.bytes().all(|c| matches!(c, b'0' | b'1')) {
+    } else if raw.bytes().all(|c| matches!(c, b'0' | b'1')) {
+        if raw.len() != width {
+            return None;
+        }
         (raw, 2)
     } else {
         (raw, 16)

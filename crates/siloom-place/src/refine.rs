@@ -616,7 +616,8 @@ impl RelocCtx<'_, '_> {
             // Refresh timing weights + per-edge critical delay terms every 3 stages
             // (8x per anneal) so SA tracks shifting critical cones without churning.
             if timing.is_some() && stage > 0 && stage % 3 == 0 {
-                if total_cost > best_cost {
+                let restored = total_cost > best_cost;
+                if restored {
                     state.cell_to_bel.copy_from_slice(&best_state.cell_to_bel);
                     state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);
                 }
@@ -626,6 +627,14 @@ impl RelocCtx<'_, '_> {
                     best_cost = total_cost;
                     best_state.cell_to_bel.copy_from_slice(&state.cell_to_bel);
                     best_state.bel_to_cell.copy_from_slice(&state.bel_to_cell);
+                } else if restored {
+                    for (n, cost) in costs.iter_mut().enumerate() {
+                        *cost = self.net_cost(state, n, weights[n]);
+                    }
+                    for (ei, &(drv, sink, w)) in crit_edges.edges.iter().enumerate() {
+                        crit_edges.costs[ei] = self.edge_cost(state, drv, sink, w);
+                    }
+                    total_cost = best_cost;
                 }
             }
             let greedy = stage + 1 == STAGES;

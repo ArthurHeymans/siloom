@@ -536,3 +536,32 @@ fn multi_clock_placement_timing_prioritizes_tighter_failing_domain() {
         "passing slow clock path must rank below failing fast clock path"
     );
 }
+
+#[test]
+fn pure_combinational_anneal_restores_costs_when_timing_is_empty() {
+    use siloom_ir::PortDir;
+    use siloom_physdb::{ChipDb, MockArch};
+
+    let db = ChipDb::mock_grid(6, 2);
+    let mut nl = Netlist::new("comb_only");
+    let mut prev = nl.add_net("in");
+    let src = nl.add_cell("in_io", "IOB");
+    nl.connect(src, "O", PortDir::Output, prev).unwrap();
+    for i in 0..8 {
+        let l = nl.add_cell(format!("l{i}"), "LUT4");
+        let next = nl.add_net(format!("n{i}"));
+        nl.connect(l, "I0", PortDir::Input, prev).unwrap();
+        nl.connect(l, "F", PortDir::Output, next).unwrap();
+        prev = next;
+    }
+    let dst = nl.add_cell("out_io", "IOB");
+    nl.connect(dst, "I", PortDir::Input, prev).unwrap();
+
+    let packed = PackedDesign::from_netlist(nl);
+    let state = AnalyticalPlacer::default()
+        .place_with_options(&db, &MockArch, &packed, 7, &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    let pr = state.to_placed_routed();
+    assert!(MockArch.check_placement_legality(&db, &packed, &pr.cell_to_bel).is_ok());
+    assert!(state.hpwl(&db, &packed.netlist) < 20);
+}

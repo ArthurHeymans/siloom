@@ -403,10 +403,18 @@ impl CostModel<'_> {
     fn step(&self, v: WireId, base: i64, crit: i64) -> i64 {
         let delay = base.saturating_mul(COST_SCALE);
         let occ = i64::from(self.present_use[v.0 as usize]);
-        let hist = COST_SCALE + self.history_fp[v.0 as usize];
+        let hist_raw = self.history_fp[v.0 as usize];
+        let hist = COST_SCALE + hist_raw;
         let pres = COST_SCALE.saturating_add(self.pres_fac_fp.saturating_mul(occ));
-        let cong = base
-            .max(100)
+        // Only apply the 100 ps congestion floor when the wire is actually
+        // contested (`occ > 0` or historical overuse) so unoccupied 10 ps wires
+        // pay their exact delay without distortion.
+        let cong_base = if occ > 0 || hist_raw > 0 {
+            base.max(100)
+        } else {
+            base
+        };
+        let cong = cong_base
             .saturating_mul(hist)
             .saturating_mul(pres)
             .saturating_div(COST_SCALE);
@@ -589,6 +597,7 @@ fn route_net(
     cost: &CostModel<'_>,
     s: &mut Scratch,
     bb_margin: Option<i32>,
+    allow_clock_restricted: bool,
 ) -> Option<Vec<PipId>> {
     s.stamp = s.stamp.wrapping_add(1);
     if s.stamp == 0 {
@@ -647,44 +656,46 @@ fn route_net(
         };
         let fallback_h = base_h.saturating_mul(2);
         let fallback_h_scale_q8 = if spec.is_clock { 0 } else { 256 };
-        // For clock nets, first try a dedicated global-clock-only search
-        // (edges with delay <= 100 ps, which covers SPINE/GT/GBO/GB/HCLK while
-        // excluding general-fabric X2/X8 wires >= 142 ps) seeding the full tree
-        // so every sink taps the global clock network instead of spilling onto
-        // general fabric. Fabric-driven clocks (e.g. LUT-generated clocks)
-        // seamlessly fall back to the full graph.
+        // On iter 0 (`allow_clock_restricted`), try a dedicated global-clock-only
+        // search (edges <= 160 ps, covering CENT_SPINE_PCLK=155 ps and SPINE/GT/GBO/GB
+        // while excluding general-fabric X2/X8 >= 178 ps) with full tree seeding so
+        // global clocks stay off general fabric. On conflict retries (`iter > 0`) or
+        // unreachable sinks (e.g. LUT-driven clocks or two-clock bottlenecks), fall
+        // back to the full graph so routability is never lost.
         let found = if spec.is_clock {
-            astar_to_target(
-                graph,
-                spec,
-                cost,
-                s,
-                &tree,
-                stamp,
-                target,
-                eff_sink_crit,
-                edge_crit,
-                h_per_tile,
-                h_scale_q8,
-                None,
-                true,
-                Some(100),
-            ) || astar_to_target(
-                graph,
-                spec,
-                cost,
-                s,
-                &tree,
-                stamp,
-                target,
-                eff_sink_crit,
-                edge_crit,
-                fallback_h,
-                fallback_h_scale_q8,
-                None,
-                true,
-                None,
-            )
+            (allow_clock_restricted
+                && astar_to_target(
+                    graph,
+                    spec,
+                    cost,
+                    s,
+                    &tree,
+                    stamp,
+                    target,
+                    eff_sink_crit,
+                    edge_crit,
+                    h_per_tile,
+                    h_scale_q8,
+                    None,
+                    true,
+                    Some(160),
+                ))
+                || astar_to_target(
+                    graph,
+                    spec,
+                    cost,
+                    s,
+                    &tree,
+                    stamp,
+                    target,
+                    eff_sink_crit,
+                    edge_crit,
+                    fallback_h,
+                    fallback_h_scale_q8,
+                    None,
+                    true,
+                    None,
+                )
         } else {
             let restricted = bbox.is_some() || tree.len() > MAX_ZERO_CRIT_SEEDS * 2;
             astar_to_target(
@@ -862,6 +873,7 @@ impl RouteState {
             &self.cost(graph, delay_table, pres_fac_fp, crit_cap),
             scratch,
             bb_margin,
+            iter == 0,
         )
         .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
         self.commit(graph, spec, pips);
@@ -1176,8 +1188,15 @@ impl RouterCtx {
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
                                 crit_cap,
                             };
-                            let pips = route_net(graph, spec, &cost, local_scratch, bb_margin)
-                                .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
+                            let pips = route_net(
+                                graph,
+                                spec,
+                                &cost,
+                                local_scratch,
+                                bb_margin,
+                                iter == 0,
+                            )
+                            .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
                             for w in net_used_wires(graph, spec.drv, &pips) {
                                 local_use[w.0 as usize] += 1;
                             }
@@ -1217,8 +1236,15 @@ impl RouterCtx {
                                 fabric_h_per_tile: graph.fabric_h_per_tile,
                                 crit_cap,
                             };
-                            let pips = route_net(graph, spec, &cost, local_scratch, bb_margin)
-                                .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
+                            let pips = route_net(
+                                graph,
+                                spec,
+                                &cost,
+                                local_scratch,
+                                bb_margin,
+                                iter == 0,
+                            )
+                            .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
                             for w in net_used_wires(graph, spec.drv, &pips) {
                                 local_use[w.0 as usize] += 1;
                             }
@@ -2419,6 +2445,101 @@ mod tests {
             pr.cell_to_bel.insert(c, add_bel(&mut db, "I0", sw));
         }
         let packed = PackedDesign::from_netlist(nl);
+        PathFinderRouter::default()
+            .route(&db, &MockArch, &packed, &mut pr)
+            .unwrap();
+        archcheck(&db, &MockArch, &packed, &pr).unwrap();
+    }
+
+    #[test]
+    fn two_clocks_sharing_low_delay_bottleneck_resolve_via_fabric_detour() {
+        use siloom_physdb::{BelInfo, DelayPair, DeviceMeta, PipInfo, WireInfo};
+        let mut db = ChipDb {
+            meta: DeviceMeta {
+                family: "mock".into(),
+                part: "mock".into(),
+                package: "mock".into(),
+                speed_grade: "0".into(),
+                source_version: "test".into(),
+                width: 4,
+                height: 2,
+            },
+            bels: Vec::new(),
+            wires: Vec::new(),
+            pips: Vec::new(),
+        };
+        let add_w = |db: &mut ChipDb, x: u16, name: &str| -> WireId {
+            let id = WireId(db.wires.len() as u32);
+            db.wires.push(WireInfo {
+                id,
+                name: name.into(),
+                coord: TileCoord { x, y: 0 },
+                uphill: Vec::new(),
+                downhill: Vec::new(),
+            });
+            id
+        };
+        let add_p = |db: &mut ChipDb, src: WireId, dst: WireId, delay_ps: i32| {
+            let id = PipId(db.pips.len() as u32);
+            db.pips.push(PipInfo {
+                id,
+                src,
+                dst,
+                delay: DelayPair::uniform(delay_ps),
+            });
+            db.wires[src.0 as usize].downhill.push(id);
+            db.wires[dst.0 as usize].uphill.push(id);
+        };
+        let add_bel = |db: &mut ChipDb, kind: &str, pin: &str, w: WireId| -> BelId {
+            let id = BelId(db.bels.len() as u32);
+            let mut pins = BTreeMap::new();
+            pins.insert(pin.into(), w);
+            db.bels.push(BelInfo {
+                id,
+                name: format!("B{}", id.0),
+                kind: kind.into(),
+                coord: db.wires[w.0 as usize].coord,
+                z: id.0 as u16,
+                pins,
+            });
+            id
+        };
+
+        let d0 = add_w(&mut db, 0, "clk0_drv");
+        let d1 = add_w(&mut db, 0, "clk1_drv");
+        let shared_gclk = add_w(&mut db, 1, "shared_gclk");
+        let fabric_detour = add_w(&mut db, 1, "fabric_detour");
+        let s0 = add_w(&mut db, 2, "clk0_sink");
+        let s1 = add_w(&mut db, 2, "clk1_sink");
+        // Both clocks share a <=160 ps global bottleneck, while clk1 also has a 250 ps fabric detour.
+        add_p(&mut db, d0, shared_gclk, 25);
+        add_p(&mut db, d1, shared_gclk, 25);
+        add_p(&mut db, shared_gclk, s0, 25);
+        add_p(&mut db, shared_gclk, s1, 25);
+        add_p(&mut db, d1, fabric_detour, 250);
+        add_p(&mut db, fabric_detour, s1, 250);
+
+        let mut nl = Netlist::new("two_clks");
+        let c0 = nl.add_net("clk0");
+        let c1 = nl.add_net("clk1");
+        nl.nets[c0.0 as usize].is_clock = true;
+        nl.nets[c1.0 as usize].is_clock = true;
+        let b0 = nl.add_cell("b0", "IOB");
+        let b1 = nl.add_cell("b1", "IOB");
+        let f0 = nl.add_cell("f0", "DFF");
+        let f1 = nl.add_cell("f1", "DFF");
+        nl.connect(b0, "O", PortDir::Output, c0).unwrap();
+        nl.connect(b1, "O", PortDir::Output, c1).unwrap();
+        nl.connect(f0, "CLK", PortDir::Input, c0).unwrap();
+        nl.connect(f1, "CLK", PortDir::Input, c1).unwrap();
+
+        let mut pr = PlacedRouted::default();
+        pr.cell_to_bel.insert(b0, add_bel(&mut db, "IOB", "O", d0));
+        pr.cell_to_bel.insert(b1, add_bel(&mut db, "IOB", "O", d1));
+        pr.cell_to_bel.insert(f0, add_bel(&mut db, "DFF", "CLK", s0));
+        pr.cell_to_bel.insert(f1, add_bel(&mut db, "DFF", "CLK", s1));
+        let packed = PackedDesign::from_netlist(nl);
+
         PathFinderRouter::default()
             .route(&db, &MockArch, &packed, &mut pr)
             .unwrap();

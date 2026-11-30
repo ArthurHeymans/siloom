@@ -643,27 +643,71 @@ mod physical {
     }
 
     #[test]
-    fn parse_lut_partial_accepts_promoted_lut4_with_disconnected_pins_and_hex_init() {
-        let mut nl = Netlist::new("promoted_lut4");
-        let a = nl.add_net("a");
-        let b = nl.add_net("b");
-        let out = nl.add_net("out");
-        let lut = nl.add_cell("l", "LUT4");
-        // Promoted LUT2 -> LUT4: I0/I1 disconnected, binary-looking 4-digit hex INIT.
-        nl.cells[lut.0 as usize]
+    fn parse_lut_partial_rejects_ambiguous_short_binary_and_preroute_preserves_promoted_lut4() {
+        // Ambiguous 4-char "1010" on LUT4 must be rejected (gowin_pack repeats short binary).
+        let mut amb = Netlist::new("amb");
+        let a = amb.add_net("a");
+        let b = amb.add_net("b");
+        let out = amb.add_net("out");
+        let l_amb = amb.add_cell("l", "LUT4");
+        amb.cells[l_amb.0 as usize]
             .params
             .insert("INIT".into(), "1010".into());
-        nl.connect(lut, "I2", PortDir::Input, a).unwrap();
-        nl.connect(lut, "I3", PortDir::Input, b).unwrap();
-        nl.connect(lut, "F", PortDir::Output, out).unwrap();
-
+        amb.connect(l_amb, "I2", PortDir::Input, a).unwrap();
+        amb.connect(l_amb, "I3", PortDir::Input, b).unwrap();
+        amb.connect(l_amb, "F", PortDir::Output, out).unwrap();
         let lib = TechLibrary::generic();
-        let (_, gate) = crate::cone::parse_lut_partial(&nl, &nl.cells[lut.0 as usize], &lib)
+        assert!(crate::cone::parse_lut_partial(&amb, &amb.cells[l_amb.0 as usize], &lib).is_err());
+
+        // Real packer-promoted LUT2 (F = I2 & !I3) -> LUT4 with disconnected I0/I1:
+        // truth table is independent of I0/I1: bits 4..7 = 1 (`0000_0000_1111_0000`).
+        let db = ChipDb::mock_grid(8, 1);
+        let mut nl = Netlist::new("promoted_preroute");
+        let n_far = nl.add_net("n_far");
+        let n_near = nl.add_net("n_near");
+        let n_out = nl.add_net("n_out");
+        let d_far = nl.add_cell("d_far", "DFF");
+        let d_near = nl.add_cell("d_near", "DFF");
+        let lut = nl.add_cell("lut", "LUT4");
+        nl.cells[lut.0 as usize]
+            .params
+            .insert("INIT".into(), "0000000011110000".into());
+        nl.connect(d_far, "Q", PortDir::Output, n_far).unwrap();
+        nl.connect(d_near, "Q", PortDir::Output, n_near).unwrap();
+        // Put the far (late) net on slower I2, near net on faster I3.
+        nl.connect(lut, "I2", PortDir::Input, n_far).unwrap();
+        nl.connect(lut, "I3", PortDir::Input, n_near).unwrap();
+        nl.connect(lut, "F", PortDir::Output, n_out).unwrap();
+
+        let bel_at = |kind: &str, x: u16| {
+            db.bels
+                .iter()
+                .find(|b| b.kind == kind && b.coord.x == x)
+                .unwrap()
+                .id
+        };
+        let mut pr = PlacedRouted::default();
+        pr.cell_to_bel.insert(d_far, bel_at("DFF", 0));
+        pr.cell_to_bel.insert(d_near, bel_at("DFF", 7));
+        pr.cell_to_bel.insert(lut, bel_at("LUT4", 7));
+        let mut packed = PackedDesign::from_netlist(nl);
+
+        let swaps = PhysicalPinSwapper::with_library(lib.clone())
+            .assign_pins_preroute(&db, &FastI3Arch, &mut packed, &pr);
+        assert_eq!(swaps, 1);
+        // Late net `n_far` must move onto fastest pin `I3`, and INIT must permute
+        // `I2 & !I3` -> `!I2 & I3` (bits 8..11 = 1 -> `0000111100000000`).
+        let i3 = packed.netlist.cells[lut.0 as usize]
+            .ports
+            .iter()
+            .find(|p| packed.netlist.interner.resolve(p.port) == "I3")
             .unwrap()
-            .expect("promoted LUT4 should parse");
-        assert_eq!(gate.table, 0x1010);
-        assert_eq!(gate.output, out);
-        assert_eq!(gate.inputs.len(), 4);
+            .signal;
+        assert_eq!(i3, Signal::Net(n_far));
+        assert_eq!(
+            packed.netlist.cells[lut.0 as usize].params["INIT"],
+            "0000111100000000"
+        );
     }
 }
 

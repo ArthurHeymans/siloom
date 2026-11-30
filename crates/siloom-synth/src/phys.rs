@@ -876,9 +876,25 @@ fn try_routed_swaps(
     let mut cand_packed = packed.clone();
     let mut cand_pr = pr.clone();
     let mut dirty_nets = BTreeSet::new();
+    let mut remapped_sink_crit = prev_report.sink_criticality.clone();
     let mut total_swaps = 0;
     for cand in cands {
-        total_swaps += apply_candidate_swaps(&mut cand_packed, cand, &mut dirty_nets);
+        let applied = apply_candidate_swaps(&mut cand_packed, cand, &mut dirty_nets);
+        if applied > 0 {
+            for &(a, b) in &cand.swaps {
+                let ka = (cand.cell_id, INPUTS[a].to_owned());
+                let kb = (cand.cell_id, INPUTS[b].to_owned());
+                let va = remapped_sink_crit.remove(&ka);
+                let vb = remapped_sink_crit.remove(&kb);
+                if let Some(v) = va {
+                    remapped_sink_crit.insert(kb, v);
+                }
+                if let Some(v) = vb {
+                    remapped_sink_crit.insert(ka, v);
+                }
+            }
+        }
+        total_swaps += applied;
     }
     if total_swaps == 0 || dirty_nets.is_empty() {
         return None;
@@ -898,7 +914,7 @@ fn try_routed_swaps(
             &mut cand_pr,
             &dirty_vec,
             &prev_report.net_criticality,
-            &prev_report.sink_criticality,
+            &remapped_sink_crit,
             8,
         )
         .ok()?;
