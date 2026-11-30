@@ -7,10 +7,10 @@ use crate::arch::{
 };
 use crate::device::InterchangeDevice;
 use crate::xdc::InterchangeXdc;
+use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, Signal};
 use siloom_pack::{PackError, Packer};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, RelativeCluster};
-use std::collections::{HashMap, HashSet};
 
 /// FPGA Interchange packer implementing [`Packer`].
 pub struct InterchangePacker<'a> {
@@ -56,7 +56,7 @@ impl Packer for InterchangePacker<'_> {
         let mut packed = PackedDesign::from_netlist(netlist.clone());
 
         // 2. Build a lookup of top-level scalar port names -> signal net (if present).
-        let mut top_port_nets: HashMap<String, Option<NetId>> = HashMap::new();
+        let mut top_port_nets: FxHashMap<String, Option<NetId>> = FxHashMap::default();
         for tp in &netlist.top_ports {
             if tp.bits.len() == 1 {
                 let net = match tp.bits[0] {
@@ -76,7 +76,7 @@ impl Packer for InterchangePacker<'_> {
         }
 
         // 3. Validate every XDC PACKAGE_PIN constraint and lock the corresponding IOB BEL.
-        let mut bel_claimed: HashMap<BelId, CellId> = HashMap::new();
+        let mut bel_claimed: FxHashMap<BelId, CellId> = FxHashMap::default();
         for (port_name, pin_name) in &self.xdc.port_to_pin {
             let bel_id = self.device.pin_bel(pin_name).map_err(|e| {
                 PackError::Failed(format!("constraint for port `{port_name}` failed: {e}"))
@@ -109,7 +109,7 @@ impl Packer for InterchangePacker<'_> {
         }
 
         // 4. Pack LUT1..6 + FDRE/FDSE/FDCE/FDPE pairs into slice clusters (dz = +1).
-        let mut clustered: HashSet<CellId> = HashSet::new();
+        let mut clustered: FxHashSet<CellId> = FxHashSet::default();
         for cell in &netlist.cells {
             let kind = netlist.interner.resolve(cell.kind);
             if !is_interchange_lut(kind) || clustered.contains(&cell.id) {
@@ -148,7 +148,7 @@ impl Packer for InterchangePacker<'_> {
 
 fn find_io_cell_for_port(
     nl: &Netlist,
-    top_port_nets: &HashMap<String, Option<NetId>>,
+    top_port_nets: &FxHashMap<String, Option<NetId>>,
     port_name: &str,
 ) -> Result<CellId, PackError> {
     let Some(&maybe_net) = top_port_nets.get(port_name) else {

@@ -4,10 +4,11 @@
 //! Versal-like (`xcvc1902`-inspired) grid builder.
 
 use crate::capnp_wire::{CapnpError, MessageReader};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use siloom_archive::{ArchiveError, ChipArchive, LoadedArchive};
 use siloom_physdb::{BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PipId, TileCoord, WireId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -115,7 +116,7 @@ pub struct InterchangeDevice {
     pub pips: Vec<InterchangePip>,
     pub package_pins: Vec<PackagePin>,
     #[serde(skip)]
-    pin_to_bel: HashMap<String, BelId>,
+    pin_to_bel: FxHashMap<String, BelId>,
 }
 
 impl InterchangeDevice {
@@ -291,7 +292,7 @@ impl InterchangeDevice {
             nodes,
             pips,
             package_pins: Vec::new(),
-            pin_to_bel: HashMap::new(),
+            pin_to_bel: FxHashMap::default(),
         }
     }
 
@@ -510,7 +511,7 @@ impl InterchangeDevice {
             nodes,
             pips,
             package_pins,
-            pin_to_bel: HashMap::new(),
+            pin_to_bel: FxHashMap::default(),
         };
         dev.rebuild_indices()?;
         Ok(dev)
@@ -583,7 +584,7 @@ impl InterchangeDevice {
         let mut package_pins: Vec<PackagePin> = Vec::new();
 
         const TRACKS: usize = 8;
-        let mut tile_tracks: HashMap<(u16, u16), [WireId; TRACKS]> = HashMap::new();
+        let mut tile_tracks: FxHashMap<(u16, u16), [WireId; TRACKS]> = FxHashMap::default();
 
         let add_node = |nodes: &mut Vec<InterchangeNode>,
                         tile_name: &str,
@@ -944,7 +945,7 @@ impl InterchangeDevice {
             nodes,
             pips,
             package_pins,
-            pin_to_bel: HashMap::new(),
+            pin_to_bel: FxHashMap::default(),
         };
         dev.rebuild_indices()
             .expect("synthetic grid has valid pins");

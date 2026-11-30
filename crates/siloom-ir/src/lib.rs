@@ -1,8 +1,9 @@
 //! Typed intermediate representations, interned symbols, stable hierarchical
 //! identities, many-to-many source provenance, and lossless Yosys JSON import.
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Interned string symbol.
@@ -46,7 +47,7 @@ pub struct SourceSpan {
 pub struct StringInterner {
     strings: Vec<String>,
     #[serde(skip)]
-    lookup: HashMap<String, SymId>,
+    lookup: FxHashMap<String, SymId>,
 }
 
 impl<'de> Deserialize<'de> for StringInterner {
@@ -56,7 +57,7 @@ impl<'de> Deserialize<'de> for StringInterner {
             strings: Vec<String>,
         }
         let raw = Raw::deserialize(deserializer)?;
-        let mut lookup = HashMap::with_capacity(raw.strings.len());
+        let mut lookup = FxHashMap::with_capacity_and_hasher(raw.strings.len(), Default::default());
         for (idx, s) in raw.strings.iter().enumerate() {
             lookup.insert(s.clone(), SymId(idx as u32));
         }
@@ -96,7 +97,7 @@ impl StringInterner {
 pub struct ProvenanceTable {
     files: Vec<String>,
     #[serde(skip)]
-    file_lookup: HashMap<String, FileId>,
+    file_lookup: FxHashMap<String, FileId>,
     spans: Vec<SourceSpan>,
     cell_spans: BTreeMap<CellId, Vec<SpanId>>,
     net_spans: BTreeMap<NetId, Vec<SpanId>>,
@@ -112,7 +113,8 @@ impl<'de> Deserialize<'de> for ProvenanceTable {
             net_spans: BTreeMap<NetId, Vec<SpanId>>,
         }
         let raw = Raw::deserialize(deserializer)?;
-        let mut file_lookup = HashMap::with_capacity(raw.files.len());
+        let mut file_lookup =
+            FxHashMap::with_capacity_and_hasher(raw.files.len(), Default::default());
         for (idx, f) in raw.files.iter().enumerate() {
             file_lookup.insert(f.clone(), FileId(idx as u32));
         }
@@ -474,11 +476,11 @@ impl Netlist {
         };
 
         let mut nl = Netlist::new(mod_name.clone());
-        let mut bit_to_net: HashMap<u64, NetId> = HashMap::new();
+        let mut bit_to_net: FxHashMap<u64, NetId> = FxHashMap::default();
 
         let resolve_bit = |bit_val: &serde_json::Value,
                            nl: &mut Netlist,
-                           bit_to_net: &mut HashMap<u64, NetId>|
+                           bit_to_net: &mut FxHashMap<u64, NetId>|
          -> Result<Signal, IrError> {
             if let Some(num) = bit_val.as_u64() {
                 let nid = *bit_to_net

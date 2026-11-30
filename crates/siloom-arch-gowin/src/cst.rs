@@ -1,7 +1,8 @@
 //! Strict Gowin `.cst` constraint parser (`IO_LOC` and `IO_PORT`).
 
 use crate::GowinError;
-use std::collections::{BTreeMap, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 
 /// Strict Gowin `.cst` constraint parser (`IO_LOC`, `IO_PORT`, and `CLOCK_LOC`).
 #[derive(Debug, Default, Clone)]
@@ -23,7 +24,7 @@ pub struct GowinCst {
 impl GowinCst {
     pub fn parse(src: &str) -> Result<Self, GowinError> {
         let mut out = Self::default();
-        let mut used_pins: HashMap<String, String> = HashMap::new();
+        let mut used_pins: FxHashMap<String, String> = FxHashMap::default();
         for (idx, raw) in src.lines().enumerate() {
             let line_no = idx + 1;
             let line = raw

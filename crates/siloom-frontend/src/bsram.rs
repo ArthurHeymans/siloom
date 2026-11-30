@@ -8,8 +8,7 @@
 //! `SDPB` (widths 1..=8, 16, 32) or `SDPX9B` (widths 9, 18, 36) primitive in
 //! bypass mode (`READ_MODE = "0"`), replacing the read register's DFFs.
 
-use std::collections::{HashMap, HashSet};
-
+use rustc_hash::{FxHashMap, FxHashSet};
 use svlang::netlist::{
     ClockSpec, Edge, MemId, Memory, NetOp, Netlist as SvNetlist, StateId, ValueId, ValueKind,
 };
@@ -152,7 +151,7 @@ pub(crate) fn analyze_gowin_bsrams(sv: &SvNetlist) -> Vec<InferredBsram> {
 
     // Map each `StateId` whose `next` directly registers a `MemRead` (with optional hold mux).
     // Returns `(mem_read_vid, mem_id, rd_addr, rd_en_opt)`.
-    let mut read_to_state: HashMap<ValueId, ReadStateBinding> = HashMap::new();
+    let mut read_to_state: FxHashMap<ValueId, ReadStateBinding> = FxHashMap::default();
     for (si, st) in sv.states.iter().enumerate() {
         if st.latch_enable.is_some() || st.async_reset.is_some() {
             continue;
@@ -198,7 +197,7 @@ pub(crate) fn analyze_gowin_bsrams(sv: &SvNetlist) -> Vec<InferredBsram> {
     }
 
     // Collect all `MemRead` nodes per `MemId`.
-    let mut mem_reads: HashMap<MemId, Vec<(ValueId, ValueId)>> = HashMap::new();
+    let mut mem_reads: FxHashMap<MemId, Vec<(ValueId, ValueId)>> = FxHashMap::default();
     for (vi, v) in sv.values.iter().enumerate() {
         if let ValueKind::MemRead { mem, addr } = v.kind {
             mem_reads
@@ -219,8 +218,8 @@ pub(crate) fn analyze_gowin_bsrams(sv: &SvNetlist) -> Vec<InferredBsram> {
 
 fn try_infer_one(
     mem: &Memory,
-    mem_reads: &HashMap<MemId, Vec<(ValueId, ValueId)>>,
-    read_to_state: &HashMap<ValueId, ReadStateBinding>,
+    mem_reads: &FxHashMap<MemId, Vec<(ValueId, ValueId)>>,
+    read_to_state: &FxHashMap<ValueId, ReadStateBinding>,
 ) -> Option<InferredBsram> {
     // Only infer BSRAM for arrays large enough to benefit (`>= 32` words) with no init table.
     if mem.depth < 32 || !mem.init.is_empty() || mem.writes.len() != 1 {
@@ -240,7 +239,7 @@ fn try_infer_one(
         return None;
     }
     let mut reads = Vec::with_capacity(raw_reads.len());
-    let mut seen_states = HashSet::new();
+    let mut seen_states = FxHashSet::default();
     for &(mr_vid, rd_addr) in raw_reads {
         let &(state_id, rd_clk, rd_en) = read_to_state.get(&mr_vid)?;
         if !seen_states.insert(state_id) {

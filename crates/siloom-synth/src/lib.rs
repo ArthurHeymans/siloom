@@ -1,8 +1,8 @@
 //! Dense And-Inverter Graph (AIG), synthesis pass traits, and formal
 //! equivalence oracle contract.
 
+use rustc_hash::FxHashMap;
 use siloom_ir::Netlist;
-use std::collections::HashMap;
 use thiserror::Error;
 
 mod cone;
@@ -54,8 +54,8 @@ pub struct Aig {
     nodes: Vec<AigNode>,
     pub pos: Vec<AigLit>,
     // Used only for lookups. Node numbering follows insertion order.
-    strash: HashMap<(AigLit, AigLit), u32>,
-    pis: HashMap<u32, AigLit>,
+    strash: FxHashMap<(AigLit, AigLit), u32>,
+    pis: FxHashMap<u32, AigLit>,
 }
 
 impl Default for Aig {
@@ -63,8 +63,8 @@ impl Default for Aig {
         Self {
             nodes: vec![AigNode::Const0],
             pos: Vec::new(),
-            strash: HashMap::new(),
-            pis: HashMap::new(),
+            strash: FxHashMap::default(),
+            pis: FxHashMap::default(),
         }
     }
 }
@@ -168,7 +168,7 @@ impl Aig {
             return None;
         }
         let mask = truth_mask(leaves.len());
-        let mut values = HashMap::from([(0, 0)]);
+        let mut values = FxHashMap::from_iter([(0, 0)]);
         for (i, leaf) in leaves.iter().enumerate() {
             if leaf.is_inverted()
                 || leaf.node_index() >= self.nodes.len()

@@ -1,7 +1,8 @@
 //! Word-level flip-flop control extraction (`DFFE`/`DFFR`/`DFFS`/`DFFRE`/`DFFSE`
 //! and negedge counterparts) and backward liveness analysis on [`svlang::netlist::Netlist`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
 
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal, TopPort};
 use svlang::CVal;
@@ -86,9 +87,9 @@ pub(crate) fn compute_liveness(
     sv: &SvNetlist,
     elab: Option<&ElaboratedDesign>,
     bb_insts: &[&Instance],
-    sym_to_val: &HashMap<SymbolId, ValueId>,
+    sym_to_val: &FxHashMap<SymbolId, ValueId>,
     bsram_plans: &[InferredBsram],
-    bsram_states: &HashSet<StateId>,
+    bsram_states: &FxHashSet<StateId>,
     dff_ctrls: &[Option<ExtractedDffCtrl>],
 ) -> (Vec<bool>, Vec<bool>) {
     let mut live_val = vec![false; sv.values.len()];

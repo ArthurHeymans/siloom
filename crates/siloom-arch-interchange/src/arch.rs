@@ -1,8 +1,9 @@
 //! FPGA Interchange architecture timing and legality rules (`InterchangeArch`).
 
+use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, CellId, NetId, Netlist, Signal};
 use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileBelIndex};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 pub fn is_interchange_lut(kind: &str) -> bool {
     matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4" | "LUT5" | "LUT6")
@@ -222,7 +223,7 @@ impl Arch for InterchangeArch {
         cell_to_bel: &BTreeMap<CellId, BelId>,
     ) -> Result<(), String> {
         let nl = &packed.netlist;
-        let mut tile_cs: HashMap<(u16, u16), SliceControlSet> = HashMap::new();
+        let mut tile_cs: FxHashMap<(u16, u16), SliceControlSet> = FxHashMap::default();
 
         for (&cid, &bid) in cell_to_bel {
             let kind = nl.interner.resolve(nl.cells[cid.0 as usize].kind);

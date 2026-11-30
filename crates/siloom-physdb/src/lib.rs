@@ -1,9 +1,10 @@
 //! Storage-neutral physical device query API (`DeviceView`), `Arch` trait,
 //! independent `archcheck` legality validator, and a synthetic grid fixture.
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, NetId, Netlist};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -242,7 +243,7 @@ impl ChipDb {
         };
 
         const TRACKS: usize = 8;
-        let mut tile_tracks: HashMap<(u16, u16), [WireId; TRACKS]> = HashMap::new();
+        let mut tile_tracks: FxHashMap<(u16, u16), [WireId; TRACKS]> = FxHashMap::default();
 
         let add_wire = |db: &mut ChipDb, name: String, coord: TileCoord| -> WireId {
             let id = WireId(db.wires.len() as u32);
@@ -681,7 +682,7 @@ pub fn archcheck(
     }
 
     // 1. Placement completeness, uniqueness, fixed-BEL locks, and BEL compatibility.
-    let mut bel_owner: HashMap<BelId, CellId> = HashMap::new();
+    let mut bel_owner: FxHashMap<BelId, CellId> = FxHashMap::default();
     for cell in &netlist.cells {
         let &bel_id = pr
             .cell_to_bel
@@ -761,7 +762,7 @@ pub fn archcheck(
     }
 
     // 2. Wire disjointness, PIP connectivity, and driver-to-sink reachability.
-    let mut wire_owner: HashMap<WireId, NetId> = HashMap::new();
+    let mut wire_owner: FxHashMap<WireId, NetId> = FxHashMap::default();
     for net in &netlist.nets {
         let Some(driver) = &net.driver else {
             if !net.users.is_empty() {
@@ -783,7 +784,7 @@ pub fn archcheck(
                 })?;
 
         let pips = pr.net_pips.get(&net.id).map_or(&[][..], Vec::as_slice);
-        let mut adj: HashMap<WireId, Vec<(WireId, PipId)>> = HashMap::new();
+        let mut adj: FxHashMap<WireId, Vec<(WireId, PipId)>> = FxHashMap::default();
         let mut used_wires: BTreeSet<WireId> = BTreeSet::new();
         used_wires.insert(drv_wire);
 

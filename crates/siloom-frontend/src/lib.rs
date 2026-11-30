@@ -6,12 +6,12 @@
 //! targeting any [`siloom_synth::TechLibrary`] (ready for [`siloom_synth::AigLutMapper`] and
 //! [`siloom_synth::ConeEquivOracle`]).
 
+use rustc_hash::{FxHashMap, FxHashSet};
 mod bsram;
 mod dff_opt;
 pub mod gowin_stubs;
 mod inout;
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
@@ -188,7 +188,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
     if !errs.is_empty() {
         return Err(FrontendError::Compile(errs.join("\n")));
     }
-    let stub_names: HashSet<&str> = opts
+    let stub_names: FxHashSet<&str> = opts
         .black_box_stubs
         .iter()
         .map(|(n, _)| n.as_str())
@@ -233,7 +233,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         // Temporarily mark BSRAM-eligible memories with sentinel depth so
         // `blast_memories` blasts only non-BSRAM memories and remaps MemIds cleanly.
         let pre_plans = bsram::analyze_gowin_bsrams(&sv_nl);
-        let kept_depths: HashMap<String, u32> = pre_plans
+        let kept_depths: FxHashMap<String, u32> = pre_plans
             .iter()
             .map(|p| (p.mem_name.clone(), p.depth))
             .collect();
@@ -315,7 +315,7 @@ fn lower_sv_netlist_with_elab(
     } else {
         Vec::new()
     };
-    let inferred_mems: HashSet<svlang::netlist::MemId> =
+    let inferred_mems: FxHashSet<svlang::netlist::MemId> =
         bsram_plans.iter().map(|p| p.mem_id).collect();
     if let Some(unhandled) = sv.memories.iter().find(|m| !inferred_mems.contains(&m.id)) {
         return Err(FrontendError::Unsupported(format!(
@@ -323,11 +323,11 @@ fn lower_sv_netlist_with_elab(
             unhandled.name, unhandled.depth, unhandled.width
         )));
     }
-    let bsram_states: HashSet<svlang::netlist::StateId> = bsram_plans
+    let bsram_states: FxHashSet<svlang::netlist::StateId> = bsram_plans
         .iter()
         .flat_map(|p| p.reads.iter().map(|r| r.state_id))
         .collect();
-    let bsram_mem_reads: HashSet<ValueId> = bsram_plans
+    let bsram_mem_reads: FxHashSet<ValueId> = bsram_plans
         .iter()
         .flat_map(|p| p.reads.iter().map(|r| r.mem_read_vid))
         .collect();
@@ -335,13 +335,13 @@ fn lower_sv_netlist_with_elab(
 
     // 0. Identify synthetic top-level `inout` triples (`P__siloom_{in,out,oe}`)
     //    rewritten by `inout::rewrite_inout_source`.
-    let out_by_name: HashMap<&str, usize> = sv
+    let out_by_name: FxHashMap<&str, usize> = sv
         .outputs
         .iter()
         .enumerate()
         .map(|(i, o)| (o.name.as_str(), i))
         .collect();
-    let mut inout_bases: HashSet<String> = HashSet::new();
+    let mut inout_bases: FxHashSet<String> = FxHashSet::default();
     for inp in &sv.inputs {
         if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX) {
             let out_name = format!("{base}{}", inout::OUT_SUFFIX);
@@ -359,10 +359,10 @@ fn lower_sv_netlist_with_elab(
 
     // 0b. Pre-allocate nets for black-box instance output ports so `ValueKind::Undriven`
     //     for those outputs resolves to the cell's output nets instead of erroring.
-    let sym_to_val: HashMap<SymbolId, ValueId> = sv.symbol_values.iter().copied().collect();
-    let bb_set: HashSet<&str> = active_blackboxes.iter().map(String::as_str).collect();
+    let sym_to_val: FxHashMap<SymbolId, ValueId> = sv.symbol_values.iter().copied().collect();
+    let bb_set: FxHashSet<&str> = active_blackboxes.iter().map(String::as_str).collect();
     let mut bb_insts: Vec<&svlang::semantic::elab_ir::Instance> = Vec::new();
-    let mut bb_output_bits: HashMap<ValueId, Vec<Signal>> = HashMap::new();
+    let mut bb_output_bits: FxHashMap<ValueId, Vec<Signal>> = FxHashMap::default();
     if let Some(design) = elab {
         for inst in &design.instances {
             if !bb_set.contains(inst.definition.as_str()) {
@@ -425,7 +425,7 @@ fn lower_sv_netlist_with_elab(
 
     // 1. Pre-allocate top-level input port nets (and optional IBUF cells).
     let mut input_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.inputs.len());
-    let mut inout_in_nets: HashMap<String, Vec<NetId>> = HashMap::new();
+    let mut inout_in_nets: FxHashMap<String, Vec<NetId>> = FxHashMap::default();
     for inp in &sv.inputs {
         let w = inp.width as usize;
         if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX)
@@ -960,8 +960,8 @@ fn lower_sv_netlist_with_elab(
     }
 
     // 5. Connect top-level output ports (and optional OBUF cells) + stitch `inout` IOBUFs.
-    let mut inout_out_sigs: HashMap<String, Vec<Signal>> = HashMap::new();
-    let mut inout_oe_sigs: HashMap<String, Vec<Signal>> = HashMap::new();
+    let mut inout_out_sigs: FxHashMap<String, Vec<Signal>> = FxHashMap::default();
+    let mut inout_oe_sigs: FxHashMap<String, Vec<Signal>> = FxHashMap::default();
     for out in &sv.outputs {
         if let Some(base) = out.name.strip_suffix(inout::OUT_SUFFIX)
             && inout_bases.contains(base)

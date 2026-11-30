@@ -7,6 +7,7 @@
 //! - [`GowinDb`]: device + vendor naming, implemented by the text-parsed
 //!   [`GowinDevice`] and the zero-copy `rkyv` [`GowinArchivedDevice`].
 
+use rustc_hash::{FxHashMap, FxHashSet};
 mod apycula;
 mod cst;
 mod legality;
@@ -28,7 +29,7 @@ use siloom_physdb::{
     Arch, BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PackedDesign, PipId, PlacedRouted,
     RelativeCluster, TileBelIndex, TileCoord, WireId,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -69,8 +70,8 @@ pub struct GowinDevice {
     pub meta: DeviceMeta,
     pub family_code: String,
     pub bels: Vec<GowinBel>,
-    pub bel_by_loc_name: HashMap<(u16, u16, String), BelId>,
-    pub pin_to_bel: HashMap<String, BelId>,
+    pub bel_by_loc_name: FxHashMap<(u16, u16, String), BelId>,
+    pub pin_to_bel: FxHashMap<String, BelId>,
     pub wire_coords: Vec<TileCoord>,
     pub wire_names: Vec<String>,
     pub wire_downhill: Vec<Vec<PipId>>,
@@ -94,8 +95,8 @@ impl GowinDevice {
         let mut wire_names: Vec<String> = Vec::new();
         let mut wire_downhill: Vec<Vec<PipId>> = Vec::new();
         let mut bels: Vec<GowinBel> = Vec::new();
-        let mut bel_by_loc_name: HashMap<(u16, u16, String), BelId> = HashMap::new();
-        let mut pin_to_bel: HashMap<String, BelId> = HashMap::new();
+        let mut bel_by_loc_name: FxHashMap<(u16, u16, String), BelId> = FxHashMap::default();
+        let mut pin_to_bel: FxHashMap<String, BelId> = FxHashMap::default();
         let mut pips: Vec<GowinPip> = Vec::new();
 
         for (idx, raw) in src.lines().enumerate() {
@@ -517,7 +518,7 @@ pub struct GowinNamesArchive {
 impl GowinNamesArchive {
     pub fn from_device(dev: &GowinDevice, upstream_digest: u64) -> Result<Self, GowinError> {
         let mut strings: Vec<String> = Vec::new();
-        let mut sym: HashMap<String, u32> = HashMap::new();
+        let mut sym: FxHashMap<String, u32> = FxHashMap::default();
         let mut intern = |s: &str| -> u32 {
             if let Some(&id) = sym.get(s) {
                 return id;
@@ -641,7 +642,7 @@ impl LoadedGowinNames {
 pub struct GowinArchivedDevice {
     pub view: LoadedArchive,
     pub names: LoadedGowinNames,
-    pin_to_bel: HashMap<String, BelId>,
+    pin_to_bel: FxHashMap<String, BelId>,
 }
 
 impl GowinArchivedDevice {
@@ -667,7 +668,8 @@ impl GowinArchivedDevice {
         {
             return bad("names archive sizes do not match the chip archive".into());
         }
-        let mut pin_to_bel = HashMap::with_capacity(root.pin_names.len());
+        let mut pin_to_bel =
+            FxHashMap::with_capacity_and_hasher(root.pin_names.len(), Default::default());
         for (p, b) in root.pin_names.iter().zip(root.pin_bels.iter()) {
             let bid = b.to_native();
             if bid as usize >= nb
@@ -1022,14 +1024,14 @@ fn invert_mux_subtree(nl: &mut Netlist, cid: CellId) {
 /// whose two data inputs are distinct single-fanout `LUT1..4` (or lower-level
 /// `MUX2_LUT*`) cells.
 fn infer_gowin_wide_muxes(nl: &mut Netlist) -> Result<(), PackError> {
-    let mut claimed: HashSet<CellId> = HashSet::new();
+    let mut claimed: FxHashSet<CellId> = FxHashSet::default();
     for (target_kind, child_lvl) in [
         ("MUX2_LUT5", None),
         ("MUX2_LUT6", Some(5u8)),
         ("MUX2_LUT7", Some(6u8)),
     ] {
         let mut upgrades: Vec<(CellId, Mux2Match, CellId, CellId)> = Vec::new();
-        let mut promoted_this_pass: HashSet<CellId> = HashSet::new();
+        let mut promoted_this_pass: FxHashSet<CellId> = FxHashSet::default();
         for ci in 0..nl.cells.len() {
             let cid = CellId(ci as u32);
             if claimed.contains(&cid) {
@@ -1185,9 +1187,9 @@ fn promote_small_luts_to_fast_pins(nl: &mut Netlist) -> Result<(), PackError> {
 fn pack_wide_luts(
     nl: &Netlist,
     clusters: &mut Vec<RelativeCluster>,
-) -> Result<HashMap<CellId, WideLutPos>, PackError> {
-    let mut leaves: HashMap<CellId, WideLutPos> = HashMap::new();
-    let mut clustered: HashSet<CellId> = HashSet::new();
+) -> Result<FxHashMap<CellId, WideLutPos>, PackError> {
+    let mut leaves: FxHashMap<CellId, WideLutPos> = FxHashMap::default();
+    let mut clustered: FxHashSet<CellId> = FxHashSet::default();
     let mut roots: Vec<(std::cmp::Reverse<u8>, CellId)> = Vec::new();
     for cell in &nl.cells {
         let kind = nl.interner.resolve(cell.kind);
@@ -1449,7 +1451,7 @@ impl ConstNets {
 }
 
 /// Remove `remove` cells, densely renumbering the rest (and their provenance).
-fn compact_remove_cells(nl: &mut Netlist, remove: &HashSet<CellId>) {
+fn compact_remove_cells(nl: &mut Netlist, remove: &FxHashSet<CellId>) {
     let old_cells = std::mem::take(&mut nl.cells);
     let mut map: Vec<Option<CellId>> = vec![None; old_cells.len()];
     let old_prov = std::mem::take(&mut nl.provenance);
@@ -1500,7 +1502,7 @@ fn compact_remove_cells(nl: &mut Netlist, remove: &HashSet<CellId>) {
 /// Literal constants on every other primitive still fail closed (in `pack`).
 fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
     let mut consts = ConstNets::default();
-    let mut remove: HashSet<CellId> = HashSet::new();
+    let mut remove: FxHashSet<CellId> = FxHashSet::default();
     for ci in 0..nl.cells.len() {
         let kind = nl.interner.resolve(nl.cells[ci].kind);
         let (one, pname, canon_name) = match kind {
@@ -1995,8 +1997,8 @@ fn pack_alu_chains(
     consts: &mut ConstNets,
     alu_cells: &[CellId],
     clusters: &mut Vec<RelativeCluster>,
-) -> Result<HashMap<CellId, AluPos>, PackError> {
-    let mut pos: HashMap<CellId, AluPos> = HashMap::new();
+) -> Result<FxHashMap<CellId, AluPos>, PackError> {
+    let mut pos: FxHashMap<CellId, AluPos> = FxHashMap::default();
     if alu_cells.is_empty() {
         return Ok(pos);
     }
@@ -2829,10 +2831,10 @@ impl Packer for GowinPacker<'_> {
         let mut consts = normalize_constants(&mut packed_nl)?;
         let mut fixed_bels: BTreeMap<CellId, BelId> = BTreeMap::new();
         let mut clusters: Vec<RelativeCluster> = Vec::new();
-        let mut matched_cst: HashSet<String> = HashSet::new();
+        let mut matched_cst: FxHashSet<String> = FxHashSet::default();
 
         // Map top-port net -> (top-port name, direction) for matching IBUF/OBUF to CST IO_LOC.
-        let mut port_net_to_info: HashMap<NetId, (String, PortDir)> = HashMap::new();
+        let mut port_net_to_info: FxHashMap<NetId, (String, PortDir)> = FxHashMap::default();
         for tp in &packed_nl.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
                 if let Signal::Net(nid) = *sig {
@@ -3082,8 +3084,8 @@ impl Packer for GowinPacker<'_> {
 
         // Pair DFFs fed by a chained `ALU.SUM` into that ALU's slice (`SUM=F{i} -> XD{i}`),
         // as long as both DFFs of the CLS share kind/CLK/CE/LSR.
-        let mut alu_paired: HashSet<CellId> = HashSet::new();
-        let mut cls_sigs: HashMap<(usize, usize, usize), DffSig> = HashMap::new();
+        let mut alu_paired: FxHashSet<CellId> = FxHashSet::default();
+        let mut cls_sigs: FxHashMap<(usize, usize, usize), DffSig> = FxHashMap::default();
         let mut remaining_dffs = Vec::with_capacity(dff_cells.len());
         for dff_id in dff_cells {
             let alu = port_net(&packed_nl, dff_id, "D")
@@ -3117,8 +3119,8 @@ impl Packer for GowinPacker<'_> {
         // A DFF fed by a wide-LUT leaf joins that leaf's cluster (`dz + 1`) when its
         // slice has a DFF and the CLS shares kind/CLK/CE/LSR; otherwise it falls back
         // to a pass-through LUT1 (as does a DFF fed by a mux `O`, which has no `XD` path).
-        let mut paired_luts: HashSet<CellId> = HashSet::new();
-        let mut wide_cls_sigs: HashMap<(usize, i16, i16), DffSig> = HashMap::new();
+        let mut paired_luts: FxHashSet<CellId> = FxHashSet::default();
+        let mut wide_cls_sigs: FxHashMap<(usize, i16, i16), DffSig> = FxHashMap::default();
         for dff_id in remaining_dffs {
             let wide = port_net(&packed_nl, dff_id, "D")
                 .and_then(|d| packed_nl.nets[d.0 as usize].driver.as_ref())
@@ -4203,7 +4205,7 @@ mod tests {
         let of3: Vec<usize> = (1..=ntiles).map(|x| w(x, "OF3", &mut wires)).collect();
         for x in 1..=ntiles {
             let xi = (x - 1) as usize;
-            let mut tw: HashMap<String, usize> = HashMap::new();
+            let mut tw: FxHashMap<String, usize> = FxHashMap::default();
             tw.insert("OF3".into(), of3[xi]);
             let of30 = of3
                 .get(xi + 1)

@@ -6,9 +6,10 @@
 //! the same per-tile validation core so they can never drift apart.
 
 use crate::{ALU0_Z, DSP_BASE_Z, net_driven_by, parse_int_param, port_net};
+use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, TileBelIndex};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 pub(crate) type DffSig = (String, Option<NetId>, Option<NetId>, Option<NetId>);
 
@@ -280,7 +281,7 @@ pub fn check_gowin_placement_legality(
     nl: &Netlist,
     cell_to_bel: &BTreeMap<CellId, BelId>,
 ) -> Result<(), String> {
-    let mut by_tile: HashMap<(u16, u16), Vec<(CellId, BelId)>> = HashMap::new();
+    let mut by_tile: FxHashMap<(u16, u16), Vec<(CellId, BelId)>> = FxHashMap::default();
     for (&cid, &bid) in cell_to_bel {
         let coord = db
             .bel_coord(bid)

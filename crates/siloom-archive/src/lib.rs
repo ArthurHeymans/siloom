@@ -9,11 +9,11 @@ use memmap2::Mmap;
 use rkyv::rancor::Error as RancorError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize, Serialize};
+use rustc_hash::FxHashMap;
 use siloom_physdb::{
     BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, FAST_EDGE_CLOCK, FastRouterGraph, PipId,
     TileCoord, WireId,
 };
-use std::collections::HashMap;
 use std::ops::Deref;
 use thiserror::Error;
 
@@ -100,7 +100,7 @@ impl ChipArchive {
         let num_pips = view.num_pips();
 
         let mut strings: Vec<String> = Vec::new();
-        let mut sym_map: HashMap<String, u32> = HashMap::new();
+        let mut sym_map: FxHashMap<String, u32> = FxHashMap::default();
         let mut intern = |s: &str| -> u32 {
             if let Some(&id) = sym_map.get(s) {
                 return id;

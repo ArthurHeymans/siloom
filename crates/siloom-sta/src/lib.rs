@@ -4,10 +4,11 @@
 //! - Architecture-driven endpoint & clock-port semantics.
 //! - Fail-closed combinational loop detection & explicit SDC subset.
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,14 +230,14 @@ impl StaEngine {
         packed: &PackedDesign,
         pr: &PlacedRouted,
         net_id: NetId,
-    ) -> Result<HashMap<WireId, DelayPair>, StaError> {
+    ) -> Result<FxHashMap<WireId, DelayPair>, StaError> {
         let netlist = &packed.netlist;
         let net = &netlist.nets[net_id.0 as usize];
         let Some(drv) = &net.driver else {
-            return Ok(HashMap::new());
+            return Ok(FxHashMap::default());
         };
         let Some(&drv_bel) = pr.cell_to_bel.get(&drv.cell) else {
-            return Ok(HashMap::new());
+            return Ok(FxHashMap::default());
         };
         let drv_port = packed.physical_pin(drv.cell, netlist.interner.resolve(drv.port));
         let drv_wire =
@@ -246,7 +247,7 @@ impl StaEngine {
                     pin: drv_port.to_owned(),
                 })?;
 
-        let mut adj: HashMap<WireId, Vec<(WireId, DelayPair)>> = HashMap::new();
+        let mut adj: FxHashMap<WireId, Vec<(WireId, DelayPair)>> = FxHashMap::default();
         if let Some(pips) = pr.net_pips.get(&net_id) {
             for &pip_id in pips {
                 if let (Some(src), Some(dst), Some(delay)) =
@@ -257,7 +258,7 @@ impl StaEngine {
             }
         }
 
-        let mut delays: HashMap<WireId, DelayPair> = HashMap::new();
+        let mut delays: FxHashMap<WireId, DelayPair> = FxHashMap::default();
         let mut q = VecDeque::new();
         delays.insert(drv_wire, DelayPair::default());
         q.push_back(drv_wire);
@@ -340,7 +341,7 @@ impl StaEngine {
 }
 
 type ResolvedClocks = (
-    HashMap<NetId, (String, i32)>,
+    FxHashMap<NetId, (String, i32)>,
     Vec<String>,
     BTreeMap<String, i32>,
 );
@@ -354,7 +355,7 @@ fn resolve_clocks_internal(
 ) -> ResolvedClocks {
     // Resolve each SDC clock target to its net in the netlist:
     // check top-level port names first (handles Yosys net aliases), then net hier_names.
-    let mut net_name_to_id: HashMap<String, NetId> = HashMap::new();
+    let mut net_name_to_id: FxHashMap<String, NetId> = FxHashMap::default();
     for n in &netlist.nets {
         net_name_to_id.insert(n.hier_name.clone(), n.id);
     }
@@ -370,7 +371,7 @@ fn resolve_clocks_internal(
             }
         }
     }
-    let mut net_to_clock: HashMap<NetId, (String, i32)> = HashMap::new();
+    let mut net_to_clock: FxHashMap<NetId, (String, i32)> = FxHashMap::default();
     let mut unmatched_clocks = Vec::new();
     for clk in sdc.clocks.values() {
         if let Some(&nid) = net_name_to_id.get(clk.target.as_str()) {
@@ -393,7 +394,7 @@ fn resolve_clocks_internal(
     // - User SDC `create_clock` nets are never overwritten.
     // - Each non-SDC net is visited at most once, so chains of any length propagate
     //   completely regardless of cell order and cycles cannot shrink periods.
-    let sdc_clock_nets: HashSet<NetId> = net_to_clock.keys().copied().collect();
+    let sdc_clock_nets: FxHashSet<NetId> = net_to_clock.keys().copied().collect();
     let mut derived_clocks: BTreeMap<String, i32> = BTreeMap::new();
     let find_port_net = |cell: &siloom_ir::Cell, port_name: &str| -> Option<NetId> {
         cell.ports.iter().find_map(|p| {
@@ -408,7 +409,7 @@ fn resolve_clocks_internal(
         })
     };
     // Pre-index clock-propagating edges: input_net -> Vec<(out_net, mul, den, is_generated)>.
-    let mut clk_edges: HashMap<NetId, Vec<(NetId, u64, u64, bool)>> = HashMap::new();
+    let mut clk_edges: FxHashMap<NetId, Vec<(NetId, u64, u64, bool)>> = FxHashMap::default();
     for cell in &netlist.cells {
         let kind = netlist.interner.resolve(cell.kind);
         if let Some((in_name, out_name)) = arch.clock_buffer_ports(kind)
@@ -439,7 +440,7 @@ fn resolve_clocks_internal(
         seeds.sort_by_key(|n| n.0);
         seeds.into()
     };
-    let mut expanded: HashSet<NetId> = HashSet::new();
+    let mut expanded: FxHashSet<NetId> = FxHashSet::default();
     while let Some(in_n) = worklist.pop_front() {
         if !expanded.insert(in_n) {
             continue;
@@ -1136,7 +1137,7 @@ mod tests {
         let far_w = db.bel_pin_wire(dffs[2], "D").unwrap();
 
         let find_path = |from: WireId, to: WireId| -> Vec<siloom_physdb::PipId> {
-            let mut prev: HashMap<WireId, (WireId, siloom_physdb::PipId)> = HashMap::new();
+            let mut prev: FxHashMap<WireId, (WireId, siloom_physdb::PipId)> = FxHashMap::default();
             let mut q = VecDeque::new();
             q.push_back(from);
             while let Some(u) = q.pop_front() {

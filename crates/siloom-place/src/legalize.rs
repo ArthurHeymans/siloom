@@ -1,9 +1,10 @@
 use crate::{PhysState, PlaceError, UndoJournal, global::SCALE};
+use rustc_hash::FxHashMap;
 use siloom_ir::CellId;
 use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, TileBelIndex, TileCoord};
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashMap},
+    collections::{BTreeMap, BinaryHeap},
 };
 
 pub(crate) type Point = (i64, i64);
@@ -32,7 +33,7 @@ pub(crate) struct PlacementCtx<'a> {
     pub bel_kinds: Vec<Option<&'a str>>,
     pub cell_kinds: Vec<&'a str>,
     pub units: Vec<Unit>,
-    bels_by_loc: HashMap<(u16, u16, u16), Vec<BelId>>,
+    bels_by_loc: FxHashMap<(u16, u16, u16), Vec<BelId>>,
 }
 
 impl<'a> PlacementCtx<'a> {
@@ -45,7 +46,7 @@ impl<'a> PlacementCtx<'a> {
             .collect();
         let mut coords = Vec::with_capacity(db.num_bels());
         let mut bel_kinds = Vec::with_capacity(db.num_bels());
-        let mut bels_by_loc: HashMap<_, Vec<_>> = HashMap::new();
+        let mut bels_by_loc: FxHashMap<_, Vec<_>> = FxHashMap::default();
         for i in 0..db.num_bels() {
             let b = BelId(i as u32);
             let coord = db.bel_coord(b);

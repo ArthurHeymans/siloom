@@ -469,6 +469,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustc-hash"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -524,6 +530,7 @@ dependencies = [
  "lzma-rs",
  "rkyv",
  "rmpv",
+ "rustc-hash",
  "serde",
  "serde_json",
  "siloom-archive",
@@ -540,6 +547,7 @@ dependencies = [
 name = "siloom-arch-ice40"
 version = "0.1.0"
 dependencies = [
+ "rustc-hash",
  "siloom-ir",
  "siloom-pack",
  "siloom-physdb",
@@ -551,6 +559,7 @@ dependencies = [
 name = "siloom-arch-interchange"
 version = "0.1.0"
 dependencies = [
+ "rustc-hash",
  "serde",
  "serde_json",
  "siloom-archive",
@@ -568,6 +577,7 @@ version = "0.1.0"
 dependencies = [
  "memmap2",
  "rkyv",
+ "rustc-hash",
  "siloom-physdb",
  "thiserror",
 ]
@@ -594,6 +604,7 @@ dependencies = [
 name = "siloom-frontend"
 version = "0.1.0"
 dependencies = [
+ "rustc-hash",
  "siloom-ir",
  "siloom-synth",
  "svlang",
@@ -604,6 +615,7 @@ dependencies = [
 name = "siloom-ir"
 version = "0.1.0"
 dependencies = [
+ "rustc-hash",
  "serde",
  "serde_json",
  "thiserror",
@@ -622,6 +634,7 @@ dependencies = [
 name = "siloom-physdb"
 version = "0.1.0"
 dependencies = [
+ "rustc-hash",
  "serde",
  "siloom-ir",
  "thiserror",
@@ -631,6 +644,7 @@ dependencies = [
 name = "siloom-place"
 version = "0.1.0"
 dependencies = [
+ "rustc-hash",
  "siloom-ir",
  "siloom-physdb",
  "thiserror",
@@ -650,6 +664,7 @@ dependencies = [
 name = "siloom-sta"
 version = "0.1.0"
 dependencies = [
+ "rustc-hash",
  "serde",
  "siloom-ir",
  "siloom-physdb",
@@ -660,6 +675,7 @@ dependencies = [
 name = "siloom-synth"
 version = "0.1.0"
 dependencies = [
+ "rustc-hash",
  "siloom-ir",
  "siloom-physdb",
  "siloom-route",

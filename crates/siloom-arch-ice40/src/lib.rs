@@ -6,13 +6,14 @@
 //!   carry-chain fusion & `RelativeCluster` emission, top-level `SB_IO`), and
 //!   `Ice40Emitter` (UP5K defaults + full `0/1` mux-bit conflict checking).
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, EmitError, PackError, Packer};
 use siloom_physdb::{
     Arch, BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PackedDesign, PipId, PlacedRouted,
     RelativeCluster, TileCoord, WireId,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use thiserror::Error;
 
@@ -72,7 +73,7 @@ pub struct CBit {
 pub struct TileBitsDesc {
     pub cols: usize,
     pub rows: usize,
-    pub entries: HashMap<String, Vec<CBit>>,
+    pub entries: FxHashMap<String, Vec<CBit>>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,14 +109,14 @@ pub struct Ice40Device {
     pub meta: DeviceMeta,
     pub device_code: String,
     pub tiles: Vec<TileKind>, // [y * width + x]
-    pub tile_bits: HashMap<TileKind, TileBitsDesc>,
+    pub tile_bits: FxHashMap<TileKind, TileBitsDesc>,
     pub bels: Vec<Ice40Bel>,
-    pub io_bel_at: HashMap<(u16, u16, u8), BelId>,
-    pub packages: HashMap<String, HashMap<String, (u16, u16, u8)>>,
-    pub ieren: HashMap<(u16, u16, u8), (u16, u16, u8)>,
-    pub gbufin: HashMap<(u16, u16), u8>,
-    pub gbufpin: HashMap<(u16, u16, u8), u8>,
-    pub colbuf: HashMap<(u16, u16), (u16, u16)>,
+    pub io_bel_at: FxHashMap<(u16, u16, u8), BelId>,
+    pub packages: FxHashMap<String, FxHashMap<String, (u16, u16, u8)>>,
+    pub ieren: FxHashMap<(u16, u16, u8), (u16, u16, u8)>,
+    pub gbufin: FxHashMap<(u16, u16), u8>,
+    pub gbufpin: FxHashMap<(u16, u16, u8), u8>,
+    pub colbuf: FxHashMap<(u16, u16), (u16, u16)>,
     pub extra_bits: Vec<ExtraBit>,
     pub wire_coords: Vec<TileCoord>,
     pub wire_downhill: Vec<Vec<PipId>>,
@@ -182,12 +183,13 @@ impl Ice40Device {
         let mut width: u16 = 0;
         let mut height: u16 = 0;
         let mut tiles: Vec<TileKind> = Vec::new();
-        let mut tile_bits: HashMap<TileKind, TileBitsDesc> = HashMap::new();
-        let mut packages: HashMap<String, HashMap<String, (u16, u16, u8)>> = HashMap::new();
-        let mut ieren: HashMap<(u16, u16, u8), (u16, u16, u8)> = HashMap::new();
-        let mut gbufin: HashMap<(u16, u16), u8> = HashMap::new();
-        let mut gbufpin: HashMap<(u16, u16, u8), u8> = HashMap::new();
-        let mut colbuf: HashMap<(u16, u16), (u16, u16)> = HashMap::new();
+        let mut tile_bits: FxHashMap<TileKind, TileBitsDesc> = FxHashMap::default();
+        let mut packages: FxHashMap<String, FxHashMap<String, (u16, u16, u8)>> =
+            FxHashMap::default();
+        let mut ieren: FxHashMap<(u16, u16, u8), (u16, u16, u8)> = FxHashMap::default();
+        let mut gbufin: FxHashMap<(u16, u16), u8> = FxHashMap::default();
+        let mut gbufpin: FxHashMap<(u16, u16, u8), u8> = FxHashMap::default();
+        let mut colbuf: FxHashMap<(u16, u16), (u16, u16)> = FxHashMap::default();
         let mut extra_bits: Vec<ExtraBit> = Vec::new();
         let mut wire_coords: Vec<TileCoord> = Vec::new();
         let mut wire_coord_set: Vec<bool> = Vec::new();
@@ -195,7 +197,7 @@ impl Ice40Device {
         let mut pips: Vec<Ice40Pip> = Vec::new();
         let mut next_switch_id: u32 = 0;
 
-        let mut named_tile_wires: HashMap<(u16, u16, String), WireId> = HashMap::new();
+        let mut named_tile_wires: FxHashMap<(u16, u16, String), WireId> = FxHashMap::default();
 
         enum Section {
             None,
@@ -325,7 +327,7 @@ impl Ice40Device {
                             TileBitsDesc {
                                 cols,
                                 rows,
-                                entries: HashMap::new(),
+                                entries: FxHashMap::default(),
                             },
                         );
                         sec = Section::TileBits(kind);
@@ -652,7 +654,7 @@ impl Ice40Device {
         }
 
         let mut bels: Vec<Ice40Bel> = Vec::new();
-        let mut io_bel_at: HashMap<(u16, u16, u8), BelId> = HashMap::new();
+        let mut io_bel_at: FxHashMap<(u16, u16, u8), BelId> = FxHashMap::default();
 
         for y in 0..height {
             for x in 0..width {
@@ -820,13 +822,13 @@ impl DeviceView for Ice40Device {
 #[derive(Debug, Default, Clone)]
 pub struct Ice40Pcf {
     pub port_to_pin: BTreeMap<String, String>,
-    pub warn_no_port: HashSet<String>,
+    pub warn_no_port: FxHashSet<String>,
 }
 
 impl Ice40Pcf {
     pub fn parse(src: &str) -> Result<Self, Ice40Error> {
         let mut out = Self::default();
-        let mut used_pins: HashMap<String, String> = HashMap::new();
+        let mut used_pins: FxHashMap<String, String> = FxHashMap::default();
         for (idx, raw) in src.lines().enumerate() {
             let line_no = idx + 1;
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -970,7 +972,7 @@ impl Arch for Ice40Arch {
         cell_to_bel: &BTreeMap<CellId, BelId>,
     ) -> Result<(), String> {
         let netlist = &packed.netlist;
-        let mut tile_ctrl: HashMap<TileCoord, TileControlSet> = HashMap::new();
+        let mut tile_ctrl: FxHashMap<TileCoord, TileControlSet> = FxHashMap::default();
 
         for (&cid, &bid) in cell_to_bel {
             let cell = &netlist.cells[cid.0 as usize];
@@ -1173,7 +1175,7 @@ impl Packer for Ice40Packer<'_> {
 
         let mut fixed_bels: BTreeMap<CellId, BelId> = BTreeMap::new();
         let mut clusters: Vec<RelativeCluster> = Vec::new();
-        let mut consumed_cells: HashSet<CellId> = HashSet::new();
+        let mut consumed_cells: FxHashSet<CellId> = FxHashSet::default();
 
         // 1. Identify and pack `SB_CARRY` chains (+ fused `SB_LUT4`s consuming CO on I3).
         let carry_cells: Vec<CellId> = netlist
@@ -1185,8 +1187,8 @@ impl Packer for Ice40Packer<'_> {
 
         if !carry_cells.is_empty() {
             // Map `CO net -> SB_CARRY CellId` and `CI net -> Vec<SB_CARRY CellId>` (handles forks!).
-            let mut co_driver: HashMap<NetId, CellId> = HashMap::new();
-            let mut ci_consumers: HashMap<NetId, Vec<CellId>> = HashMap::new();
+            let mut co_driver: FxHashMap<NetId, CellId> = FxHashMap::default();
+            let mut ci_consumers: FxHashMap<NetId, Vec<CellId>> = FxHashMap::default();
             for &cid in &carry_cells {
                 let c = &netlist.cells[cid.0 as usize];
                 if let Some(Signal::Net(co)) = cell_port_signal(netlist, c, "CO") {
@@ -1201,7 +1203,7 @@ impl Packer for Ice40Packer<'_> {
             }
 
             // Map `I3 net -> SB_LUT4 CellId` for carry-sum LUT fusion.
-            let mut lut_by_i3: HashMap<NetId, Vec<CellId>> = HashMap::new();
+            let mut lut_by_i3: FxHashMap<NetId, Vec<CellId>> = FxHashMap::default();
             for c in &netlist.cells {
                 if netlist.interner.resolve(c.kind) == "SB_LUT4"
                     && let Some(Signal::Net(i3)) = cell_port_signal(netlist, c, "I3")
@@ -1217,7 +1219,7 @@ impl Packer for Ice40Packer<'_> {
             //       (or a single tail SB_LUT4 on I3 when co_net has no SB_CARRY consumer).
             // Any other consumer (top-level output, DFF, forked SB_CARRY, non-I3 LUT pin, multiple LUTs)
             // forces a carry-to-fabric pass-out LC right after this carry stage, splitting the chain.
-            let mut needs_passout: HashSet<CellId> = HashSet::new();
+            let mut needs_passout: FxHashSet<CellId> = FxHashSet::default();
             for &cid in &carry_cells {
                 let c = &netlist.cells[cid.0 as usize];
                 let Some(Signal::Net(co_net)) = cell_port_signal(netlist, c, "CO") else {
@@ -1268,8 +1270,8 @@ impl Packer for Ice40Packer<'_> {
 
             // Build primary chain edges: stop chaining whenever a stage needs a fabric pass-out,
             // so all downstream SB_CARRY stages re-enter cleanly via carry-entry LCs!
-            let mut primary_next: HashMap<CellId, CellId> = HashMap::new();
-            let mut split_heads: HashSet<CellId> = HashSet::new();
+            let mut primary_next: FxHashMap<CellId, CellId> = FxHashMap::default();
+            let mut split_heads: FxHashSet<CellId> = FxHashSet::default();
             for (&co_net, &drv_cid) in &co_driver {
                 if let Some(consumers) = ci_consumers.get(&co_net) {
                     if needs_passout.contains(&drv_cid) {
@@ -1686,7 +1688,7 @@ impl Packer for Ice40Packer<'_> {
         }
 
         // 3. Insert SB_IO cells for top-level ports and reject surplus/typo PCF entries.
-        let mut matched_pcf_ports: HashSet<String> = HashSet::new();
+        let mut matched_pcf_ports: FxHashSet<String> = FxHashSet::default();
         let top_ports = out.top_ports.clone();
         for tp in &top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
@@ -1898,7 +1900,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
         }
 
         // 2. Configure all placed cells.
-        let mut used_io_locs: HashSet<(u16, u16, u8)> = HashSet::new();
+        let mut used_io_locs: FxHashSet<(u16, u16, u8)> = FxHashSet::default();
         for cell in &packed.netlist.cells {
             let &bel_id = pr
                 .cell_to_bel

@@ -1,6 +1,7 @@
 //! Strict XDC constraint parser (`set_property PACKAGE_PIN ... [get_ports ...]`).
 
-use std::collections::{BTreeMap, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -29,7 +30,7 @@ impl InterchangeXdc {
     /// Port names may be bare (`clk`), braced (`{led[0]}`), or quoted (`"led[0]"`).
     pub fn parse(src: &str) -> Result<Self, XdcError> {
         let mut out = Self::default();
-        let mut pin_owner: HashMap<String, String> = HashMap::new();
+        let mut pin_owner: FxHashMap<String, String> = FxHashMap::default();
 
         for (idx, raw) in src.lines().enumerate() {
             let line_no = idx + 1;

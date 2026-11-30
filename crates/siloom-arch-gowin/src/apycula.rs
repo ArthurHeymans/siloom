@@ -5,18 +5,19 @@
 
 use crate::{GowinBel, GowinDevice, GowinError, GowinPip, GowinTiming};
 use rmpv::Value;
+use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_physdb::{BelId, DelayPair, DelayPs, DeviceMeta, PipId, TileCoord, WireId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 
 struct UnionFind {
-    parent: HashMap<String, String>,
+    parent: FxHashMap<String, String>,
 }
 
 impl UnionFind {
     fn new() -> Self {
         Self {
-            parent: HashMap::new(),
+            parent: FxHashMap::default(),
         }
     }
 
@@ -138,7 +139,7 @@ fn wire2global(row: i32, col: i32, rows: i32, cols: i32, wire: &str) -> String {
 
 /// Exact Rust port of `apycula.chipdb.rc2tbrl_0` (0-based `row`, `col`).
 fn rc2tbrl_0(
-    corner_tiles_io: &HashMap<(usize, usize), String>,
+    corner_tiles_io: &FxHashMap<(usize, usize), String>,
     rows: usize,
     cols: usize,
     row: usize,
@@ -353,7 +354,7 @@ impl GowinDevice {
         }
 
         // 4. Parse `corner_tiles_io` and `extra_func` (for disabled PLL tiles).
-        let mut corner_tiles_io: HashMap<(usize, usize), String> = HashMap::new();
+        let mut corner_tiles_io: FxHashMap<(usize, usize), String> = FxHashMap::default();
         if let Some(ct_val) = map_get(&root, "corner_tiles_io")
             && let Some(ct_map) = ct_val.as_map()
         {
@@ -368,13 +369,16 @@ impl GowinDevice {
                 }
             }
         }
-        let mut disabled_plls: HashSet<(usize, usize)> = HashSet::new();
+        let mut disabled_plls: FxHashSet<(usize, usize)> = FxHashSet::default();
         let mut gsr_bel: Option<(usize, usize, String)> = None;
         let mut osc_bel: Option<(usize, usize, String)> = None;
-        let mut bufg_bels: HashMap<(usize, usize), Vec<String>> = HashMap::new();
-        let mut plla_bels: HashMap<(usize, usize), BTreeMap<String, String>> = HashMap::new();
-        let mut pincfg_bels: HashMap<(usize, usize), BTreeMap<String, String>> = HashMap::new();
-        let mut hclk_pips: HashMap<(usize, usize), BTreeMap<String, Vec<String>>> = HashMap::new();
+        let mut bufg_bels: FxHashMap<(usize, usize), Vec<String>> = FxHashMap::default();
+        let mut plla_bels: FxHashMap<(usize, usize), BTreeMap<String, String>> =
+            FxHashMap::default();
+        let mut pincfg_bels: FxHashMap<(usize, usize), BTreeMap<String, String>> =
+            FxHashMap::default();
+        let mut hclk_pips: FxHashMap<(usize, usize), BTreeMap<String, Vec<String>>> =
+            FxHashMap::default();
         if let Some(ef_map) = map_get(&root, "extra_func").and_then(Value::as_map) {
             for (k, v) in ef_map {
                 let Some(coord) = k.as_array() else { continue };
@@ -475,7 +479,7 @@ impl GowinDevice {
         }
 
         // 4b. Parse real silicon wire timing tables (`wire_delay` + `timing[speed]["wire"]`).
-        let mut wire_class: HashMap<String, String> = HashMap::new();
+        let mut wire_class: FxHashMap<String, String> = FxHashMap::default();
         if let Some(wd) = map_get(&root, "wire_delay").and_then(Value::as_map) {
             for (k, v) in wd {
                 if let (Some(w), Some(cls)) = (k.as_str(), v.as_str()) {
@@ -495,7 +499,7 @@ impl GowinDevice {
                 None
             }
         };
-        let mut class_delay: HashMap<String, DelayPair> = HashMap::new();
+        let mut class_delay: FxHashMap<String, DelayPair> = FxHashMap::default();
         let sg_timing = map_get(&root, "timing")
             .and_then(|t| map_get(t, &speed).or_else(|| map_get(t, "C6/I5")));
         if let Some(sg) = sg_timing {
@@ -648,7 +652,7 @@ impl GowinDevice {
 
         // 5. Parse `tiles` (only bels.portmap, pips, clock_pips)
         let tiles_val = map_get(&root, "tiles").ok_or_else(|| db_err("missing `tiles`"))?;
-        let mut tiles: HashMap<i64, ParsedTile> = HashMap::new();
+        let mut tiles: FxHashMap<i64, ParsedTile> = FxHashMap::default();
         for (tk, tv) in tiles_val
             .as_map()
             .ok_or_else(|| db_err("`tiles` is not a map"))?
@@ -800,7 +804,7 @@ impl GowinDevice {
         }
 
         // 7. Materialize wires, BELs, PIPs, and package PINs
-        let mut node_id: HashMap<String, WireId> = HashMap::new();
+        let mut node_id: FxHashMap<String, WireId> = FxHashMap::default();
         let mut wire_coords: Vec<TileCoord> = Vec::new();
         let mut wire_names: Vec<String> = Vec::new();
 
@@ -827,9 +831,9 @@ impl GowinDevice {
         };
 
         let mut bels: Vec<GowinBel> = Vec::new();
-        let mut bel_by_loc_name: HashMap<(u16, u16, String), BelId> = HashMap::new();
+        let mut bel_by_loc_name: FxHashMap<(u16, u16, String), BelId> = FxHashMap::default();
         let mut pips: Vec<GowinPip> = Vec::new();
-        let mut io_loc_map: HashMap<String, BelId> = HashMap::new();
+        let mut io_loc_map: FxHashMap<String, BelId> = FxHashMap::default();
 
         let mut push_bel = |x: u16,
                             y: u16,
@@ -861,7 +865,7 @@ impl GowinDevice {
                 } else {
                     None
                 };
-                let mut seen_pips: HashSet<(WireId, WireId)> = HashSet::new();
+                let mut seen_pips: FxHashSet<(WireId, WireId)> = FxHashSet::default();
 
                 for (bname, portmap) in &t.bels {
                     if let Some(rest) = bname.strip_prefix("LUT") {
@@ -1134,7 +1138,7 @@ impl GowinDevice {
             wire_downhill[pip.src.0 as usize].push(PipId(idx as u32));
         }
 
-        let mut pin_to_bel: HashMap<String, BelId> = HashMap::new();
+        let mut pin_to_bel: FxHashMap<String, BelId> = FxHashMap::default();
         for (pin_num, loc_name) in pin_table {
             if let Some(&bid) = io_loc_map.get(&loc_name) {
                 pin_to_bel.insert(pin_num, bid);
