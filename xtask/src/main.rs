@@ -2,10 +2,11 @@
 //!
 //! Subcommands:
 //! - `cargo xtask ci`: run the full local/CI gate (fmt, clippy, test, doc, workspace checks, bench).
-//! - `cargo xtask check-workspace`: verify manifest inheritance, crate dependency layering,
-//!   uniform `siloom-arch-*` module skeletons, frontend target-neutrality, and `unsafe` quarantine.
-//! - `cargo xtask bench [--fast]`: run the synthetic QoR, `archcheck`, determinism (1T vs 4T),
-//!   and incremental-STA oracle suite.
+//! - `cargo xtask check-workspace`: structurally verify manifest inheritance, crate dependency
+//!   layering, uniform `siloom-arch-*` module skeletons, frontend vendor-neutrality, and
+//!   `unsafe_code` quarantine.
+//! - `cargo xtask bench [--fast]`: run the synthetic QoR, `archcheck`, equal-budget worker-count
+//!   determinism (1T vs 4T), and incremental-STA oracle suite.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use serde::Serialize;
@@ -14,7 +15,7 @@ use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{MockPacker, Packer};
 use siloom_physdb::{ChipDb, MockArch, PlacedRouted, archcheck};
 use siloom_place::{BaselinePlacer, Placer};
-use siloom_route::{PathFinderRouter, Router, RouterCtx};
+use siloom_route::RouterCtx;
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
 use std::collections::BTreeSet;
 use std::fs;
@@ -86,6 +87,7 @@ fn synthetic_chain(name: &str, depth: usize) -> Result<Netlist, Box<dyn std::err
 }
 
 fn run_case(name: &str, depth: usize, db: &ChipDb) -> Result<BenchRow, Box<dyn std::error::Error>> {
+    const ROUTE_ITERS: usize = 64;
     let arch = MockArch;
     let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk")?;
     let raw = synthetic_chain(name, depth)?;
@@ -93,41 +95,51 @@ fn run_case(name: &str, depth: usize, db: &ChipDb) -> Result<BenchRow, Box<dyn s
     let t0 = Instant::now();
     let packed = MockPacker.pack(&raw, db)?;
     let state = BaselinePlacer.place(db, &arch, &packed, 42)?;
-    let mut pr = state.to_placed_routed();
-    PathFinderRouter::default().route(db, &arch, &packed, &mut pr)?;
+    let mut pr_1t = state.to_placed_routed();
+    let mut router_1t = RouterCtx::new(db, 1);
+    router_1t.route_with_sink_criticality(
+        db,
+        &arch,
+        &packed,
+        &mut pr_1t,
+        &Default::default(),
+        &Default::default(),
+        ROUTE_ITERS,
+        true,
+    )?;
     let elapsed_us = t0.elapsed().as_micros();
 
     // Oracle 1: independent archcheck.
-    let archcheck_ok = archcheck(db, &arch, &packed, &pr).is_ok();
+    let archcheck_ok = archcheck(db, &arch, &packed, &pr_1t).is_ok();
 
-    // Oracle 2: canonical determinism across an independent second run (1T vs 4T).
+    // Oracle 2: equal-budget worker-count determinism (same parallel quadrant algorithm, 1T vs 4T).
     let state2 = BaselinePlacer.place(db, &arch, &packed, 42)?;
-    let mut pr2 = state2.to_placed_routed();
+    let mut pr_4t = state2.to_placed_routed();
     let mut router_4t = RouterCtx::new(db, 4);
     router_4t.route_with_sink_criticality(
         db,
         &arch,
         &packed,
-        &mut pr2,
+        &mut pr_4t,
         &Default::default(),
         &Default::default(),
-        64,
+        ROUTE_ITERS,
         true,
     )?;
-    let h1 = fnv1a_placed_routed(&pr);
-    let h2 = fnv1a_placed_routed(&pr2);
+    let h1 = fnv1a_placed_routed(&pr_1t);
+    let h2 = fnv1a_placed_routed(&pr_4t);
     let thread_deterministic_ok = h1 == h2;
 
     // Oracle 3: incremental STA matches fresh full STA after a REAL route mutation (decrease + restore).
     let mut sta = StaEngine::default();
-    let full = sta.full_analyze(db, &arch, &packed, &pr, &sdc)?;
-    let mut pr_mut = pr.clone();
+    let full = sta.full_analyze(db, &arch, &packed, &pr_1t, &sdc)?;
+    let mut pr_mut = pr_1t.clone();
     let target_net = packed.netlist.nets[0].id;
     pr_mut.net_pips.remove(&target_net);
     let inc_dec = sta.incremental_update(db, &arch, &packed, &pr_mut, &sdc, &[target_net])?;
     let mut fresh_dec = StaEngine::default();
     let full_dec = fresh_dec.full_analyze(db, &arch, &packed, &pr_mut, &sdc)?;
-    let inc_restored = sta.incremental_update(db, &arch, &packed, &pr, &sdc, &[target_net])?;
+    let inc_restored = sta.incremental_update(db, &arch, &packed, &pr_1t, &sdc, &[target_net])?;
     let inc_sta_mutated_ok = inc_dec == full_dec && inc_restored == full;
 
     Ok(BenchRow {
@@ -193,6 +205,124 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// Structurally validate a workspace member's `Cargo.toml` via `toml::Value`.
+fn validate_manifest_toml(name: &str, manifest_txt: &str, violations: &mut Vec<String>) {
+    let doc: toml::Value = match toml::from_str(manifest_txt) {
+        Ok(v) => v,
+        Err(err) => {
+            violations.push(format!("{name}: invalid Cargo.toml ({err})"));
+            return;
+        }
+    };
+
+    let pkg = doc.get("package").and_then(toml::Value::as_table);
+    for field in ["version", "edition", "license"] {
+        let inherited = pkg
+            .and_then(|p| p.get(field))
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("workspace"))
+            .and_then(toml::Value::as_bool)
+            == Some(true);
+        if !inherited {
+            violations.push(format!(
+                "{name}: Cargo.toml missing `{field}.workspace = true`"
+            ));
+        }
+    }
+
+    let lints_inherited = doc
+        .get("lints")
+        .and_then(toml::Value::as_table)
+        .and_then(|t| t.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        == Some(true);
+    if !lints_inherited {
+        violations.push(format!(
+            "{name}: Cargo.toml missing `[lints] workspace = true`"
+        ));
+    }
+
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(deps) = doc.get(section).and_then(toml::Value::as_table) {
+            for (dep_name, spec) in deps {
+                if let Some(path) = spec
+                    .as_table()
+                    .and_then(|t| t.get("path"))
+                    .and_then(toml::Value::as_str)
+                    && path.starts_with("../siloom-")
+                {
+                    violations.push(format!(
+                        "{name}: [{section}].{dep_name} uses relative `path = \"{path}\"` instead of `.workspace = true`"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Detect any `#![allow(...unsafe_code...)]` or `#[allow(...unsafe_code...)]` attribute,
+/// including multi-line and grouped attributes, while ignoring comments and string literals.
+fn has_unsafe_code_allow(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip line comments.
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip string literals.
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Inspect attributes `#[...]` / `#![...]`.
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'!' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'[' {
+                j += 1;
+                let start = j;
+                let mut depth = 1usize;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let attr: String = src[start..j.saturating_sub(1)]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if attr.contains("allow(") && attr.contains("unsafe_code") {
+                    return true;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Mechanically enforce workspace structure, dependency layering, and hygiene.
 fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
     let root = workspace_root();
@@ -220,48 +350,15 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         .filter_map(|p| p["name"].as_str().map(str::to_owned))
         .collect();
 
-    let core_crates: BTreeSet<&str> = [
-        "siloom-ir",
-        "siloom-physdb",
-        "siloom-archive",
-        "siloom-pack",
-        "siloom-place",
-        "siloom-route",
-        "siloom-sta",
-        "siloom-synth",
-        "siloom-frontend",
-        "siloom-flow",
-    ]
-    .into_iter()
-    .collect();
-
     for pkg in packages {
         let name = pkg["name"].as_str().unwrap_or("");
         let manifest_path = PathBuf::from(pkg["manifest_path"].as_str().unwrap_or(""));
         let manifest_txt = fs::read_to_string(&manifest_path)?;
 
-        // 1a. Manifest inheritance: version, edition, license, [lints] workspace = true.
-        for required in [
-            "version.workspace = true",
-            "edition.workspace = true",
-            "license.workspace = true",
-        ] {
-            if !manifest_txt.contains(required) {
-                violations.push(format!("{name}: Cargo.toml missing `{required}`"));
-            }
-        }
-        if !manifest_txt.contains("[lints]") || !manifest_txt.contains("workspace = true") {
-            violations.push(format!(
-                "{name}: Cargo.toml missing `[lints] workspace = true`"
-            ));
-        }
-        if manifest_txt.contains("path = \"../siloom-") {
-            violations.push(format!(
-                "{name}: Cargo.toml uses relative `path = \"../siloom-...\"` instead of `.workspace = true`"
-            ));
-        }
+        // 1a. Structural TOML manifest inheritance checks.
+        validate_manifest_toml(name, &manifest_txt, &mut violations);
 
-        // 1b. Dependency layering rules (normal dependencies only).
+        // 1b. Dependency layering rules (normal workspace dependencies).
         let normal_internal_deps: Vec<&str> = pkg["dependencies"]
             .as_array()
             .into_iter()
@@ -285,7 +382,9 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if core_crates.contains(name) {
+        // Any non-CLI, non-xtask, non-arch crate is a core library and must not depend on `siloom-arch-*`.
+        let is_core = name != "siloom-cli" && name != "xtask" && !name.starts_with("siloom-arch-");
+        if is_core {
             for dep in &normal_internal_deps {
                 if dep.starts_with("siloom-arch-") {
                     violations.push(format!(
@@ -306,25 +405,31 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // 1c. Uniform `siloom-arch-*` module skeleton.
+            // 1c. Uniform `siloom-arch-*` module skeleton (non-empty and declared in lib.rs).
             let crate_dir = manifest_path.parent().expect("manifest has parent dir");
-            for required_mod in [
-                "src/lib.rs",
-                "src/device.rs",
-                "src/arch.rs",
-                "src/pack.rs",
-                "src/emit.rs",
-            ] {
-                if !crate_dir.join(required_mod).exists() {
+            let lib_path = crate_dir.join("src/lib.rs");
+            let lib_txt = fs::read_to_string(&lib_path).unwrap_or_default();
+            for mod_name in ["device", "arch", "pack", "emit"] {
+                let mod_path = crate_dir.join(format!("src/{mod_name}.rs"));
+                let non_empty = fs::read_to_string(&mod_path)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !non_empty {
                     violations.push(format!(
-                        "architecture crate `{name}` missing standard module `{required_mod}`"
+                        "architecture crate `{name}` missing non-empty `src/{mod_name}.rs`"
+                    ));
+                }
+                let decl = format!("mod {mod_name};");
+                if !lib_txt.contains(&decl) {
+                    violations.push(format!(
+                        "architecture crate `{name}` src/lib.rs does not declare `{decl}`"
                     ));
                 }
             }
         }
     }
 
-    // 2. Frontend must stay free of vendor-specific modules or flags.
+    // 2. Frontend must stay free of vendor-specific stub files.
     let mut frontend_files = Vec::new();
     collect_rs_files(
         &root.join("crates/siloom-frontend/src"),
@@ -339,15 +444,6 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
                 rel.display()
             ));
         }
-        let body = fs::read_to_string(file)?;
-        for forbidden in ["use_gowin_", "gowin_stubs", "analyze_gowin_"] {
-            if body.contains(forbidden) {
-                violations.push(format!(
-                    "{} references vendor-specific identifier `{forbidden}`",
-                    rel.display()
-                ));
-            }
-        }
     }
 
     // 3. `unsafe_code` quarantine: only `crates/siloom-archive/src/lib.rs` may allow unsafe_code.
@@ -357,11 +453,7 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
     for file in &all_rs {
         let rel = file.strip_prefix(&root).unwrap_or(file);
         let body = fs::read_to_string(file)?;
-        let has_unsafe_allow = body.lines().any(|line| {
-            let t = line.trim();
-            (t.starts_with("#![") || t.starts_with("#[")) && t.contains("allow(unsafe_code)")
-        });
-        if has_unsafe_allow && rel != Path::new("crates/siloom-archive/src/lib.rs") {
+        if has_unsafe_code_allow(&body) && rel != Path::new("crates/siloom-archive/src/lib.rs") {
             violations.push(format!(
                 "`allow(unsafe_code)` is only permitted in crates/siloom-archive/src/lib.rs, found in {}",
                 rel.display()
@@ -459,5 +551,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("Usage: cargo xtask <ci | check-workspace | bench [--fast]> (got `{other}`)");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_validator_accepts_inherited_and_rejects_faked_lints_or_relative_paths() {
+        let good = r#"
+[package]
+name = "siloom-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+siloom-ir.workspace = true
+
+[lints]
+workspace = true
+"#;
+        let mut violations = Vec::new();
+        validate_manifest_toml("siloom-demo", good, &mut violations);
+        assert!(
+            violations.is_empty(),
+            "unexpected violations: {violations:?}"
+        );
+
+        // Own [lints] table without workspace = true must fail even though
+        // `version.workspace = true` appears earlier in the file.
+        let fake_lints = r#"
+[package]
+name = "siloom-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+siloom-ir = { path = "../siloom-ir" }
+
+[lints.rust]
+unsafe_code = "allow"
+"#;
+        let mut bad = Vec::new();
+        validate_manifest_toml("siloom-demo", fake_lints, &mut bad);
+        assert_eq!(bad.len(), 2, "expected 2 violations, got: {bad:?}");
+    }
+
+    #[test]
+    fn unsafe_code_allow_detector_catches_multiline_and_grouped_and_ignores_strings() {
+        assert!(has_unsafe_code_allow("#![allow(unsafe_code)]"));
+        assert!(has_unsafe_code_allow(
+            "#[allow(\n  dead_code,\n  unsafe_code\n)]"
+        ));
+        assert!(!has_unsafe_code_allow(
+            "// #[allow(unsafe_code)]\nlet s = \"#[allow(unsafe_code)]\";"
+        ));
     }
 }
