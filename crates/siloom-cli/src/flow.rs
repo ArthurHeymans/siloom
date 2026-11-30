@@ -618,6 +618,7 @@ pub fn place_route_and_refine(
 
     // Effort::High: fast incremental TD repair + closed-loop TD re-placement +
     // full TD reroute + routed-aware pin swap.
+    let pin_swapper = PhysicalPinSwapper::with_library(lib);
     let (mut best_report, mut td_passes) = if initial.wns_ps < 0 {
         incremental_timing_repair(
             view,
@@ -646,56 +647,90 @@ pub fn place_route_and_refine(
                 &clock_periods,
             ) {
                 Ok(cand_state) => {
+                    let mut cand_packed = best_packed.clone();
                     let mut cand_pr = cand_state.to_placed_routed();
-                    match router_ctx.route_with_sink_criticality(
+                    let cand_free_pins =
+                        pin_swapper.collect_free_lut_pins(view, arch, &cand_packed, &cand_pr);
+                    match router_ctx.route_with_sink_criticality_and_free_pins(
                         view,
                         arch,
-                        &best_packed,
+                        &cand_packed,
                         &mut cand_pr,
                         &best_report.net_criticality,
                         &best_report.sink_criticality,
+                        &cand_free_pins,
                         32,
                         parallel,
                     ) {
-                        Ok(()) => match archcheck(view, arch, &best_packed, &cand_pr) {
-                            Ok(()) => {
-                                match sta.full_analyze(view, arch, &best_packed, &cand_pr, sdc) {
-                                    Ok(cand_report) => {
-                                        let cand_pips = total_pips(&cand_pr);
-                                        let best_pips = total_pips(&best_pr);
-                                        let cand_hpwl =
-                                            cand_state.hpwl(view, &best_packed.netlist);
-                                        if td_candidate_better(
-                                            &cand_report,
-                                            cand_pips,
-                                            cand_hpwl,
-                                            &best_report,
-                                            best_pips,
-                                            best_hpwl,
-                                        ) {
-                                            best_state = cand_state;
-                                            best_pr = cand_pr;
-                                            best_report = cand_report;
-                                            best_hpwl = cand_hpwl;
-                                            td_place = true;
-                                            if best_report.wns_ps >= 0 {
+                        Ok(()) => {
+                            let chosen = router_ctx.take_pin_moves();
+                            let moved =
+                                pin_swapper.apply_chosen_pin_moves(&mut cand_packed, &chosen);
+                            match archcheck(view, arch, &cand_packed, &cand_pr) {
+                                Ok(()) => {
+                                    match sta.full_analyze(
+                                        view,
+                                        arch,
+                                        &cand_packed,
+                                        &cand_pr,
+                                        sdc,
+                                    ) {
+                                        Ok(mut cand_report) => {
+                                            if cand_report.wns_ps < 0
+                                                && let Ok((rep, extra)) =
+                                                    incremental_timing_repair(
+                                                        view,
+                                                        arch,
+                                                        &cand_packed,
+                                                        &mut cand_pr,
+                                                        &mut router_ctx,
+                                                        &mut sta,
+                                                        sdc,
+                                                        cand_report.clone(),
+                                                    )
+                                                && extra > 0
+                                            {
+                                                cand_report = rep;
+                                                td_passes += extra;
+                                            }
+                                            let cand_pips = total_pips(&cand_pr);
+                                            let best_pips = total_pips(&best_pr);
+                                            let cand_hpwl =
+                                                cand_state.hpwl(view, &cand_packed.netlist);
+                                            if td_candidate_better(
+                                                &cand_report,
+                                                cand_pips,
+                                                cand_hpwl,
+                                                &best_report,
+                                                best_pips,
+                                                best_hpwl,
+                                            ) {
+                                                best_packed = cand_packed;
+                                                best_state = cand_state;
+                                                best_pr = cand_pr;
+                                                best_report = cand_report;
+                                                best_hpwl = cand_hpwl;
+                                                best_pin_swaps += moved;
+                                                td_place = true;
+                                                if best_report.wns_ps >= 0 {
+                                                    break;
+                                                }
+                                            } else {
                                                 break;
                                             }
-                                        } else {
+                                        }
+                                        Err(err) => {
+                                            eprintln!("siloom: TD refine STA failed ({err})");
                                             break;
                                         }
                                     }
-                                    Err(err) => {
-                                        eprintln!("siloom: TD refine STA failed ({err})");
-                                        break;
-                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!("siloom: TD refine archcheck failed ({err})");
+                                    break;
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("siloom: TD refine archcheck failed ({err})");
-                                break;
-                            }
-                        },
+                        }
                         Err(err) => {
                             eprintln!("siloom: TD refine route failed ({err})");
                             break;
@@ -725,7 +760,6 @@ pub fn place_route_and_refine(
     td_passes += post_passes;
 
     // Post-route arrival-aware LUT pin swapping reusing `router_ctx`.
-    let pin_swapper = PhysicalPinSwapper::with_library(lib);
     let mut post_packed = best_packed.clone();
     let mut post_pr = best_pr.clone();
     let mut post_sta = StaEngine::default();
