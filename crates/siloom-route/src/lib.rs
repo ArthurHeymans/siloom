@@ -30,7 +30,8 @@ fn full_crit_cap(iter: usize) -> i64 {
         1 => 970,
         2 => 960,
         3 => 950,
-        _ => (950 - 10 * (iter as i64 - 3)).max(900),
+        4..=13 => (950 - 10 * (iter as i64 - 3)).max(900),
+        _ => (900 - 40 * (iter as i64 - 13)).max(600),
     }
 }
 
@@ -49,10 +50,11 @@ fn incremental_crit_cap(iter: usize) -> i64 {
 fn bb_margin_for_iter(iter: usize) -> Option<i32> {
     match iter {
         0 => Some(4),
-        1 => Some(8),
-        2 => Some(12),
-        3 => Some(16),
-        4..=6 => Some(24),
+        1 => Some(6),
+        2 => Some(8),
+        3 => Some(10),
+        4..=5 => Some(14),
+        6..=8 => Some(20),
         _ => None,
     }
 }
@@ -234,6 +236,144 @@ fn graph_downhill<'a>(graph: &FastRouterGraph<'a>, w: WireId) -> &'a [FastEdge] 
     let start = graph.downhill_offsets[idx] as usize;
     let end = graph.downhill_offsets[idx + 1] as usize;
     &graph.downhill_edges[start..end]
+}
+
+/// Flat uphill CSR built once from [`FastRouterGraph`] for fast backward A*
+/// (`target -> drv`) on single-sink fabric nets where sink pin-access fan-in
+/// is much smaller than driver fan-out.
+struct UphillGraph {
+    offsets: Vec<u32>,
+    /// Each `FastEdge` stores `dst = pip_src` (the uphill predecessor wire).
+    edges: Vec<FastEdge>,
+}
+
+impl UphillGraph {
+    fn build(graph: &FastRouterGraph<'_>) -> Self {
+        let num_wires = graph.wire_coords.len();
+        let mut counts = vec![0u32; num_wires];
+        for e in graph.downhill_edges {
+            let dst = e.dst.0 as usize;
+            if dst < num_wires {
+                counts[dst] += 1;
+            }
+        }
+        let mut offsets = Vec::with_capacity(num_wires + 1);
+        let mut total = 0u32;
+        offsets.push(0);
+        for &c in &counts {
+            total += c;
+            offsets.push(total);
+        }
+        let mut edges = vec![
+            FastEdge {
+                dst: WireId(0),
+                pip: PipId(0),
+                delay_max: 0,
+                flags: 0,
+            };
+            total as usize
+        ];
+        let mut cursor = offsets[..num_wires].to_vec();
+        for u in 0..num_wires {
+            let s = graph.downhill_offsets[u] as usize;
+            let e = graph.downhill_offsets[u + 1] as usize;
+            for &edge in &graph.downhill_edges[s..e] {
+                let v = edge.dst.0 as usize;
+                if v < num_wires {
+                    let pos = cursor[v] as usize;
+                    edges[pos] = FastEdge {
+                        dst: WireId(u as u32),
+                        pip: edge.pip,
+                        delay_max: edge.delay_max,
+                        flags: edge.flags,
+                    };
+                    cursor[v] += 1;
+                }
+            }
+        }
+        Self { offsets, edges }
+    }
+
+    #[inline]
+    fn uphill(&self, v: WireId) -> &[FastEdge] {
+        let idx = v.0 as usize;
+        let s = self.offsets[idx] as usize;
+        let e = self.offsets[idx + 1] as usize;
+        &self.edges[s..e]
+    }
+}
+
+/// Backward A* from `target` uphill to `drv` for single-sink fabric nets.
+/// Evaluates the exact same wire step cost (`cost.step(v, base, edge_crit)`) on
+/// the PIP destination wire `v` so path costs match forward A* identically.
+#[allow(clippy::too_many_arguments)]
+fn astar_backward_single_sink(
+    graph: &FastRouterGraph<'_>,
+    uphill: &UphillGraph,
+    drv: WireId,
+    target: WireId,
+    cost: &CostModel<'_>,
+    s: &mut Scratch,
+    edge_crit: i64,
+    h_per_tile: i64,
+    h_scale_q8: i64,
+    bbox: Option<(i32, i32, i32, i32)>,
+) -> Option<Vec<PipId>> {
+    s.reset_dist();
+    let dc = graph.wire_coords[drv.0 as usize];
+    let (dx, dy) = (i32::from(dc.x), i32::from(dc.y));
+
+    if s.relax(target, 0) {
+        let tc = graph.wire_coords[target.0 as usize];
+        let f = cost.heuristic(h_per_tile, h_scale_q8, tc, dx, dy);
+        s.heap.push((Reverse(f), Reverse(target), 0));
+    }
+
+    while let Some((Reverse(_f_v), Reverse(v), g_v)) = s.heap.pop() {
+        s.heap_pops += 1;
+        if g_v > s.dist[v.0 as usize] {
+            continue;
+        }
+        if v == drv {
+            let mut pips = Vec::new();
+            let mut cur = drv;
+            while cur != target {
+                let (next_v, pip_id) = s.parent[cur.0 as usize];
+                pips.push(pip_id);
+                cur = next_v;
+            }
+            s.reset_dist();
+            pips.sort_unstable();
+            pips.dedup();
+            return Some(pips);
+        }
+        let vc = graph.wire_coords[v.0 as usize];
+        for &edge in uphill.uphill(v) {
+            let u = edge.dst; // pip_src
+            let uc = graph.wire_coords[u.0 as usize];
+            if let Some((bx0, bx1, by0, by1)) = bbox {
+                let (ux, uy) = (i32::from(uc.x), i32::from(uc.y));
+                if (ux < bx0 || ux > bx1 || uy < by0 || uy > by1) && u != drv {
+                    continue;
+                }
+                let span = i64::from((i32::from(vc.x) - ux).unsigned_abs())
+                    + i64::from((i32::from(vc.y) - uy).unsigned_abs());
+                if span > FABRIC_PIP_MAX_SPAN {
+                    continue;
+                }
+            }
+            let base = i64::from(edge.delay_max);
+            let cand = g_v.saturating_add(cost.step(v, base, edge_crit));
+            if s.relax(u, cand) {
+                s.edges_relaxed += 1;
+                s.parent[u.0 as usize] = (v, edge.pip);
+                let f = cand.saturating_add(cost.heuristic(h_per_tile, h_scale_q8, uc, dx, dy));
+                s.heap.push((Reverse(f), Reverse(u), cand));
+            }
+        }
+    }
+    s.reset_dist();
+    None
 }
 
 /// One routable net: driver wire, sink wires, criticalities, and clock flag.
@@ -562,10 +702,31 @@ fn astar_to_target(
     bbox: Option<(i32, i32, i32, i32)>,
     seed_all_tree: bool,
     clock_only: bool,
+    local_tieoffs: &[FastEdge],
 ) -> Option<WireId> {
     s.reset_dist();
     let tc = graph.wire_coords[target.0 as usize];
     let (tx, ty) = (i32::from(tc.x), i32::from(tc.y));
+
+    if !local_tieoffs.is_empty() {
+        // Global tie-off / constant driver (e.g. VSS/VCC at X0Y0) has direct PIPs
+        // landing right inside/near the target tile: seed them directly so A*
+        // connects in 1-2 local PIPs instead of snaking fabric wires from X0Y0.
+        for &edge in local_tieoffs {
+            let v = edge.dst;
+            if s.tree_stamp[v.0 as usize] == stamp {
+                continue;
+            }
+            let cand = cost.step(v, i64::from(edge.delay_max), edge_crit);
+            if s.relax(v, cand) {
+                s.edges_relaxed += 1;
+                s.parent[v.0 as usize] = (spec.drv, edge.pip);
+                let vc = graph.wire_coords[v.0 as usize];
+                let f = cand.saturating_add(cost.heuristic(h_per_tile, h_scale_q8, vc, tx, ty));
+                s.heap.push((Reverse(f), Reverse(v), cand));
+            }
+        }
+    }
 
     if seed_all_tree || tree.len() <= MAX_ZERO_CRIT_SEEDS * 2 {
         for &tw in tree {
@@ -674,29 +835,117 @@ fn astar_to_target(
     best_alt.map(|(_, w)| w)
 }
 
-/// Route one net as a Steiner tree of per-sink A* searches (sinks in descending
-/// sink-criticality order, lowest `(f, WireId)` popped first so ties break
-/// deterministically). Non-clock nets prune to an expanding bounding box first
-/// and fall back to unbounded search if needed so routability is never lost.
+/// Steiner router: routes single-sink fabric nets backward via `uphill` when
+/// available, and multi-sink/clock/free-pin nets forward with tile-local tie-off
+/// seeding for high-fanout constant drivers.
+#[allow(clippy::too_many_arguments)]
 fn route_net(
     graph: &FastRouterGraph<'_>,
+    uphill: Option<&UphillGraph>,
     spec: &NetSpec,
     cost: &CostModel<'_>,
     s: &mut Scratch,
     bb_margin: Option<i32>,
     allow_clock_restricted: bool,
 ) -> Option<Vec<PipId>> {
+    // Fast path: backward A* (`target -> drv`) for single-sink fabric nets without
+    // free-pin alternatives, exploiting tiny LUT/DFF input pin fan-in.
+    if let Some(up) = uphill
+        && !spec.is_clock
+        && spec.sinks.len() == 1
+        && spec.alt_targets[0].is_empty()
+        && graph_downhill(graph, spec.drv).len() < 64
+    {
+        let target = spec.sinks[0];
+        if target == spec.drv {
+            return Some(Vec::new());
+        }
+        let eff_sink_crit = spec.sink_crit[0].min(cost.crit_cap);
+        let edge_crit = spec.edge_crit[0];
+        let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
+        let late_boost = if eff_sink_crit < 500
+            && cost.pres_fac_fp > COST_SCALE * 4
+            && cost.pres_fac_fp <= COST_SCALE * 24
+        {
+            2
+        } else {
+            1
+        };
+        let (h_per_tile, h_scale_q8) = if eff_sink_crit >= 800 {
+            (base_h.saturating_mul(3) / 2, 256)
+        } else if eff_sink_crit >= 500 {
+            (
+                base_h.saturating_mul(2).saturating_mul(late_boost),
+                294 * late_boost,
+            )
+        } else {
+            (
+                base_h.saturating_mul(3).saturating_mul(late_boost),
+                346 * late_boost,
+            )
+        };
+        let bbox = bb_margin.map(|m| {
+            (
+                spec.bbox.0 - m,
+                spec.bbox.1 + m,
+                spec.bbox.2 - m,
+                spec.bbox.3 + m,
+            )
+        });
+        let found = astar_backward_single_sink(
+            graph, up, spec.drv, target, cost, s, edge_crit, h_per_tile, h_scale_q8, bbox,
+        )
+        .or_else(|| {
+            if bbox.is_some() {
+                astar_backward_single_sink(
+                    graph,
+                    up,
+                    spec.drv,
+                    target,
+                    cost,
+                    s,
+                    edge_crit,
+                    base_h.saturating_mul(2),
+                    256,
+                    None,
+                )
+            } else {
+                None
+            }
+        });
+        return found;
+    }
     s.stamp = s.stamp.wrapping_add(1);
     if s.stamp == 0 {
         s.tree_stamp.fill(0);
         s.stamp = 1;
     }
     let stamp = s.stamp;
-    let mut tree: Vec<WireId> = vec![spec.drv];
     s.tree_stamp[spec.drv.0 as usize] = stamp;
     s.delay_from_drv[spec.drv.0 as usize] = 0;
-    let mut net_pips: Vec<PipId> = Vec::new();
+    let mut net_pips = Vec::new();
+    let mut tree = vec![spec.drv];
     let mut path: Vec<(WireId, PipId)> = Vec::new();
+
+    // Architecture-agnostic global tie-off / constant driver index:
+    // If a driver fans out directly to >= 64 non-clock PIPs (e.g. global VSS/VCC
+    // nodes sitting at X0Y0 with direct tile-local tie-off PIPs, even if a sink
+    // happens to be an LSR/clock-like pin), index them by destination tile so
+    // each sink seeds its own tile-local tie-offs directly.
+    let drv_edges = graph_downhill(graph, spec.drv);
+    let tieoff_by_tile: Option<BTreeMap<(u16, u16), Vec<FastEdge>>> = if drv_edges.len() >= 64 {
+        let mut map: BTreeMap<(u16, u16), Vec<FastEdge>> = BTreeMap::new();
+        for &e in drv_edges {
+            if !e.is_clock() {
+                let vc = graph.wire_coords[e.dst.0 as usize];
+                map.entry((vc.x, vc.y)).or_default().push(e);
+            }
+        }
+        if map.len() >= 32 { Some(map) } else { None }
+    } else {
+        None
+    };
+    let mut local_tieoffs: Vec<FastEdge> = Vec::new();
 
     let bbox = if spec.is_clock {
         None
@@ -726,20 +975,61 @@ fn route_net(
         if s.tree_stamp[target.0 as usize] == stamp {
             continue;
         }
+        local_tieoffs.clear();
+        if let Some(ref map) = tieoff_by_tile {
+            let tc = graph.wire_coords[target.0 as usize];
+            if let Some(es) = map.get(&(tc.x, tc.y)) {
+                local_tieoffs.extend_from_slice(es);
+            }
+            if local_tieoffs.is_empty() {
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = i32::from(tc.x) + dx;
+                        let ny = i32::from(tc.y) + dy;
+                        if nx >= 0
+                            && ny >= 0
+                            && let Some(es) = map.get(&(nx as u16, ny as u16))
+                        {
+                            local_tieoffs.extend_from_slice(es);
+                        }
+                    }
+                }
+            }
+        }
         // Weighted A*: `fabric_h_per_tile` is a conservative lower bound set by
         // span-8 wires (~40 ps/tile vs ~250 ps/tile actual), so mild inflation
         // keeps paths near-optimal while cutting search pops dramatically.
         // Only genuinely critical sinks need the tighter heuristic; slack-rich
         // and high-fanout sinks route at full speed.
         let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
+        // Mild heuristic boost only on middle iterations (pres_fac 4x..16x) for
+        // non-critical sinks; reverts to 1x on late iterations so final convergence
+        // can always take longer detours around stubborn switchbox conflicts.
+        let late_boost = if eff_sink_crit < 500
+            && cost.pres_fac_fp > COST_SCALE * 4
+            && cost.pres_fac_fp <= COST_SCALE * 24
+        {
+            2
+        } else {
+            1
+        };
         let (h_per_tile, h_scale_q8) = if spec.is_clock {
             (base_h.saturating_mul(2), 0)
         } else if eff_sink_crit >= 800 {
             (base_h.saturating_mul(3) / 2, 256)
         } else if eff_sink_crit >= 500 {
-            (base_h.saturating_mul(2), 294)
+            (
+                base_h.saturating_mul(2).saturating_mul(late_boost),
+                294 * late_boost,
+            )
         } else {
-            (base_h.saturating_mul(3), 346)
+            (
+                base_h.saturating_mul(3).saturating_mul(late_boost),
+                346 * late_boost,
+            )
         };
         let fallback_h = base_h.saturating_mul(2);
         let fallback_h_scale_q8 = 256;
@@ -768,6 +1058,7 @@ fn route_net(
                     None,
                     true,
                     true,
+                    &[],
                 )
             } else {
                 None
@@ -789,6 +1080,7 @@ fn route_net(
                     None,
                     false,
                     false,
+                    &local_tieoffs,
                 )
             })
         } else {
@@ -809,6 +1101,7 @@ fn route_net(
                 bbox,
                 false,
                 false,
+                &local_tieoffs,
             )
             .or_else(|| {
                 if restricted {
@@ -828,6 +1121,7 @@ fn route_net(
                         None,
                         true,
                         false,
+                        &local_tieoffs,
                     )
                 } else {
                     None
@@ -957,10 +1251,13 @@ impl RouteState {
     }
 
     /// Serially rip up and reroute `spec` against the live state.
+    /// For multi-sink nets (`> 8` sinks) on conflict iterations, prunes only
+    /// overused branches instead of tearing down the entire tree.
     #[allow(clippy::too_many_arguments)]
     fn reroute(
         &mut self,
         graph: &FastRouterGraph<'_>,
+        uphill: Option<&UphillGraph>,
         delay_table: &DelayTable,
         spec: &NetSpec,
         pres_fac_fp: i64,
@@ -972,6 +1269,7 @@ impl RouteState {
         let bb_margin = bb_margin_for_iter(iter);
         let pips = route_net(
             graph,
+            uphill,
             spec,
             &self.cost(graph, delay_table, pres_fac_fp, crit_cap),
             scratch,
@@ -1014,13 +1312,12 @@ impl RouteState {
 /// `db` does not expose a zero-copy [`FastRouterGraph`].
 pub struct RouterCtx {
     owned_graph: Option<PreparedGraph>,
+    uphill_graph: Option<UphillGraph>,
     delay_table: DelayTable,
     fabric_h_per_tile: i64,
     global_h_per_tile: i64,
     state: RouteState,
     scratch: Scratch,
-    quad_scratches: [Option<Scratch>; 4],
-    quad_uses: [Vec<u32>; 4],
     pool: Option<rayon::ThreadPool>,
     num_threads: usize,
     last_stats: RouteStats,
@@ -1057,13 +1354,12 @@ impl RouterCtx {
         };
         Self {
             owned_graph,
+            uphill_graph: None,
             delay_table,
             fabric_h_per_tile,
             global_h_per_tile,
             state: RouteState::new(num_wires),
             scratch: Scratch::new(num_wires),
-            quad_scratches: [None, None, None, None],
-            quad_uses: Default::default(),
             pool,
             num_threads: threads,
             last_stats: RouteStats::default(),
@@ -1156,12 +1452,11 @@ impl RouterCtx {
                 free_pins,
             )?;
             self.state.clear();
+            if self.uphill_graph.is_none() {
+                self.uphill_graph = Some(UphillGraph::build(&graph));
+            }
             self.scratch.heap_pops = 0;
             self.scratch.edges_relaxed = 0;
-            for qs in self.quad_scratches.iter_mut().flatten() {
-                qs.heap_pops = 0;
-                qs.edges_relaxed = 0;
-            }
 
             let out = if parallel {
                 self.run_parallel(&graph, nets, pr, max_iters)
@@ -1211,6 +1506,7 @@ impl RouterCtx {
                     if self.state.needs_reroute(spec.id) {
                         self.state.reroute(
                             graph,
+                            self.uphill_graph.as_ref(),
                             &self.delay_table,
                             spec,
                             pres_fac_fp,
@@ -1226,6 +1522,7 @@ impl RouterCtx {
                     if self.state.needs_reroute(spec.id) {
                         self.state.reroute(
                             graph,
+                            self.uphill_graph.as_ref(),
                             &self.delay_table,
                             spec,
                             pres_fac_fp,
@@ -1260,44 +1557,39 @@ impl RouterCtx {
     fn run_parallel(
         &mut self,
         graph: &FastRouterGraph<'_>,
-        nets: Vec<NetSpec>,
+        mut nets: Vec<NetSpec>,
         pr: &mut PlacedRouted,
         max_iters: usize,
     ) -> Result<(), RouteError> {
         use rayon::prelude::*;
+        use std::sync::Mutex;
 
-        let first_net = nets.first().map(|s| s.id);
+        const MAX_DISJOINT_BATCH: usize = 64;
+        const PACK_HALO: i32 = 0;
+
         let num_wires = graph.wire_coords.len();
-        let mid_x = graph.width / 2;
-        let mid_y = graph.height / 2;
-        let classify = |w: WireId| -> u8 {
-            let c = graph.wire_coords[w.0 as usize];
-            let qx = u8::from(c.x >= mid_x);
-            let qy = u8::from(c.y >= mid_y);
-            1u8 << (qy * 2 + qx)
-        };
+        let chip_area = i64::from(graph.width.max(1)) * i64::from(graph.height.max(1));
 
-        let mut quad_bins: [Vec<NetSpec>; 4] = Default::default();
-        let mut crossing: Vec<NetSpec> = Vec::new();
-        for spec in nets {
+        // Deterministic base ordering: clocks first, then most critical first.
+        nets.sort_by_key(route_order);
+        let mut clock_indices = Vec::new();
+        let mut fabric_iter0_indices = Vec::with_capacity(nets.len());
+        for (i, spec) in nets.iter().enumerate() {
             if spec.is_clock {
-                crossing.push(spec);
-                continue;
-            }
-            let q_mask = spec
-                .sinks
-                .iter()
-                .fold(classify(spec.drv), |m, &w| m | classify(w));
-            if q_mask.count_ones() == 1 {
-                quad_bins[q_mask.trailing_zeros() as usize].push(spec);
+                clock_indices.push(i);
             } else {
-                crossing.push(spec);
+                fabric_iter0_indices.push(i);
             }
         }
-        for bin in &mut quad_bins {
-            bin.sort_by_key(route_order);
-        }
-        crossing.sort_by_key(route_order);
+        let mut fabric_conflict_indices = fabric_iter0_indices.clone();
+        fabric_conflict_indices.sort_by_key(|&i| (nets[i].crit, nets[i].id));
+
+        // Uncontended per-thread scratch slots (1 Mutex per Rayon worker thread = zero contention).
+        let worker_scratches: Vec<Mutex<Option<Scratch>>> = (0..self.num_threads.max(1))
+            .map(|_| Mutex::new(None))
+            .collect();
+        let mut parallel_pops: u64 = 0;
+        let mut parallel_relaxed: u64 = 0;
 
         let mut pres_fac_fp: i64 = COST_SCALE / 2;
         let mut routed_count = 0usize;
@@ -1305,144 +1597,13 @@ impl RouterCtx {
         for iter in 0..max_iters {
             let bb_margin = bb_margin_for_iter(iter);
             let crit_cap = full_crit_cap(iter);
-            let selected: Vec<Vec<bool>> = quad_bins
-                .iter()
-                .map(|bin| bin.iter().map(|s| self.state.needs_reroute(s.id)).collect())
-                .collect();
-            for (bin, sel) in quad_bins.iter().zip(&selected) {
-                for (spec, _) in bin.iter().zip(sel).filter(|(_, s)| **s) {
-                    self.state.rip_up(spec.id);
-                    routed_count += 1;
-                }
-            }
-
-            let pres_snap = &self.state.present_use;
-            let hist_snap = &self.state.history_fp;
-            let delay_table = &self.delay_table;
-            let quad_scratches = &mut self.quad_scratches;
-            let quad_uses = &mut self.quad_uses;
-
-            let run_quads = || -> Vec<Result<Vec<Vec<PipId>>, RouteError>> {
-                quad_bins
-                    .par_iter()
-                    .zip(selected.par_iter())
-                    .zip(quad_scratches.par_iter_mut())
-                    .zip(quad_uses.par_iter_mut())
-                    .map(|(((bin, sel), q_scratch), local_use)| {
-                        let mut out = Vec::with_capacity(bin.len());
-                        if !sel.contains(&true) {
-                            return Ok(out);
-                        }
-                        if local_use.len() != num_wires {
-                            *local_use = pres_snap.clone();
-                        } else {
-                            local_use.copy_from_slice(pres_snap);
-                        }
-                        let local_scratch =
-                            q_scratch.get_or_insert_with(|| Scratch::new(num_wires));
-                        for (spec, _) in bin.iter().zip(sel).filter(|(_, s)| **s) {
-                            let cost = CostModel {
-                                present_use: local_use,
-                                history_fp: hist_snap,
-                                delay_table,
-                                pres_fac_fp,
-                                fabric_h_per_tile: graph.fabric_h_per_tile,
-                                crit_cap,
-                            };
-                            let pips =
-                                route_net(graph, spec, &cost, local_scratch, bb_margin, iter == 0)
-                                    .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
-                            for w in net_used_wires(graph, spec.drv, &pips) {
-                                local_use[w.0 as usize] += 1;
-                            }
-                            out.push(pips);
-                        }
-                        Ok(out)
-                    })
-                    .collect()
-            };
-
-            let quad_results = if let Some(ref pool) = self.pool {
-                pool.install(run_quads)
-            } else {
-                quad_bins
-                    .iter()
-                    .zip(selected.iter())
-                    .zip(quad_scratches.iter_mut())
-                    .zip(quad_uses.iter_mut())
-                    .map(|(((bin, sel), q_scratch), local_use)| {
-                        let mut out = Vec::with_capacity(bin.len());
-                        if !sel.contains(&true) {
-                            return Ok(out);
-                        }
-                        if local_use.len() != num_wires {
-                            *local_use = pres_snap.clone();
-                        } else {
-                            local_use.copy_from_slice(pres_snap);
-                        }
-                        let local_scratch =
-                            q_scratch.get_or_insert_with(|| Scratch::new(num_wires));
-                        for (spec, _) in bin.iter().zip(sel).filter(|(_, s)| **s) {
-                            let cost = CostModel {
-                                present_use: local_use,
-                                history_fp: hist_snap,
-                                delay_table,
-                                pres_fac_fp,
-                                fabric_h_per_tile: graph.fabric_h_per_tile,
-                                crit_cap,
-                            };
-                            let pips =
-                                route_net(graph, spec, &cost, local_scratch, bb_margin, iter == 0)
-                                    .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
-                            for w in net_used_wires(graph, spec.drv, &pips) {
-                                local_use[w.0 as usize] += 1;
-                            }
-                            out.push(pips);
-                        }
-                        Ok(out)
-                    })
-                    .collect()
-            };
-
-            for ((bin, sel), res) in quad_bins.iter().zip(&selected).zip(quad_results) {
-                let routed = bin.iter().zip(sel).filter(|(_, s)| **s);
-                for ((spec, _), pips) in routed.zip(res?) {
-                    self.state.commit(graph, spec, pips);
-                }
-            }
-
-            let mut conflicted: Vec<&NetSpec> = quad_bins
-                .iter()
-                .flatten()
-                .filter(|spec| {
-                    self.state.net_wires.get(&spec.id).is_some_and(|ws| {
-                        ws.iter().any(|w| self.state.present_use[w.0 as usize] > 1)
-                    })
-                })
-                .collect();
-            // Resolve cross-quadrant conflicts least-critical first so non-critical
-            // nets vacate contested wires and critical nets keep their direct paths.
-            conflicted.sort_by_key(|s| (s.crit, s.id));
-            for spec in conflicted {
-                if !self.state.needs_reroute(spec.id) {
-                    continue;
-                }
-                self.state.reroute(
-                    graph,
-                    &self.delay_table,
-                    spec,
-                    pres_fac_fp,
-                    crit_cap,
-                    &mut self.scratch,
-                    iter,
-                )?;
-                routed_count += 1;
-            }
-
-            for spec in &crossing {
+            // 1. Route any unrouted / conflicted clock nets serially first.
+            for &ci in &clock_indices {
+                let spec = &nets[ci];
                 if self.state.needs_reroute(spec.id) {
                     self.state.reroute(
                         graph,
+                        None,
                         &self.delay_table,
                         spec,
                         pres_fac_fp,
@@ -1454,24 +1615,206 @@ impl RouterCtx {
                 }
             }
 
-            if self.state.update_history() == 0 {
+            // 2. Gather active fabric nets (most-critical first on iter 0,
+            //    least-critical first on conflict iterations).
+            let order = if iter == 0 {
+                &fabric_iter0_indices
+            } else {
+                &fabric_conflict_indices
+            };
+            let active: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|&i| self.state.needs_reroute(nets[i].id))
+                .collect();
+
+            // 3. Pack active nets into deterministic bbox-disjoint batches (`PACK_HALO = 0`)
+            //    so parallelism stays high on all iterations; if two nets in the same batch
+            //    ever touch a shared wire, the later one is replayed serially at commit time.
+            let mut batches: Vec<Vec<usize>> = Vec::new();
+            let mut batch_boxes: Vec<Vec<(i32, i32, i32, i32)>> = Vec::new();
+            let mut singleton_nets: Vec<usize> = Vec::new();
+            for &idx in &active {
+                let spec = &nets[idx];
+                let x0 = spec.bbox.0 - PACK_HALO;
+                let x1 = spec.bbox.1 + PACK_HALO;
+                let y0 = spec.bbox.2 - PACK_HALO;
+                let y1 = spec.bbox.3 + PACK_HALO;
+                let area = i64::from((x1 - x0 + 1).max(1)) * i64::from((y1 - y0 + 1).max(1));
+                if spec.sinks.len() > 64 || area * 3 > chip_area {
+                    singleton_nets.push(idx);
+                    continue;
+                }
+                let mut placed = false;
+                let scan_start = batches.len().saturating_sub(128);
+                for bi in scan_start..batches.len() {
+                    if batches[bi].len() >= MAX_DISJOINT_BATCH {
+                        continue;
+                    }
+                    let overlaps = batch_boxes[bi].iter().any(|&(bx0, bx1, by0, by1)| {
+                        x0 <= bx1 && x1 >= bx0 && y0 <= by1 && y1 >= by0
+                    });
+                    if !overlaps {
+                        batches[bi].push(idx);
+                        batch_boxes[bi].push((x0, x1, y0, y1));
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    batches.push(vec![idx]);
+                    batch_boxes.push(vec![(x0, x1, y0, y1)]);
+                }
+            }
+            for idx in singleton_nets {
+                batches.push(vec![idx]);
+            }
+
+            let mut batch_wire_stamp = vec![0u32; num_wires];
+            let mut cur_batch_stamp = 0u32;
+
+            // 4. Execute each batch: singletons serially, multi-net disjoint batches against
+            //    a shared read-only snapshot (bit-exact across 1, 4, and 16 threads!).
+            for batch in batches {
+                if batch.len() == 1 {
+                    let idx = batch[0];
+                    let spec = &nets[idx];
+                    if self.state.needs_reroute(spec.id) {
+                        self.state.reroute(
+                            graph,
+                            self.uphill_graph.as_ref(),
+                            &self.delay_table,
+                            spec,
+                            pres_fac_fp,
+                            crit_cap,
+                            &mut self.scratch,
+                            iter,
+                        )?;
+                        routed_count += 1;
+                    }
+                    continue;
+                }
+
+                // Rip up all nets in this disjoint batch before routing against the shared snapshot.
+                for &idx in &batch {
+                    self.state.rip_up(nets[idx].id);
+                    routed_count += 1;
+                }
+
+                let pres_snap = &self.state.present_use;
+                let hist_snap = &self.state.history_fp;
+                let delay_table = &self.delay_table;
+                let cost = CostModel {
+                    present_use: pres_snap,
+                    history_fp: hist_snap,
+                    delay_table,
+                    pres_fac_fp,
+                    fabric_h_per_tile: graph.fabric_h_per_tile,
+                    crit_cap,
+                };
+                let nets_ref = &nets;
+                let uphill_ref = self.uphill_graph.as_ref();
+                let results: Vec<Result<Vec<PipId>, RouteError>> = if let Some(ref pool) = self.pool
+                {
+                    let n_slots = worker_scratches.len();
+                    pool.install(|| {
+                        batch
+                            .par_iter()
+                            .map(|&idx| {
+                                let tid = rayon::current_thread_index().unwrap_or(0) % n_slots;
+                                let mut guard = worker_scratches[tid].lock().unwrap();
+                                let local_scratch =
+                                    guard.get_or_insert_with(|| Scratch::new(num_wires));
+                                let spec = &nets_ref[idx];
+                                route_net(
+                                    graph,
+                                    uphill_ref,
+                                    spec,
+                                    &cost,
+                                    local_scratch,
+                                    bb_margin,
+                                    iter == 0,
+                                )
+                                .ok_or(RouteError::Unroutable(spec.id, iter + 1))
+                            })
+                            .collect()
+                    })
+                } else {
+                    batch
+                        .iter()
+                        .map(|&idx| {
+                            let spec = &nets_ref[idx];
+                            route_net(
+                                graph,
+                                uphill_ref,
+                                spec,
+                                &cost,
+                                &mut self.scratch,
+                                bb_margin,
+                                iter == 0,
+                            )
+                            .ok_or(RouteError::Unroutable(spec.id, iter + 1))
+                        })
+                        .collect()
+                };
+
+                // Commit in deterministic batch order; if a net touches any wire already
+                // claimed by an earlier net in the SAME batch, replay it serially so there
+                // are zero intra-batch collisions!
+                cur_batch_stamp = cur_batch_stamp.wrapping_add(1);
+                if cur_batch_stamp == 0 {
+                    batch_wire_stamp.fill(0);
+                    cur_batch_stamp = 1;
+                }
+                for (&idx, res) in batch.iter().zip(results) {
+                    let spec = &nets[idx];
+                    let pips = res?;
+                    let used = net_used_wires(graph, spec.drv, &pips);
+                    let collided_in_batch = used
+                        .iter()
+                        .any(|w| batch_wire_stamp[w.0 as usize] == cur_batch_stamp);
+                    if collided_in_batch {
+                        self.state.reroute(
+                            graph,
+                            self.uphill_graph.as_ref(),
+                            &self.delay_table,
+                            spec,
+                            pres_fac_fp,
+                            crit_cap,
+                            &mut self.scratch,
+                            iter,
+                        )?;
+                        if let Some(ws) = self.state.net_wires.get(&spec.id) {
+                            for &w in ws {
+                                batch_wire_stamp[w.0 as usize] = cur_batch_stamp;
+                            }
+                        }
+                    } else {
+                        for &w in &used {
+                            batch_wire_stamp[w.0 as usize] = cur_batch_stamp;
+                        }
+                        self.state.commit(graph, spec, pips);
+                    }
+                }
+            }
+
+            // Accumulate parallel worker pop/edge counters.
+            for slot in &worker_scratches {
+                if let Some(ref mut s) = *slot.lock().unwrap() {
+                    parallel_pops += s.heap_pops;
+                    parallel_relaxed += s.edges_relaxed;
+                    s.heap_pops = 0;
+                    s.edges_relaxed = 0;
+                }
+            }
+
+            let overused = self.state.update_history();
+            if overused == 0 {
                 pr.net_pips = std::mem::take(&mut self.state.staged_pips);
-                let quad_pops: u64 = self
-                    .quad_scratches
-                    .iter()
-                    .flatten()
-                    .map(|q| q.heap_pops)
-                    .sum();
-                let quad_relaxed: u64 = self
-                    .quad_scratches
-                    .iter()
-                    .flatten()
-                    .map(|q| q.edges_relaxed)
-                    .sum();
                 self.last_stats = RouteStats {
                     iterations: iter + 1,
-                    heap_pops: self.scratch.heap_pops + quad_pops,
-                    edges_relaxed: self.scratch.edges_relaxed + quad_relaxed,
+                    heap_pops: self.scratch.heap_pops + parallel_pops,
+                    edges_relaxed: self.scratch.edges_relaxed + parallel_relaxed,
                     nets_routed: routed_count,
                 };
                 return Ok(());
@@ -1479,14 +1822,11 @@ impl RouterCtx {
             pres_fac_fp = pres_fac_fp.saturating_mul(3) / 2;
         }
 
-        let bad = quad_bins
+        let bad = nets
             .iter()
-            .flatten()
-            .chain(crossing.iter())
             .find(|s| self.state.needs_reroute(s.id))
-            .map(|s| s.id)
-            .or(first_net)
-            .unwrap_or(NetId(0));
+            .or_else(|| nets.first())
+            .map_or(NetId(0), |s| s.id);
         Err(RouteError::Unroutable(bad, max_iters))
     }
 
@@ -1572,6 +1912,7 @@ impl RouterCtx {
                     if self.state.needs_reroute(spec.id) {
                         self.state.reroute(
                             &graph,
+                            self.uphill_graph.as_ref(),
                             &self.delay_table,
                             spec,
                             pres_fac_fp,
@@ -1588,6 +1929,7 @@ impl RouterCtx {
                     if self.state.needs_reroute(spec.id) {
                         self.state.reroute(
                             &graph,
+                            self.uphill_graph.as_ref(),
                             &self.delay_table,
                             spec,
                             pres_fac_fp,

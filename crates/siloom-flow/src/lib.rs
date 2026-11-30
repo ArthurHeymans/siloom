@@ -542,24 +542,87 @@ pub fn place_route_and_refine(
                 &report.net_criticality,
                 700,
             );
-            if router_ctx
-                .route_with_sink_criticality_and_free_pins(
-                    view,
-                    arch,
-                    &cand_packed,
-                    &mut cand_pr,
-                    &report.net_criticality,
-                    route_sink_crit,
-                    &cand_free_pins,
-                    32,
-                    parallel,
-                )
-                .is_ok()
-                && {
-                    let chosen = router_ctx.take_pin_moves();
-                    let _ = pin_swapper.apply_chosen_pin_moves(&mut cand_packed, &chosen);
-                    archcheck(view, arch, &cand_packed, &cand_pr).is_ok()
+            // Try incremental routing first when TD placement moved only a small subset of cells:
+            // retain unaffected trees from `best_pr` and reroute only nets incident to moved cells
+            // or remapped physical pins, falling back to a full route if needed.
+            let mut dirty_cells: std::collections::BTreeSet<siloom_ir::CellId> =
+                std::collections::BTreeSet::new();
+            for (&cid, &bel) in &cand_pr.cell_to_bel {
+                if best_pr.cell_to_bel.get(&cid) != Some(&bel) {
+                    dirty_cells.insert(cid);
                 }
+            }
+            for ((cid, port), phys) in &cand_packed.pin_map {
+                if best_packed.pin_map.get(&(*cid, port.clone())) != Some(phys) {
+                    dirty_cells.insert(*cid);
+                }
+            }
+            for ((cid, port), phys) in &best_packed.pin_map {
+                if cand_packed.pin_map.get(&(*cid, port.clone())) != Some(phys) {
+                    dirty_cells.insert(*cid);
+                }
+            }
+            let dirty_nets: Vec<NetId> = cand_packed
+                .netlist
+                .nets
+                .iter()
+                .filter(|net| {
+                    net.driver
+                        .as_ref()
+                        .is_some_and(|d| dirty_cells.contains(&d.cell))
+                        || net.users.iter().any(|u| dirty_cells.contains(&u.cell))
+                })
+                .map(|net| net.id)
+                .collect();
+            let mut routed_ok = false;
+            if !dirty_nets.is_empty() && dirty_nets.len() * 4 < cand_packed.netlist.nets.len() {
+                let dirty_set: std::collections::BTreeSet<NetId> =
+                    dirty_nets.iter().copied().collect();
+                let mut inc_pr = cand_pr.clone();
+                for (&nid, pips) in &best_pr.net_pips {
+                    if !dirty_set.contains(&nid) {
+                        inc_pr.net_pips.insert(nid, pips.clone());
+                    }
+                }
+                if router_ctx
+                    .reroute_nets(
+                        view,
+                        arch,
+                        &cand_packed,
+                        &mut inc_pr,
+                        &dirty_nets,
+                        &report.net_criticality,
+                        route_sink_crit,
+                        24,
+                    )
+                    .is_ok()
+                    && archcheck(view, arch, &cand_packed, &inc_pr).is_ok()
+                {
+                    cand_pr = inc_pr;
+                    routed_ok = true;
+                }
+            }
+            if !routed_ok {
+                routed_ok = router_ctx
+                    .route_with_sink_criticality_and_free_pins(
+                        view,
+                        arch,
+                        &cand_packed,
+                        &mut cand_pr,
+                        &report.net_criticality,
+                        route_sink_crit,
+                        &cand_free_pins,
+                        32,
+                        parallel,
+                    )
+                    .is_ok()
+                    && {
+                        let chosen = router_ctx.take_pin_moves();
+                        let _ = pin_swapper.apply_chosen_pin_moves(&mut cand_packed, &chosen);
+                        archcheck(view, arch, &cand_packed, &cand_pr).is_ok()
+                    };
+            }
+            if routed_ok
                 && let Ok(mut cand_report) =
                     sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
             {
