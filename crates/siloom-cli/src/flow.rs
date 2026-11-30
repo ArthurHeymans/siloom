@@ -836,6 +836,31 @@ pub fn place_route_and_refine(
     })
 }
 
+/// Estimate a device-calibrated LUT + local interconnect stage delay (ps) for
+/// `--phys-remap` cut mapping from `arch` cell arcs and `DelayTable`.
+fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &TechLibrary) -> i32 {
+    const LUT_INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
+    let Some(spec) = lib.luts.iter().max_by_key(|s| s.arity) else {
+        return 800;
+    };
+    let n = spec.arity.min(LUT_INPUTS.len());
+    if n == 0 {
+        return 800;
+    }
+    let avg_lut_ps: i64 = LUT_INPUTS[..n]
+        .iter()
+        .map(|p| i64::from(arch.cell_delay(spec.kind, p, spec.output_port).max.0))
+        .sum::<i64>()
+        / (n as i64);
+    let dt = siloom_physdb::DelayTable::build(view);
+    let hop_ps = i64::from(dt.est_delay_ps(
+        siloom_physdb::TileCoord { x: 0, y: 0 },
+        siloom_physdb::TileCoord { x: 1, y: 1 },
+    ));
+    let total = avg_lut_ps + hop_ps;
+    if total > 0 { total as i32 } else { 800 }
+}
+
 /// Optional post-PnR critical-cone physical LUT remapping (`--phys-remap`).
 #[allow(clippy::too_many_arguments)]
 pub fn maybe_phys_remap(
@@ -853,11 +878,12 @@ pub fn maybe_phys_remap(
     if !opt.phys_remap {
         return Ok(false);
     }
+    let stage_delay_ps = estimate_lut_stage_delay_ps(view, arch, lib);
     let mut remapped_nl = orig_nl.clone();
     let changed = PhysicalLutRemapper::default()
         .with_library(lib.clone())
         .with_threshold(850)
-        .with_lut_delay_ps(950)
+        .with_lut_delay_ps(stage_delay_ps)
         .remap_critical_cones(&mut remapped_nl, &outcome.report)?;
     if !changed {
         return Ok(false);

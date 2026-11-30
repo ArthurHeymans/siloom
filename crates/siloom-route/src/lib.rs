@@ -456,17 +456,29 @@ struct CostModel<'a> {
 
 impl CostModel<'_> {
     #[inline]
+    fn cong_floor_ps(&self) -> i64 {
+        (self.delay_table.lookahead_delay_ps(1, 0) / 2).max(1)
+    }
+
+    #[inline]
+    fn min_h_per_tile(&self) -> i64 {
+        (self.delay_table.lookahead_delay_ps(1, 0) / 8)
+            .max(1)
+            .saturating_mul(COST_SCALE)
+    }
+
+    #[inline]
     fn step(&self, v: WireId, base: i64, crit: i64) -> i64 {
         let delay = base.saturating_mul(COST_SCALE);
         let occ = i64::from(self.present_use[v.0 as usize]);
         let hist_raw = self.history_fp[v.0 as usize];
         let hist = COST_SCALE + hist_raw;
         let pres = COST_SCALE.saturating_add(self.pres_fac_fp.saturating_mul(occ));
-        // Only apply the 100 ps congestion floor when the wire is actually
-        // contested (`occ > 0` or historical overuse) so unoccupied 10 ps wires
-        // pay their exact delay without distortion.
+        // Only apply the device-calibrated congestion floor when the wire is
+        // actually contested (`occ > 0` or historical overuse) so unoccupied
+        // low-delay pin/output wires pay their exact delay without distortion.
         let cong_base = if occ > 0 || hist_raw > 0 {
-            base.max(100)
+            base.max(self.cong_floor_ps())
         } else {
             base
         };
@@ -713,7 +725,7 @@ fn route_net(
         // keeps paths near-optimal while cutting search pops dramatically.
         // Only genuinely critical sinks need the tighter heuristic; slack-rich
         // and high-fanout sinks route at full speed.
-        let base_h = cost.fabric_h_per_tile.max(20 * COST_SCALE);
+        let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
         let (h_per_tile, h_scale_q8) = if spec.is_clock {
             (base_h.saturating_mul(2), 0)
         } else if eff_sink_crit >= 800 {
@@ -1546,7 +1558,7 @@ impl RouterCtx {
         }
 
         // Start with a moderate present-congestion penalty (`4x`) so `crit >= 950`
-        // dirty nets can step onto low-criticality occupants' `X0`/`X2` wires while
+        // dirty nets can step onto low-criticality occupants' local wires while
         // still avoiding protected high-fanout nets (`256x` history). On `iter > 0`,
         // reroute conflicted nets least-critical first so non-critical occupants
         // vacate contested wires and critical nets keep their direct paths.
