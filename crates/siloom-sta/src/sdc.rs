@@ -1,0 +1,945 @@
+//! Fail-closed SDC subset parser and constraint data model.
+
+use serde::{Deserialize, Serialize};
+use siloom_physdb::{DelayPair, DelayPs};
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
+
+/// Selector kind preserved from `[get_ports ...]`, `[get_nets ...]`, `[get_pins ...]`,
+/// `[get_clocks ...]`, or bare identifiers.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum TargetKind {
+    #[default]
+    Any,
+    Port,
+    Net,
+    Pin,
+    Clock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockConstraint {
+    pub name: String,
+    pub target: String,
+    pub period_ps: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedClockConstraint {
+    pub name: String,
+    pub source: String,
+    #[serde(default)]
+    pub source_kind: TargetKind,
+    pub target: String,
+    #[serde(default)]
+    pub target_kind: TargetKind,
+    pub divide_by: u32,
+    pub multiply_by: u32,
+}
+
+/// One parsed `set_input_delay` or `set_output_delay` entry preserving its
+/// exact selector kind so same-name port/net aliases are resolved before
+/// merging or checking conflicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IoDelayEntry {
+    pub target: String,
+    #[serde(default)]
+    pub target_kind: TargetKind,
+    pub clock: String,
+    pub delay: DelayPair,
+    pub has_min: bool,
+    pub has_max: bool,
+}
+
+/// Typed selector used in `set_false_path` and `set_multicycle_path`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PathFilter {
+    Clock(String),
+    Port(String),
+    Net(String),
+    Cell(String),
+    Pin {
+        cell: String,
+        pin: String,
+    },
+    /// Bare identifier (not wrapped in `get_*`), matched against clocks, ports,
+    /// nets, cells, or `cell/pin` pins.
+    Any(String),
+}
+
+impl PathFilter {
+    /// Specificity rank for multicycle precedence (higher = more specific).
+    pub(crate) fn specificity(&self) -> u8 {
+        match self {
+            Self::Pin { .. } => 4,
+            Self::Cell(_) | Self::Net(_) | Self::Port(_) => 3,
+            Self::Any(_) => 2,
+            Self::Clock(_) => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExceptionKind {
+    FalsePath,
+    MulticycleSetup(u32),
+    MulticycleHold(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathException {
+    pub from: Vec<PathFilter>,
+    pub to: Vec<PathFilter>,
+    pub kind: ExceptionKind,
+}
+
+/// Explicitly supported SDC subset (fail-closed on unsupported commands/flags).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdcConstraints {
+    pub clocks: BTreeMap<String, ClockConstraint>,
+    pub input_delays_ps: BTreeMap<String, DelayPair>,
+    pub output_delays_ps: BTreeMap<String, DelayPair>,
+    #[serde(default)]
+    pub clock_target_kinds: BTreeMap<String, TargetKind>,
+    #[serde(default)]
+    pub input_delay_entries: Vec<IoDelayEntry>,
+    #[serde(default)]
+    pub output_delay_entries: Vec<IoDelayEntry>,
+    #[serde(default)]
+    pub generated_clocks: BTreeMap<String, GeneratedClockConstraint>,
+    /// Each entry corresponds to one `set_clock_groups -asynchronous` command
+    /// and holds its list of `-group` clock sets.
+    #[serde(default)]
+    pub async_clock_groups: Vec<Vec<BTreeSet<String>>>,
+    /// Path exceptions (`set_false_path`, `set_multicycle_path`) in declaration order.
+    #[serde(default)]
+    pub exceptions: Vec<PathException>,
+}
+
+#[derive(Debug, Error)]
+pub enum SdcError {
+    #[error("unsupported SDC command `{0}` (failing loudly per contract)")]
+    UnsupportedCommand(String),
+    #[error("malformed SDC line: `{0}`")]
+    Malformed(String),
+    #[error("invalid clock period `{0}` ns (must be finite and > 0)")]
+    InvalidPeriod(f64),
+    #[error("invalid delay value `{0}` ns (must be finite and within i32 ps range)")]
+    InvalidDelay(f64),
+    #[error("wildcard patterns are not supported in SDC selector `{0}`")]
+    UnsupportedWildcard(String),
+    #[error("conflicting SDC constraint: {0}")]
+    Conflict(String),
+}
+
+/// Logical lines after joining `\` continuations and stripping `#` comments.
+fn preprocess_lines(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for raw in src.lines() {
+        let trimmed_end = raw.trim_end();
+        if let Some(prefix) = trimmed_end.strip_suffix('\\') {
+            current.push_str(prefix);
+            current.push(' ');
+        } else {
+            current.push_str(raw);
+            let stripped = strip_comment(&current);
+            let clean = stripped.trim();
+            if !clean.is_empty() {
+                out.push(clean.to_owned());
+            }
+            current.clear();
+        }
+    }
+    if !current.trim().is_empty() {
+        let stripped = strip_comment(&current);
+        let clean = stripped.trim();
+        if !clean.is_empty() {
+            out.push(clean.to_owned());
+        }
+    }
+    out
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' if brace_depth == 0 => in_quotes = !in_quotes,
+            '{' if !in_quotes => brace_depth += 1,
+            '}' if !in_quotes && brace_depth > 0 => brace_depth -= 1,
+            '[' if !in_quotes && brace_depth == 0 => bracket_depth += 1,
+            ']' if !in_quotes && brace_depth == 0 && bracket_depth > 0 => bracket_depth -= 1,
+            '#' if !in_quotes && brace_depth == 0 && bracket_depth == 0 => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Tokenize one SDC line, keeping `[...]`, `{...}`, and `"..."` grouped.
+fn tokenize_line(line: &str) -> Result<Vec<String>, SdcError> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        match ch {
+            '[' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                let mut depth = 0usize;
+                let mut buf = String::new();
+                for c in chars.by_ref() {
+                    buf.push(c);
+                    match c {
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if depth != 0 {
+                    return Err(SdcError::Malformed(line.to_owned()));
+                }
+                tokens.push(buf);
+            }
+            '{' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                let mut depth = 0usize;
+                let mut buf = String::new();
+                for c in chars.by_ref() {
+                    buf.push(c);
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if depth != 0 {
+                    return Err(SdcError::Malformed(line.to_owned()));
+                }
+                tokens.push(buf);
+            }
+            '"' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                chars.next();
+                let mut buf = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '"' {
+                        closed = true;
+                        break;
+                    }
+                    buf.push(c);
+                }
+                if !closed {
+                    return Err(SdcError::Malformed(line.to_owned()));
+                }
+                tokens.push(buf);
+            }
+            ']' | '}' => return Err(SdcError::Malformed(line.to_owned())),
+            _ => {
+                cur.push(ch);
+                chars.next();
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
+fn validate_selector_name(name: &str, line: &str) -> Result<(), SdcError> {
+    if name.is_empty() {
+        return Err(SdcError::Malformed(line.to_owned()));
+    }
+    if name.contains('*') || name.contains('?') {
+        return Err(SdcError::UnsupportedWildcard(name.to_owned()));
+    }
+    // Reject nested Tcl command substitutions or braces inside selector names.
+    // Allow bus bit selects like `data[0]`, but reject whitespace inside `[...]`
+    // or tokens starting with `[` / `{` or containing `{` / `}`.
+    if name.starts_with('[') || name.contains('{') || name.contains('}') {
+        return Err(SdcError::Malformed(line.to_owned()));
+    }
+    if let Some(lbr) = name.find('[') {
+        let rest = &name[lbr + 1..];
+        let Some(rbr) = rest.find(']') else {
+            return Err(SdcError::Malformed(line.to_owned()));
+        };
+        let inside = &rest[..rbr];
+        // Only plain integer bus indices like `bus[0]` are valid inside a name.
+        if inside.is_empty() || !inside.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+        if rest[rbr + 1..].contains('[') || rest[rbr + 1..].contains(']') {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+    } else if name.contains(']') {
+        return Err(SdcError::Malformed(line.to_owned()));
+    }
+    Ok(())
+}
+
+/// Extract one or more names from a bare token, `{a b}`, or `"a"`.
+fn parse_name_list(tok: &str, line: &str) -> Result<Vec<String>, SdcError> {
+    let trimmed = tok.trim();
+    if trimmed.starts_with('[') {
+        // Nested Tcl command substitution like `[get_ports [get_nets foo]]` is unsupported.
+        return Err(SdcError::Malformed(line.to_owned()));
+    }
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        if inner.contains('{') || inner.contains('}') {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+        let items: Vec<String> = inner
+            .split_whitespace()
+            .map(|s| s.trim_matches('"').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if items.is_empty() {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+        for item in &items {
+            validate_selector_name(item, line)?;
+        }
+        Ok(items)
+    } else {
+        let clean = trimmed.trim_matches('"');
+        validate_selector_name(clean, line)?;
+        Ok(vec![clean.to_owned()])
+    }
+}
+
+/// Parse a `[get_* ...]` query into `(query_cmd, names)`.
+fn parse_bracket_query(tok: &str, line: &str) -> Result<(String, Vec<String>), SdcError> {
+    let inner = tok
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?
+        .trim();
+    let parts = tokenize_line(inner)?;
+    if parts.len() < 2 {
+        return Err(SdcError::Malformed(line.to_owned()));
+    }
+    let cmd = parts[0].as_str();
+    if !matches!(
+        cmd,
+        "get_nets" | "get_ports" | "get_pins" | "get_cells" | "get_clocks"
+    ) {
+        return Err(SdcError::UnsupportedCommand(cmd.to_owned()));
+    }
+    let mut names = Vec::new();
+    for arg in &parts[1..] {
+        if arg.starts_with('-') {
+            return Err(SdcError::UnsupportedCommand(format!("{cmd} {arg}")));
+        }
+        names.extend(parse_name_list(arg, line)?);
+    }
+    if names.is_empty() {
+        return Err(SdcError::Malformed(line.to_owned()));
+    }
+    Ok((cmd.to_owned(), names))
+}
+
+fn query_cmd_to_target_kind(cmd: &str) -> TargetKind {
+    match cmd {
+        "get_ports" => TargetKind::Port,
+        "get_nets" => TargetKind::Net,
+        "get_pins" => TargetKind::Pin,
+        "get_clocks" => TargetKind::Clock,
+        _ => TargetKind::Any,
+    }
+}
+
+fn parse_single_target(
+    tok: &str,
+    allowed_queries: &[&str],
+    line: &str,
+) -> Result<(TargetKind, String), SdcError> {
+    let (kind, list) = parse_target_list(tok, allowed_queries, line)?;
+    if list.len() != 1 {
+        return Err(SdcError::Malformed(line.to_owned()));
+    }
+    Ok((kind, list.into_iter().next().unwrap()))
+}
+
+fn parse_target_list(
+    tok: &str,
+    allowed_queries: &[&str],
+    line: &str,
+) -> Result<(TargetKind, Vec<String>), SdcError> {
+    if tok.starts_with('[') {
+        let (cmd, names) = parse_bracket_query(tok, line)?;
+        if !allowed_queries.contains(&cmd.as_str()) {
+            return Err(SdcError::UnsupportedCommand(cmd));
+        }
+        Ok((query_cmd_to_target_kind(&cmd), names))
+    } else {
+        Ok((TargetKind::Any, parse_name_list(tok, line)?))
+    }
+}
+
+fn parse_pin_spec(raw: &str, line: &str) -> Result<PathFilter, SdcError> {
+    let Some((cell, pin)) = raw.rsplit_once('/') else {
+        return Err(SdcError::Malformed(line.to_owned()));
+    };
+    if cell.is_empty() || pin.is_empty() {
+        return Err(SdcError::Malformed(line.to_owned()));
+    }
+    Ok(PathFilter::Pin {
+        cell: cell.to_owned(),
+        pin: pin.to_owned(),
+    })
+}
+
+fn parse_path_filters(tok: &str, line: &str) -> Result<Vec<PathFilter>, SdcError> {
+    if tok.starts_with('[') {
+        let (cmd, names) = parse_bracket_query(tok, line)?;
+        let mut filters = Vec::with_capacity(names.len());
+        for name in names {
+            let f = match cmd.as_str() {
+                "get_clocks" => PathFilter::Clock(name),
+                "get_ports" => PathFilter::Port(name),
+                "get_nets" => PathFilter::Net(name),
+                "get_cells" => PathFilter::Cell(name),
+                "get_pins" => parse_pin_spec(&name, line)?,
+                _ => return Err(SdcError::UnsupportedCommand(cmd)),
+            };
+            filters.push(f);
+        }
+        Ok(filters)
+    } else {
+        let names = parse_name_list(tok, line)?;
+        Ok(names.into_iter().map(PathFilter::Any).collect())
+    }
+}
+
+fn ns_to_ps_checked(ns: f64) -> Result<i32, SdcError> {
+    if !ns.is_finite() {
+        return Err(SdcError::InvalidDelay(ns));
+    }
+    let ps = (ns * 1000.0).round();
+    if ps < f64::from(i32::MIN) || ps > f64::from(i32::MAX) {
+        return Err(SdcError::InvalidDelay(ns));
+    }
+    Ok(ps as i32)
+}
+
+fn parse_period_ps(raw: &str, line: &str) -> Result<i32, SdcError> {
+    let parsed: f64 = raw
+        .parse()
+        .map_err(|_| SdcError::Malformed(line.to_owned()))?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(SdcError::InvalidPeriod(parsed));
+    }
+    let ps = (parsed * 1000.0).round();
+    if ps < 1.0 || ps > f64::from(i32::MAX) {
+        return Err(SdcError::InvalidPeriod(parsed));
+    }
+    Ok(ps as i32)
+}
+
+impl SdcConstraints {
+    /// Parse the supported SDC subset:
+    /// - `create_clock -period <ns> [-name <n>] <target>`
+    /// - `create_generated_clock -source <src> [-divide_by <d>] [-multiply_by <m>] [-name <n>] <target>`
+    /// - `set_input_delay -clock <clk> [-min] [-max] <ns> <target>`
+    /// - `set_output_delay -clock <clk> [-min] [-max] <ns> <target>`
+    /// - `set_clock_groups -asynchronous -group <clks> [-group <clks> ...]`
+    /// - `set_false_path [-from <objs>] [-to <objs>]`
+    /// - `set_multicycle_path [-setup | -hold] [-from <objs>] [-to <objs>] <n>`
+    ///
+    /// Fails loudly on any unsupported command, flag, wildcard, nested Tcl, or malformed input.
+    pub fn parse_subset(src: &str) -> Result<Self, SdcError> {
+        let mut out = Self::default();
+        for line in preprocess_lines(src) {
+            let toks = tokenize_line(&line)?;
+            if toks.is_empty() {
+                continue;
+            }
+            match toks[0].as_str() {
+                "create_clock" => out.parse_create_clock(&toks, &line)?,
+                "create_generated_clock" => out.parse_create_generated_clock(&toks, &line)?,
+                "set_input_delay" => out.parse_io_delay(&toks, &line, true)?,
+                "set_output_delay" => out.parse_io_delay(&toks, &line, false)?,
+                "set_clock_groups" => out.parse_clock_groups(&toks, &line)?,
+                "set_false_path" => out.parse_false_path(&toks, &line)?,
+                "set_multicycle_path" => out.parse_multicycle_path(&toks, &line)?,
+                other => return Err(SdcError::UnsupportedCommand(other.to_owned())),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_create_clock(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+        let mut period_ps: Option<i32> = None;
+        let mut name: Option<String> = None;
+        let mut target: Option<(TargetKind, String)> = None;
+        let mut i = 1;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "-period" => {
+                    if period_ps.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    period_ps = Some(parse_period_ps(v, line)?);
+                }
+                "-name" => {
+                    if name.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    let (_, clean) = parse_single_target(v, &[], line)?;
+                    name = Some(clean);
+                }
+                other if other.starts_with('-') => {
+                    return Err(SdcError::UnsupportedCommand(format!(
+                        "create_clock {other}"
+                    )));
+                }
+                other => {
+                    if target.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    target = Some(parse_single_target(
+                        other,
+                        &["get_nets", "get_ports", "get_pins"],
+                        line,
+                    )?);
+                }
+            }
+            i += 1;
+        }
+        let period_ps = period_ps.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let (tgt_kind, tgt) = target.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let clk_name = name.unwrap_or_else(|| tgt.clone());
+        if self.clocks.contains_key(&clk_name) || self.generated_clocks.contains_key(&clk_name) {
+            return Err(SdcError::Conflict(format!(
+                "duplicate clock name `{clk_name}`"
+            )));
+        }
+        self.clock_target_kinds.insert(clk_name.clone(), tgt_kind);
+        self.clocks.insert(
+            clk_name.clone(),
+            ClockConstraint {
+                name: clk_name,
+                target: tgt,
+                period_ps,
+            },
+        );
+        Ok(())
+    }
+
+    fn parse_create_generated_clock(
+        &mut self,
+        toks: &[String],
+        line: &str,
+    ) -> Result<(), SdcError> {
+        let mut source: Option<(TargetKind, String)> = None;
+        let mut divide_by: Option<u32> = None;
+        let mut multiply_by: Option<u32> = None;
+        let mut name: Option<String> = None;
+        let mut target: Option<(TargetKind, String)> = None;
+        let mut i = 1;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "-source" => {
+                    if source.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    source = Some(parse_single_target(
+                        v,
+                        &["get_nets", "get_ports", "get_pins"],
+                        line,
+                    )?);
+                }
+                "-divide_by" => {
+                    if divide_by.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    let d: u32 = v
+                        .parse()
+                        .map_err(|_| SdcError::Malformed(line.to_owned()))?;
+                    if d == 0 {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    divide_by = Some(d);
+                }
+                "-multiply_by" => {
+                    if multiply_by.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    let m: u32 = v
+                        .parse()
+                        .map_err(|_| SdcError::Malformed(line.to_owned()))?;
+                    if m == 0 {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    multiply_by = Some(m);
+                }
+                "-name" => {
+                    if name.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    let (_, clean) = parse_single_target(v, &[], line)?;
+                    name = Some(clean);
+                }
+                other if other.starts_with('-') => {
+                    return Err(SdcError::UnsupportedCommand(format!(
+                        "create_generated_clock {other}"
+                    )));
+                }
+                other => {
+                    if target.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    target = Some(parse_single_target(
+                        other,
+                        &["get_nets", "get_ports", "get_pins"],
+                        line,
+                    )?);
+                }
+            }
+            i += 1;
+        }
+        if divide_by.is_none() && multiply_by.is_none() {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+        let (src_kind, src) = source.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let (tgt_kind, tgt) = target.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let clk_name = name.unwrap_or_else(|| tgt.clone());
+        if self.clocks.contains_key(&clk_name) || self.generated_clocks.contains_key(&clk_name) {
+            return Err(SdcError::Conflict(format!(
+                "duplicate clock name `{clk_name}`"
+            )));
+        }
+        self.generated_clocks.insert(
+            clk_name.clone(),
+            GeneratedClockConstraint {
+                name: clk_name,
+                source: src,
+                source_kind: src_kind,
+                target: tgt,
+                target_kind: tgt_kind,
+                divide_by: divide_by.unwrap_or(1),
+                multiply_by: multiply_by.unwrap_or(1),
+            },
+        );
+        Ok(())
+    }
+
+    fn parse_io_delay(
+        &mut self,
+        toks: &[String],
+        line: &str,
+        is_input: bool,
+    ) -> Result<(), SdcError> {
+        let cmd = if is_input {
+            "set_input_delay"
+        } else {
+            "set_output_delay"
+        };
+        let mut clock: Option<String> = None;
+        let mut flag_min = false;
+        let mut flag_max = false;
+        let mut delay_ps: Option<i32> = None;
+        let mut targets: Option<(TargetKind, Vec<String>)> = None;
+        let mut i = 1;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "-clock" => {
+                    if clock.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    let (_, clk_name) = parse_single_target(v, &["get_clocks"], line)?;
+                    clock = Some(clk_name);
+                }
+                "-min" => {
+                    if flag_min {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    flag_min = true;
+                }
+                "-max" => {
+                    if flag_max {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    flag_max = true;
+                }
+                other
+                    if other.starts_with('-')
+                        && !(delay_ps.is_none() && other.parse::<f64>().is_ok()) =>
+                {
+                    return Err(SdcError::UnsupportedCommand(format!("{cmd} {other}")));
+                }
+                other => {
+                    if delay_ps.is_none() {
+                        let parsed: f64 = other
+                            .parse()
+                            .map_err(|_| SdcError::Malformed(line.to_owned()))?;
+                        delay_ps = Some(ns_to_ps_checked(parsed)?);
+                    } else if targets.is_none() {
+                        targets = Some(parse_target_list(other, &["get_ports", "get_nets"], line)?);
+                    } else {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                }
+            }
+            i += 1;
+        }
+        let clk = clock.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let val = delay_ps.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let (tgt_kind, tgts) = targets.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let set_min = flag_min || !flag_max;
+        let set_max = flag_max || !flag_min;
+
+        let (delays_map, entries_vec) = if is_input {
+            (&mut self.input_delays_ps, &mut self.input_delay_entries)
+        } else {
+            (&mut self.output_delays_ps, &mut self.output_delay_entries)
+        };
+
+        for tgt in tgts {
+            let mut pair = DelayPair::default();
+            if set_min {
+                pair.min = DelayPs(val);
+            }
+            if set_max {
+                pair.max = DelayPs(val);
+            }
+            entries_vec.push(IoDelayEntry {
+                target: tgt.clone(),
+                target_kind: tgt_kind,
+                clock: clk.clone(),
+                delay: pair,
+                has_min: set_min,
+                has_max: set_max,
+            });
+            let map_entry = delays_map.entry(tgt).or_default();
+            if set_min {
+                map_entry.min = DelayPs(val);
+            }
+            if set_max {
+                map_entry.max = DelayPs(val);
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_clock_groups(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+        let mut is_async = false;
+        let mut groups: Vec<BTreeSet<String>> = Vec::new();
+        let mut i = 1;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "-asynchronous" => {
+                    if is_async {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    is_async = true;
+                }
+                "-group" => {
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    let (_, names) = parse_target_list(v, &["get_clocks"], line)?;
+                    let set: BTreeSet<String> = names.into_iter().collect();
+                    groups.push(set);
+                }
+                other if other.starts_with('-') => {
+                    return Err(SdcError::UnsupportedCommand(format!(
+                        "set_clock_groups {other}"
+                    )));
+                }
+                _ => return Err(SdcError::Malformed(line.to_owned())),
+            }
+            i += 1;
+        }
+        if !is_async || groups.is_empty() {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+        self.async_clock_groups.push(groups);
+        Ok(())
+    }
+
+    fn parse_false_path(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+        let mut from: Vec<PathFilter> = Vec::new();
+        let mut to: Vec<PathFilter> = Vec::new();
+        let mut has_from = false;
+        let mut has_to = false;
+        let mut i = 1;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "-from" => {
+                    if has_from {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    has_from = true;
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    from = parse_path_filters(v, line)?;
+                }
+                "-to" => {
+                    if has_to {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    has_to = true;
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    to = parse_path_filters(v, line)?;
+                }
+                other if other.starts_with('-') => {
+                    return Err(SdcError::UnsupportedCommand(format!(
+                        "set_false_path {other}"
+                    )));
+                }
+                _ => return Err(SdcError::Malformed(line.to_owned())),
+            }
+            i += 1;
+        }
+        if !has_from && !has_to {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+        self.exceptions.push(PathException {
+            from,
+            to,
+            kind: ExceptionKind::FalsePath,
+        });
+        Ok(())
+    }
+
+    fn parse_multicycle_path(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+        let mut is_setup = false;
+        let mut is_hold = false;
+        let mut from: Vec<PathFilter> = Vec::new();
+        let mut to: Vec<PathFilter> = Vec::new();
+        let mut has_from = false;
+        let mut has_to = false;
+        let mut multiplier: Option<u32> = None;
+        let mut i = 1;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "-setup" => {
+                    if is_setup || is_hold {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    is_setup = true;
+                }
+                "-hold" => {
+                    if is_setup || is_hold {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    is_hold = true;
+                }
+                "-from" => {
+                    if has_from {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    has_from = true;
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    from = parse_path_filters(v, line)?;
+                }
+                "-to" => {
+                    if has_to {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    has_to = true;
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    to = parse_path_filters(v, line)?;
+                }
+                other if other.starts_with('-') => {
+                    return Err(SdcError::UnsupportedCommand(format!(
+                        "set_multicycle_path {other}"
+                    )));
+                }
+                other => {
+                    if multiplier.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    let m: u32 = other
+                        .parse()
+                        .map_err(|_| SdcError::Malformed(line.to_owned()))?;
+                    multiplier = Some(m);
+                }
+            }
+            i += 1;
+        }
+        let mult = multiplier.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let kind = if is_hold {
+            ExceptionKind::MulticycleHold(mult)
+        } else {
+            if mult == 0 {
+                return Err(SdcError::Malformed(line.to_owned()));
+            }
+            ExceptionKind::MulticycleSetup(mult)
+        };
+        self.exceptions.push(PathException { from, to, kind });
+        Ok(())
+    }
+}
