@@ -1,0 +1,361 @@
+//! Gowin `Arch` timing/legality implementation, primitive predicates, and tech library.
+
+use crate::device::GowinDb;
+use crate::legality::{
+    check_gowin_move_legality, check_gowin_placement_legality, is_registered_dsp,
+};
+use crate::pack::parse_int_param;
+use crate::timing::GowinTiming;
+use siloom_ir::{CellId, Netlist};
+use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileBelIndex};
+use std::collections::BTreeMap;
+
+pub fn is_gowin_dff(kind: &str) -> bool {
+    matches!(
+        kind,
+        "DFF"
+            | "DFFE"
+            | "DFFR"
+            | "DFFRE"
+            | "DFFS"
+            | "DFFSE"
+            | "DFFC"
+            | "DFFCE"
+            | "DFFP"
+            | "DFFPE"
+            | "DFFN"
+            | "DFFNE"
+            | "DFFNR"
+            | "DFFNRE"
+            | "DFFNS"
+            | "DFFNSE"
+            | "DFFNC"
+            | "DFFNCE"
+            | "DFFNP"
+            | "DFFNPE"
+    )
+}
+
+/// `z` of `ALU0` (ALUs occupy `z = 30..=35`, one per slice `0..6`).
+pub const ALU0_Z: u16 = 30;
+/// Number of ALU-capable slices per CLU tile.
+pub const ALUS_PER_TILE: usize = 6;
+/// `z` of `BUFG0` (matches nextpnr `gowin_arch_gen.py` `BUFG_Z = 76`).
+pub const BUFG_Z: u16 = 76;
+/// `z` of `BSRAM` BELs (matches nextpnr `gowin_arch_gen.py` `BSRAM_Z = 100`).
+pub const BSRAM_Z: u16 = 100;
+/// `z` of `OSC*` BELs (matches nextpnr `gowin_arch_gen.py` `OSC_Z = 274`).
+pub const OSC_Z: u16 = 274;
+/// `z` of `PLL` (`rPLL`/`PLLVR`/`PLLA`) BELs (matches nextpnr `gowin_arch_gen.py` `PLL_Z = 275`).
+pub const PLL_Z: u16 = 275;
+/// `z` of GW5A `PINCFG` BEL.
+pub const PINCFG_Z: u16 = 903;
+/// Base `z` of DSP multiplier BELs (`MULT18X18_0_0_Z = 520` in nextpnr `gowin_arch_gen.py`).
+pub const DSP_BASE_Z: u16 = 520;
+
+pub fn is_gowin_osc(kind: &str) -> bool {
+    matches!(
+        kind,
+        "OSC" | "OSCZ" | "OSCH" | "OSCF" | "OSCW" | "OSCO" | "OSCA"
+    )
+}
+
+pub fn is_gowin_dsp(kind: &str) -> bool {
+    matches!(kind, "MULT9X9" | "MULT18X18" | "MULTALU18X18")
+}
+
+pub(crate) fn is_gowin_lut(kind: &str) -> bool {
+    matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4")
+}
+
+/// Wide-LUT level of a `MUX2_LUT5..8` cell kind.
+pub fn gowin_mux_level(kind: &str) -> Option<u8> {
+    match kind {
+        "MUX2_LUT5" => Some(5),
+        "MUX2_LUT6" => Some(6),
+        "MUX2_LUT7" => Some(7),
+        "MUX2_LUT8" => Some(8),
+        _ => None,
+    }
+}
+
+/// Technology library descriptor for Gowin primitives (`LUT1..4`, `DFF*`,
+/// `IBUF`/`OBUF`, `VCC`/`GND`) so `siloom-synth` stays architecture-agnostic.
+pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
+    siloom_synth::TechLibrary::generic()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GowinArch {
+    pub timing: GowinTiming,
+}
+
+impl GowinArch {
+    /// Construct a `GowinArch` loaded with the device's speed-grade timing table.
+    pub fn from_device(db: &dyn GowinDb) -> Self {
+        Self {
+            timing: db.timing().clone(),
+        }
+    }
+}
+
+impl Arch for GowinArch {
+    fn name(&self) -> &str {
+        "gowin"
+    }
+    fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        let kind = netlist.interner.resolve(cell.kind);
+        matches!(
+            kind,
+            "IBUF"
+                | "OBUF"
+                | "IOBUF"
+                | "TBUF"
+                | "SP"
+                | "SPX9"
+                | "SDP"
+                | "SDPB"
+                | "SDPX9B"
+                | "DP"
+                | "DPB"
+                | "DPX9B"
+                | "rPLL"
+                | "PLLVR"
+                | "PLLA"
+        ) || is_gowin_dff(kind)
+            || is_gowin_osc(kind)
+            || (is_gowin_dsp(kind) && is_registered_dsp(cell))
+    }
+    fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        matches!(
+            netlist.interner.resolve(cell.kind),
+            "IBUF" | "OBUF" | "IOBUF" | "TBUF"
+        )
+    }
+    fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
+        matches!(
+            port,
+            "CLK" | "CLKA" | "CLKB" | "CLKIN" | "CLKFB" | "CLK0" | "CLK1" | "CLK2" | "CLK3"
+        )
+    }
+    fn generated_clocks(
+        &self,
+        cell_kind: &str,
+        params: &BTreeMap<String, String>,
+    ) -> Vec<(&'static str, &'static str, u64, u64)> {
+        if cell_kind == "PLLA" {
+            if let Some(fb) = params.get("CLKFB_SEL")
+                && !fb.eq_ignore_ascii_case("internal")
+            {
+                return Vec::new();
+            }
+            let parse_or_default = |k: &str, def: u64| -> Option<u64> {
+                match params.get(k) {
+                    Some(v) => parse_int_param(v),
+                    None => Some(def),
+                }
+            };
+            if parse_or_default("MDIV_FRAC_SEL", 0) != Some(0)
+                || parse_or_default("ODIV0_FRAC_SEL", 0) != Some(0)
+            {
+                return Vec::new();
+            }
+            let (Some(idiv), Some(mdiv)) = (
+                parse_or_default("IDIV_SEL", 1),
+                parse_or_default("MDIV_SEL", 1),
+            ) else {
+                return Vec::new();
+            };
+            if idiv == 0 || mdiv == 0 {
+                return Vec::new();
+            }
+            const OUT_PORTS: [&str; 7] = [
+                "CLKOUT0", "CLKOUT1", "CLKOUT2", "CLKOUT3", "CLKOUT4", "CLKOUT5", "CLKOUT6",
+            ];
+            let mut out = Vec::new();
+            for (i, &port) in OUT_PORTS.iter().enumerate() {
+                let en_key = format!("CLKOUT{i}_EN");
+                let enabled = match params.get(&en_key) {
+                    Some(v) => v.eq_ignore_ascii_case("true"),
+                    None => i == 0,
+                };
+                if !enabled {
+                    continue;
+                }
+                let odiv_key = format!("ODIV{i}_SEL");
+                let Some(odiv) = parse_or_default(&odiv_key, 8) else {
+                    continue;
+                };
+                if odiv == 0 {
+                    continue;
+                }
+                out.push(("CLKIN", port, mdiv, idiv.saturating_mul(odiv)));
+            }
+            return out;
+        }
+        if !matches!(cell_kind, "rPLL" | "PLLVR") {
+            return Vec::new();
+        }
+        let is_true = |k: &str| {
+            params
+                .get(k)
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        };
+        // Dynamic dividers or external feedback cannot be derived statically; leave unconstrained
+        // rather than deriving a potentially optimistic period.
+        if is_true("DYN_IDIV_SEL") || is_true("DYN_FBDIV_SEL") || is_true("DYN_ODIV_SEL") {
+            return Vec::new();
+        }
+        if let Some(fb) = params.get("CLKFB_SEL")
+            && !fb.eq_ignore_ascii_case("internal")
+        {
+            return Vec::new();
+        }
+        let parse_or_default = |k: &str, def: u64| -> Option<u64> {
+            match params.get(k) {
+                Some(v) => parse_int_param(v),
+                None => Some(def),
+            }
+        };
+        let (Some(idiv_sel), Some(fbdiv_sel), Some(sdiv_raw)) = (
+            parse_or_default("IDIV_SEL", 0),
+            parse_or_default("FBDIV_SEL", 0),
+            parse_or_default("DYN_SDIV_SEL", 2),
+        ) else {
+            return Vec::new();
+        };
+        let idiv = idiv_sel + 1;
+        let fbdiv = fbdiv_sel + 1;
+        if sdiv_raw == 0 {
+            return Vec::new();
+        }
+        let (clkout_m, clkout_d) = if is_true("CLKOUT_BYPASS") {
+            (1, 1)
+        } else {
+            (fbdiv, idiv)
+        };
+        let (clkoutp_m, clkoutp_d) = if is_true("CLKOUTP_BYPASS") {
+            (1, 1)
+        } else {
+            (fbdiv, idiv)
+        };
+        let (clkoutd_m, clkoutd_d) = if is_true("CLKOUTD_BYPASS") {
+            (1, 1)
+        } else {
+            let (src_m, src_d) = if params
+                .get("CLKOUTD_SRC")
+                .is_some_and(|v| v.eq_ignore_ascii_case("CLKOUTP"))
+            {
+                (clkoutp_m, clkoutp_d)
+            } else {
+                (clkout_m, clkout_d)
+            };
+            (src_m, src_d.saturating_mul(sdiv_raw))
+        };
+        let (d3_src_m, d3_src_d) = if params
+            .get("CLKOUTD3_SRC")
+            .is_some_and(|v| v.eq_ignore_ascii_case("CLKOUTP"))
+        {
+            (clkoutp_m, clkoutp_d)
+        } else {
+            (clkout_m, clkout_d)
+        };
+        vec![
+            ("CLKIN", "CLKOUT", clkout_m, clkout_d),
+            ("CLKIN", "CLKOUTP", clkoutp_m, clkoutp_d),
+            ("CLKIN", "CLKOUTD", clkoutd_m, clkoutd_d),
+            ("CLKIN", "CLKOUTD3", d3_src_m, d3_src_d.saturating_mul(3)),
+        ]
+    }
+    fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
+        matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
+    }
+    fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
+        if is_gowin_dff(cell_kind) && matches!(port, "D" | "CE" | "RESET" | "SET") {
+            DelayPs(self.timing.dff_setup_ps)
+        } else {
+            DelayPs(0)
+        }
+    }
+    fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
+        let t = &self.timing;
+        match cell_kind {
+            "LUT1" | "LUT2" | "LUT3" | "LUT4" => match in_port {
+                "I0" => GowinTiming::pair(t.lut_i[0]),
+                "I1" => GowinTiming::pair(t.lut_i[1]),
+                "I2" => GowinTiming::pair(t.lut_i[2]),
+                "I3" => GowinTiming::pair(t.lut_i[3]),
+                _ => GowinTiming::pair(t.lut_i[0]),
+            },
+            "ALU" => match (in_port, out_port) {
+                ("CIN", "COUT") => GowinTiming::pair(t.alu_cin_cout),
+                ("CIN", "SUM") => GowinTiming::pair(t.alu_cin_sum),
+                ("I0", "COUT") => GowinTiming::pair(t.alu_i_cout[0]),
+                ("I1", "COUT") => GowinTiming::pair(t.alu_i_cout[1]),
+                ("I3", "COUT") => GowinTiming::pair(t.alu_i_cout[2]),
+                ("I0", "SUM") => GowinTiming::pair(t.alu_i_sum[0]),
+                ("I1", "SUM") => GowinTiming::pair(t.alu_i_sum[1]),
+                ("I3", "SUM") => GowinTiming::pair(t.alu_i_sum[2]),
+                _ => GowinTiming::pair(t.alu_i_sum[1]),
+            },
+            "VCC" | "GND" => DelayPair::uniform(0),
+            k if gowin_mux_level(k).is_some() && in_port == "S0" => GowinTiming::pair(t.mux_sel),
+            k if gowin_mux_level(k).is_some() => GowinTiming::pair(t.mux_in),
+            k if is_gowin_dff(k) => GowinTiming::pair(t.dff_clk_q),
+            "IBUF" | "OBUF" | "IOBUF" | "TBUF" => DelayPair {
+                min: DelayPs(700),
+                max: DelayPs(1000),
+            },
+            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" => {
+                GowinTiming::pair(t.bram_clk_q)
+            }
+            k if is_gowin_dsp(k) => DelayPair {
+                min: DelayPs(1200),
+                max: DelayPs(1800),
+            },
+            "rPLL" | "PLLVR" | "PLLA" | "PINCFG" | "GSR" | "BUFG" => DelayPair::uniform(0),
+            k if is_gowin_osc(k) => DelayPair::uniform(0),
+            _ => DelayPair::uniform(350),
+        }
+    }
+    fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
+        match (bel_kind, cell_kind) {
+            ("LUT4", "LUT1" | "LUT2" | "LUT3" | "LUT4") => true,
+            ("DFF", k) if is_gowin_dff(k) => true,
+            ("IOB", "IBUF" | "OBUF" | "IOBUF" | "TBUF") => true,
+            ("ALU", "ALU")
+            | ("VCC", "VCC")
+            | ("GND", "GND")
+            | ("GSR", "GSR")
+            | ("BUFG", "BUFG")
+            | ("PINCFG", "PINCFG") => true,
+            ("BSRAM", "SP" | "SDP" | "DP") => true,
+            ("rPLL", "rPLL") | ("PLLVR", "PLLVR") | ("PLLA", "PLLA") => true,
+            ("MULT9X9", "MULT9X9")
+            | ("MULT18X18", "MULT18X18")
+            | ("MULTALU18X18", "MULTALU18X18") => true,
+            (b, c) if is_gowin_osc(b) => b == c,
+            (b, c) if gowin_mux_level(b).is_some() => b == c,
+            _ => false,
+        }
+    }
+    fn check_placement_legality(
+        &self,
+        db: &dyn DeviceView,
+        packed: &PackedDesign,
+        cell_to_bel: &BTreeMap<CellId, BelId>,
+    ) -> Result<(), String> {
+        check_gowin_placement_legality(db, &packed.netlist, cell_to_bel)
+    }
+    fn check_move_legality(
+        &self,
+        db: &dyn DeviceView,
+        packed: &PackedDesign,
+        cell_to_bel: &[Option<BelId>],
+        bel_to_cell: &[Option<CellId>],
+        tile_bels: &TileBelIndex,
+        moved: &[CellId],
+    ) -> Result<(), String> {
+        check_gowin_move_legality(db, packed, cell_to_bel, bel_to_cell, tile_bels, moved)
+    }
+}

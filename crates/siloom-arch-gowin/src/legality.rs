@@ -5,7 +5,8 @@
 //! [`check_gowin_dsp_legality`] and incremental [`check_gowin_move_legality`] share
 //! the same per-tile validation core so they can never drift apart.
 
-use crate::{ALU0_Z, DSP_BASE_Z, net_driven_by, parse_int_param, port_net};
+use crate::pack::{net_driven_by, parse_int_param, port_net};
+use crate::{ALU0_Z, DSP_BASE_Z};
 use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, TileBelIndex};
