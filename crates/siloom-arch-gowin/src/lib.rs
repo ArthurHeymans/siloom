@@ -61,6 +61,7 @@ pub struct GowinPip {
     pub dst_local: String,
     pub src_local: String,
     pub delay: DelayPair,
+    pub is_clock: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -328,6 +329,7 @@ impl GowinDevice {
                             min: DelayPs(200),
                             max: DelayPs(300),
                         },
+                        is_clock: false,
                     });
                     wire_downhill[src.0 as usize].push(pid);
                 }
@@ -438,6 +440,9 @@ impl DeviceView for GowinDevice {
     }
     fn pip_delay(&self, pip: PipId) -> Option<DelayPair> {
         self.pips.get(pip.0 as usize).map(|p| p.delay)
+    }
+    fn pip_is_clock(&self, pip: PipId) -> bool {
+        self.pips.get(pip.0 as usize).is_some_and(|p| p.is_clock)
     }
 }
 
@@ -759,6 +764,9 @@ impl DeviceView for GowinArchivedDevice {
     }
     fn pip_delay(&self, pip: PipId) -> Option<DelayPair> {
         self.view.pip_delay(pip)
+    }
+    fn pip_is_clock(&self, pip: PipId) -> bool {
+        self.view.pip_is_clock(pip)
     }
     fn fast_router_graph(&self) -> Option<siloom_physdb::FastRouterGraph<'_>> {
         self.view.fast_router_graph()
@@ -1855,7 +1863,7 @@ impl Arch for GowinArch {
         matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
     }
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
-        if is_gowin_dff(cell_kind) && port == "D" {
+        if is_gowin_dff(cell_kind) && matches!(port, "D" | "CE" | "RESET" | "SET") {
             DelayPs(self.timing.dff_setup_ps)
         } else {
             DelayPs(0)

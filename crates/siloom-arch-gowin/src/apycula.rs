@@ -610,6 +610,26 @@ impl GowinDevice {
                 }
             }
         };
+        let is_clock_pip_for = |src_w: &str, from_clk_map: bool| -> bool {
+            from_clk_map
+                || wire_class.get(src_w).is_some_and(|cls| {
+                    matches!(
+                        cls.as_str(),
+                        "CENT_SPINE_PCLK"
+                            | "SPINE_TAP_PCLK"
+                            | "TAP_BRANCH_PCLK"
+                            | "GCLK_BRANCH"
+                            | "BRANCH_PCLK"
+                            | "X0CLK"
+                    )
+                })
+                || src_w.starts_with("GB")
+                || src_w.starts_with("GT")
+                || src_w.starts_with("SPINE")
+                || src_w.starts_with("HCLK")
+                || src_w.starts_with("GCLK")
+                || src_w.starts_with("PCLK")
+        };
 
         // 5. Parse `tiles` (only bels.portmap, pips, clock_pips)
         let tiles_val = map_get(&root, "tiles").ok_or_else(|| db_err("missing `tiles`"))?;
@@ -834,6 +854,7 @@ impl GowinDevice {
                                     dst_local: format!("XD{idx}"),
                                     src_local: format!("F{idx}"),
                                     delay: DelayPair::uniform(0),
+                                    is_clock: false,
                                 });
                             }
                             let sel_name = format!("SEL{idx}");
@@ -850,6 +871,7 @@ impl GowinDevice {
                                         dst_local: format!("XD{idx}"),
                                         src_local: sel_name,
                                         delay: DelayPair::uniform(0),
+                                        is_clock: false,
                                     });
                                 }
                             }
@@ -943,6 +965,7 @@ impl GowinDevice {
                                             dst_local: wire.clone(),
                                             src_local: src_w.clone(),
                                             delay: pip_delay_for(src_w, is_clk),
+                                            is_clock: is_clock_pip_for(src_w, is_clk),
                                         });
                                     }
                                 }
@@ -1015,6 +1038,7 @@ impl GowinDevice {
                                     dst_local: dst_w.clone(),
                                     src_local: src_w.clone(),
                                     delay: pip_delay_for(src_w, is_clk),
+                                    is_clock: is_clock_pip_for(src_w, is_clk),
                                 });
                             }
                         }

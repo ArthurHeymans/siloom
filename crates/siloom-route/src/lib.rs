@@ -4,8 +4,8 @@
 
 use siloom_ir::{CellId, NetId};
 use siloom_physdb::{
-    Arch, DelayTable, DeviceView, FastEdge, FastRouterGraph, PackedDesign, PipId, PlacedRouted,
-    TileCoord, WireId,
+    Arch, DelayTable, DeviceView, FAST_EDGE_CLOCK, FastEdge, FastRouterGraph, PackedDesign, PipId,
+    PlacedRouted, TileCoord, WireId,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -165,6 +165,11 @@ impl PreparedGraph {
                             dst: pip_dst[idx],
                             pip: pid,
                             delay_max: pip_delay_max[idx],
+                            flags: if db.pip_is_clock(pid) {
+                                FAST_EDGE_CLOCK
+                            } else {
+                                0
+                            },
                         });
                     }
                 }
@@ -486,7 +491,7 @@ fn astar_to_target(
     h_scale_q8: i64,
     bbox: Option<(i32, i32, i32, i32)>,
     seed_all_tree: bool,
-    max_edge_delay: Option<i32>,
+    clock_only: bool,
 ) -> bool {
     s.reset_dist();
     let tc = graph.wire_coords[target.0 as usize];
@@ -553,9 +558,7 @@ fn astar_to_target(
         }
         let uc = graph.wire_coords[u.0 as usize];
         for &edge in graph_downhill(graph, u) {
-            if let Some(max_d) = max_edge_delay
-                && edge.delay_max > max_d
-            {
+            if clock_only && !edge.is_clock() {
                 continue;
             }
             let v = edge.dst;
@@ -655,13 +658,13 @@ fn route_net(
             (base_h.saturating_mul(3), 346)
         };
         let fallback_h = base_h.saturating_mul(2);
-        let fallback_h_scale_q8 = if spec.is_clock { 0 } else { 256 };
+        let fallback_h_scale_q8 = 256;
         // On iter 0 (`allow_clock_restricted`), try a dedicated global-clock-only
-        // search (edges <= 160 ps, covering CENT_SPINE_PCLK=155 ps and SPINE/GT/GBO/GB
-        // while excluding general-fabric X2/X8 >= 178 ps) with full tree seeding so
-        // global clocks stay off general fabric. On conflict retries (`iter > 0`) or
-        // unreachable sinks (e.g. LUT-driven clocks or two-clock bottlenecks), fall
-        // back to the full graph so routability is never lost.
+        // search using architecture-tagged clock PIPs (`edge.is_clock()`) with full
+        // tree seeding so global clocks stay completely off general fabric. On
+        // conflict retries (`iter > 0`) or unreachable sinks (e.g. LUT-driven clocks
+        // or two-clock bottlenecks), fall back to the full graph with A* heuristic
+        // guidance so routability is never lost without full-chip Dijkstra floods.
         let found = if spec.is_clock {
             (allow_clock_restricted
                 && astar_to_target(
@@ -678,7 +681,7 @@ fn route_net(
                     h_scale_q8,
                     None,
                     true,
-                    Some(160),
+                    true,
                 ))
                 || astar_to_target(
                     graph,
@@ -693,8 +696,8 @@ fn route_net(
                     fallback_h,
                     fallback_h_scale_q8,
                     None,
-                    true,
-                    None,
+                    false,
+                    false,
                 )
         } else {
             let restricted = bbox.is_some() || tree.len() > MAX_ZERO_CRIT_SEEDS * 2;
@@ -712,7 +715,7 @@ fn route_net(
                 h_scale_q8,
                 bbox,
                 false,
-                None,
+                false,
             ) || (restricted
                 && astar_to_target(
                     graph,
@@ -728,7 +731,7 @@ fn route_net(
                     fallback_h_scale_q8,
                     None,
                     true,
-                    None,
+                    false,
                 ))
         };
         if !found {
@@ -1743,6 +1746,7 @@ mod tests {
                 src,
                 dst,
                 delay: DelayPair::uniform(100),
+                is_clock: false,
             });
             db.wires[src.0 as usize].downhill.push(id);
             db.wires[dst.0 as usize].uphill.push(id);
@@ -1848,6 +1852,7 @@ mod tests {
                 src,
                 dst,
                 delay: DelayPair::uniform(100),
+                is_clock: false,
             });
             db.wires[src.0 as usize].downhill.push(id);
             db.wires[dst.0 as usize].uphill.push(id);
@@ -2105,6 +2110,7 @@ mod tests {
                 src,
                 dst,
                 delay: DelayPair::uniform(100),
+                is_clock: false,
             });
             db.wires[src.0 as usize].downhill.push(id);
             db.wires[dst.0 as usize].uphill.push(id);
@@ -2398,6 +2404,7 @@ mod tests {
                 src,
                 dst,
                 delay: DelayPair::uniform(100),
+                is_clock: false,
             });
             db.wires[src.0 as usize].downhill.push(id);
             db.wires[dst.0 as usize].uphill.push(id);
@@ -2479,13 +2486,14 @@ mod tests {
             });
             id
         };
-        let add_p = |db: &mut ChipDb, src: WireId, dst: WireId, delay_ps: i32| {
+        let add_p = |db: &mut ChipDb, src: WireId, dst: WireId, delay_ps: i32, is_clock: bool| {
             let id = PipId(db.pips.len() as u32);
             db.pips.push(PipInfo {
                 id,
                 src,
                 dst,
                 delay: DelayPair::uniform(delay_ps),
+                is_clock,
             });
             db.wires[src.0 as usize].downhill.push(id);
             db.wires[dst.0 as usize].uphill.push(id);
@@ -2511,13 +2519,15 @@ mod tests {
         let fabric_detour = add_w(&mut db, 1, "fabric_detour");
         let s0 = add_w(&mut db, 2, "clk0_sink");
         let s1 = add_w(&mut db, 2, "clk1_sink");
-        // Both clocks share a <=160 ps global bottleneck, while clk1 also has a 250 ps fabric detour.
-        add_p(&mut db, d0, shared_gclk, 25);
-        add_p(&mut db, d1, shared_gclk, 25);
-        add_p(&mut db, shared_gclk, s0, 25);
-        add_p(&mut db, shared_gclk, s1, 25);
-        add_p(&mut db, d1, fabric_detour, 250);
-        add_p(&mut db, fabric_detour, s1, 250);
+        // Both clocks share an architecture-tagged global bottleneck (even at 250 ps),
+        // while clk1 also has a cheaper 10 ps non-clock fabric detour that must only
+        // be used on conflict fallback (iter > 0), not during the clock-only pass.
+        add_p(&mut db, d0, shared_gclk, 250, true);
+        add_p(&mut db, d1, shared_gclk, 250, true);
+        add_p(&mut db, shared_gclk, s0, 250, true);
+        add_p(&mut db, shared_gclk, s1, 250, true);
+        add_p(&mut db, d1, fabric_detour, 10, false);
+        add_p(&mut db, fabric_detour, s1, 10, false);
 
         let mut nl = Netlist::new("two_clks");
         let c0 = nl.add_net("clk0");

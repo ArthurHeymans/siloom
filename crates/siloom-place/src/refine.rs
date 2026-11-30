@@ -823,8 +823,10 @@ impl RelocCtx<'_, '_> {
         const MAX_CANDIDATES: usize = 64;
 
         let (mut px, mut py) = (Vec::new(), Vec::new());
+        let mut touched_cells: Vec<CellId> = Vec::new();
         for _ in 0..PASSES {
-            let (live, mut raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 650);
+            let (live, mut raw_edges, snap) =
+                pt.placement_critical_edges_with_snapshot(state, &self.ctx.coords, 650);
             raw_edges.extend_from_slice(ext_edges);
             if live.is_empty() && ext_crits.is_empty() && raw_edges.is_empty() {
                 break;
@@ -908,9 +910,17 @@ impl RelocCtx<'_, '_> {
                     y: weighted_median(&mut py),
                 };
                 let mut scanned = 0usize;
-                let mut best: Option<(i64, BelId, Option<usize>)> = None;
+                type TightenKey = (i64, i32, i64, i64);
+                let mut best: Option<(TightenKey, BelId, Option<usize>)> = None;
                 for bel in self.nearby_bels(target, 6) {
                     let partner = self.root_at(state, bel);
+                    touched_cells.clear();
+                    touched_cells.extend(self.ctx.units[i].cells());
+                    if let Some(j) = partner {
+                        touched_cells.extend(self.ctx.units[j].cells());
+                    }
+                    let (before_wns, before_tns) =
+                        pt.local_cells_slack(&snap, state, &self.ctx.coords, &touched_cells);
                     let tried = if let Some(j) = partner {
                         self.try_swap(state, crit_edges, trial, i, j)?
                     } else {
@@ -921,11 +931,26 @@ impl RelocCtx<'_, '_> {
                     }
                     scanned += 1;
                     let delta = self.score_trial(state, trial, weights, costs, crit_edges);
-                    if delta < 0
-                        && best.is_none_or(|(d, _, _)| delta < d)
+                    let (after_wns, after_tns) =
+                        pt.local_cells_slack(&snap, state, &self.ctx.coords, &touched_cells);
+                    let dwns = after_wns.saturating_sub(before_wns);
+                    let dtns = after_tns.saturating_sub(before_tns);
+                    let max_pos_delta = if before_wns < 500 && dwns > 0 {
+                        (i64::from(dwns) * 16).min(8_000)
+                    } else if before_wns < 500 && dwns == 0 && dtns > 0 {
+                        (dtns * 4).min(2_000)
+                    } else {
+                        -1
+                    };
+                    let acceptable =
+                        (dwns >= 0 && dtns >= 0 && delta < 0) || (delta <= max_pos_delta);
+                    let score = i64::from(dwns) * 32 + dtns.clamp(-4_000, 4_000) * 4 - delta;
+                    let key = (score, dwns, dtns, -delta);
+                    if acceptable
+                        && best.is_none_or(|(bk, _, _)| key > bk)
                         && self.legal_trial(state, trial)
                     {
-                        best = Some((delta, bel, partner));
+                        best = Some((key, bel, partner));
                     }
                     state.rollback(&mut trial.journal);
                     if scanned == MAX_CANDIDATES {

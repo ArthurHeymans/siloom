@@ -413,6 +413,7 @@ pub fn place_route_and_refine(
     let mut td_place = false;
 
     if effort == Effort::Default {
+        let pin_swapper = PhysicalPinSwapper::with_library(lib);
         let (mut report, td_passes) = if initial.wns_ps < 0
             || (initial.worst_reg_period_ps > 0 && best_packed.netlist.cells.len() <= 4000)
         {
@@ -430,7 +431,6 @@ pub fn place_route_and_refine(
             (initial, 0)
         };
         if report.wns_ps < 0 {
-            let pin_swapper = PhysicalPinSwapper::with_library(lib);
             let mut post_packed = best_packed.clone();
             let mut post_pr = best_pr.clone();
             let mut post_sta = StaEngine::default();
@@ -461,6 +461,118 @@ pub fn place_route_and_refine(
                 best_pin_swaps += routed_swaps;
             }
         }
+        // If still failing timing, run a single closed-loop routed-timing
+        // placement refinement + full TD reroute (evicting non-critical
+        // occupants from contested critical tiles) and accept only on strict gain.
+        if report.wns_ps < 0
+            && report.worst_reg_period_ps > 0
+            && !report.net_criticality.is_empty()
+            && let Ok(cand_state) = placer.refine_timing(
+                view,
+                arch,
+                &best_packed,
+                &best_state,
+                10,
+                &report.net_criticality,
+                &report.sink_criticality,
+                &clock_periods,
+            )
+        {
+            let mut cand_packed = best_packed.clone();
+            let mut cand_pr = cand_state.to_placed_routed();
+            let cand_pre_swaps =
+                pin_swapper.assign_pins_preroute(view, arch, &mut cand_packed, &cand_pr);
+            // `assign_pins_preroute` permutes `(cell, I0..I3)` pins, which would
+            // invalidate `report.sink_criticality` keys; fall back to real routed
+            // `report.net_criticality` when pins changed so no critical sink gets
+            // a stale 0 or an optimistic ideal-placement estimate.
+            let empty_sink_crit = BTreeMap::new();
+            let route_sink_crit = if cand_pre_swaps > 0 {
+                &empty_sink_crit
+            } else {
+                &report.sink_criticality
+            };
+            if router_ctx
+                .route_with_sink_criticality(
+                    view,
+                    arch,
+                    &cand_packed,
+                    &mut cand_pr,
+                    &report.net_criticality,
+                    route_sink_crit,
+                    32,
+                    parallel,
+                )
+                .is_ok()
+                && archcheck(view, arch, &cand_packed, &cand_pr).is_ok()
+                && let Ok(mut cand_report) =
+                    sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
+            {
+                let mut cand_swaps = cand_pre_swaps;
+                if cand_report.wns_ps < 0
+                    && let Ok((rep, extra_passes)) = incremental_timing_repair(
+                        view,
+                        arch,
+                        &cand_packed,
+                        &mut cand_pr,
+                        &mut router_ctx,
+                        &mut sta,
+                        sdc,
+                        cand_report.clone(),
+                    )
+                    && extra_passes > 0
+                {
+                    cand_report = rep;
+                }
+                if cand_report.wns_ps < 0 {
+                    let mut sw_packed = cand_packed.clone();
+                    let mut sw_pr = cand_pr.clone();
+                    let mut sw_sta = StaEngine::default();
+                    if let Ok(rs) = pin_swapper.run_routed_aware_with_ctx(
+                        view,
+                        arch,
+                        &mut sw_packed,
+                        &mut sw_pr,
+                        sdc,
+                        &mut sw_sta,
+                        &mut router_ctx,
+                    ) && rs > 0
+                        && archcheck(view, arch, &sw_packed, &sw_pr).is_ok()
+                        && let Ok(sw_report) =
+                            sw_sta.full_analyze(view, arch, &sw_packed, &sw_pr, sdc)
+                        && td_candidate_better(
+                            &sw_report,
+                            total_pips(&sw_pr),
+                            0,
+                            &cand_report,
+                            total_pips(&cand_pr),
+                            0,
+                        )
+                    {
+                        cand_packed = sw_packed;
+                        cand_pr = sw_pr;
+                        cand_report = sw_report;
+                        cand_swaps += rs;
+                    }
+                }
+                let cand_hpwl = cand_state.hpwl(view, &cand_packed.netlist);
+                if td_candidate_better(
+                    &cand_report,
+                    total_pips(&cand_pr),
+                    cand_hpwl,
+                    &report,
+                    total_pips(&best_pr),
+                    best_hpwl,
+                ) {
+                    best_packed = cand_packed;
+                    best_pr = cand_pr;
+                    best_hpwl = cand_hpwl;
+                    report = cand_report;
+                    best_pin_swaps += cand_swaps;
+                    td_place = true;
+                }
+            }
+        }
         route_stats = router_ctx.last_stats();
         timings.refine_ms = t_ref.elapsed().as_millis();
         return Ok(PnrOutcome {
@@ -471,7 +583,7 @@ pub fn place_route_and_refine(
             initial_reg_fmax,
             initial_wns,
             pin_swaps: best_pin_swaps,
-            td_place: false,
+            td_place,
             td_passes,
             timings,
             route_stats,

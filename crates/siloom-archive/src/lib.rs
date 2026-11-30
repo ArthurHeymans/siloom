@@ -9,13 +9,14 @@ use rkyv::rancor::Error as RancorError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize, Serialize};
 use siloom_physdb::{
-    BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, FastRouterGraph, PipId, TileCoord, WireId,
+    BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, FAST_EDGE_CLOCK, FastRouterGraph, PipId,
+    TileCoord, WireId,
 };
 use std::collections::HashMap;
 use std::ops::Deref;
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 const COST_SCALE: i64 = 1024;
 const FABRIC_PIP_MAX_SPAN: i64 = 8;
 
@@ -44,6 +45,7 @@ pub struct ArchiveEdge {
     pub dst: u32,
     pub pip: u32,
     pub delay_max: i32,
+    pub flags: u32,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
@@ -85,6 +87,7 @@ pub struct ChipArchive {
     pub pip_dst: Vec<u32>,
     pub pip_delay_min: Vec<i32>,
     pub pip_delay_max: Vec<i32>,
+    pub pip_flags: Vec<u8>,
 }
 
 impl ChipArchive {
@@ -144,6 +147,7 @@ impl ChipArchive {
         let mut pip_dst = Vec::with_capacity(num_pips);
         let mut pip_delay_min = Vec::with_capacity(num_pips);
         let mut pip_delay_max = Vec::with_capacity(num_pips);
+        let mut pip_flags = Vec::with_capacity(num_pips);
         let mut global_min = i64::MAX;
         let mut fabric_min = i64::MAX;
 
@@ -152,10 +156,16 @@ impl ChipArchive {
             let src = view.pip_src(pid).map_or(0, |w| w.0);
             let dst = view.pip_dst(pid).map_or(0, |w| w.0);
             let d = view.pip_delay(pid).unwrap_or_default();
+            let pflag = if view.pip_is_clock(pid) {
+                FAST_EDGE_CLOCK as u8
+            } else {
+                0
+            };
             pip_src.push(src);
             pip_dst.push(dst);
             pip_delay_min.push(d.min.0);
             pip_delay_max.push(d.max.0);
+            pip_flags.push(pflag);
             if (src as usize) < num_wires && (dst as usize) < num_wires {
                 let sc = wire_coords[src as usize];
                 let dc = wire_coords[dst as usize];
@@ -187,15 +197,16 @@ impl ChipArchive {
                 for &pid in pips {
                     wire_downhill_pips.push(pid.0);
                     let idx = pid.0 as usize;
-                    let (dst, dmax) = if idx < num_pips {
-                        (pip_dst[idx], pip_delay_max[idx].max(1))
+                    let (dst, dmax, flags) = if idx < num_pips {
+                        (pip_dst[idx], pip_delay_max[idx].max(1), u32::from(pip_flags[idx]))
                     } else {
-                        (0, 1)
+                        (0, 1, 0)
                     };
                     wire_downhill_edges.push(ArchiveEdge {
                         dst,
                         pip: pid.0,
                         delay_max: dmax,
+                        flags,
                     });
                 }
             }
@@ -230,6 +241,7 @@ impl ChipArchive {
             pip_dst,
             pip_delay_min,
             pip_delay_max,
+            pip_flags,
         }
     }
 
@@ -318,6 +330,7 @@ impl LoadedArchive {
         if arch.pip_dst.len() != num_pips
             || arch.pip_delay_min.len() != num_pips
             || arch.pip_delay_max.len() != num_pips
+            || arch.pip_flags.len() != num_pips
         {
             return Err(ArchiveError::Corrupt("mismatched PIP SoA lengths".into()));
         }
@@ -545,6 +558,12 @@ impl DeviceView for LoadedArchive {
             max: DelayPs((*r.pip_delay_max.get(idx)?).into()),
         })
     }
+    fn pip_is_clock(&self, pip: PipId) -> bool {
+        self.root()
+            .pip_flags
+            .get(pip.0 as usize)
+            .is_some_and(|&f| (u32::from(f) & FAST_EDGE_CLOCK) != 0)
+    }
     #[cfg(target_endian = "little")]
     fn fast_router_graph(&self) -> Option<FastRouterGraph<'_>> {
         let r = self.root();
@@ -584,7 +603,8 @@ mod tests {
 
     #[test]
     fn round_trip_parity_matches_mock_grid_exactly() {
-        let db = ChipDb::mock_grid(6, 6);
+        let mut db = ChipDb::mock_grid(6, 6);
+        db.pips[0].is_clock = true;
         let archive = ChipArchive::from_device_view(&db, 0xdead_beef);
         let bytes = archive.to_bytes().unwrap();
         let loaded = LoadedArchive::from_bytes(&bytes).unwrap();
@@ -616,6 +636,11 @@ mod tests {
             assert_eq!(loaded.pip_src(p), db.pip_src(p));
             assert_eq!(loaded.pip_dst(p), db.pip_dst(p));
             assert_eq!(loaded.pip_delay(p), db.pip_delay(p));
+            assert_eq!(loaded.pip_is_clock(p), db.pip_is_clock(p));
+        }
+        let fg = loaded.fast_router_graph().unwrap();
+        for edge in fg.downhill_edges {
+            assert_eq!(edge.is_clock(), db.pip_is_clock(edge.pip));
         }
     }
 

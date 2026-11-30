@@ -57,6 +57,9 @@ pub struct DeviceMeta {
     pub height: u16,
 }
 
+/// Bitflag on [`FastEdge::flags`] marking dedicated global clock-network PIPs.
+pub const FAST_EDGE_CLOCK: u32 = 1 << 0;
+
 /// Pre-baked downhill edge for zero-copy router CSR access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -64,6 +67,14 @@ pub struct FastEdge {
     pub dst: WireId,
     pub pip: PipId,
     pub delay_max: i32,
+    pub flags: u32,
+}
+
+impl FastEdge {
+    #[inline]
+    pub const fn is_clock(self) -> bool {
+        (self.flags & FAST_EDGE_CLOCK) != 0
+    }
 }
 
 /// Borrowed zero-copy routing graph slices exposed by binary chip archives so
@@ -105,6 +116,10 @@ pub trait DeviceView: Send + Sync {
     fn pip_src(&self, pip: PipId) -> Option<WireId>;
     fn pip_dst(&self, pip: PipId) -> Option<WireId>;
     fn pip_delay(&self, pip: PipId) -> Option<DelayPair>;
+    /// Whether `pip` belongs to a dedicated global/clock routing network.
+    fn pip_is_clock(&self, _pip: PipId) -> bool {
+        false
+    }
 
     /// Optional pre-baked zero-copy CSR routing graph.
     fn fast_router_graph(&self) -> Option<FastRouterGraph<'_>> {
@@ -137,6 +152,8 @@ pub struct PipInfo {
     pub src: WireId,
     pub dst: WireId,
     pub delay: DelayPair,
+    #[serde(default)]
+    pub is_clock: bool,
 }
 
 /// Reference in-memory physical device graph implementing [`DeviceView`].
@@ -198,6 +215,9 @@ impl DeviceView for ChipDb {
     fn pip_delay(&self, pip: PipId) -> Option<DelayPair> {
         self.pips.get(pip.0 as usize).map(|p| p.delay)
     }
+    fn pip_is_clock(&self, pip: PipId) -> bool {
+        self.pips.get(pip.0 as usize).is_some_and(|p| p.is_clock)
+    }
 }
 
 impl ChipDb {
@@ -244,6 +264,7 @@ impl ChipDb {
                     min: DelayPs((delay_ps * 8) / 10),
                     max: DelayPs(delay_ps),
                 },
+                is_clock: false,
             });
             db.wires[src.0 as usize].downhill.push(id);
             db.wires[dst.0 as usize].uphill.push(id);
