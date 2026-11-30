@@ -653,6 +653,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "siloom-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "siloom-ir",
+ "siloom-pack",
+ "siloom-physdb",
+ "siloom-place",
+ "siloom-route",
+ "siloom-sta",
+ "thiserror",
+]
+
+[[package]]
 name = "siloom-pack"
 version = "0.1.0"
 dependencies = [
