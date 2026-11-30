@@ -2,6 +2,8 @@
 //! writer for tests) supporting standard unpacked and packed multi-segment
 //! streams, struct/list/far pointers, and fail-closed bounds checks.
 
+use crate::gzip::{self, GzipError};
+use std::cell::Cell;
 use thiserror::Error;
 
 /// Default maximum number of segments accepted in a single Cap'n Proto message.
@@ -9,21 +11,51 @@ pub const DEFAULT_MAX_SEGMENTS: usize = 4096;
 /// Default maximum total words accepted per message (2 GiB of 8-byte words) so
 /// real FPGA Interchange `.device` databases (hundreds of MiB–GiB) load cleanly.
 pub const DEFAULT_MAX_TOTAL_WORDS: usize = 256 * 1024 * 1024;
-/// Maximum pointer indirection depth to prevent cyclic pointer bombs.
+/// Default maximum pointer indirection depth to prevent cyclic pointer bombs.
 const MAX_DEPTH: usize = 64;
+/// Default traversal budget in 64-bit words to bound repeated-pointer amplification.
+const MAX_TRAVERSAL_WORDS: usize = 64 * 1024 * 1024;
 
-/// Resource limits for Cap'n Proto stream decoding.
+/// Configurable resource limits for [`MessageReader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CapnpLimits {
+pub struct ReaderOptions {
     pub max_segments: usize,
     pub max_total_words: usize,
+    pub max_depth: usize,
+    pub max_traversal_words: usize,
+    pub max_decompressed_bytes: usize,
 }
 
-impl Default for CapnpLimits {
+impl Default for ReaderOptions {
     fn default() -> Self {
         Self {
             max_segments: DEFAULT_MAX_SEGMENTS,
             max_total_words: DEFAULT_MAX_TOTAL_WORDS,
+            max_depth: MAX_DEPTH,
+            max_traversal_words: MAX_TRAVERSAL_WORDS,
+            max_decompressed_bytes: gzip::DEFAULT_MAX_DECOMPRESSED_BYTES,
+        }
+    }
+}
+
+impl ReaderOptions {
+    /// Limits tuned for `PhysicalNetlist.capnp` (RapidWright uses nesting depth 64 * 128 = 8192
+    /// because `RouteBranch` trees nest one level per routing hop).
+    pub fn for_phys() -> Self {
+        Self {
+            max_depth: 8192,
+            ..Self::default()
+        }
+    }
+
+    /// Limits tuned for large `DeviceResources.capnp` files.
+    pub fn for_device() -> Self {
+        Self {
+            max_segments: 4096,
+            max_total_words: 256 * 1024 * 1024,
+            max_depth: 128,
+            max_traversal_words: 512 * 1024 * 1024,
+            max_decompressed_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -44,24 +76,28 @@ pub enum CapnpError {
     },
     #[error("maximum Cap'n Proto nesting depth exceeded")]
     MaxDepthExceeded,
+    #[error("Cap'n Proto traversal budget exceeded")]
+    TraversalLimitExceeded,
     #[error("invalid UTF-8 in Cap'n Proto text field")]
     InvalidUtf8,
+    #[error("gzip decode error: {0}")]
+    Gzip(#[from] GzipError),
 }
 
 /// Unpack a Cap'n Proto packed byte stream into a standard framed (unpacked)
-/// stream using [`CapnpLimits::default`].
+/// stream with the default output limit ([`DEFAULT_MAX_TOTAL_WORDS`]).
 pub fn unpack_stream(packed: &[u8]) -> Result<Vec<u8>, CapnpError> {
-    unpack_stream_with_limits(packed, CapnpLimits::default())
+    unpack_stream_with_limit(packed, DEFAULT_MAX_TOTAL_WORDS)
 }
 
-/// Unpack a Cap'n Proto packed byte stream with explicit resource limits.
-pub fn unpack_stream_with_limits(
+/// Unpack a Cap'n Proto packed byte stream with an explicit output word limit.
+pub fn unpack_stream_with_limit(
     packed: &[u8],
-    limits: CapnpLimits,
+    max_total_words: usize,
 ) -> Result<Vec<u8>, CapnpError> {
     let mut out = Vec::with_capacity(packed.len().saturating_mul(2).min(1 << 20));
     let mut i = 0usize;
-    let max_out_bytes = limits.max_total_words.saturating_mul(8);
+    let max_out_bytes = max_total_words.saturating_mul(8);
 
     while i < packed.len() {
         let tag = packed[i];
@@ -209,18 +245,20 @@ pub fn pack_stream(unpacked: &[u8]) -> Result<Vec<u8>, CapnpError> {
 #[derive(Debug, Clone)]
 pub struct MessageReader {
     segments: Vec<Vec<u64>>,
+    max_depth: usize,
+    traversal_remaining: Cell<usize>,
 }
 
 impl MessageReader {
-    /// Parse a standard unpacked Cap'n Proto stream using [`CapnpLimits::default`].
+    /// Parse a standard unpacked Cap'n Proto stream using default limits.
     pub fn from_unpacked(bytes: &[u8]) -> Result<Self, CapnpError> {
-        Self::from_unpacked_with_limits(bytes, CapnpLimits::default())
+        Self::from_unpacked_with_options(bytes, ReaderOptions::default())
     }
 
-    /// Parse a standard unpacked Cap'n Proto stream with explicit resource limits.
-    pub fn from_unpacked_with_limits(
+    /// Parse a standard unpacked Cap'n Proto stream with explicit [`ReaderOptions`].
+    pub fn from_unpacked_with_options(
         bytes: &[u8],
-        limits: CapnpLimits,
+        opts: ReaderOptions,
     ) -> Result<Self, CapnpError> {
         if bytes.len() < 8 {
             return Err(CapnpError::Truncated("segment table header"));
@@ -229,10 +267,10 @@ impl MessageReader {
         let seg_count = (seg_count_minus_one as usize)
             .checked_add(1)
             .ok_or_else(|| CapnpError::InvalidFraming("segment count overflow".into()))?;
-        if seg_count > limits.max_segments {
+        if seg_count > opts.max_segments {
             return Err(CapnpError::InvalidFraming(format!(
                 "segment count {seg_count} exceeds limit {}",
-                limits.max_segments
+                opts.max_segments
             )));
         }
 
@@ -261,10 +299,10 @@ impl MessageReader {
             let total_stream_words = header_words
                 .checked_add(total_payload_words)
                 .ok_or_else(|| CapnpError::InvalidFraming("total stream words overflow".into()))?;
-            if total_stream_words > limits.max_total_words {
+            if total_stream_words > opts.max_total_words {
                 return Err(CapnpError::InvalidFraming(format!(
                     "total message size {total_stream_words} words exceeds limit {}",
-                    limits.max_total_words
+                    opts.max_total_words
                 )));
             }
             seg_lens.push(len_words);
@@ -313,18 +351,46 @@ impl MessageReader {
             ));
         }
 
-        Ok(Self { segments })
+        Ok(Self {
+            segments,
+            max_depth: opts.max_depth,
+            traversal_remaining: Cell::new(opts.max_traversal_words),
+        })
     }
 
-    /// Parse a packed Cap'n Proto stream using [`CapnpLimits::default`].
+    /// Parse a packed Cap'n Proto stream using default limits.
     pub fn from_packed(packed: &[u8]) -> Result<Self, CapnpError> {
-        Self::from_packed_with_limits(packed, CapnpLimits::default())
+        Self::from_packed_with_options(packed, ReaderOptions::default())
     }
 
-    /// Parse a packed Cap'n Proto stream with explicit resource limits.
-    pub fn from_packed_with_limits(packed: &[u8], limits: CapnpLimits) -> Result<Self, CapnpError> {
-        let unpacked = unpack_stream_with_limits(packed, limits)?;
-        Self::from_unpacked_with_limits(&unpacked, limits)
+    /// Parse a packed Cap'n Proto stream with explicit [`ReaderOptions`].
+    pub fn from_packed_with_options(
+        packed: &[u8],
+        opts: ReaderOptions,
+    ) -> Result<Self, CapnpError> {
+        let unpacked = unpack_stream_with_limit(packed, opts.max_total_words)?;
+        Self::from_unpacked_with_options(&unpacked, opts)
+    }
+
+    /// Auto-detect gzip outer framing (`1f 8b`) and parse either a packed or unpacked
+    /// Cap'n Proto stream with the given [`ReaderOptions`].
+    pub fn from_bytes_auto(
+        bytes: &[u8],
+        packed: bool,
+        opts: ReaderOptions,
+    ) -> Result<Self, CapnpError> {
+        if gzip::is_gzip(bytes) {
+            let decompressed = gzip::decompress(bytes, opts.max_decompressed_bytes)?;
+            if packed {
+                Self::from_packed_with_options(&decompressed, opts)
+            } else {
+                Self::from_unpacked_with_options(&decompressed, opts)
+            }
+        } else if packed {
+            Self::from_packed_with_options(bytes, opts)
+        } else {
+            Self::from_unpacked_with_options(bytes, opts)
+        }
     }
 
     /// Number of segments in this message.
@@ -349,6 +415,16 @@ impl MessageReader {
             word,
             len: seg.len(),
         })
+    }
+
+    fn charge_traversal(&self, words: usize) -> Result<(), CapnpError> {
+        let cost = words.max(1);
+        let rem = self.traversal_remaining.get();
+        if cost > rem {
+            return Err(CapnpError::TraversalLimitExceeded);
+        }
+        self.traversal_remaining.set(rem - cost);
+        Ok(())
     }
 
     fn check_range(&self, segment: usize, start: usize, words: usize) -> Result<(), CapnpError> {
@@ -380,7 +456,7 @@ impl MessageReader {
         ptr_word: usize,
         depth: usize,
     ) -> Result<Option<(usize, usize, u64)>, CapnpError> {
-        if depth > MAX_DEPTH {
+        if depth > self.max_depth {
             return Err(CapnpError::MaxDepthExceeded);
         }
         let raw = self.word(segment, ptr_word)?;
@@ -452,6 +528,7 @@ impl MessageReader {
             .checked_add(ptr_words)
             .ok_or_else(|| CapnpError::InvalidPointer("struct size overflow".into()))?;
         self.check_range(seg, target, total)?;
+        self.charge_traversal(total)?;
 
         Ok(Some(StructReader {
             msg: self,
@@ -488,17 +565,21 @@ impl MessageReader {
             .ok_or_else(|| CapnpError::InvalidPointer("list pointer offset underflow".into()))?;
 
         match elem_size {
-            0 => Ok(Some(ListReader {
-                msg: self,
-                segment: seg,
-                start_word: target,
-                len: count_or_words,
-                kind: ListKind::Void,
-                depth: depth + 1,
-            })),
+            0 => {
+                self.charge_traversal(1)?;
+                Ok(Some(ListReader {
+                    msg: self,
+                    segment: seg,
+                    start_word: target,
+                    len: count_or_words,
+                    kind: ListKind::Void,
+                    depth: depth + 1,
+                }))
+            }
             1 => {
                 let words = count_or_words.div_ceil(64);
                 self.check_range(seg, target, words)?;
+                self.charge_traversal(words)?;
                 Ok(Some(ListReader {
                     msg: self,
                     segment: seg,
@@ -511,6 +592,7 @@ impl MessageReader {
             2 => {
                 let words = count_or_words.div_ceil(8);
                 self.check_range(seg, target, words)?;
+                self.charge_traversal(words)?;
                 Ok(Some(ListReader {
                     msg: self,
                     segment: seg,
@@ -523,6 +605,7 @@ impl MessageReader {
             3 => {
                 let words = count_or_words.div_ceil(4);
                 self.check_range(seg, target, words)?;
+                self.charge_traversal(words)?;
                 Ok(Some(ListReader {
                     msg: self,
                     segment: seg,
@@ -535,6 +618,7 @@ impl MessageReader {
             4 => {
                 let words = count_or_words.div_ceil(2);
                 self.check_range(seg, target, words)?;
+                self.charge_traversal(words)?;
                 Ok(Some(ListReader {
                     msg: self,
                     segment: seg,
@@ -546,6 +630,7 @@ impl MessageReader {
             }
             5 => {
                 self.check_range(seg, target, count_or_words)?;
+                self.charge_traversal(count_or_words)?;
                 Ok(Some(ListReader {
                     msg: self,
                     segment: seg,
@@ -557,6 +642,7 @@ impl MessageReader {
             }
             6 => {
                 self.check_range(seg, target, count_or_words)?;
+                self.charge_traversal(count_or_words)?;
                 Ok(Some(ListReader {
                     msg: self,
                     segment: seg,
@@ -570,6 +656,7 @@ impl MessageReader {
                 // Inline composite list: first word at `target` is a struct-like tag word.
                 // count_or_words is total words AFTER the tag word.
                 self.check_range(seg, target, 1 + count_or_words)?;
+                self.charge_traversal(1 + count_or_words)?;
                 let tag_word = self.word(seg, target)?;
                 if (tag_word & 0b11) != 0 {
                     return Err(CapnpError::InvalidPointer(
@@ -663,6 +750,11 @@ impl<'a> StructReader<'a> {
         ((w >> ((idx % 4) * 16)) & 0xffff) as u16
     }
 
+    /// Read an `i16` at 16-bit element index `idx` in the data section.
+    pub fn get_i16(&self, idx: usize) -> i16 {
+        self.get_u16(idx) as i16
+    }
+
     /// Read a `u32` at 32-bit element index `idx` in the data section.
     pub fn get_u32(&self, idx: usize) -> u32 {
         let word_idx = idx / 2;
@@ -676,6 +768,11 @@ impl<'a> StructReader<'a> {
     /// Read an `i32` at 32-bit element index `idx` in the data section.
     pub fn get_i32(&self, idx: usize) -> i32 {
         self.get_u32(idx) as i32
+    }
+
+    /// Read an `f32` at 32-bit element index `idx` in the data section.
+    pub fn get_f32(&self, idx: usize) -> f32 {
+        f32::from_bits(self.get_u32(idx))
     }
 
     /// Read a `u64` at 64-bit word index `idx` in the data section.
@@ -745,7 +842,40 @@ impl<'a> ListReader<'a> {
         self.len == 0
     }
 
-    /// Decode a byte list as Cap'n Proto `Text` (strips trailing NUL byte).
+    /// Validate that this list is a composite `List(Struct)` before allocating.
+    pub fn expect_composite(&self) -> Result<(), CapnpError> {
+        if matches!(self.kind, ListKind::Composite { .. }) {
+            Ok(())
+        } else {
+            Err(CapnpError::InvalidPointer(
+                "expected composite list for List(Struct)".into(),
+            ))
+        }
+    }
+
+    /// Validate that this list is a pointer list (`List(Text)` / `List(List)`).
+    pub fn expect_pointer_list(&self) -> Result<(), CapnpError> {
+        if self.kind == ListKind::Pointer {
+            Ok(())
+        } else {
+            Err(CapnpError::InvalidPointer(
+                "expected pointer list for List(Text)".into(),
+            ))
+        }
+    }
+
+    /// Validate that this list is a 4-byte list (`List(UInt32)`).
+    pub fn expect_u32_list(&self) -> Result<(), CapnpError> {
+        if self.kind == ListKind::FourBytes {
+            Ok(())
+        } else {
+            Err(CapnpError::InvalidPointer(
+                "expected 4-byte list for List(UInt32)".into(),
+            ))
+        }
+    }
+
+    /// Decode a byte list as Cap'n Proto `Text` (requires and strips trailing NUL byte).
     pub fn as_text(&self) -> Result<String, CapnpError> {
         if self.kind != ListKind::Byte {
             return Err(CapnpError::InvalidPointer(
@@ -760,10 +890,63 @@ impl<'a> ListReader<'a> {
             let w = self.msg.segments[self.segment][self.start_word + i / 8];
             bytes.push(((w >> ((i % 8) * 8)) & 0xff) as u8);
         }
-        if bytes.last() == Some(&0) {
-            bytes.pop();
+        if bytes.pop() != Some(0) {
+            return Err(CapnpError::InvalidPointer(
+                "Cap'n Proto Text field missing required NUL terminator".into(),
+            ));
         }
         String::from_utf8(bytes).map_err(|_| CapnpError::InvalidUtf8)
+    }
+
+    /// Decode a byte list (`List(UInt8)` / `Data`) as raw bytes.
+    pub fn as_bytes(&self) -> Result<Vec<u8>, CapnpError> {
+        if self.kind != ListKind::Byte {
+            return Err(CapnpError::InvalidPointer(
+                "Data/byte list must have 1-byte elements".into(),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(self.len);
+        for i in 0..self.len {
+            let w = self.msg.segments[self.segment][self.start_word + i / 8];
+            bytes.push(((w >> ((i % 8) * 8)) & 0xff) as u8);
+        }
+        Ok(bytes)
+    }
+
+    /// Read a `u8` element from a 1-byte list.
+    pub fn get_u8(&self, idx: usize) -> Result<u8, CapnpError> {
+        if self.kind != ListKind::Byte {
+            return Err(CapnpError::InvalidPointer(
+                "expected 1-byte list for u8 element".into(),
+            ));
+        }
+        if idx >= self.len {
+            return Err(CapnpError::OutOfBounds {
+                segment: self.segment,
+                word: idx,
+                len: self.len,
+            });
+        }
+        let w = self.msg.segments[self.segment][self.start_word + idx / 8];
+        Ok(((w >> ((idx % 8) * 8)) & 0xff) as u8)
+    }
+
+    /// Read a `u16` element from a 2-byte list.
+    pub fn get_u16(&self, idx: usize) -> Result<u16, CapnpError> {
+        if self.kind != ListKind::TwoBytes {
+            return Err(CapnpError::InvalidPointer(
+                "expected 2-byte list for u16 element".into(),
+            ));
+        }
+        if idx >= self.len {
+            return Err(CapnpError::OutOfBounds {
+                segment: self.segment,
+                word: idx,
+                len: self.len,
+            });
+        }
+        let w = self.msg.segments[self.segment][self.start_word + idx / 4];
+        Ok(((w >> ((idx % 4) * 16)) & 0xffff) as u16)
     }
 
     /// Read a `u32` element from a 4-byte list.
@@ -882,6 +1065,25 @@ impl MessageBuilder {
         }
     }
 
+    /// Allocate a local child struct in `seg` and write a struct pointer at `(seg, ptr_word)`.
+    pub fn init_struct(
+        &mut self,
+        seg: usize,
+        ptr_word: usize,
+        data_words: u16,
+        ptr_words: u16,
+    ) -> StructSlot {
+        let total = data_words as usize + ptr_words as usize;
+        let start = self.alloc_words(seg, total);
+        self.write_struct_ptr(seg, ptr_word, start, data_words, ptr_words);
+        StructSlot {
+            segment: seg,
+            data_word: start,
+            data_words: data_words as usize,
+            ptr_word: start + data_words as usize,
+        }
+    }
+
     /// Write a local struct pointer at `(seg, ptr_word)` pointing to `target_word` in `seg`.
     pub fn write_struct_ptr(
         &mut self,
@@ -942,6 +1144,26 @@ impl MessageBuilder {
         for (i, s) in items.iter().enumerate() {
             self.set_text(seg, start + i, s);
         }
+    }
+
+    /// Write a `List(UInt8)` / `Data` into `seg` and store its pointer at `(seg, ptr_word)`.
+    pub fn set_u8_list(&mut self, seg: usize, ptr_word: usize, items: &[u8]) {
+        let words = items.len().div_ceil(8);
+        let start = self.alloc_words(seg, words);
+        for (i, &v) in items.iter().enumerate() {
+            self.segments[seg][start + i / 8] |= (v as u64) << ((i % 8) * 8);
+        }
+        self.write_list_ptr(seg, ptr_word, start, 2, items.len() as u32);
+    }
+
+    /// Write a `List(UInt16)` into `seg` and store its pointer at `(seg, ptr_word)`.
+    pub fn set_u16_list(&mut self, seg: usize, ptr_word: usize, items: &[u16]) {
+        let words = items.len().div_ceil(4);
+        let start = self.alloc_words(seg, words);
+        for (i, &v) in items.iter().enumerate() {
+            self.segments[seg][start + i / 4] |= (v as u64) << ((i % 4) * 16);
+        }
+        self.write_list_ptr(seg, ptr_word, start, 3, items.len() as u32);
     }
 
     /// Write a `List(UInt32)` into `seg` and store its pointer at `(seg, ptr_word)`.
@@ -1009,6 +1231,12 @@ impl MessageBuilder {
         }
     }
 
+    pub fn set_u8(&mut self, slot: StructSlot, byte_idx: usize, val: u8) {
+        let shift = (byte_idx % 8) * 8;
+        let w = &mut self.segments[slot.segment][slot.data_word + byte_idx / 8];
+        *w = (*w & !(0xff_u64 << shift)) | ((val as u64) << shift);
+    }
+
     pub fn set_u16(&mut self, slot: StructSlot, idx: usize, val: u16) {
         let shift = (idx % 4) * 16;
         let w = &mut self.segments[slot.segment][slot.data_word + idx / 4];
@@ -1023,6 +1251,16 @@ impl MessageBuilder {
 
     pub fn set_i32(&mut self, slot: StructSlot, idx: usize, val: i32) {
         self.set_u32(slot, idx, val as u32);
+    }
+
+    pub fn set_f32(&mut self, slot: StructSlot, idx: usize, val: f32) {
+        self.set_u32(slot, idx, val.to_bits());
+    }
+
+    /// Serialize into a deterministic gzipped unpacked Cap'n Proto stream
+    /// (the default RapidWright FPGA Interchange format: `IS_GZIPPED=true, IS_PACKED=false`).
+    pub fn to_gzipped_unpacked_bytes(&self) -> Vec<u8> {
+        gzip::compress_stored(&self.to_unpacked_bytes())
     }
 
     /// Serialize into a standard unpacked Cap'n Proto framed byte stream.
