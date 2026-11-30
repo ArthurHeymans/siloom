@@ -263,9 +263,16 @@ fn load_chip_archive(path: &str, digest: u64) -> Result<LoadedArchive, String> {
     Ok(loaded)
 }
 
+fn write_file_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()> {
+    let path = path.as_ref();
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
 fn write_chip_archive(view: &dyn DeviceView, digest: u64, path: &str) -> FlowResult<LoadedArchive> {
     let bytes = ChipArchive::from_device_view(view, digest).to_bytes()?;
-    fs::write(path, &bytes)?;
+    write_file_atomic(path, &bytes)?;
     Ok(LoadedArchive::from_bytes(&bytes)?)
 }
 
@@ -511,7 +518,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
                     let dev = load_gowin_source(&raw)?;
                     let view = write_chip_archive(&dev, digest, ap)?;
                     let names_bytes = GowinNamesArchive::from_device(&dev, digest)?.to_bytes()?;
-                    fs::write(gowin_names_path(ap), &names_bytes)?;
+                    write_file_atomic(gowin_names_path(ap), &names_bytes)?;
                     let names = LoadedGowinNames::from_bytes(&names_bytes)?;
                     archived_device = GowinArchivedDevice::new(view, names)?;
                     (&archived_device, ArchiveUse::Rebuilt)

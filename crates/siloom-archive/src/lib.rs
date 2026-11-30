@@ -304,22 +304,33 @@ where
         })
     }
 
-    /// Memory-map a trusted archive cache file with O(1) startup cost.
+    /// Read, `bytecheck`-validate, and wrap an archive file in an owned 16-byte-aligned buffer.
     ///
-    /// Falls back to [`Self::from_bytes`] if the mapped buffer is shorter or
-    /// less aligned than `A`.
+    /// Safe for arbitrary file paths: owns a private copy of the bytes so concurrent
+    /// external edits or truncations cannot violate Rust aliasing invariants.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
+        let raw = std::fs::read(path.as_ref())
+            .map_err(|e| ArchiveError::Corrupt(format!("cannot read archive: {e}")))?;
+        Self::from_bytes(&raw)
+    }
+
+    /// Memory-map and `bytecheck`-validate an immutable archive file with zero copies.
+    ///
+    /// # Safety
+    /// The backing file must not be modified or truncated by any process while
+    /// the returned [`MappedRkyv`] is alive.
+    pub unsafe fn from_file_mmap(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
         let file = std::fs::File::open(path.as_ref())
             .map_err(|e| ArchiveError::Corrupt(format!("cannot open archive: {e}")))?;
-        // SAFETY: Archive cache files are immutable once written.
+        // SAFETY: Caller guarantees the backing file is immutable while mapped.
         let mmap = unsafe { Mmap::map(&file) }
             .map_err(|e| ArchiveError::Corrupt(format!("cannot mmap archive: {e}")))?;
         let bytes = mmap.as_ref();
-        if bytes.len() < core::mem::size_of::<A>()
-            || !(bytes.as_ptr() as usize).is_multiple_of(core::mem::align_of::<A>())
-        {
+        if !(bytes.as_ptr() as usize).is_multiple_of(core::mem::align_of::<A>()) {
             return Self::from_bytes(bytes);
         }
+        let _ = rkyv::access::<A, RancorError>(bytes)
+            .map_err(|e| ArchiveError::Validate(e.to_string()))?;
         Ok(Self {
             backing: ArchiveBacking::Mmap(mmap),
             _marker: std::marker::PhantomData,
@@ -329,8 +340,8 @@ where
     /// Borrow the archived root struct with zero copies.
     #[inline]
     pub fn root(&self) -> &A {
-        // SAFETY: `self.backing` was validated or checked for size/alignment on
-        // construction and is never mutated.
+        // SAFETY: `self.backing` passed full `rkyv::access` (`bytecheck`) validation
+        // on construction and is never mutated.
         unsafe { rkyv::access_unchecked::<A>(&self.backing) }
     }
 }
@@ -344,15 +355,30 @@ pub struct LoadedArchive {
 }
 
 impl LoadedArchive {
-    /// Memory-map and validate a serialized [`ChipArchive`] directly from disk
-    /// with zero full-file copies and O(1) header/length validation.
+    /// Read and deeply validate a serialized [`ChipArchive`] from disk into an
+    /// owned 16-byte-aligned buffer.
+    ///
+    /// Safe for arbitrary file paths: runs full `bytecheck` and domain/index
+    /// validation on an owned snapshot so concurrent external file mutations
+    /// cannot cause UB or out-of-bounds panics.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
+        let raw = std::fs::read(path.as_ref())
+            .map_err(|e| ArchiveError::Corrupt(format!("cannot read archive: {e}")))?;
+        Self::from_bytes(&raw)
+    }
+
+    /// Memory-map and deeply validate an immutable [`ChipArchive`] directly from disk.
+    ///
+    /// # Safety
+    /// The backing file must not be modified or truncated by any process while
+    /// the returned [`LoadedArchive`] is alive.
+    pub unsafe fn from_file_mmap(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
         let file = std::fs::File::open(path)
             .map_err(|e| ArchiveError::Corrupt(format!("cannot open archive: {e}")))?;
-        // SAFETY: Archive files are immutable once written; we validate rkyv bounds before access.
+        // SAFETY: Caller guarantees the backing file is immutable while mapped.
         let mmap = unsafe { Mmap::map(&file) }
             .map_err(|e| ArchiveError::Corrupt(format!("cannot mmap archive: {e}")))?;
-        Self::from_backing(ArchiveBacking::Mmap(mmap), false)
+        Self::from_backing(ArchiveBacking::Mmap(mmap), true)
     }
 
     /// Deep-validate and load a serialized [`ChipArchive`] byte buffer.
@@ -736,5 +762,21 @@ mod tests {
             LoadedArchive::from_bytes(&bad_csr_bytes),
             Err(ArchiveError::Corrupt(_))
         ));
+
+        // File-based safe loaders must also run full bytecheck + domain validation.
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let trunc_path = tmp_dir.join(format!("siloom_archive_trunc_{pid}.slmar"));
+        let corrupt_path = tmp_dir.join(format!("siloom_archive_corrupt_{pid}.slmar"));
+        std::fs::write(&trunc_path, &bytes[..bytes.len() / 2]).unwrap();
+        std::fs::write(&corrupt_path, &bad_csr_bytes).unwrap();
+        assert!(MappedRkyv::<ArchivedChipArchive>::from_file(&trunc_path).is_err());
+        assert!(LoadedArchive::from_file(&trunc_path).is_err());
+        assert!(matches!(
+            LoadedArchive::from_file(&corrupt_path),
+            Err(ArchiveError::Corrupt(_))
+        ));
+        let _ = std::fs::remove_file(&trunc_path);
+        let _ = std::fs::remove_file(&corrupt_path);
     }
 }
