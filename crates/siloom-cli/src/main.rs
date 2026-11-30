@@ -1,9 +1,6 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
-mod flow;
-
-use clap::{Args, Parser, Subcommand};
-use flow::{Effort, FlowResult, OptFlags, maybe_phys_remap, place_route_and_refine, total_pips};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use siloom_arch_gowin::{
     GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
     GowinNamesArchive, GowinPacker, LoadedGowinNames, gowin_tech_library,
@@ -12,6 +9,9 @@ use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
 };
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
+use siloom_flow::{
+    Effort, FlowResult, OptFlags, OptOutcome, maybe_phys_remap, place_route_and_refine, total_pips,
+};
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
 use siloom_physdb::{Arch, ChipDb, DeviceView, MockArch, archcheck};
@@ -43,6 +43,24 @@ enum Command {
     Gowin(GowinArgs),
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum EffortArg {
+    Fast,
+    #[default]
+    Default,
+    High,
+}
+
+impl From<EffortArg> for Effort {
+    fn from(value: EffortArg) -> Self {
+        match value {
+            EffortArg::Fast => Effort::Fast,
+            EffortArg::Default => Effort::Default,
+            EffortArg::High => Effort::High,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct CommonOptArgs {
     /// Enable AIG LUT optimization before packing.
@@ -55,11 +73,26 @@ struct CommonOptArgs {
     #[arg(long)]
     phys_remap: bool,
     /// PnR optimization effort preset.
-    #[arg(long, value_enum, default_value_t = Effort::Default)]
-    effort: Effort,
+    #[arg(long, value_enum, default_value_t = EffortArg::Default)]
+    effort: EffortArg,
     /// Number of router worker threads.
     #[arg(long, default_value_t = 4)]
     threads: usize,
+}
+
+fn log_opt_outcome(opt: &OptFlags, out: &OptOutcome) {
+    if opt.enabled {
+        if out.verified {
+            println!("siloom: LUT optimization equivalence verified");
+        }
+        println!("siloom: LUT count {} → {}", out.before_luts, out.after_luts);
+    }
+}
+
+fn print_diagnostics(diagnostics: &[String]) {
+    for msg in diagnostics {
+        eprintln!("siloom: {msg}");
+    }
 }
 
 impl CommonOptArgs {
@@ -281,10 +314,12 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
     };
 
     let json_txt = fs::read_to_string(&args.json)?;
-    let netlist = opt.optimize(
+    let opt_out = opt.optimize(
         Netlist::from_yosys_json(&json_txt, None)?,
         &ice40_tech_library(),
     )?;
+    log_opt_outcome(&opt, &opt_out);
+    let netlist = opt_out.netlist;
     let pcf = Ice40Pcf::parse(&fs::read_to_string(&args.pcf)?)?;
     let sdc = match &args.sdc {
         Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
@@ -299,13 +334,14 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
         pcf: &pcf,
     };
     let packed_base = packer.pack(&netlist, view)?;
+    let effort: Effort = args.common.effort.into();
     let mut outcome = place_route_and_refine(
         view,
         &arch,
         packed_base,
         lib.clone(),
         &sdc,
-        args.common.effort,
+        effort,
         args.common.threads,
     )?;
     let phys_remap_accepted = maybe_phys_remap(
@@ -316,10 +352,11 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
         &lib,
         &sdc,
         &opt,
-        args.common.effort,
+        effort,
         args.common.threads,
         &mut outcome,
     )?;
+    print_diagnostics(&outcome.diagnostics);
 
     let emitter = Ice40Emitter { device: &device };
     let asc = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
@@ -507,7 +544,9 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         AigLutMapper::with_library(gowin_lib.clone()).run(&mut nl)?;
         nl
     };
-    let mut netlist = opt.optimize(raw_nl, &gowin_lib)?;
+    let opt_out = opt.optimize(raw_nl, &gowin_lib)?;
+    log_opt_outcome(&opt, &opt_out);
+    let mut netlist = opt_out.netlist;
     if args.auto_bufg {
         siloom_arch_gowin::promote_global_clocks(device, &mut netlist)?;
     }
@@ -525,13 +564,14 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
     let lib = gowin_tech_library();
     let packer = GowinPacker { device, cst: &cst };
     let packed_base = packer.pack(&netlist, view)?;
+    let effort: Effort = args.common.effort.into();
     let mut outcome = place_route_and_refine(
         view,
         &arch,
         packed_base,
         lib.clone(),
         &sdc,
-        args.common.effort,
+        effort,
         args.common.threads,
     )?;
     let phys_remap_accepted = maybe_phys_remap(
@@ -542,10 +582,11 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         &lib,
         &sdc,
         &opt,
-        args.common.effort,
+        effort,
         args.common.threads,
         &mut outcome,
     )?;
+    print_diagnostics(&outcome.diagnostics);
 
     let emitter = GowinEmitter { device };
     let pnr_json = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
@@ -751,7 +792,7 @@ mod tests {
     #[test]
     fn td_candidate_better_respects_timing_then_pips_then_hpwl() {
         let base = report(4000, 1000);
-        assert!(flow::td_candidate_better(
+        assert!(siloom_flow::td_candidate_better(
             &report(3900, 1000),
             500,
             500,
@@ -759,7 +800,7 @@ mod tests {
             100,
             100
         ));
-        assert!(!flow::td_candidate_better(
+        assert!(!siloom_flow::td_candidate_better(
             &report(4100, 1000),
             10,
             10,
@@ -767,7 +808,7 @@ mod tests {
             100,
             100
         ));
-        assert!(!flow::td_candidate_better(
+        assert!(!siloom_flow::td_candidate_better(
             &report(4000, 999),
             10,
             10,
@@ -775,9 +816,15 @@ mod tests {
             100,
             100
         ));
-        assert!(flow::td_candidate_better(&base, 99, 200, &base, 100, 100));
-        assert!(flow::td_candidate_better(&base, 100, 99, &base, 100, 100));
-        assert!(!flow::td_candidate_better(&base, 100, 100, &base, 100, 100));
+        assert!(siloom_flow::td_candidate_better(
+            &base, 99, 200, &base, 100, 100
+        ));
+        assert!(siloom_flow::td_candidate_better(
+            &base, 100, 99, &base, 100, 100
+        ));
+        assert!(!siloom_flow::td_candidate_better(
+            &base, 100, 100, &base, 100, 100
+        ));
     }
 
     #[test]
@@ -802,7 +849,7 @@ mod tests {
         match cli.command {
             Some(Command::Gowin(g)) => {
                 assert_eq!(g.sv, vec!["blink.sv"]);
-                assert_eq!(g.common.effort, Effort::High);
+                assert_eq!(Effort::from(g.common.effort), Effort::High);
                 assert_eq!(g.common.threads, 2);
             }
             other => panic!("unexpected command: {other:?}"),

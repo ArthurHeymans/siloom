@@ -1,6 +1,5 @@
-//! Reusable PnR + STA flow orchestration shared by `siloom-cli` subcommands.
+//! Reusable PnR + STA flow orchestration shared by CLI, benchmarks, and embedding callers.
 
-use clap::ValueEnum;
 use siloom_ir::{NetId, Netlist};
 use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted, archcheck};
@@ -17,7 +16,7 @@ use std::time::Instant;
 pub type FlowResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Optimization effort preset controlling how many PnR refinement passes run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Effort {
     /// Single analytical placement + single PathFinder route + STA.
     Fast,
@@ -37,28 +36,40 @@ pub struct OptFlags {
     pub phys_remap: bool,
 }
 
+/// Result of optional pre-packing LUT optimization.
+pub struct OptOutcome {
+    pub netlist: Netlist,
+    pub before_luts: usize,
+    pub after_luts: usize,
+    pub verified: bool,
+}
+
 impl OptFlags {
-    pub fn optimize(&self, mut netlist: Netlist, lib: &TechLibrary) -> FlowResult<Netlist> {
-        if !self.enabled {
-            return Ok(netlist);
-        }
+    pub fn optimize(&self, mut netlist: Netlist, lib: &TechLibrary) -> FlowResult<OptOutcome> {
         let lut_count = |nl: &Netlist| {
             nl.cells
                 .iter()
                 .filter(|c| lib.is_lut_kind(nl.interner.resolve(c.kind)))
                 .count()
         };
-        let before = lut_count(&netlist);
+        let before_luts = lut_count(&netlist);
+        if !self.enabled {
+            return Ok(OptOutcome {
+                netlist,
+                before_luts,
+                after_luts: before_luts,
+                verified: false,
+            });
+        }
         let original = self.verify.then(|| netlist.clone());
         AigLutMapper::with_library(lib.clone()).run(&mut netlist)?;
+        let mut verified = false;
         if let Some(original) = original {
             match ConeEquivOracle::default()
                 .with_library(lib.clone())
                 .check_combinational(&original, &netlist)
             {
-                EquivalenceResult::Verified => {
-                    println!("siloom: LUT optimization equivalence verified")
-                }
+                EquivalenceResult::Verified => verified = true,
                 EquivalenceResult::NotVerified(reason) => {
                     return Err(format!("LUT optimization could not be verified: {reason}").into());
                 }
@@ -67,8 +78,13 @@ impl OptFlags {
                 }
             }
         }
-        println!("siloom: LUT count {before} → {}", lut_count(&netlist));
-        Ok(netlist)
+        let after_luts = lut_count(&netlist);
+        Ok(OptOutcome {
+            netlist,
+            before_luts,
+            after_luts,
+            verified,
+        })
     }
 }
 
@@ -92,6 +108,7 @@ pub struct PnrOutcome {
     pub td_passes: usize,
     pub timings: StageTimings,
     pub route_stats: RouteStats,
+    pub diagnostics: Vec<String>,
 }
 
 pub fn total_pips(pr: &PlacedRouted) -> usize {
@@ -283,6 +300,7 @@ fn full_timing_refine(
     mut report: TimingReport,
     max_passes: usize,
     parallel: bool,
+    diagnostics: &mut Vec<String>,
 ) -> FlowResult<(TimingReport, usize)> {
     let mut accepted = 0;
     for _ in 0..max_passes {
@@ -300,11 +318,11 @@ fn full_timing_refine(
             32,
             parallel,
         ) {
-            eprintln!("siloom: full TD refine route failed ({err})");
+            diagnostics.push(format!("full TD refine route failed ({err})"));
             break;
         }
         if let Err(err) = archcheck(view, arch, packed, &cand) {
-            eprintln!("siloom: full TD refine failed archcheck ({err})");
+            diagnostics.push(format!("full TD refine failed archcheck ({err})"));
             break;
         }
         let cand_report = sta.full_analyze(view, arch, packed, &cand, sdc)?;
@@ -411,12 +429,14 @@ pub fn place_route_and_refine(
             td_passes: 0,
             timings,
             route_stats,
+            diagnostics: Vec::new(),
         });
     }
 
     let t_ref = Instant::now();
     let mut best_pin_swaps = preroute_swaps;
     let mut td_place = false;
+    let mut diagnostics = Vec::new();
 
     if effort == Effort::Default {
         let pin_swapper = PhysicalPinSwapper::with_library(lib);
@@ -620,6 +640,7 @@ pub fn place_route_and_refine(
             td_passes,
             timings,
             route_stats,
+            diagnostics,
         });
     }
 
@@ -727,25 +748,26 @@ pub fn place_route_and_refine(
                                             }
                                         }
                                         Err(err) => {
-                                            eprintln!("siloom: TD refine STA failed ({err})");
+                                            diagnostics
+                                                .push(format!("TD refine STA failed ({err})"));
                                             break;
                                         }
                                     }
                                 }
                                 Err(err) => {
-                                    eprintln!("siloom: TD refine archcheck failed ({err})");
+                                    diagnostics.push(format!("TD refine archcheck failed ({err})"));
                                     break;
                                 }
                             }
                         }
                         Err(err) => {
-                            eprintln!("siloom: TD refine route failed ({err})");
+                            diagnostics.push(format!("TD refine route failed ({err})"));
                             break;
                         }
                     }
                 }
                 Err(err) => {
-                    eprintln!("siloom: TD refine failed ({err})");
+                    diagnostics.push(format!("TD refine failed ({err})"));
                     break;
                 }
             }
@@ -763,6 +785,7 @@ pub fn place_route_and_refine(
         best_report,
         1,
         parallel,
+        &mut diagnostics,
     )?;
     td_passes += post_passes;
 
@@ -781,7 +804,7 @@ pub fn place_route_and_refine(
     ) {
         Ok(routed_swaps) if routed_swaps > 0 => {
             if let Err(err) = archcheck(view, arch, &post_packed, &post_pr) {
-                eprintln!("siloom: post-route pin swap failed archcheck ({err})");
+                diagnostics.push(format!("post-route pin swap failed archcheck ({err})"));
             } else if let Ok(post_report) =
                 post_sta.full_analyze(view, arch, &post_packed, &post_pr, sdc)
             {
@@ -803,7 +826,7 @@ pub fn place_route_and_refine(
             }
         }
         Ok(_) => {}
-        Err(err) => eprintln!("siloom: post-route pin swap failed ({err})"),
+        Err(err) => diagnostics.push(format!("post-route pin swap failed ({err})")),
     }
 
     route_stats = router_ctx.last_stats();
@@ -821,6 +844,7 @@ pub fn place_route_and_refine(
         td_passes,
         timings,
         route_stats,
+        diagnostics,
     })
 }
 
@@ -882,12 +906,14 @@ pub fn maybe_phys_remap(
             .check_combinational(orig_nl, &remapped_nl)
         {
             EquivalenceResult::Verified => {
-                println!("siloom: physical LUT remapping equivalence verified");
+                outcome
+                    .diagnostics
+                    .push("physical LUT remapping equivalence verified".to_owned());
             }
             EquivalenceResult::NotVerified(reason) => {
-                eprintln!(
-                    "siloom: physical LUT remapping not verified ({reason}); keeping baseline"
-                );
+                outcome.diagnostics.push(format!(
+                    "physical LUT remapping not verified ({reason}); keeping baseline"
+                ));
                 return Ok(false);
             }
             EquivalenceResult::Counterexample(details) => {
@@ -898,7 +924,9 @@ pub fn maybe_phys_remap(
     let cand_packed = match packer.pack(&remapped_nl, view) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("siloom: phys-remap pack failed ({err}); keeping baseline");
+            outcome
+                .diagnostics
+                .push(format!("phys-remap pack failed ({err}); keeping baseline"));
             return Ok(false);
         }
     };
@@ -906,12 +934,16 @@ pub fn maybe_phys_remap(
         match place_route_and_refine(view, arch, cand_packed, lib.clone(), sdc, effort, threads) {
             Ok(o) => o,
             Err(err) => {
-                eprintln!("siloom: phys-remap PnR failed ({err}); keeping baseline");
+                outcome
+                    .diagnostics
+                    .push(format!("phys-remap PnR failed ({err}); keeping baseline"));
                 return Ok(false);
             }
         };
     if let Err(err) = archcheck(view, arch, &cand_outcome.packed, &cand_outcome.pr) {
-        eprintln!("siloom: phys-remap archcheck failed ({err}); keeping baseline");
+        outcome.diagnostics.push(format!(
+            "phys-remap archcheck failed ({err}); keeping baseline"
+        ));
         return Ok(false);
     }
     if td_candidate_better(
@@ -922,11 +954,115 @@ pub fn maybe_phys_remap(
         total_pips(&outcome.pr),
         outcome.hpwl,
     ) {
+        let mut prior_diag = std::mem::take(&mut outcome.diagnostics);
+        prior_diag.extend(cand_outcome.diagnostics);
+        cand_outcome.diagnostics = prior_diag;
         cand_outcome.initial_reg_fmax = outcome.initial_reg_fmax;
         cand_outcome.initial_wns = outcome.initial_wns;
         *outcome = cand_outcome;
         Ok(true)
     } else {
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siloom_ir::PortDir;
+    use siloom_pack::MockPacker;
+    use siloom_physdb::{ChipDb, MockArch};
+
+    fn dummy_report(wns_ps: i32, worst_reg_period_ps: i32) -> TimingReport {
+        TimingReport {
+            wns_ps,
+            whs_ps: 0,
+            fmax_mhz: 0,
+            reg_to_reg_fmax_mhz: 0,
+            worst_reg_period_ps,
+            unconstrained_endpoints: 0,
+            unmatched_clocks: Vec::new(),
+            derived_clocks: Default::default(),
+            driver_arrival_max: Default::default(),
+            sink_arrival_max: Default::default(),
+            sink_arrival_min: Default::default(),
+            sink_slack_ps: Default::default(),
+            sink_criticality: Default::default(),
+            net_criticality: Default::default(),
+        }
+    }
+
+    #[test]
+    fn td_candidate_better_ranks_wns_then_period_then_pips_then_hpwl() {
+        let base = dummy_report(-100, 5000);
+        assert!(td_candidate_better(
+            &dummy_report(-50, 5200),
+            120,
+            200,
+            &base,
+            100,
+            100
+        ));
+        assert!(!td_candidate_better(
+            &dummy_report(-150, 4800),
+            80,
+            80,
+            &base,
+            100,
+            100
+        ));
+        assert!(td_candidate_better(
+            &dummy_report(-100, 4900),
+            120,
+            200,
+            &base,
+            100,
+            100
+        ));
+        assert!(td_candidate_better(&base, 99, 200, &base, 100, 100));
+        assert!(td_candidate_better(&base, 100, 99, &base, 100, 100));
+        assert!(!td_candidate_better(&base, 100, 100, &base, 100, 100));
+    }
+
+    #[test]
+    fn place_route_and_refine_runs_cleanly_on_mock_arch_and_is_deterministic() {
+        let db = ChipDb::mock_grid(8, 8);
+        let arch = MockArch;
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+        let mut nl = Netlist::new("flow_smoke");
+        let src = nl.add_cell("u_src", "DFF");
+        let lut = nl.add_cell("u_lut", "LUT4");
+        let dst = nl.add_cell("u_dst", "DFF");
+        let n0 = nl.add_net("n0");
+        let n1 = nl.add_net("n1");
+        nl.connect(src, "Q", PortDir::Output, n0).unwrap();
+        nl.connect(lut, "I0", PortDir::Input, n0).unwrap();
+        nl.connect(lut, "F", PortDir::Output, n1).unwrap();
+        nl.connect(dst, "D", PortDir::Input, n1).unwrap();
+
+        let packed = MockPacker.pack(&nl, &db).unwrap();
+        let a = place_route_and_refine(
+            &db,
+            &arch,
+            packed.clone(),
+            TechLibrary::default(),
+            &sdc,
+            Effort::Fast,
+            1,
+        )
+        .unwrap();
+        let b = place_route_and_refine(
+            &db,
+            &arch,
+            packed,
+            TechLibrary::default(),
+            &sdc,
+            Effort::Fast,
+            4,
+        )
+        .unwrap();
+        assert_eq!(a.pr.cell_to_bel, b.pr.cell_to_bel);
+        assert_eq!(a.pr.net_pips, b.pr.net_pips);
+        archcheck(&db, &arch, &a.packed, &a.pr).unwrap();
     }
 }

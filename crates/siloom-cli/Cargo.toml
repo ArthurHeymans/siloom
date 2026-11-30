@@ -21,6 +21,7 @@ siloom-synth.workspace = true
 siloom-frontend.workspace = true
 siloom-arch-ice40.workspace = true
 siloom-arch-gowin.workspace = true
+siloom-flow.workspace = true
 
 [lints]
 workspace = true

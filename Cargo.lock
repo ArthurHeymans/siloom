@@ -590,7 +590,21 @@ dependencies = [
  "siloom-arch-gowin",
  "siloom-arch-ice40",
  "siloom-archive",
+ "siloom-flow",
  "siloom-frontend",
+ "siloom-ir",
+ "siloom-pack",
+ "siloom-physdb",
+ "siloom-place",
+ "siloom-route",
+ "siloom-sta",
+ "siloom-synth",
+]
+
+[[package]]
+name = "siloom-flow"
+version = "0.1.0"
+dependencies = [
  "siloom-ir",
  "siloom-pack",
  "siloom-physdb",

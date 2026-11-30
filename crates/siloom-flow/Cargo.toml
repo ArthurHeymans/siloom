@@ -1,0 +1,17 @@
+[package]
+name = "siloom-flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+siloom-ir.workspace = true
+siloom-physdb.workspace = true
+siloom-pack.workspace = true
+siloom-place.workspace = true
+siloom-route.workspace = true
+siloom-sta.workspace = true
+siloom-synth.workspace = true
+
+[lints]
+workspace = true

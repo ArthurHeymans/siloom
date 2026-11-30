@@ -13,6 +13,7 @@ members = [
     "crates/siloom-arch-ice40",
     "crates/siloom-arch-gowin",
     "crates/siloom-arch-interchange",
+    "crates/siloom-flow",
     "crates/siloom-cli",
     "xtask",
 ]
@@ -47,6 +48,7 @@ siloom-frontend = { path = "crates/siloom-frontend" }
 siloom-arch-ice40 = { path = "crates/siloom-arch-ice40" }
 siloom-arch-gowin = { path = "crates/siloom-arch-gowin" }
 siloom-arch-interchange = { path = "crates/siloom-arch-interchange" }
+siloom-flow = { path = "crates/siloom-flow" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
