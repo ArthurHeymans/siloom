@@ -739,6 +739,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "siloom-verify"
+version = "0.1.0"
+dependencies = [
+ "rustc-hash",
+ "serde_json",
+ "siloom-ir",
+ "siloom-synth",
+ "thiserror",
+]
+
+[[package]]
 name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
