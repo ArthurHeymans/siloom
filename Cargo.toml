@@ -35,21 +35,22 @@ svlang = "0.6.2"
 clap = { version = "4", features = ["derive"] }
 memmap2 = "0.9"
 rustc-hash = "2"
+syn = { version = "2", features = ["full", "visit"] }
 toml = "0.9"
 
-siloom-ir = { path = "crates/siloom-ir" }
-siloom-physdb = { path = "crates/siloom-physdb" }
-siloom-archive = { path = "crates/siloom-archive" }
-siloom-sta = { path = "crates/siloom-sta" }
-siloom-pack = { path = "crates/siloom-pack" }
-siloom-place = { path = "crates/siloom-place" }
-siloom-route = { path = "crates/siloom-route" }
-siloom-synth = { path = "crates/siloom-synth" }
-siloom-frontend = { path = "crates/siloom-frontend" }
-siloom-arch-ice40 = { path = "crates/siloom-arch-ice40" }
-siloom-arch-gowin = { path = "crates/siloom-arch-gowin" }
-siloom-arch-interchange = { path = "crates/siloom-arch-interchange" }
-siloom-flow = { path = "crates/siloom-flow" }
+siloom-ir = { version = "0.1.0", path = "crates/siloom-ir" }
+siloom-physdb = { version = "0.1.0", path = "crates/siloom-physdb" }
+siloom-archive = { version = "0.1.0", path = "crates/siloom-archive" }
+siloom-sta = { version = "0.1.0", path = "crates/siloom-sta" }
+siloom-pack = { version = "0.1.0", path = "crates/siloom-pack" }
+siloom-place = { version = "0.1.0", path = "crates/siloom-place" }
+siloom-route = { version = "0.1.0", path = "crates/siloom-route" }
+siloom-synth = { version = "0.1.0", path = "crates/siloom-synth" }
+siloom-frontend = { version = "0.1.0", path = "crates/siloom-frontend" }
+siloom-arch-ice40 = { version = "0.1.0", path = "crates/siloom-arch-ice40" }
+siloom-arch-gowin = { version = "0.1.0", path = "crates/siloom-arch-gowin" }
+siloom-arch-interchange = { version = "0.1.0", path = "crates/siloom-arch-interchange" }
+siloom-flow = { version = "0.1.0", path = "crates/siloom-flow" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -562,7 +562,7 @@ impl Arch for MockArch {
 
 /// Relative placement constraint (e.g. carry chain or DSP cascade).
 /// Each member specifies `(cell, dx, dy, dz)` relative to `root`'s `(x, y, z)`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelativeCluster {
     pub root: CellId,
     /// Optional required `z` index for `root` (e.g. `Some(0)` for iCE40 carry chains).

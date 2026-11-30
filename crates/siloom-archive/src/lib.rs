@@ -1,8 +1,9 @@
 //! Versioned zero-copy `rkyv` (0.8) + `memmap2` chipdb archive implementing [`DeviceView`].
 //!
 //! Stores compact SoA + pre-baked CSR routing graphs with pinned schema version
-//! and upstream database digest. [`LoadedArchive::from_file`] memory-maps the
-//! archive directly and exposes zero-copy [`FastRouterGraph`] slices to the router.
+//! and upstream database digest. [`LoadedArchive::from_file`] reads and deeply
+//! validates an owned 16-byte-aligned snapshot, while `unsafe` [`LoadedArchive::from_file_mmap`]
+//! memory-maps immutable archives directly; both expose zero-copy [`FastRouterGraph`] slices.
 #![allow(unsafe_code)]
 
 use memmap2::Mmap;
@@ -317,8 +318,8 @@ where
     /// Memory-map and `bytecheck`-validate an immutable archive file with zero copies.
     ///
     /// # Safety
-    /// The backing file must not be modified or truncated by any process while
-    /// the returned [`MappedRkyv`] is alive.
+    /// The backing file must not be modified or truncated by any process during
+    /// construction or while the returned [`MappedRkyv`] is alive.
     pub unsafe fn from_file_mmap(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
         let file = std::fs::File::open(path.as_ref())
             .map_err(|e| ArchiveError::Corrupt(format!("cannot open archive: {e}")))?;
@@ -370,8 +371,8 @@ impl LoadedArchive {
     /// Memory-map and deeply validate an immutable [`ChipArchive`] directly from disk.
     ///
     /// # Safety
-    /// The backing file must not be modified or truncated by any process while
-    /// the returned [`LoadedArchive`] is alive.
+    /// The backing file must not be modified or truncated by any process during
+    /// construction or while the returned [`LoadedArchive`] is alive.
     pub unsafe fn from_file_mmap(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
         let file = std::fs::File::open(path)
             .map_err(|e| ArchiveError::Corrupt(format!("cannot open archive: {e}")))?;
@@ -498,6 +499,19 @@ impl LoadedArchive {
                     if seen_pip[pid] {
                         return Err(ArchiveError::Corrupt(
                             "duplicate PIP ID in downhill CSR".into(),
+                        ));
+                    }
+                    let edge = &arch.wire_downhill_edges[k];
+                    let expected_dst = u32::from(arch.pip_dst[pid]);
+                    let expected_delay = i32::from(arch.pip_delay_max[pid]).max(1);
+                    let expected_flags = u32::from(arch.pip_flags[pid]);
+                    if u32::from(edge.pip) as usize != pid
+                        || u32::from(edge.dst) != expected_dst
+                        || i32::from(edge.delay_max) != expected_delay
+                        || u32::from(edge.flags) != expected_flags
+                    {
+                        return Err(ArchiveError::Corrupt(
+                            "downhill fast-router edge mismatches canonical PIP table".into(),
                         ));
                     }
                     seen_pip[pid] = true;
@@ -760,6 +774,15 @@ mod tests {
         let bad_csr_bytes = bad_csr.to_bytes().unwrap();
         assert!(matches!(
             LoadedArchive::from_bytes(&bad_csr_bytes),
+            Err(ArchiveError::Corrupt(_))
+        ));
+
+        // Corrupt fast-router edge table: OOB destination wire must be rejected on load.
+        let mut bad_edge = ChipArchive::from_device_view(&db, 1);
+        bad_edge.wire_downhill_edges[0].dst = u32::MAX;
+        let bad_edge_bytes = bad_edge.to_bytes().unwrap();
+        assert!(matches!(
+            LoadedArchive::from_bytes(&bad_edge_bytes),
             Err(ArchiveError::Corrupt(_))
         ));
 

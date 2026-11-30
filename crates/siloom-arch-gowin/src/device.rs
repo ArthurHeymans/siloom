@@ -568,8 +568,9 @@ impl GowinNamesArchive {
 
 /// Zero-copy validated view over a serialized [`GowinNamesArchive`].
 ///
-/// [`LoadedGowinNames::from_file`] memory-maps the `.gwnames` file with O(1)
-/// startup cost instead of allocating and deserializing millions of PIP symbols.
+/// [`LoadedGowinNames::from_file`] reads and `bytecheck`-validates an owned
+/// aligned snapshot of the `.gwnames` file without heap-deserializing millions
+/// of PIP symbols.
 pub struct LoadedGowinNames {
     backing: siloom_archive::MappedRkyv<ArchivedGowinNamesArchive>,
     timing: GowinTiming,
@@ -600,7 +601,7 @@ impl LoadedGowinNames {
         Self::from_mapped(backing)
     }
 
-    /// Memory-map a trusted `.gwnames` cache file with O(1) startup cost.
+    /// Read and `bytecheck`-validate a `.gwnames` cache file from disk.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, GowinError> {
         let backing = siloom_archive::MappedRkyv::from_file(path)
             .map_err(|e| GowinError::Archive(e.to_string()))?;

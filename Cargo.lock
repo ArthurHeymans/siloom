@@ -560,9 +560,11 @@ name = "siloom-arch-ice40"
 version = "0.1.0"
 dependencies = [
  "rustc-hash",
+ "siloom-flow",
  "siloom-ir",
  "siloom-pack",
  "siloom-physdb",
+ "siloom-sta",
  "siloom-synth",
  "thiserror",
 ]
@@ -1095,6 +1097,7 @@ dependencies = [
  "siloom-place",
  "siloom-route",
  "siloom-sta",
+ "syn 2.0.119",
  "toml",
 ]
 

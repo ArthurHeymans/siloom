@@ -27,13 +27,30 @@ pub fn assert_arch_conformance(
     lib: TechLibrary,
     sdc: &SdcConstraints,
 ) {
-    // 1. Pack independently twice to verify packer determinism as well as PnR.
+    // 1. Pack independently twice to verify packer determinism directly as well as PnR.
     let packed_a = packer
         .pack(netlist, db)
         .expect("conformance: packer failed (run A)");
     let packed_b = packer
         .pack(netlist, db)
         .expect("conformance: packer failed (run B)");
+    assert_eq!(
+        packed_a.fixed_bels, packed_b.fixed_bels,
+        "conformance: packer fixed_bels diverged across independent runs"
+    );
+    assert_eq!(
+        packed_a.clusters, packed_b.clusters,
+        "conformance: packer clusters diverged across independent runs"
+    );
+    assert_eq!(
+        packed_a.netlist.cells, packed_b.netlist.cells,
+        "conformance: packer cells diverged across independent runs"
+    );
+    assert_eq!(
+        packed_a.netlist.nets.len(),
+        packed_b.netlist.nets.len(),
+        "conformance: packer net count diverged across independent runs"
+    );
 
     let run_a = place_route_and_refine(db, arch, packed_a, lib.clone(), sdc, Effort::Default, 1)
         .expect("conformance: PnR failed (run A)");

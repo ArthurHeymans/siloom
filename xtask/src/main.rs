@@ -242,85 +242,87 @@ fn validate_manifest_toml(name: &str, manifest_txt: &str, violations: &mut Vec<S
         ));
     }
 
+    let check_dep_table = |section_label: &str,
+                           deps: &toml::map::Map<String, toml::Value>,
+                           out: &mut Vec<String>| {
+        for (dep_name, spec) in deps {
+            if let Some(path) = spec
+                .as_table()
+                .and_then(|t| t.get("path"))
+                .and_then(toml::Value::as_str)
+                && path.starts_with("../siloom-")
+            {
+                out.push(format!(
+                        "{name}: [{section_label}].{dep_name} uses relative `path = \"{path}\"` instead of `.workspace = true`"
+                    ));
+            }
+        }
+    };
+
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
         if let Some(deps) = doc.get(section).and_then(toml::Value::as_table) {
-            for (dep_name, spec) in deps {
-                if let Some(path) = spec
-                    .as_table()
-                    .and_then(|t| t.get("path"))
-                    .and_then(toml::Value::as_str)
-                    && path.starts_with("../siloom-")
-                {
-                    violations.push(format!(
-                        "{name}: [{section}].{dep_name} uses relative `path = \"{path}\"` instead of `.workspace = true`"
-                    ));
+            check_dep_table(section, deps, violations);
+        }
+    }
+    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+        for (cfg, target_tbl) in targets {
+            let Some(tbl) = target_tbl.as_table() else {
+                continue;
+            };
+            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(deps) = tbl.get(section).and_then(toml::Value::as_table) {
+                    check_dep_table(&format!("target.{cfg}.{section}"), deps, violations);
                 }
             }
         }
     }
 }
 
-/// Detect any `#![allow(...unsafe_code...)]` or `#[allow(...unsafe_code...)]` attribute,
-/// including multi-line and grouped attributes, while ignoring comments and string literals.
+/// Detect any `#![allow(...unsafe_code...)]` or `#[allow(...unsafe_code...)]` attribute
+/// using `syn` AST parsing (immune to comments, raw strings, and formatting variations).
 fn has_unsafe_code_allow(src: &str) -> bool {
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // Skip line comments.
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Skip string literals.
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        // Inspect attributes `#[...]` / `#![...]`.
-        if bytes[i] == b'#' {
-            let mut j = i + 1;
-            if j < bytes.len() && bytes[j] == b'!' {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'[' {
-                j += 1;
-                let start = j;
-                let mut depth = 1usize;
-                while j < bytes.len() && depth > 0 {
-                    match bytes[j] {
-                        b'[' => depth += 1,
-                        b']' => depth -= 1,
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                let attr: String = src[start..j.saturating_sub(1)]
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                if attr.contains("allow(") && attr.contains("unsafe_code") {
-                    return true;
-                }
-                i = j;
-                continue;
-            }
-        }
-        i += 1;
+    use syn::visit::{self, Visit};
+
+    struct UnsafeAllowFinder {
+        found: bool,
     }
-    false
+
+    impl<'ast> Visit<'ast> for UnsafeAllowFinder {
+        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+            if self.found {
+                return;
+            }
+            if attr.path().is_ident("allow") {
+                let _ = attr.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("unsafe_code") {
+                        self.found = true;
+                    }
+                    Ok(())
+                });
+            }
+            visit::visit_attribute(self, attr);
+        }
+    }
+
+    let Ok(file) = syn::parse_file(src) else {
+        return false;
+    };
+    let mut finder = UnsafeAllowFinder { found: false };
+    finder.visit_file(&file);
+    finder.found
+}
+
+/// Check via `syn` AST whether `lib.rs` declares an external `mod <mod_name>;` item.
+fn lib_declares_module(src: &str, mod_name: &str) -> bool {
+    let Ok(file) = syn::parse_file(src) else {
+        return false;
+    };
+    file.items.iter().any(|item| {
+        matches!(
+            item,
+            syn::Item::Mod(m) if m.ident == mod_name && m.content.is_none()
+        )
+    })
 }
 
 /// Mechanically enforce workspace structure, dependency layering, and hygiene.
@@ -419,10 +421,9 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
                         "architecture crate `{name}` missing non-empty `src/{mod_name}.rs`"
                     ));
                 }
-                let decl = format!("mod {mod_name};");
-                if !lib_txt.contains(&decl) {
+                if !lib_declares_module(&lib_txt, mod_name) {
                     violations.push(format!(
-                        "architecture crate `{name}` src/lib.rs does not declare `{decl}`"
+                        "architecture crate `{name}` src/lib.rs does not declare `mod {mod_name};`"
                     ));
                 }
             }
@@ -601,13 +602,15 @@ unsafe_code = "allow"
     }
 
     #[test]
-    fn unsafe_code_allow_detector_catches_multiline_and_grouped_and_ignores_strings() {
+    fn unsafe_code_allow_detector_catches_multiline_and_grouped_and_ignores_comments_and_strings() {
         assert!(has_unsafe_code_allow("#![allow(unsafe_code)]"));
         assert!(has_unsafe_code_allow(
-            "#[allow(\n  dead_code,\n  unsafe_code\n)]"
+            "#[allow /* reason */ (\n  dead_code,\n  unsafe_code\n)]\nfn f() {}"
         ));
         assert!(!has_unsafe_code_allow(
-            "// #[allow(unsafe_code)]\nlet s = \"#[allow(unsafe_code)]\";"
+            "// #[allow(unsafe_code)]\n/* #[allow(unsafe_code)] */\nconst S: &str = r#\"#[allow(unsafe_code)]\"#;"
         ));
+        assert!(lib_declares_module("mod device;\npub mod pack;", "device"));
+        assert!(!lib_declares_module("// mod device;\n", "device"));
     }
 }
