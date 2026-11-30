@@ -406,6 +406,7 @@ impl CostModel<'_> {
         let hist = COST_SCALE + self.history_fp[v.0 as usize];
         let pres = COST_SCALE.saturating_add(self.pres_fac_fp.saturating_mul(occ));
         let cong = base
+            .max(100)
             .saturating_mul(hist)
             .saturating_mul(pres)
             .saturating_div(COST_SCALE);
@@ -623,16 +624,17 @@ fn route_net(
         // keeps paths near-optimal while cutting search pops dramatically.
         // Only genuinely critical sinks need the tighter heuristic; slack-rich
         // and high-fanout sinks route at full speed.
+        let base_h = cost.fabric_h_per_tile.max(20 * COST_SCALE);
         let (h_per_tile, h_scale_q8) = if spec.is_clock {
-            (cost.fabric_h_per_tile.saturating_mul(2), 0)
+            (base_h.saturating_mul(2), 0)
         } else if eff_sink_crit >= 800 {
-            (cost.fabric_h_per_tile.saturating_mul(3) / 2, 256)
+            (base_h.saturating_mul(3) / 2, 256)
         } else if eff_sink_crit >= 500 {
-            (cost.fabric_h_per_tile.saturating_mul(2), 294)
+            (base_h.saturating_mul(2), 294)
         } else {
-            (cost.fabric_h_per_tile.saturating_mul(3), 346)
+            (base_h.saturating_mul(3), 346)
         };
-        let fallback_h = cost.fabric_h_per_tile.saturating_mul(2);
+        let fallback_h = base_h.saturating_mul(2);
         let fallback_h_scale_q8 = if spec.is_clock { 0 } else { 256 };
         let restricted = bbox.is_some() || tree.len() > MAX_ZERO_CRIT_SEEDS * 2;
         let found = astar_to_target(

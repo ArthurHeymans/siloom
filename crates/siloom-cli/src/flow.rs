@@ -152,8 +152,9 @@ pub fn td_candidate_better(
 }
 
 /// Incremental timing-driven repair: rip up and reroute only the most critical
-/// nets (`crit >= 700`) using the persistent [`RouterCtx`], accepting only if
-/// timing does not regress.
+/// nets (`crit >= 800`) using the persistent [`RouterCtx`], accepting only if
+/// timing does not regress. If the full batch does not improve or hits
+/// congestion, falls back to trying the top individual critical nets one by one.
 #[allow(clippy::too_many_arguments)]
 fn incremental_timing_repair(
     view: &dyn DeviceView,
@@ -163,11 +164,12 @@ fn incremental_timing_repair(
     router_ctx: &mut RouterCtx,
     sta: &mut StaEngine,
     sdc: &SdcConstraints,
-    report: TimingReport,
+    mut report: TimingReport,
 ) -> FlowResult<(TimingReport, usize)> {
     const CRIT_THRESHOLD: u32 = 800;
     const MAX_REPAIR_NETS: usize = 32;
     const MAX_REPAIR_FANOUT: usize = 64;
+    const MAX_FALLBACK_NETS: usize = 8;
 
     if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
         return Ok((report, 0));
@@ -187,30 +189,65 @@ fn incremental_timing_repair(
     crit_nets.truncate(MAX_REPAIR_NETS);
     let dirty: Vec<NetId> = crit_nets.into_iter().map(|(_, nid)| nid).collect();
 
+    // Tier 1: reroute all critical candidates as a single batch.
     let mut cand = pr.clone();
-    if let Err(err) = router_ctx.reroute_nets(
-        view,
-        arch,
-        packed,
-        &mut cand,
-        &dirty,
-        &report.net_criticality,
-        &report.sink_criticality,
-        6,
-    ) {
-        eprintln!("siloom: incremental TD repair skipped ({err})");
-        return Ok((report, 0));
+    if router_ctx
+        .reroute_nets(
+            view,
+            arch,
+            packed,
+            &mut cand,
+            &dirty,
+            &report.net_criticality,
+            &report.sink_criticality,
+            6,
+        )
+        .is_ok()
+        && archcheck(view, arch, packed, &cand).is_ok()
+        && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &cand, sdc)
+        && timing_not_worse(&cand_report, &report)
+    {
+        *pr = cand;
+        return Ok((cand_report, 1));
     }
-    if let Err(err) = archcheck(view, arch, packed, &cand) {
-        eprintln!("siloom: incremental TD repair failed archcheck ({err})");
-        return Ok((report, 0));
+
+    // Tier 2: batch was rejected; try the most critical nets individually so
+    // clean single-net wire wins are still captured.
+    let mut accepted = 0usize;
+    for &nid in dirty.iter().take(MAX_FALLBACK_NETS) {
+        let mut single = pr.clone();
+        if router_ctx
+            .reroute_nets(
+                view,
+                arch,
+                packed,
+                &mut single,
+                std::slice::from_ref(&nid),
+                &report.net_criticality,
+                &report.sink_criticality,
+                6,
+            )
+            .is_ok()
+            && archcheck(view, arch, packed, &single).is_ok()
+            && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &single, sdc)
+            && td_candidate_better(
+                &cand_report,
+                total_pips(&single),
+                0,
+                &report,
+                total_pips(pr),
+                0,
+            )
+        {
+            *pr = single;
+            report = cand_report;
+            accepted += 1;
+            if report.wns_ps >= 0 {
+                break;
+            }
+        }
     }
-    let cand_report = sta.full_analyze(view, arch, packed, &cand, sdc)?;
-    if !timing_not_worse(&cand_report, &report) {
-        return Ok((report, 0));
-    }
-    *pr = cand;
-    Ok((cand_report, 1))
+    Ok((report, accepted))
 }
 
 /// Full timing-driven reroute pass (used in `Effort::High`).

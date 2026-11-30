@@ -504,6 +504,15 @@ impl GowinDevice {
                 }
             }
         }
+        // Match `nextpnr-himbaechel` (`gowin_arch_gen.py`): cell output pins
+        // (`LUT_OUT`, `FF_OUT`) are strictly intra-tile and have fanout-only
+        // delay (~10 ps, since cell arcs already include output driver delay),
+        // rather than falling back to `X0` (142–327 ps).
+        for cls in ["LUT_OUT", "FF_OUT"] {
+            class_delay
+                .entry(cls.to_owned())
+                .or_insert(DelayPair::uniform(10));
+        }
         // Extract real per-speed-grade cell & setup/hold timing from Apycula `timing[speed]`.
         let mut cell_timing = GowinTiming::gw1n9c_c6i5();
         if let Some(sg) = sg_timing {
