@@ -159,6 +159,39 @@ impl<'a> PlacementCtx<'a> {
         true
     }
 
+    /// Resolve the BEL footprint of `unit` anchored at `anchor` without
+    /// requiring target BELs to be empty (used for cluster-vs-singles moves).
+    pub fn resolve_footprint(&self, unit: &Unit, anchor: BelId, out: &mut Assignment) -> bool {
+        out.clear();
+        if !self.root_fits(unit, anchor) {
+            return false;
+        }
+        out.push((unit.root, anchor));
+        if unit.members.is_empty() {
+            return true;
+        }
+        let (Some(coord), Some(z)) = (self.coords[anchor.0 as usize], self.db.bel_z(anchor)) else {
+            return false;
+        };
+        for &(cell, dx, dy, dz) in &unit.members {
+            let Some(loc) = offset(coord, z, (dx, dy, dz)) else {
+                return false;
+            };
+            let locked = self.packed.fixed_bels.get(&cell).copied();
+            let Some(&bel) = self.bels_by_loc.get(&loc).and_then(|bels| {
+                bels.iter().find(|&&b| {
+                    locked.is_none_or(|expected| expected == b)
+                        && self.fits(cell, b)
+                        && !out.iter().any(|&(_, used)| used == b)
+                })
+            }) else {
+                return false;
+            };
+            out.push((cell, bel));
+        }
+        true
+    }
+
     pub fn is_legal(&self, state: &PhysState, moved: &[CellId]) -> bool {
         self.arch
             .check_move_legality(

@@ -2741,6 +2741,243 @@ impl RouterCtx {
         res
     }
 
+    /// Single-branch ripup and reroute (`router2::ripup_arc` style) for ONE
+    /// critical sink wire `target_sink` on `net_id` (including high-fanout
+    /// `SR`/`CE` nets). Prunes only the exclusive tail leading to `target_sink`,
+    /// preserves the shared trunk and all other sinks, routes `target_sink` with
+    /// high timing criticality, and resolves any bumped low-criticality nets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reroute_sink_branch(
+        &mut self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &mut PlacedRouted,
+        net_id: NetId,
+        target_sink: WireId,
+        net_criticality: &BTreeMap<NetId, u32>,
+        sink_criticality: &BTreeMap<SinkCritKey, u32>,
+        max_iters: usize,
+    ) -> Result<(), RouteError> {
+        let Some(existing_pips) = pr.net_pips.get(&net_id).cloned() else {
+            return Ok(());
+        };
+        let owned = self.owned_graph.take();
+        let fallback;
+        let graph = if let Some(fg) = db.fast_router_graph() {
+            fg
+        } else if let Some(ref og) = owned {
+            og.as_fast()
+        } else {
+            fallback = PreparedGraph::new(db);
+            fallback.as_fast()
+        };
+        let res = (|| {
+            let (mut nets, _) = collect_nets(
+                db,
+                arch,
+                &graph,
+                packed,
+                pr,
+                net_criticality,
+                sink_criticality,
+                &BTreeMap::new(),
+            )?;
+            nets.sort_by_key(route_order);
+            let Some(target_idx) = nets.iter().position(|s| s.id == net_id) else {
+                return Ok(());
+            };
+            let target_spec = &nets[target_idx];
+            if target_spec.is_clock || !target_spec.sinks.contains(&target_sink) {
+                return Ok(());
+            }
+
+            // Build parent map & out-degree for `net_id`'s existing Steiner tree,
+            // then prune ONLY the exclusive tail leading to `target_sink`.
+            let mut parent_pip: BTreeMap<WireId, (WireId, PipId)> = BTreeMap::new();
+            let mut out_deg: BTreeMap<WireId, usize> = BTreeMap::new();
+            for &pid in &existing_pips {
+                let u = graph.pip_src[pid.0 as usize];
+                let v = graph.pip_dst[pid.0 as usize];
+                parent_pip.insert(v, (u, pid));
+                *out_deg.entry(u).or_insert(0) += 1;
+            }
+            let other_sinks: BTreeSet<WireId> = target_spec
+                .sinks
+                .iter()
+                .copied()
+                .filter(|&w| w != target_sink)
+                .collect();
+            let mut removed: BTreeSet<PipId> = BTreeSet::new();
+            let mut cur = target_sink;
+            while cur != target_spec.drv {
+                if other_sinks.contains(&cur) || out_deg.get(&cur).copied().unwrap_or(0) > 0 {
+                    break;
+                }
+                let Some(&(u, pid)) = parent_pip.get(&cur) else {
+                    break;
+                };
+                removed.insert(pid);
+                if let Some(d) = out_deg.get_mut(&u) {
+                    *d = d.saturating_sub(1);
+                }
+                cur = u;
+            }
+            if removed.is_empty() {
+                return Ok(());
+            }
+
+            let mut kept_pips: Vec<PipId> = existing_pips
+                .iter()
+                .copied()
+                .filter(|p| !removed.contains(p))
+                .collect();
+
+            // BFS from `drv` along `kept_pips` to compute exact driver-to-wire
+            // accumulated delays for `tree_seed_cost`.
+            let mut adj: BTreeMap<WireId, Vec<(WireId, i32)>> = BTreeMap::new();
+            for &pid in &kept_pips {
+                let u = graph.pip_src[pid.0 as usize];
+                let v = graph.pip_dst[pid.0 as usize];
+                let d = graph.pip_delay_max[pid.0 as usize];
+                adj.entry(u).or_default().push((v, d));
+            }
+            let mut tree_wires: Vec<WireId> = vec![target_spec.drv];
+            let mut tree_delays: Vec<(WireId, i64)> = vec![(target_spec.drv, 0)];
+            let mut q = std::collections::VecDeque::new();
+            q.push_back((target_spec.drv, 0i64));
+            let mut seen: BTreeSet<WireId> = BTreeSet::new();
+            seen.insert(target_spec.drv);
+            while let Some((u, du)) = q.pop_front() {
+                if let Some(nexts) = adj.get(&u) {
+                    for &(v, step) in nexts {
+                        if seen.insert(v) {
+                            let dv = du.saturating_add(i64::from(step.max(1)));
+                            tree_wires.push(v);
+                            tree_delays.push((v, dv));
+                            q.push_back((v, dv));
+                        }
+                    }
+                }
+            }
+
+            self.state.clear();
+            self.ensure_graph_meta(&graph);
+            self.scratch.heap_pops = 0;
+            self.scratch.edges_relaxed = 0;
+
+            const PROTECTED_FANOUT: usize = 64;
+            for spec in &nets {
+                if spec.id == net_id {
+                    self.state
+                        .commit_with_wires(net_id, tree_wires.clone(), kept_pips.clone());
+                } else if let Some(ep) = pr.net_pips.get(&spec.id) {
+                    self.state.commit(&graph, spec, ep.clone());
+                    if spec.sinks.len() > PROTECTED_FANOUT
+                        && let Some(ws) = self.state.net_wires.get(&spec.id)
+                    {
+                        for &w in ws {
+                            let idx = w.0 as usize;
+                            if self.state.wires[idx].history_fp == 0 {
+                                self.state.history_touched.push(w);
+                            }
+                            self.state.wires[idx].history_fp = self.state.wires[idx]
+                                .history_fp
+                                .saturating_add(COST_SCALE * 256);
+                        }
+                    }
+                }
+            }
+
+            // Route ONLY `target_sink` from the pruned tree with high timing priority.
+            let pres_fac_fp: i64 = COST_SCALE * 4;
+            let crit_cap = incremental_crit_cap(0);
+            let stamp = self.scratch.next_tree_stamp();
+            for &(w, d) in &tree_delays {
+                let node = &mut self.scratch.nodes[w.0 as usize];
+                node.tree_stamp = stamp;
+                node.delay_from_drv = d;
+            }
+            let cost = self.state.cost(
+                &graph,
+                &self.delay_table,
+                self.class_lookahead.as_ref(),
+                pres_fac_fp,
+                crit_cap,
+            );
+            let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
+            let found = astar_to_target::<ClassAwarePolicy>(
+                &graph,
+                target_spec,
+                &cost,
+                &mut self.scratch,
+                &tree_wires,
+                stamp,
+                target_sink,
+                &[],
+                CRITICALITY_CAP,
+                CRITICALITY_CAP,
+                base_h,
+                256,
+                None,
+                true,
+                false,
+                &[],
+            );
+            let Some(hit_wire) = found else {
+                return Err(RouteError::Unroutable(net_id, 1));
+            };
+            let mut cur = hit_wire;
+            while self.scratch.nodes[cur.0 as usize].tree_stamp != stamp {
+                let node = self.scratch.nodes[cur.0 as usize];
+                kept_pips.push(node.parent_pip);
+                cur = node.parent_wire;
+            }
+            kept_pips.sort_unstable();
+            kept_pips.dedup();
+            self.state.rip_up(net_id);
+            self.state.commit(&graph, target_spec, kept_pips);
+
+            if self.state.update_history() == 0 {
+                pr.net_pips = std::mem::take(&mut self.state.staged_pips);
+                return Ok(());
+            }
+
+            // Resolve only bumped non-target nets so `net_id`'s new fast branch stays intact.
+            let mut pf = pres_fac_fp.saturating_mul(2);
+            let mut conflict_order: Vec<usize> =
+                (0..nets.len()).filter(|&i| nets[i].id != net_id).collect();
+            conflict_order.sort_by_key(|&idx| (nets[idx].crit, nets[idx].id));
+            for iter in 1..max_iters {
+                let cc = incremental_crit_cap(iter);
+                for &idx in &conflict_order {
+                    let spec = &nets[idx];
+                    if self.state.needs_reroute(spec.id) {
+                        self.state.reroute(
+                            &graph,
+                            self.uphill_graph.as_ref(),
+                            &self.delay_table,
+                            self.class_lookahead.as_ref(),
+                            spec,
+                            pf,
+                            cc,
+                            &mut self.scratch,
+                            iter,
+                        )?;
+                    }
+                }
+                if self.state.update_history() == 0 {
+                    pr.net_pips = std::mem::take(&mut self.state.staged_pips);
+                    return Ok(());
+                }
+                pf = pf.saturating_mul(2);
+            }
+            Err(RouteError::Unroutable(net_id, max_iters))
+        })();
+        self.owned_graph = owned;
+        res
+    }
+
     pub fn num_threads(&self) -> usize {
         self.num_threads
     }

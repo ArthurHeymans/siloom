@@ -150,6 +150,7 @@ impl RelocCtx<'_, '_> {
                 pt,
                 ext_crits,
                 &[],
+                false,
             )?;
         }
         Ok(())
@@ -319,6 +320,7 @@ impl RelocCtx<'_, '_> {
             pt,
             ext_crits,
             ext_edges,
+            true,
         )?;
         Ok(())
     }
@@ -493,6 +495,103 @@ impl RelocCtx<'_, '_> {
         self.start_trial(state, crit_edges, trial, i, Some(j));
         for &(ca, cb) in &trial.pairs {
             state.swap_cells(ca, cb, Some(&mut trial.journal))?;
+        }
+        Ok(true)
+    }
+
+    /// Relocate a multi-cell rigid cluster `i` (e.g. a short carry chain) to
+    /// `anchor`, swapping any single-cell movable occupants in its target
+    /// footprint into the cluster's vacated BELs.
+    fn try_evict_move_cluster(
+        &self,
+        state: &mut PhysState,
+        crit_edges: &CritEdges,
+        trial: &mut Trial,
+        i: usize,
+        anchor: BelId,
+        displaced_cells: &mut Vec<CellId>,
+    ) -> Result<bool, PlaceError> {
+        let unit = &self.ctx.units[i];
+        if unit.members.is_empty() || unit.members.len() > 15 {
+            return Ok(false);
+        }
+        if !self
+            .ctx
+            .resolve_footprint(unit, anchor, &mut trial.assignment)
+        {
+            return Ok(false);
+        }
+        let k = trial.assignment.len();
+        let mut src_bels = [BelId(0); 16];
+        for (m, &(cell, _)) in trial.assignment.iter().enumerate() {
+            let Some(sb) = state.cell_to_bel[cell.0 as usize] else {
+                return Ok(false);
+            };
+            src_bels[m] = sb;
+        }
+        // Require disjoint source and destination BEL sets for clean 1-for-1 swaps.
+        for &(_, dbel) in &trial.assignment {
+            if src_bels[..k].contains(&dbel) {
+                return Ok(false);
+            }
+        }
+        let mut evicted: [Option<(CellId, usize)>; 16] = [None; 16];
+        for (m, &(_, dbel)) in trial.assignment.iter().enumerate() {
+            if let Some(occ) = state.bel_to_cell[dbel.0 as usize] {
+                let Some(ju) = self.root_to_unit[occ.0 as usize] else {
+                    return Ok(false);
+                };
+                if ju == i
+                    || !self.ctx.units[ju].members.is_empty()
+                    || !self.ctx.fits(occ, src_bels[m])
+                {
+                    return Ok(false);
+                }
+                evicted[m] = Some((occ, ju));
+            }
+        }
+
+        displaced_cells.clear();
+        trial.moved.clear();
+        trial.sources.clear();
+        trial.touched.clear();
+        trial.touched_edges.clear();
+        trial.touched.extend_from_slice(&self.unit_nets[i]);
+        trial.moved.extend(unit.cells());
+        if !crit_edges.edges.is_empty() {
+            trial
+                .touched_edges
+                .extend_from_slice(&crit_edges.by_unit[i]);
+        }
+        for &(occ, ju) in evicted[..k].iter().flatten() {
+            displaced_cells.push(occ);
+            trial.moved.push(occ);
+            trial.touched.extend_from_slice(&self.unit_nets[ju]);
+            if !crit_edges.edges.is_empty() {
+                trial
+                    .touched_edges
+                    .extend_from_slice(&crit_edges.by_unit[ju]);
+            }
+        }
+        trial.touched.sort_unstable();
+        trial.touched.dedup();
+        if !crit_edges.edges.is_empty() {
+            trial.touched_edges.sort_unstable();
+            trial.touched_edges.dedup();
+        }
+        for &cell in &trial.moved {
+            if let Some(c) = self.coord(state, cell)
+                && !trial.sources.contains(&c)
+            {
+                trial.sources.push(c);
+            }
+        }
+        for (&(cell, dbel), &ev) in trial.assignment.iter().zip(&evicted[..k]) {
+            if let Some((occ, _)) = ev {
+                state.swap_cells(cell, occ, Some(&mut trial.journal))?;
+            } else {
+                state.place_cell(cell, dbel, Some(&mut trial.journal))?;
+            }
         }
         Ok(true)
     }
@@ -966,6 +1065,7 @@ impl RelocCtx<'_, '_> {
         pt: &PlacementTiming,
         ext_crits: &BTreeMap<NetId, u32>,
         ext_edges: &[(CellId, CellId, u32)],
+        allow_cluster_evict: bool,
     ) -> Result<(), PlaceError> {
         const CRIT_MIN: u32 = 750;
         const PASSES: usize = 6;
@@ -975,6 +1075,7 @@ impl RelocCtx<'_, '_> {
         let (mut px, mut py) = (Vec::new(), Vec::new());
         let mut unit_i_cells: Vec<CellId> = Vec::new();
         let mut touched_cells: Vec<CellId> = Vec::new();
+        let mut displaced_cells: Vec<CellId> = Vec::new();
         for _ in 0..PASSES {
             let (live, mut raw_edges, snap) =
                 pt.placement_critical_edges_with_snapshot(state, &self.ctx.coords, 650);
@@ -1074,7 +1175,13 @@ impl RelocCtx<'_, '_> {
                     y: u16::midpoint(y0, y1),
                 });
                 type TightenKey = (i64, i32, i64, i64);
-                let mut best: Option<(TightenKey, BelId, Option<usize>)> = None;
+                #[derive(Clone, Copy)]
+                enum TightenMove {
+                    Move(BelId),
+                    Swap(usize),
+                    EvictCluster(BelId),
+                }
+                let mut best: Option<(TightenKey, TightenMove)> = None;
                 let origins = [
                     (Some(target), 6i32, MAX_CANDIDATES),
                     (crit_mid.filter(|&m| m != target), 4i32, 32usize),
@@ -1095,33 +1202,71 @@ impl RelocCtx<'_, '_> {
                             continue;
                         }
                         let partner = self.root_at(state, bel);
-                        let (before_wns, before_tns) = if let Some(j) = partner {
-                            if j == i
-                                || self.ctx.units[j].members.len() != unit_i_len
-                                || !self.ctx.root_fits(&self.ctx.units[j], unit_i_bel)
-                            {
+                        let (mv, before_wns, before_tns) = if let Some(j) = partner
+                            && j != i
+                            && self.ctx.units[j].members.len() == unit_i_len
+                            && self.ctx.root_fits(&self.ctx.units[j], unit_i_bel)
+                        {
+                            if !self.try_swap(state, crit_edges, trial, i, j)? {
                                 continue;
                             }
                             touched_cells.clear();
                             touched_cells.extend_from_slice(&unit_i_cells);
                             touched_cells.extend(self.ctx.units[j].cells());
-                            pt.local_cells_slack(&snap, state, &self.ctx.coords, &touched_cells)
-                        } else {
-                            if state.bel_to_cell[bel.0 as usize].is_some() {
+                            // Note: compute before-slack by briefly rolling back? No, compute before trying!
+                            state.rollback(&mut trial.journal);
+                            let (bw, bt) = pt.local_cells_slack(
+                                &snap,
+                                state,
+                                &self.ctx.coords,
+                                &touched_cells,
+                            );
+                            if !self.try_swap(state, crit_edges, trial, i, j)? {
+                                continue;
+                            }
+                            (TightenMove::Swap(j), bw, bt)
+                        } else if partner.is_none()
+                            && state.bel_to_cell[bel.0 as usize].is_none()
+                            && self.try_move(state, crit_edges, trial, i, bel)?
+                        {
+                            touched_cells.clear();
+                            touched_cells.extend_from_slice(&unit_i_cells);
+                            (TightenMove::Move(bel), unit_i_before.0, unit_i_before.1)
+                        } else if allow_cluster_evict && unit_i_len > 0 && unit_i_len <= 15 {
+                            if !self.try_evict_move_cluster(
+                                state,
+                                crit_edges,
+                                trial,
+                                i,
+                                bel,
+                                &mut displaced_cells,
+                            )? {
                                 continue;
                             }
                             touched_cells.clear();
                             touched_cells.extend_from_slice(&unit_i_cells);
-                            unit_i_before
-                        };
-                        let tried = if let Some(j) = partner {
-                            self.try_swap(state, crit_edges, trial, i, j)?
+                            touched_cells.extend_from_slice(&displaced_cells);
+                            state.rollback(&mut trial.journal);
+                            let (bw, bt) = pt.local_cells_slack(
+                                &snap,
+                                state,
+                                &self.ctx.coords,
+                                &touched_cells,
+                            );
+                            if !self.try_evict_move_cluster(
+                                state,
+                                crit_edges,
+                                trial,
+                                i,
+                                bel,
+                                &mut displaced_cells,
+                            )? {
+                                continue;
+                            }
+                            (TightenMove::EvictCluster(bel), bw, bt)
                         } else {
-                            self.try_move(state, crit_edges, trial, i, bel)?
-                        };
-                        if !tried {
                             continue;
-                        }
+                        };
                         scanned += 1;
                         let delta = self.score_trial(state, trial, weights, costs, crit_edges);
                         let (after_wns, after_tns) =
@@ -1140,10 +1285,10 @@ impl RelocCtx<'_, '_> {
                         let score = i64::from(dwns) * 32 + dtns.clamp(-4_000, 4_000) * 4 - delta;
                         let key = (score, dwns, dtns, -delta);
                         if acceptable
-                            && best.is_none_or(|(bk, _, _)| key > bk)
+                            && best.is_none_or(|(bk, _)| key > bk)
                             && self.legal_trial(state, trial)
                         {
-                            best = Some((key, bel, partner));
+                            best = Some((key, mv));
                         }
                         state.rollback(&mut trial.journal);
                         if scanned == limit {
@@ -1151,11 +1296,20 @@ impl RelocCtx<'_, '_> {
                         }
                     }
                 }
-                if let Some((_, bel, partner)) = best {
-                    let applied = if let Some(j) = partner {
-                        self.try_swap(state, crit_edges, trial, i, j)?
-                    } else {
-                        self.try_move(state, crit_edges, trial, i, bel)?
+                if let Some((_, mv)) = best {
+                    let applied = match mv {
+                        TightenMove::Swap(j) => self.try_swap(state, crit_edges, trial, i, j)?,
+                        TightenMove::Move(bel) => {
+                            self.try_move(state, crit_edges, trial, i, bel)?
+                        }
+                        TightenMove::EvictCluster(bel) => self.try_evict_move_cluster(
+                            state,
+                            crit_edges,
+                            trial,
+                            i,
+                            bel,
+                            &mut displaced_cells,
+                        )?,
                     };
                     debug_assert!(applied);
                     self.score_trial(state, trial, weights, costs, crit_edges);

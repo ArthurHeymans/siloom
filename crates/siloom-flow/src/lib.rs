@@ -311,6 +311,62 @@ fn incremental_timing_repair(
             break;
         }
     }
+
+    // Single-branch ripup (`router2::ripup_arc` style) for the top critical
+    // sinks on high-fanout nets (`fanout > MAX_REPAIR_FANOUT`, e.g. `SR`/`CE`)
+    // that were skipped by whole-net repair.
+    let mut hf_sinks: Vec<(u32, NetId, siloom_physdb::WireId)> = Vec::new();
+    for net in &packed.netlist.nets {
+        if net.is_clock || net.users.len() <= MAX_REPAIR_FANOUT {
+            continue;
+        }
+        for u in &net.users {
+            let port = packed.netlist.interner.resolve(u.port);
+            if let Some(&c) = report.sink_criticality.get(&(u.cell, port.to_owned()))
+                && c >= 900
+                && let Some(&bel) = pr.cell_to_bel.get(&u.cell)
+                && let Some(wire) = view.bel_pin_wire(bel, packed.physical_pin(u.cell, port))
+            {
+                hf_sinks.push((c, net.id, wire));
+            }
+        }
+    }
+    hf_sinks.sort_by_key(|&(c, nid, w)| (std::cmp::Reverse(c), nid, w));
+    hf_sinks.dedup_by_key(|&mut (_, nid, w)| (nid, w));
+    for (_, nid, sink_wire) in hf_sinks.into_iter().take(4) {
+        let mut single = pr.clone();
+        if router_ctx
+            .reroute_sink_branch(
+                view,
+                arch,
+                packed,
+                &mut single,
+                nid,
+                sink_wire,
+                &report.net_criticality,
+                &report.sink_criticality,
+                8,
+            )
+            .is_ok()
+            && archcheck(view, arch, packed, &single).is_ok()
+            && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &single, sdc)
+            && td_candidate_better(
+                &cand_report,
+                total_pips(&single),
+                0,
+                &report,
+                total_pips(pr),
+                0,
+            )
+        {
+            *pr = single;
+            report = cand_report;
+            total_accepted += 1;
+            if stop_when_met && primary_wns(&report) >= 0 {
+                break;
+            }
+        }
+    }
     Ok((report, total_accepted))
 }
 
