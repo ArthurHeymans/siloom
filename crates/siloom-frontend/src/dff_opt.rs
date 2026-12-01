@@ -143,9 +143,17 @@ pub(crate) fn compute_liveness(
 
     while let Some(vid) = q.pop_front() {
         match &sv.values[vid.0 as usize].kind {
-            ValueKind::Op { args, .. } => {
-                for &a in args {
-                    enqueue(a, &mut live_val, &mut q);
+            ValueKind::Op { op, args } => {
+                if args.len() == 2 && crate::try_fold_affine_cmp(sv, op, args[0], args[1]).is_some()
+                {
+                    // Constant-folded comparison needs no operands.
+                } else if let Some((idx_vid, _, _)) = crate::effective_shift_affine(sv, op, args) {
+                    enqueue(args[0], &mut live_val, &mut q);
+                    enqueue(idx_vid, &mut live_val, &mut q);
+                } else {
+                    for &a in args {
+                        enqueue(a, &mut live_val, &mut q);
+                    }
                 }
             }
             ValueKind::MemRead { addr, .. } => {

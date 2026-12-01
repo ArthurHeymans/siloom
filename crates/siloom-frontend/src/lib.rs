@@ -386,6 +386,39 @@ fn lower_sv_netlist_with_elab(
     let mut bb_insts: Vec<&svlang::semantic::elab_ir::Instance> = Vec::new();
     let mut bb_output_bits: FxHashMap<ValueId, Vec<Signal>> = FxHashMap::default();
     if let Some(design) = elab {
+        // Map ValueIds aliased by top-level internal wires to their short top-level
+        // names (e.g. `clk`, `aux_clk`) so SDC `get_nets {clk}` matches PLLA/rPLL outputs.
+        // Skip names that collide with top-level I/O pad ports when `io_buffers` are enabled
+        // so fabric clock nets and pad nets never share the same name.
+        let top_port_names: FxHashSet<&str> = if opts.io_buffers.is_some() {
+            sv.inputs
+                .iter()
+                .map(|i| i.name.as_str())
+                .chain(sv.outputs.iter().map(|o| o.name.as_str()))
+                .collect()
+        } else {
+            FxHashSet::default()
+        };
+        let mut top_val_name: FxHashMap<ValueId, &str> = FxHashMap::default();
+        if let Some(top_inst) = design.instances.iter().find(|i| i.path == sv.top) {
+            for &sym_id in &top_inst.symbols {
+                if let Some(&vid) = sym_to_val.get(&sym_id) {
+                    let sym = design.symbol(sym_id);
+                    let name = sym.name.as_str();
+                    if name.is_empty() || top_port_names.contains(name) {
+                        continue;
+                    }
+                    top_val_name
+                        .entry(vid)
+                        .and_modify(|cur| {
+                            if (name.len(), name) < (cur.len(), *cur) {
+                                *cur = name;
+                            }
+                        })
+                        .or_insert(name);
+                }
+            }
+        }
         for inst in &design.instances {
             if !bb_set.contains(inst.definition.as_str()) {
                 continue;
@@ -402,15 +435,19 @@ fn lower_sv_netlist_with_elab(
                 ) && let Some(&vid) = sym_to_val.get(&sym_id)
                 {
                     let w = sv.values[vid.0 as usize].width as usize;
+                    let base_name = top_val_name
+                        .get(&vid)
+                        .map(|s| (*s).to_owned())
+                        .unwrap_or_else(|| format!("{}.{}", inst.path, sym.name));
                     let mut nets = Vec::with_capacity(w);
                     for i in 0..w {
                         let nname = if w == 1 {
-                            format!("{}.{}", inst.path, sym.name)
+                            base_name.clone()
                         } else {
-                            format!("{}.{}[{i}]", inst.path, sym.name)
+                            format!("{base_name}[{i}]")
                         };
                         let nid = b.nl.add_net(nname);
-                        if matches!(inst.definition.as_str(), "rPLL" | "PLLVR")
+                        if matches!(inst.definition.as_str(), "rPLL" | "PLLVR" | "PLLA")
                             && sym.name.starts_with("CLKOUT")
                         {
                             b.nl.nets[nid.0 as usize].is_clock = true;
@@ -612,10 +649,21 @@ fn lower_sv_netlist_with_elab(
         if !live_val[vi] {
             continue;
         }
-        if let ValueKind::Op { args, .. } = &v.kind {
-            for &a in args {
-                if let Some(slot) = val_uses.get_mut(a.0 as usize) {
-                    *slot = slot.saturating_add(1);
+        if let ValueKind::Op { op, args } = &v.kind {
+            if args.len() == 2 && try_fold_affine_cmp(sv, op, args[0], args[1]).is_some() {
+                continue;
+            }
+            if let Some((idx_vid, _, _)) = effective_shift_affine(sv, op, args) {
+                for a in [args[0], idx_vid] {
+                    if let Some(slot) = val_uses.get_mut(a.0 as usize) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            } else {
+                for &a in args {
+                    if let Some(slot) = val_uses.get_mut(a.0 as usize) {
+                        *slot = slot.saturating_add(1);
+                    }
                 }
             }
         }
@@ -665,7 +713,30 @@ fn lower_sv_netlist_with_elab(
             } if args.len() == 3 && absorbed_mux[args[2].0 as usize] => {
                 b.lower_mux_chain(sv, vid, &absorbed_mux, &val_bits)?
             }
-            ValueKind::Op { op, args } => b.lower_op(op, args, v.width as usize, &val_bits)?,
+            ValueKind::Op { op, args } => {
+                if args.len() == 2
+                    && let Some(const_res) = try_fold_affine_cmp(sv, op, args[0], args[1])
+                {
+                    vec![Signal::Const(if const_res {
+                        ConstBit::One
+                    } else {
+                        ConstBit::Zero
+                    })]
+                } else if let Some((idx_vid, stride, offset)) = effective_shift_affine(sv, op, args)
+                {
+                    b.lower_affine_shift(
+                        op,
+                        &val_bits[args[0].0 as usize],
+                        idx_vid,
+                        &val_bits[idx_vid.0 as usize],
+                        stride,
+                        offset,
+                        v.width as usize,
+                    )?
+                } else {
+                    b.lower_op(op, args, v.width as usize, &val_bits)?
+                }
+            }
             ValueKind::MemRead { .. } => {
                 if bsram_mem_reads.contains(&vid) {
                     vec![Signal::Const(ConstBit::Zero); v.width as usize]
@@ -1125,6 +1196,7 @@ struct Blaster<'a> {
     lib: &'a TechLibrary,
     next_id: u32,
     alu_carry_chains: bool,
+    onehot_cache: FxHashMap<ValueId, Vec<Signal>>,
 }
 
 impl<'a> Blaster<'a> {
@@ -1139,6 +1211,7 @@ impl<'a> Blaster<'a> {
             lib,
             next_id: 0,
             alu_carry_chains,
+            onehot_cache: FxHashMap::default(),
         })
     }
 
@@ -2064,4 +2137,339 @@ impl<'a> Blaster<'a> {
             ))),
         }
     }
+
+    /// Cached one-hot decoder `eq[v] = (idx == v)` for narrow unsigned indices (`width <= 5`).
+    fn decode_onehot(
+        &mut self,
+        idx_vid: ValueId,
+        idx_bits: &[Signal],
+    ) -> Result<Vec<Signal>, FrontendError> {
+        if let Some(cached) = self.onehot_cache.get(&idx_vid) {
+            return Ok(cached.clone());
+        }
+        let k = idx_bits.len();
+        let n = 1usize << k;
+        let mut out = Vec::with_capacity(n);
+        for v in 0..n {
+            let mut terms = Vec::with_capacity(k);
+            for (bit, &sig) in idx_bits.iter().enumerate() {
+                let want_one = ((v >> bit) & 1) != 0;
+                terms.push(if want_one { sig } else { self.not1(sig)? });
+            }
+            out.push(self.red_and(&terms)?);
+        }
+        self.onehot_cache.insert(idx_vid, out.clone());
+        Ok(out)
+    }
+
+    /// Lower `Shl`/`LShr`/`AShr` whose shift amount is `unsigned(idx) * stride + offset`
+    /// with a narrow index (`width <= 5`, at most 32 values), avoiding full barrel shifters.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_affine_shift(
+        &mut self,
+        op: &NetOp,
+        val: &[Signal],
+        idx_vid: ValueId,
+        idx_bits: &[Signal],
+        stride: i64,
+        offset: i64,
+        width: usize,
+    ) -> Result<Vec<Signal>, FrontendError> {
+        let onehot = self.decode_onehot(idx_vid, idx_bits)?;
+        let fill = match op {
+            NetOp::AShr => val.last().copied().unwrap_or(Signal::Const(ConstBit::Zero)),
+            _ => Signal::Const(ConstBit::Zero),
+        };
+        let mut out = Vec::with_capacity(width);
+        for i in 0..width {
+            let mut terms: Vec<Signal> = Vec::new();
+            for (v, &eq_v) in onehot.iter().enumerate() {
+                let s = (v as i64) * stride + offset;
+                let src = if s < 0 {
+                    fill
+                } else {
+                    let su = s as usize;
+                    match op {
+                        NetOp::Shl if i >= su => val[i - su],
+                        NetOp::LShr | NetOp::AShr if i.saturating_add(su) < width => val[i + su],
+                        _ => fill,
+                    }
+                };
+                if matches!(src, Signal::Const(ConstBit::Zero)) {
+                    continue;
+                }
+                terms.push(self.and2(eq_v, src)?);
+            }
+            out.push(if terms.is_empty() {
+                Signal::Const(ConstBit::Zero)
+            } else {
+                self.red_or(&terms)?
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn parse_const_i64(sv: &SvNetlist, vid: ValueId) -> Option<i64> {
+    let v = &sv.values[vid.0 as usize];
+    let ValueKind::Const(cv) = &v.kind else {
+        return None;
+    };
+    if v.width == 0 || v.width > 63 {
+        return None;
+    }
+    let mut acc = 0u64;
+    for i in 0..v.width {
+        match cv.bit_state(i) {
+            BitState::Zero => {}
+            BitState::One => acc |= 1u64 << i,
+            BitState::X | BitState::Z => return None,
+        }
+    }
+    if cv.s && (acc & (1u64 << (v.width - 1))) != 0 {
+        let mask = !((1u64 << v.width) - 1);
+        Some((acc | mask) as i64)
+    } else {
+        Some(acc as i64)
+    }
+}
+
+/// Match an unsigned affine expression `unsigned(idx) * stride + offset` where
+/// `idx` is a narrow (`1..=5` bit) signal, guaranteed not to overflow its intermediate widths.
+pub(crate) fn match_affine_shift(sv: &SvNetlist, vid: ValueId) -> Option<(ValueId, i64, i64)> {
+    fn rec(sv: &SvNetlist, vid: ValueId, depth: usize) -> Option<(ValueId, i64, i64, u32)> {
+        if depth > 8 {
+            return None;
+        }
+        let v = &sv.values[vid.0 as usize];
+        match &v.kind {
+            ValueKind::Const(_) => None,
+            ValueKind::Op {
+                op: NetOp::ZeroExt { .. } | NetOp::CastFourState { .. },
+                args,
+            } if args.len() == 1 => rec(sv, args[0], depth + 1),
+            ValueKind::Op {
+                op: NetOp::SignExt { .. },
+                args,
+            } if args.len() == 1 => {
+                // Peel SignExt whenever the inner unsigned affine expression is
+                // strictly below 2^(child_width - 1), guaranteeing sign bit == 0.
+                let child_w = sv.values[args[0].0 as usize].width;
+                let (idx, stride, off, max_w) = rec(sv, args[0], depth + 1)?;
+                let max_val = ((1i64 << max_w) - 1)
+                    .checked_mul(stride)?
+                    .checked_add(off)?;
+                if child_w >= 2 && off >= 0 && max_val < (1i64 << (child_w - 1).min(62)) {
+                    Some((idx, stride, off, max_w))
+                } else {
+                    None
+                }
+            }
+            ValueKind::Op {
+                op: NetOp::Add,
+                args,
+            } if args.len() == 2 => {
+                let (inner, c) = if let Some(c) = parse_const_i64(sv, args[1]) {
+                    (args[0], c)
+                } else {
+                    let c = parse_const_i64(sv, args[0])?;
+                    (args[1], c)
+                };
+                let (idx, stride, off, max_w) = rec(sv, inner, depth + 1)?;
+                let new_off = off.checked_add(c)?;
+                let max_val = ((1i64 << max_w) - 1)
+                    .checked_mul(stride)?
+                    .checked_add(new_off)?;
+                if new_off < 0 || max_val >= (1i64 << v.width.min(62)) {
+                    return None;
+                }
+                Some((idx, stride, new_off, max_w))
+            }
+            ValueKind::Op {
+                op: NetOp::Sub,
+                args,
+            } if args.len() == 2 => {
+                let c = parse_const_i64(sv, args[1])?;
+                let (idx, stride, off, max_w) = rec(sv, args[0], depth + 1)?;
+                let new_off = off.checked_sub(c)?;
+                let max_val = ((1i64 << max_w) - 1)
+                    .checked_mul(stride)?
+                    .checked_add(new_off)?;
+                if new_off < 0 || max_val >= (1i64 << v.width.min(62)) {
+                    return None;
+                }
+                Some((idx, stride, new_off, max_w))
+            }
+            ValueKind::Op {
+                op: NetOp::Mul,
+                args,
+            } if args.len() == 2 => {
+                let (inner, c) = if let Some(c) = parse_const_i64(sv, args[1]) {
+                    (args[0], c)
+                } else {
+                    let c = parse_const_i64(sv, args[0])?;
+                    (args[1], c)
+                };
+                if !(0..=256).contains(&c) {
+                    return None;
+                }
+                let (idx, stride, off, max_w) = rec(sv, inner, depth + 1)?;
+                let new_stride = stride.checked_mul(c)?;
+                let new_off = off.checked_mul(c)?;
+                let max_val = ((1i64 << max_w) - 1)
+                    .checked_mul(new_stride)?
+                    .checked_add(new_off)?;
+                if max_val >= (1i64 << v.width.min(62)) {
+                    return None;
+                }
+                Some((idx, new_stride, new_off, max_w))
+            }
+            ValueKind::Op {
+                op: NetOp::Shl,
+                args,
+            } if args.len() == 2 => {
+                let c = parse_const_i64(sv, args[1])?;
+                if !(0..=8).contains(&c) {
+                    return None;
+                }
+                let factor = 1i64 << c;
+                let (idx, stride, off, max_w) = rec(sv, args[0], depth + 1)?;
+                let new_stride = stride.checked_mul(factor)?;
+                let new_off = off.checked_mul(factor)?;
+                let max_val = ((1i64 << max_w) - 1)
+                    .checked_mul(new_stride)?
+                    .checked_add(new_off)?;
+                if max_val >= (1i64 << v.width.min(62)) {
+                    return None;
+                }
+                Some((idx, new_stride, new_off, max_w))
+            }
+            _ => {
+                if (1..=5).contains(&v.width) {
+                    Some((vid, 1, 0, v.width))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+    let (idx, stride, offset, _) = rec(sv, vid, 0)?;
+    (stride >= 0 && offset >= 0).then_some((idx, stride, offset))
+}
+
+/// Shared decision for whether a shift op should use one-hot affine lowering
+/// (used identically by `compute_liveness`, `val_uses`, and lowering).
+/// Plain identity shifts (`stride == 1 && offset == 0`) on dense operands stay on
+/// the `O(W log W)` barrel shifter unless the shifted value is sparse (`<= 2` active bits).
+pub(crate) fn effective_shift_affine(
+    sv: &SvNetlist,
+    op: &NetOp,
+    args: &[ValueId],
+) -> Option<(ValueId, i64, i64)> {
+    if !matches!(op, NetOp::Shl | NetOp::LShr | NetOp::AShr) || args.len() != 2 {
+        return None;
+    }
+    let (idx, stride, offset) = match_affine_shift(sv, args[1])?;
+    if stride > 1 || offset > 0 {
+        return Some((idx, stride, offset));
+    }
+    let val = &sv.values[args[0].0 as usize];
+    let is_sparse = match &val.kind {
+        ValueKind::Const(cv) => {
+            (0..val.width)
+                .filter(|&i| cv.bit_state(i) == BitState::One)
+                .count()
+                <= 2
+        }
+        ValueKind::Op {
+            op: NetOp::ZeroExt { .. },
+            args: zargs,
+        } if zargs.len() == 1 => sv.values[zargs[0].0 as usize].width <= 2,
+        _ => val.width <= 2,
+    };
+    is_sparse.then_some((idx, stride, offset))
+}
+
+/// If a comparison (`ULt`/`ULe`/`SLt`/`SLe`) compares a narrow non-negative affine
+/// expression (`unsigned(idx) * stride + offset`, `idx.width <= 5`) against a constant
+/// and the entire range `[min_val, max_val]` falls strictly on one side, fold it to a
+/// constant `bool` (eliminating wide out-of-bounds guard ALUs on indexed part-selects).
+pub(crate) fn try_fold_affine_cmp(
+    sv: &SvNetlist,
+    op: &NetOp,
+    a: ValueId,
+    b: ValueId,
+) -> Option<bool> {
+    if !matches!(op, NetOp::ULt | NetOp::ULe | NetOp::SLt | NetOp::SLe) {
+        return None;
+    }
+    let is_signed = matches!(op, NetOp::SLt | NetOp::SLe);
+    let is_le = matches!(op, NetOp::ULe | NetOp::SLe);
+    let parse_cmp_const = |vid: ValueId| -> Option<i64> {
+        let v = &sv.values[vid.0 as usize];
+        let ValueKind::Const(cv) = &v.kind else {
+            return None;
+        };
+        if v.width == 0 || v.width > 62 {
+            return None;
+        }
+        let mut acc = 0u64;
+        for i in 0..v.width {
+            match cv.bit_state(i) {
+                BitState::Zero => {}
+                BitState::One => acc |= 1u64 << i,
+                BitState::X | BitState::Z => return None,
+            }
+        }
+        if is_signed && (acc & (1u64 << (v.width - 1))) != 0 {
+            let mask = !((1u64 << v.width) - 1);
+            Some((acc | mask) as i64)
+        } else {
+            Some(acc as i64)
+        }
+    };
+    let affine_bounds = |vid: ValueId| -> Option<(i64, i64)> {
+        let (idx, stride, off) = match_affine_shift(sv, vid)?;
+        let w = sv.values[idx.0 as usize].width;
+        let max_v = ((1i64 << w) - 1).checked_mul(stride)?.checked_add(off)?;
+        let container_w = sv.values[vid.0 as usize].width;
+        if is_signed && (container_w < 2 || max_v >= (1i64 << (container_w - 1).min(62))) {
+            return None;
+        }
+        Some((off, max_v))
+    };
+    if let (Some((lo, hi)), Some(c)) = (affine_bounds(a), parse_cmp_const(b)) {
+        if is_le {
+            if hi <= c {
+                return Some(true);
+            }
+            if lo > c {
+                return Some(false);
+            }
+        } else {
+            if hi < c {
+                return Some(true);
+            }
+            if lo >= c {
+                return Some(false);
+            }
+        }
+    } else if let (Some(c), Some((lo, hi))) = (parse_cmp_const(a), affine_bounds(b)) {
+        if is_le {
+            if c <= lo {
+                return Some(true);
+            }
+            if c > hi {
+                return Some(false);
+            }
+        } else {
+            if c < lo {
+                return Some(true);
+            }
+            if c >= hi {
+                return Some(false);
+            }
+        }
+    }
+    None
 }

@@ -566,3 +566,169 @@ fn gowin_use_before_declare_wide_bsram_slice_and_init_rom() {
         "initialized ROM slices must emit INIT_RAM_*"
     );
 }
+
+#[test]
+fn affine_indexed_part_select_avoids_barrel_shifter() {
+    let sv = r#"
+        module top(
+            input wire clk,
+            input wire we,
+            input wire [2:0] idx,
+            input wire [8:0] rdata,
+            output reg [71:0] burst
+        );
+            always @(posedge clk) begin
+                if (we) burst[idx*9 +: 9] <= rdata;
+            end
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let mut nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate indexed part-select");
+    siloom_synth::AigLutMapper::with_library(opts.lib.clone())
+        .run(&mut nl)
+        .expect("map indexed part-select");
+    let lut_count = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind).starts_with("LUT"))
+        .count();
+    let alu_count = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "ALU")
+        .count();
+    // Without affine-shift lowering, `burst[idx*9 +: 9] <= rdata` emits >5,000 LUTs and >200 ALUs.
+    assert!(
+        lut_count < 160,
+        "expected compact one-hot lowering (<160 LUTs post-map), got {lut_count} LUTs"
+    );
+    assert_eq!(
+        alu_count, 0,
+        "expected zero ALUs after dead-cell sweep of affine shift index"
+    );
+}
+
+#[test]
+fn affine_edge_cases_sub_wrap_signed_1bit_and_mux_shared_idx() {
+    // Regression tests for:
+    // 1. Sub modular wraparound (`x - (-3'sd1)` at x=7 must wrap to 0, not 8)
+    // 2. Signed 1-bit comparison (`x < 1'sb0` at x=1 must be 1, not folded to 0)
+    // 3. Mux-absorbed index (`i = c ? a : b; y = d ? 2'b00 : i; z = 16'h1 << (i * 4)`)
+    let sv = r#"
+        module top(
+            input wire [2:0] x,
+            input wire signed s1,
+            input wire c,
+            input wire d,
+            input wire [1:0] a,
+            input wire [1:0] b,
+            output wire [15:0] y_sub,
+            output wire y_s1,
+            output wire [1:0] y_mux,
+            output wire [15:0] z_mux
+        );
+            wire signed [2:0] sh = x - (-3'sd1);
+            assign y_sub = 16'h0001 << sh;
+            assign y_s1 = s1 < 1'sb0;
+            wire [1:0] i = c ? a : b;
+            assign y_mux = d ? 2'b00 : i;
+            assign z_mux = 16'h0001 << (i * 4);
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate affine edge cases");
+    // Evaluate combinational netlist by simulating LUTs for a concrete input vector:
+    // x = 3'b111 (sh wraps to 0 -> y_sub = 16'h0001), s1 = 1 (y_s1 = 1),
+    // c = 1, d = 0, a = 2'b01, b = 2'b00 (i = 1 -> y_mux = 1, z_mux = 16'h0010).
+    let mut vals: std::collections::BTreeMap<siloom_ir::NetId, bool> =
+        std::collections::BTreeMap::new();
+    let set_port =
+        |vals: &mut std::collections::BTreeMap<siloom_ir::NetId, bool>, name: &str, v: u32| {
+            let p = nl.top_ports.iter().find(|p| p.name == name).unwrap();
+            for (bit, sig) in p.bits.iter().enumerate() {
+                if let siloom_ir::Signal::Net(nid) = *sig {
+                    vals.insert(nid, ((v >> bit) & 1) != 0);
+                }
+            }
+        };
+    set_port(&mut vals, "x", 7);
+    set_port(&mut vals, "s1", 1);
+    set_port(&mut vals, "c", 1);
+    set_port(&mut vals, "d", 0);
+    set_port(&mut vals, "a", 1);
+    set_port(&mut vals, "b", 0);
+    let eval_sig = |vals: &std::collections::BTreeMap<siloom_ir::NetId, bool>,
+                    sig: siloom_ir::Signal| match sig {
+        siloom_ir::Signal::Const(siloom_ir::ConstBit::One) => Some(true),
+        siloom_ir::Signal::Const(_) => Some(false),
+        siloom_ir::Signal::Net(nid) => vals.get(&nid).copied(),
+    };
+    for _ in 0..nl.cells.len() + 2 {
+        let mut changed = false;
+        for cell in &nl.cells {
+            let kind = nl.interner.resolve(cell.kind);
+            if !kind.starts_with("LUT") {
+                continue;
+            }
+            let out_sig = cell
+                .ports
+                .iter()
+                .find(|p| p.dir == siloom_ir::PortDir::Output)
+                .unwrap()
+                .signal;
+            let siloom_ir::Signal::Net(out_nid) = out_sig else {
+                continue;
+            };
+            if vals.contains_key(&out_nid) {
+                continue;
+            }
+            let mut idx = 0usize;
+            let mut ready = true;
+            for p in &cell.ports {
+                if p.dir == siloom_ir::PortDir::Input {
+                    let pname = nl.interner.resolve(p.port);
+                    let pos: usize = pname.strip_prefix('I').unwrap().parse().unwrap();
+                    if let Some(bit) = eval_sig(&vals, p.signal) {
+                        if bit {
+                            idx |= 1 << pos;
+                        }
+                    } else {
+                        ready = false;
+                        break;
+                    }
+                }
+            }
+            if ready {
+                let init = cell.params.get("INIT").unwrap();
+                let bit = init.as_bytes()[init.len() - 1 - idx] == b'1';
+                vals.insert(out_nid, bit);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let read_port = |name: &str| -> u32 {
+        let p = nl.top_ports.iter().find(|p| p.name == name).unwrap();
+        let mut acc = 0u32;
+        for (bit, &sig) in p.bits.iter().enumerate() {
+            if eval_sig(&vals, sig).expect("output evaluated") {
+                acc |= 1 << bit;
+            }
+        }
+        acc
+    };
+    assert_eq!(read_port("y_sub"), 0x0001, "3-bit Sub wraparound failed");
+    assert_eq!(read_port("y_s1"), 1, "signed 1-bit `< 1'sb0` failed");
+    assert_eq!(read_port("y_mux"), 1, "y_mux failed");
+    assert_eq!(read_port("z_mux"), 0x0010, "mux-shared affine shift failed");
+}
