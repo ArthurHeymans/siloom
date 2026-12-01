@@ -943,3 +943,336 @@ endmodule
     let active_ces_off = ce_nets.iter().filter(|n| v_def[n]).count();
     assert_eq!(active_ces_off, 0, "both lane CEs must be low when en=0");
 }
+
+#[test]
+fn mux_tree_flattening_hold_pruning_const_cmp_and_wide_alu_verify() {
+    let sv = r#"
+module top (
+    input  logic        clk,
+    input  logic        rst,
+    input  logic        s1,
+    input  logic        s2,
+    input  logic        s3,
+    input  logic [7:0]  a,
+    input  logic [7:0]  b,
+    input  logic [15:0] x,
+    input  logic [31:0] add_a,
+    input  logic [31:0] add_b,
+    output logic [7:0]  q,
+    output logic        lt256,
+    output logic        le256,
+    output logic        lt0,
+    output logic        le_max,
+    output logic [31:0] sum32
+);
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            q <= 8'h5A;
+        end else if (s1) begin
+            if (s2) q <= a;
+            // else hold (sibling-hold branch for s2)
+        end else if (s3) begin
+            q <= b;
+            // else hold
+        end
+    end
+
+    assign lt256  = (x < 16'd256);
+    assign le256  = (x <= 16'd256);
+    assign lt0    = (x < 16'd0);
+    assign le_max = (x <= 16'hFFFF);
+    assign sum32  = add_a + add_b;
+endmodule
+"#;
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("flat_and_arith.sv", sv, &opts).expect("elaborate");
+    let mut mapped = nl.clone();
+    AigLutMapper::with_library(opts.lib.clone())
+        .run(&mut mapped)
+        .expect("map");
+
+    // 32-bit addition should use hard ALU carry chains (not the old <=24-bit LUT fallback).
+    let alu_count = mapped
+        .cells
+        .iter()
+        .filter(|c| mapped.interner.resolve(c.kind) == "ALU")
+        .count();
+    assert_eq!(alu_count, 32, "32-bit adder should emit 32 ALU cells");
+
+    // Exhaustively check next-state semantics of `q` across all 16 `(rst, s1, s2, s3)`
+    // combinations and boundary cases of `x < 256`, `x <= 256`, `x < 0`, `x <= 0xFFFF`.
+    let eval_all = |inputs: &[(&str, u32)], q_cur: u8| {
+        let mut vals = rustc_hash::FxHashMap::default();
+        for &(name, val) in inputs {
+            let port = mapped.top_ports.iter().find(|p| p.name == name).unwrap();
+            for (bit, &sig) in port.bits.iter().enumerate() {
+                if let siloom_ir::Signal::Net(nid) = sig {
+                    vals.insert(nid, ((val >> bit) & 1) != 0);
+                }
+            }
+        }
+        // Seed current `q` state on DFF Q nets.
+        let q_port = mapped.top_ports.iter().find(|p| p.name == "q").unwrap();
+        for (bit, &sig) in q_port.bits.iter().enumerate() {
+            if let siloom_ir::Signal::Net(nid) = sig {
+                vals.insert(nid, ((q_cur >> bit) & 1) != 0);
+            }
+        }
+        let eval_sig = |vals: &rustc_hash::FxHashMap<siloom_ir::NetId, bool>,
+                        sig: siloom_ir::Signal| match sig {
+            siloom_ir::Signal::Const(siloom_ir::ConstBit::One) => Some(true),
+            siloom_ir::Signal::Const(_) => Some(false),
+            siloom_ir::Signal::Net(n) => vals.get(&n).copied(),
+        };
+        loop {
+            let mut changed = false;
+            for cell in &mapped.cells {
+                let kind = mapped.interner.resolve(cell.kind);
+                if kind == "ALU" && cell.params.get("ALU_MODE").map(String::as_str) == Some("0") {
+                    let pin = |name: &str| {
+                        cell.ports
+                            .iter()
+                            .find(|p| mapped.interner.resolve(p.port) == name)
+                            .map(|p| p.signal)
+                    };
+                    let (Some(siloom_ir::Signal::Net(sum_n)), Some(siloom_ir::Signal::Net(co_n))) =
+                        (pin("SUM"), pin("COUT"))
+                    else {
+                        continue;
+                    };
+                    if vals.contains_key(&sum_n) && vals.contains_key(&co_n) {
+                        continue;
+                    }
+                    if let (Some(i0), Some(i1), Some(cin)) = (
+                        pin("I0").and_then(|s| eval_sig(&vals, s)),
+                        pin("I1").and_then(|s| eval_sig(&vals, s)),
+                        pin("CIN").and_then(|s| eval_sig(&vals, s)),
+                    ) {
+                        let sum = i0 ^ i1 ^ cin;
+                        let cout = (i0 & i1) | (cin & (i0 ^ i1));
+                        vals.insert(sum_n, sum);
+                        vals.insert(co_n, cout);
+                        changed = true;
+                    }
+                    continue;
+                }
+                if !kind.starts_with("LUT") {
+                    continue;
+                }
+                let out_nid = match cell
+                    .ports
+                    .iter()
+                    .find(|p| p.dir == siloom_ir::PortDir::Output)
+                    .unwrap()
+                    .signal
+                {
+                    siloom_ir::Signal::Net(n) => n,
+                    _ => continue,
+                };
+                if vals.contains_key(&out_nid) {
+                    continue;
+                }
+                let mut idx = 0usize;
+                let mut ready = true;
+                for p in &cell.ports {
+                    if p.dir == siloom_ir::PortDir::Input {
+                        let pos: usize = mapped
+                            .interner
+                            .resolve(p.port)
+                            .strip_prefix('I')
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        if let Some(bit) = eval_sig(&vals, p.signal) {
+                            if bit {
+                                idx |= 1 << pos;
+                            }
+                        } else {
+                            ready = false;
+                            break;
+                        }
+                    }
+                }
+                if ready {
+                    let init = cell.params.get("INIT").unwrap();
+                    let bit = init.as_bytes()[init.len() - 1 - idx] == b'1';
+                    vals.insert(out_nid, bit);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        vals
+    };
+
+    let q_cur = 0x3Cu8;
+    let a_val = 0xA5u8;
+    let b_val = 0x91u8;
+    for bits in 0..16u32 {
+        let rst = (bits & 1) != 0;
+        let s1 = ((bits >> 1) & 1) != 0;
+        let s2 = ((bits >> 2) & 1) != 0;
+        let s3 = ((bits >> 3) & 1) != 0;
+        let vals = eval_all(
+            &[
+                ("rst", u32::from(rst)),
+                ("s1", u32::from(s1)),
+                ("s2", u32::from(s2)),
+                ("s3", u32::from(s3)),
+                ("a", u32::from(a_val)),
+                ("b", u32::from(b_val)),
+                ("x", 256),
+            ],
+            q_cur,
+        );
+        let q_port = mapped.top_ports.iter().find(|p| p.name == "q").unwrap();
+        let mut q_next = 0u8;
+        for (bit, &sig) in q_port.bits.iter().enumerate() {
+            let siloom_ir::Signal::Net(qnid) = sig else {
+                panic!("q bit not a net");
+            };
+            let dff = mapped
+                .cells
+                .iter()
+                .find(|c| {
+                    c.ports.iter().any(|p| {
+                        p.dir == siloom_ir::PortDir::Output
+                            && p.signal == siloom_ir::Signal::Net(qnid)
+                    })
+                })
+                .expect("q bit driven by DFF");
+            let kind = mapped.interner.resolve(dff.kind);
+            let read_pin = |name: &str| -> Option<bool> {
+                dff.ports
+                    .iter()
+                    .find(|p| mapped.interner.resolve(p.port) == name)
+                    .map(|p| match p.signal {
+                        siloom_ir::Signal::Const(siloom_ir::ConstBit::One) => true,
+                        siloom_ir::Signal::Const(_) => false,
+                        siloom_ir::Signal::Net(n) => vals[&n],
+                    })
+            };
+            let bit_next = if kind == "DFFRE" && read_pin("RESET") == Some(true) {
+                false
+            } else if kind == "DFFSE" && read_pin("SET") == Some(true) {
+                true
+            } else if read_pin("CE").unwrap_or(true) {
+                read_pin("D").unwrap()
+            } else {
+                ((q_cur >> bit) & 1) != 0
+            };
+            if bit_next {
+                q_next |= 1 << bit;
+            }
+        }
+        let expected = if rst {
+            0x5A
+        } else if s1 {
+            if s2 { a_val } else { q_cur }
+        } else if s3 {
+            b_val
+        } else {
+            q_cur
+        };
+        assert_eq!(
+            q_next, expected,
+            "next-state mismatch for rst={rst} s1={s1} s2={s2} s3={s3}"
+        );
+    }
+
+    for &xv in &[0u32, 1, 255, 256, 257, 0xFFFF] {
+        let vals = eval_all(&[("x", xv)], 0);
+        let read_bit = |name: &str| -> bool {
+            let p = mapped.top_ports.iter().find(|p| p.name == name).unwrap();
+            match p.bits[0] {
+                siloom_ir::Signal::Const(siloom_ir::ConstBit::One) => true,
+                siloom_ir::Signal::Const(_) => false,
+                siloom_ir::Signal::Net(n) => vals[&n],
+            }
+        };
+        assert_eq!(read_bit("lt256"), xv < 256, "lt256 failed at x={xv}");
+        assert_eq!(read_bit("le256"), xv <= 256, "le256 failed at x={xv}");
+        assert!(!read_bit("lt0"), "lt0 failed at x={xv}");
+        assert!(read_bit("le_max"), "le_max failed at x={xv}");
+    }
+
+    for &(aa, bb) in &[(0xFFFF_FFFFu32, 1u32), (0x1234_5678, 0x9ABC_DEF0)] {
+        let vals = eval_all(&[("add_a", aa), ("add_b", bb)], 0);
+        let p = mapped.top_ports.iter().find(|p| p.name == "sum32").unwrap();
+        let mut got = 0u32;
+        for (bit, &sig) in p.bits.iter().enumerate() {
+            if let siloom_ir::Signal::Net(n) = sig
+                && vals[&n]
+            {
+                got |= 1 << bit;
+            }
+        }
+        assert_eq!(
+            got,
+            aa.wrapping_add(bb),
+            "sum32 failed for {aa:#x} + {bb:#x}"
+        );
+    }
+}
+
+#[test]
+fn shared_hold_free_decoder_does_not_duplicate_logic_and_const_left_cmp_verifies() {
+    // Regression: a hold-free mux tree shared between a top output `d` and `q <= d`
+    // must not be flattened into a duplicate data cone.
+    let sv = r#"
+module top (
+    input  logic       clk,
+    input  logic [2:0] sel,
+    input  logic [7:0] a0, a1, a2, a3, a4, a5, a6, a7,
+    input  logic [7:0] x,
+    output logic [7:0] d,
+    output logic [7:0] q,
+    output logic       const_lt_x
+);
+    always_comb begin
+        if (sel == 3'd0)      d = a0;
+        else if (sel == 3'd1) d = a1;
+        else if (sel == 3'd2) d = a2;
+        else if (sel == 3'd3) d = a3;
+        else if (sel == 3'd4) d = a4;
+        else if (sel == 3'd5) d = a5;
+        else if (sel == 3'd6) d = a6;
+        else                  d = a7;
+    end
+    always_ff @(posedge clk) q <= d;
+    assign const_lt_x = (8'd42 < x);
+endmodule
+"#;
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("shared_root.sv", sv, &opts).expect("elaborate");
+    let mut mapped = nl.clone();
+    AigLutMapper::with_library(opts.lib.clone())
+        .run(&mut mapped)
+        .expect("map");
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(opts.lib.clone())
+            .check_combinational(&nl, &mapped),
+        EquivalenceResult::Verified
+    );
+    let luts = mapped
+        .cells
+        .iter()
+        .filter(|c| mapped.interner.resolve(c.kind).starts_with("LUT"))
+        .count();
+    // 8-bit 8:1 mux is ~40 LUTs plus ~4 LUTs for `42 < x`; duplicating the mux would be >80.
+    assert!(
+        luts <= 65,
+        "shared hold-free decoder should not duplicate LUTs (got {luts})"
+    );
+}

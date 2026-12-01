@@ -435,7 +435,10 @@ fn recover_area(
         let mut required = vec![i64::MAX; choices.len()];
         for &lit in &aig.pos {
             let idx = lit.node_index();
-            required[idx] = required[idx].min(max_po_arrival);
+            // Cap each PO's required time at +1 LUT level past its own minimum
+            // arrival so one deep path does not leak fake slack to faster domains.
+            let po_req = (arrivals[idx] + delay).min(max_po_arrival);
+            required[idx] = required[idx].min(po_req);
         }
         for i in (0..choices.len()).rev() {
             if !roots[i] && refs[i] == 0 {

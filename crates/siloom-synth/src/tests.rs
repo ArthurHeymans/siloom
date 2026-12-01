@@ -1184,3 +1184,62 @@ fn apply_chosen_pin_moves_preserves_truth_table_across_full_4pin_cycle() {
     assert_eq!(applied, 4);
     assert_eq!(compare(&orig, &packed.netlist), EquivalenceResult::Verified);
 }
+
+#[test]
+fn recover_area_caps_per_po_required_time_with_deep_unrelated_po() {
+    // Build a fast 2-level PO (`fast_y`) alongside a much deeper 8-level chain PO (`deep_y`).
+    // Per-PO required-time capping must prevent `deep_y` from leaking fake slack to `fast_y`.
+    let (mut nl, x) = design(10);
+    let (_, f0) = lut(&mut nl, "f0", &[x[0], x[1], x[2], x[3]], "1000000000000000");
+    let (_, f1) = lut(&mut nl, "f1", &[x[4], x[5], x[6], x[7]], "1000000000000000");
+    let (_, fast_y) = lut(&mut nl, "fast_y", &[f0, f1], "1000");
+
+    let mut cur = x[8];
+    for i in 0..8 {
+        let (_, next) = lut(&mut nl, &format!("d{i}"), &[cur, x[9]], "0110");
+        cur = next;
+    }
+    port(&mut nl, "fast_y", PortDir::Output, &[fast_y]);
+    port(&mut nl, "deep_y", PortDir::Output, &[cur]);
+
+    let orig = nl.clone();
+    AigLutMapper::default().run(&mut nl).unwrap();
+    assert_eq!(compare(&orig, &nl), EquivalenceResult::Verified);
+
+    // Measure LUT depth of `fast_y` in the mapped netlist: must stay <= 3 levels
+    // (min depth 2 + at most 1 level of per-PO slack), never inflated toward `deep_y`.
+    let fast_net = match nl
+        .top_ports
+        .iter()
+        .find(|p| p.name == "fast_y")
+        .unwrap()
+        .bits[0]
+    {
+        Signal::Net(n) => n,
+        _ => panic!("fast_y must be a net"),
+    };
+    fn lut_depth(nl: &Netlist, net: NetId) -> usize {
+        let Some(drv) = &nl.nets[net.0 as usize].driver else {
+            return 0;
+        };
+        let cell = &nl.cells[drv.cell.0 as usize];
+        if !nl.interner.resolve(cell.kind).starts_with("LUT") {
+            return 0;
+        }
+        1 + cell
+            .ports
+            .iter()
+            .filter(|p| p.dir == PortDir::Input)
+            .filter_map(|p| match p.signal {
+                Signal::Net(n) => Some(lut_depth(nl, n)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    assert!(
+        lut_depth(&nl, fast_net) <= 3,
+        "fast_y depth {} was degraded by deep_y",
+        lut_depth(&nl, fast_net)
+    );
+}
