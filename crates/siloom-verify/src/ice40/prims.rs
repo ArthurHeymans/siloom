@@ -278,6 +278,42 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                 )?;
                 builder.add_maj3_to(cell.hier_name.clone(), i0, i1, ci, co)?;
             }
+            "ALU" => {
+                check_allowed_ports(reference, cell, &["I0", "I1", "I3", "CIN", "SUM", "COUT"])?;
+                let mode = cell
+                    .params
+                    .get("ALU_MODE")
+                    .map(String::as_str)
+                    .unwrap_or("0");
+                if mode != "0" && mode != "1" {
+                    return Err(VerifyError::Unsupported(format!(
+                        "ALU `{}` has unsupported ALU_MODE `{mode}`",
+                        cell.hier_name
+                    )));
+                }
+                let i0 = map_sig(find_port(reference, cell, "I0", PortDir::Input)?)?;
+                let mut i1 = map_sig(find_port(reference, cell, "I1", PortDir::Input)?)?;
+                if mode == "1" {
+                    let inv_net = builder.add_net(format!("{}$inv_i1", cell.hier_name));
+                    builder.add_lut_to(format!("{}$inv", cell.hier_name), &[i1], 0b01, inv_net)?;
+                    i1 = Signal::Net(inv_net);
+                }
+                let cin = map_sig(find_port(reference, cell, "CIN", PortDir::Input)?)?;
+                if let Ok(sum_sig) = find_port(reference, cell, "SUM", PortDir::Output) {
+                    let sum = map_out_net(sum_sig, &cell.hier_name)?;
+                    // I0 ^ I1 ^ CIN = 0b1001_0110
+                    builder.add_lut_to(
+                        format!("{}$sum", cell.hier_name),
+                        &[i0, i1, cin],
+                        0b1001_0110,
+                        sum,
+                    )?;
+                }
+                if let Ok(cout_sig) = find_port(reference, cell, "COUT", PortDir::Output) {
+                    let cout = map_out_net(cout_sig, &cell.hier_name)?;
+                    builder.add_maj3_to(format!("{}$co", cell.hier_name), i0, i1, cin, cout)?;
+                }
+            }
             "SB_GB" => {
                 check_allowed_ports(
                     reference,

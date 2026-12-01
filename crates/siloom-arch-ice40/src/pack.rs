@@ -350,13 +350,14 @@ fn generic_lut_arity(kind: &str) -> Option<usize> {
     }
 }
 
-/// Normalize generic SV-frontend `LUT1..4` and `DFF*` cells into `SB_LUT4` and
-/// `SB_DFF*` equivalents. Returns `Ok(None)` when the netlist already uses
-/// native iCE40 primitives (zero-copy fast path for Yosys `synth_ice40` JSON).
+/// Normalize generic SV-frontend `LUT1..4`, `DFF*`, and `ALU` (ADD/SUB) cells
+/// into `SB_LUT4`, `SB_DFF*`, and `SB_CARRY` equivalents. Returns `Ok(None)`
+/// when the netlist already uses native iCE40 primitives (zero-copy fast path
+/// for Yosys `synth_ice40` JSON).
 fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, PackError> {
     let needs_norm = netlist.cells.iter().any(|c| {
         let k = netlist.interner.resolve(c.kind);
-        generic_lut_arity(k).is_some() || map_generic_dff_kind(k).is_some()
+        generic_lut_arity(k).is_some() || map_generic_dff_kind(k).is_some() || k == "ALU"
     });
     if !needs_norm {
         return Ok(None);
@@ -370,9 +371,102 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
     let sym_r = norm.interner.intern("R");
     let sym_s = norm.interner.intern("S");
 
-    for c_idx in 0..norm.cells.len() {
+    let orig_cell_count = norm.cells.len();
+    for c_idx in 0..orig_cell_count {
         let old_kind = norm.interner.resolve(norm.cells[c_idx].kind).to_owned();
-        if let Some(arity) = generic_lut_arity(&old_kind) {
+        if old_kind == "ALU" {
+            let mode = norm.cells[c_idx]
+                .params
+                .get("ALU_MODE")
+                .map(String::as_str)
+                .unwrap_or("0")
+                .to_owned();
+            if mode != "0" && mode != "1" {
+                return Err(PackError::Failed(format!(
+                    "unsupported generic ALU_MODE `{mode}` on `{}` for iCE40",
+                    norm.cells[c_idx].hier_name
+                )));
+            }
+            let is_sub = mode == "1";
+            let hier = norm.cells[c_idx].hier_name.clone();
+            let i0_sig = cell_port_signal(&norm, &norm.cells[c_idx], "I0")
+                .unwrap_or(Signal::Const(ConstBit::Zero));
+            let mut i1_sig = cell_port_signal(&norm, &norm.cells[c_idx], "I1")
+                .unwrap_or(Signal::Const(ConstBit::Zero));
+            let cin_sig = cell_port_signal(&norm, &norm.cells[c_idx], "CIN")
+                .unwrap_or(Signal::Const(ConstBit::Zero));
+            let sum_sig = cell_port_signal(&norm, &norm.cells[c_idx], "SUM");
+            let cout_sig = cell_port_signal(&norm, &norm.cells[c_idx], "COUT");
+
+            // For SUB (`a + ~b + cin`), invert `I1` so both SB_CARRY and SB_LUT4
+            // share the exact same `(I0=a, I1=~b, CI=cin)` inputs and fuse into 1 LC.
+            if is_sub {
+                i1_sig = match i1_sig {
+                    Signal::Const(ConstBit::Zero) => Signal::Const(ConstBit::One),
+                    Signal::Const(ConstBit::One) => Signal::Const(ConstBit::Zero),
+                    Signal::Net(b_net) => {
+                        let inv_net = norm.add_net(format!("{hier}$inv_b"));
+                        let inv_cid = norm.add_cell(format!("{hier}$inv"), "SB_LUT4");
+                        norm.cells[inv_cid.0 as usize]
+                            .params
+                            .insert("LUT_INIT".into(), "0101010101010101".into());
+                        norm.connect(inv_cid, "I0", PortDir::Input, b_net)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        norm.connect(inv_cid, "O", PortDir::Output, inv_net)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        Signal::Net(inv_net)
+                    }
+                    other => other,
+                };
+            }
+
+            // Detach original ALU cell from all nets (convert to inert $scopeinfo).
+            let alu_cid = norm.cells[c_idx].id;
+            for p in std::mem::take(&mut norm.cells[c_idx].ports) {
+                if let Signal::Net(nid) = p.signal {
+                    let net = &mut norm.nets[nid.0 as usize];
+                    if p.dir == PortDir::Output {
+                        if net.driver.as_ref().is_some_and(|d| d.cell == alu_cid) {
+                            net.driver = None;
+                        }
+                    } else {
+                        net.users.retain(|u| u.cell != alu_cid);
+                    }
+                }
+            }
+            norm.cells[c_idx].kind = norm.interner.intern("$scopeinfo");
+            norm.cells[c_idx].params.clear();
+
+            // Emit SB_CARRY + SB_LUT4 pair that Ice40Packer fuses into 1 ICESTORM_LC.
+            if let Some(Signal::Net(co_net)) = cout_sig {
+                let carry_cid = norm.add_cell(format!("{hier}$carry"), "SB_CARRY");
+                norm.connect_signal(carry_cid, "I0", PortDir::Input, i0_sig)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                norm.connect_signal(carry_cid, "I1", PortDir::Input, i1_sig)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                norm.connect_signal(carry_cid, "CI", PortDir::Input, cin_sig)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                norm.connect(carry_cid, "CO", PortDir::Output, co_net)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+            }
+            if let Some(Signal::Net(s_net)) = sum_sig {
+                let lut_cid = norm.add_cell(format!("{hier}$sum"), "SB_LUT4");
+                // I1 ^ I2 ^ I3 = 0xC33C = 1100_0011_0011_1100
+                norm.cells[lut_cid.0 as usize]
+                    .params
+                    .insert("LUT_INIT".into(), "1100001100111100".into());
+                norm.connect_signal(lut_cid, "I0", PortDir::Input, Signal::Const(ConstBit::Zero))
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                norm.connect_signal(lut_cid, "I1", PortDir::Input, i0_sig)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                norm.connect_signal(lut_cid, "I2", PortDir::Input, i1_sig)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                norm.connect_signal(lut_cid, "I3", PortDir::Input, cin_sig)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                norm.connect(lut_cid, "O", PortDir::Output, s_net)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+            }
+        } else if let Some(arity) = generic_lut_arity(&old_kind) {
             let expected_bits = 1usize << arity;
             let raw_init = norm.cells[c_idx]
                 .params
@@ -1105,6 +1199,9 @@ impl Packer for Ice40Packer<'_> {
                 continue;
             }
             let kind = netlist.interner.resolve(cell.kind);
+            if kind == "$scopeinfo" {
+                continue;
+            }
             if kind == "SB_LUT4" {
                 let raw_init = cell.params.get("LUT_INIT").ok_or_else(|| {
                     PackError::Failed(format!("SB_LUT4 `{}` missing LUT_INIT", cell.hier_name))

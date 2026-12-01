@@ -409,6 +409,10 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     // 2. Pure-Rust SV frontend -> iCE40 UP5K counter12.v -> PnR -> archcheck -> Full ASC verify!
     let c12_sv_opts = FrontendOptions {
         lib: lib.clone(),
+        target: TargetCapabilities {
+            alu_carry_chains: true,
+            ..TargetCapabilities::default()
+        },
         single_unit: true,
         ..FrontendOptions::default()
     };

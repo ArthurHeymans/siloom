@@ -206,6 +206,24 @@ pub struct PhysicalPinSwapper {
     library: TechLibrary,
 }
 
+/// Cells participating in hardwired `RelativeCluster`s (e.g. carry chains or
+/// wide-MUX trees) have dedicated inter-BEL pins (like `I3 <- COUT`) that must
+/// never be permuted by LUT pin swapping.
+fn clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
+    let mut mask = vec![false; packed.netlist.cells.len()];
+    for cl in &packed.clusters {
+        if let Some(slot) = mask.get_mut(cl.root.0 as usize) {
+            *slot = true;
+        }
+        for &(cid, _, _, _) in &cl.members {
+            if let Some(slot) = mask.get_mut(cid.0 as usize) {
+                *slot = true;
+            }
+        }
+    }
+    mask
+}
+
 impl PhysicalPinSwapper {
     pub fn with_library(library: TechLibrary) -> Self {
         Self { library }
@@ -289,6 +307,7 @@ impl PhysicalPinSwapper {
             return 0;
         }
 
+        let clustered = clustered_cells_mask(packed);
         let mut total_swaps = 0usize;
         for nid in topo {
             let ni = nid.0 as usize;
@@ -300,9 +319,13 @@ impl PhysicalPinSwapper {
                 continue;
             }
             let c_coord = cell_coord[cid.0 as usize];
-            let parsed = parse_lut_partial(&packed.netlist, cell, &self.library)
-                .ok()
-                .flatten();
+            let parsed = if clustered[cid.0 as usize] {
+                None
+            } else {
+                parse_lut_partial(&packed.netlist, cell, &self.library)
+                    .ok()
+                    .flatten()
+            };
 
             if let Some((spec_idx, gate)) = parsed
                 && gate.inputs.len() >= 2
@@ -610,10 +633,14 @@ impl PhysicalPinSwapper {
             .full_analyze(db, arch, packed, pr, sdc)
             .map_err(sta_error)?;
 
+        let clustered = clustered_cells_mask(packed);
         let mut total_accepted = 0usize;
         for _pass in 0..MAX_PASSES {
             let mut candidates = Vec::new();
-            for idx in 0..packed.netlist.cells.len() {
+            for (idx, &is_clustered) in clustered.iter().enumerate() {
+                if is_clustered {
+                    continue;
+                }
                 let cell = &packed.netlist.cells[idx];
                 let id = cell.id;
                 let Some(&bel) = pr.cell_to_bel.get(&id) else {
@@ -756,9 +783,13 @@ impl PhysicalPinSwapper {
         net_crit: &BTreeMap<NetId, u32>,
         full_perm_crit: u32,
     ) -> FreePinAlts {
+        let clustered = clustered_cells_mask(packed);
         let mut out = FreePinAlts::new();
         for cell in &packed.netlist.cells {
             let id = cell.id;
+            if clustered[id.0 as usize] {
+                continue;
+            }
             let Some(&bel) = pr.cell_to_bel.get(&id) else {
                 continue;
             };

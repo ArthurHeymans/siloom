@@ -475,7 +475,10 @@ pub fn place_route_and_refine(
         } else {
             (initial, 0)
         };
-        if primary_wns(&report) < 0 {
+        let auto_tighten = report.worst_reg_period_ps > 0
+            && !report.net_criticality.is_empty()
+            && best_packed.netlist.cells.len() <= 4000;
+        if primary_wns(&report) < 0 || auto_tighten {
             let mut post_packed = best_packed.clone();
             let mut post_pr = best_pr.clone();
             let mut post_sta = StaEngine::default();
@@ -520,10 +523,9 @@ pub fn place_route_and_refine(
                 }
             }
         }
-        // If still failing timing, run a single closed-loop routed-timing
-        // placement refinement + full TD reroute (evicting non-critical
-        // occupants from contested critical tiles) and accept only on strict gain.
-        if primary_wns(&report) < 0
+        // Run a single closed-loop routed-timing placement refinement + TD reroute
+        // when failing timing or auto-tightening Fmax, accepting only on strict gain.
+        if (primary_wns(&report) < 0 || auto_tighten)
             && report.worst_reg_period_ps > 0
             && !report.net_criticality.is_empty()
             && let Ok(cand_state) = placer.refine_timing(

@@ -454,6 +454,10 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
         let mut fe_opts = siloom_frontend::FrontendOptions {
             lib: lib.clone(),
             top: args.top.clone(),
+            target: siloom_frontend::TargetCapabilities {
+                alu_carry_chains: true,
+                ..siloom_frontend::TargetCapabilities::default()
+            },
             black_box_stubs: ice40_primitive_stub_list()
                 .iter()
                 .map(|&(n, s)| (n.to_owned(), s.to_owned()))

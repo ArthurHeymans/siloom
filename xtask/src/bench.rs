@@ -827,6 +827,10 @@ pub fn run_real_bench(
             let t_fe = Instant::now();
             let fe_opts = FrontendOptions {
                 lib: lib.clone(),
+                target: TargetCapabilities {
+                    alu_carry_chains: true,
+                    ..TargetCapabilities::default()
+                },
                 single_unit: true,
                 ..FrontendOptions::default()
             };
