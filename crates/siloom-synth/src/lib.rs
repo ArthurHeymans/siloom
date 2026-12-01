@@ -9,6 +9,7 @@ mod cone;
 mod equiv;
 mod mapper;
 mod phys;
+mod rewrite;
 pub mod tech;
 
 pub use equiv::ConeEquivOracle;
@@ -257,23 +258,46 @@ impl Aig {
         Some(values[&output.node_index()] ^ if output.is_inverted() { mask } else { 0 })
     }
 
-    /// Compact to nodes reachable from `pos`. Old literals must be translated
-    /// through the returned (positive node) map, then have their phase reapplied.
+    /// Compact to nodes reachable from `pos` in topological order. Old literals
+    /// must be translated through the returned (positive node) map, then have
+    /// their phase reapplied.
     pub fn sweep(&mut self) -> Vec<Option<AigLit>> {
-        let mut reachable = vec![false; self.nodes.len()];
-        self.mark_reachable(self.pos.iter().copied(), &mut reachable);
-        let mut remap = vec![None; self.nodes.len()];
+        let n = self.nodes.len();
+        let mut remap: Vec<Option<AigLit>> = vec![None; n];
         remap[0] = Some(AigLit::FALSE);
         let mut compact = Self::default();
-        for (i, node) in self.nodes.iter().enumerate().skip(1) {
-            if reachable[i] {
-                remap[i] = Some(match *node {
-                    AigNode::Pi(pi) => compact.add_pi(pi),
-                    AigNode::And(a, b) => {
-                        compact.add_and(translate(&remap, a), translate(&remap, b))
+        let mut stack: Vec<(usize, bool)> = Vec::new();
+        for &po in &self.pos {
+            let idx = po.node_index();
+            if remap[idx].is_none() {
+                stack.push((idx, false));
+            }
+        }
+        while let Some((i, ready)) = stack.pop() {
+            if remap[i].is_some() {
+                continue;
+            }
+            match self.nodes[i] {
+                AigNode::Const0 => {
+                    remap[i] = Some(AigLit::FALSE);
+                }
+                AigNode::Pi(pi) => {
+                    remap[i] = Some(compact.add_pi(pi));
+                }
+                AigNode::And(a, b) => {
+                    if ready {
+                        remap[i] =
+                            Some(compact.add_and(translate(&remap, a), translate(&remap, b)));
+                    } else {
+                        stack.push((i, true));
+                        if remap[b.node_index()].is_none() {
+                            stack.push((b.node_index(), false));
+                        }
+                        if remap[a.node_index()].is_none() {
+                            stack.push((a.node_index(), false));
+                        }
                     }
-                    AigNode::Const0 => unreachable!(),
-                });
+                }
             }
         }
         compact.pos = self.pos.iter().map(|&lit| translate(&remap, lit)).collect();
@@ -386,18 +410,6 @@ impl Aig {
         balanced.pos = self.pos.iter().map(|&lit| translate(&remap, lit)).collect();
         *self = balanced;
         remap
-    }
-
-    fn mark_reachable(&self, roots: impl IntoIterator<Item = AigLit>, reachable: &mut [bool]) {
-        let mut stack: Vec<_> = roots.into_iter().collect();
-        while let Some(lit) = stack.pop() {
-            let i = lit.node_index();
-            if !std::mem::replace(&mut reachable[i], true)
-                && let AigNode::And(a, b) = self.nodes[i]
-            {
-                stack.extend([a, b]);
-            }
-        }
     }
 }
 

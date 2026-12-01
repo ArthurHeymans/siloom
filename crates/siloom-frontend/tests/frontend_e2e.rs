@@ -732,3 +732,214 @@ fn affine_edge_cases_sub_wrap_signed_1bit_and_mux_shared_idx() {
     assert_eq!(read_port("y_mux"), 1, "y_mux failed");
     assert_eq!(read_port("z_mux"), 0x0010, "mux-shared affine shift failed");
 }
+
+#[test]
+fn nested_and_lane_ce_compose_with_sync_reset_and_priority_mux_verifies() {
+    let sv = r#"
+module top (
+    input  logic        clk,
+    input  logic        rst,
+    input  logic        en,
+    input  logic        lo_we,
+    input  logic        hi_we,
+    input  logic [7:0]  d_lo,
+    input  logic [7:0]  d_hi,
+    input  logic [4:0]  sel,
+    input  logic [3:0]  a0, a1, a2, a3, a4, def_v,
+    output logic [15:0] q,
+    output logic [3:0]  pmux
+);
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            q <= 16'h0000;
+        end else if (en) begin
+            if (lo_we) q[7:0]  <= d_lo;
+            if (hi_we) q[15:8] <= d_hi;
+        end
+    end
+
+    always_comb begin
+        if (sel[0])      pmux = a0;
+        else if (sel[1]) pmux = a1;
+        else if (sel[2]) pmux = a2;
+        else if (sel[3]) pmux = a3;
+        else if (sel[4]) pmux = a4;
+        else             pmux = def_v;
+    end
+endmodule
+"#;
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("lane_ce.sv", sv, &opts).expect("elaborate lane_ce");
+    let mut mapped = nl.clone();
+    AigLutMapper::with_library(opts.lib.clone())
+        .run(&mut mapped)
+        .expect("map lane_ce");
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(opts.lib.clone())
+            .check_combinational(&nl, &mapped),
+        EquivalenceResult::Verified
+    );
+
+    let mut dffre_count = 0usize;
+    let mut ce_nets = std::collections::BTreeSet::new();
+    for cell in &mapped.cells {
+        if mapped.interner.resolve(cell.kind) == "DFFRE" {
+            dffre_count += 1;
+            let ce = cell
+                .ports
+                .iter()
+                .find(|p| mapped.interner.resolve(p.port) == "CE")
+                .expect("DFFRE has CE")
+                .signal;
+            if let siloom_ir::Signal::Net(nid) = ce {
+                ce_nets.insert(nid);
+            }
+        }
+    }
+    assert_eq!(dffre_count, 16, "all 16 bits should emit DFFRE");
+    assert_eq!(
+        ce_nets.len(),
+        2,
+        "byte lanes should share exactly 2 composed CE nets"
+    );
+
+    // Independently evaluate `pmux` with overlapping `sel` bits (`sel = 5'b10110`
+    // must pick `a1`, and `sel = 5'b00000` must pick `def_v`) and verify the
+    // composed lane `CE` signals evaluate to `en & lo_we` and `en & hi_we`.
+    let eval_mapped = |inputs: &[(&str, u32)]| -> rustc_hash::FxHashMap<siloom_ir::NetId, bool> {
+        let mut vals = rustc_hash::FxHashMap::default();
+        for &(name, val) in inputs {
+            let port = mapped.top_ports.iter().find(|p| p.name == name).unwrap();
+            for (bit, &sig) in port.bits.iter().enumerate() {
+                if let siloom_ir::Signal::Net(nid) = sig {
+                    vals.insert(nid, ((val >> bit) & 1) != 0);
+                }
+            }
+        }
+        let eval_sig = |vals: &rustc_hash::FxHashMap<siloom_ir::NetId, bool>,
+                        sig: siloom_ir::Signal| match sig {
+            siloom_ir::Signal::Const(siloom_ir::ConstBit::One) => Some(true),
+            siloom_ir::Signal::Const(_) => Some(false),
+            siloom_ir::Signal::Net(n) => vals.get(&n).copied(),
+        };
+        loop {
+            let mut changed = false;
+            for cell in &mapped.cells {
+                let kind = mapped.interner.resolve(cell.kind);
+                if !kind.starts_with("LUT") {
+                    continue;
+                }
+                let out_nid = match cell
+                    .ports
+                    .iter()
+                    .find(|p| p.dir == siloom_ir::PortDir::Output)
+                    .unwrap()
+                    .signal
+                {
+                    siloom_ir::Signal::Net(n) => n,
+                    _ => continue,
+                };
+                if vals.contains_key(&out_nid) {
+                    continue;
+                }
+                let mut idx = 0usize;
+                let mut ready = true;
+                for p in &cell.ports {
+                    if p.dir == siloom_ir::PortDir::Input {
+                        let pos: usize = mapped
+                            .interner
+                            .resolve(p.port)
+                            .strip_prefix('I')
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        if let Some(bit) = eval_sig(&vals, p.signal) {
+                            if bit {
+                                idx |= 1 << pos;
+                            }
+                        } else {
+                            ready = false;
+                            break;
+                        }
+                    }
+                }
+                if ready {
+                    let init = cell.params.get("INIT").unwrap();
+                    let bit = init.as_bytes()[init.len() - 1 - idx] == b'1';
+                    vals.insert(out_nid, bit);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        vals
+    };
+
+    let read_pmux = |vals: &rustc_hash::FxHashMap<siloom_ir::NetId, bool>| -> u32 {
+        let p = mapped.top_ports.iter().find(|p| p.name == "pmux").unwrap();
+        let mut acc = 0u32;
+        for (bit, &sig) in p.bits.iter().enumerate() {
+            let siloom_ir::Signal::Net(n) = sig else {
+                continue;
+            };
+            if vals[&n] {
+                acc |= 1 << bit;
+            }
+        }
+        acc
+    };
+
+    let base_inputs = [
+        ("a0", 0xA),
+        ("a1", 0x5),
+        ("a2", 0x3),
+        ("a3", 0xC),
+        ("a4", 0x9),
+        ("def_v", 0x7),
+    ];
+    let v_overlap = eval_mapped(&[
+        ("sel", 0b10110),
+        ("en", 1),
+        ("lo_we", 1),
+        ("hi_we", 0),
+        base_inputs[0],
+        base_inputs[1],
+        base_inputs[2],
+        base_inputs[3],
+        base_inputs[4],
+        base_inputs[5],
+    ]);
+    assert_eq!(
+        read_pmux(&v_overlap),
+        0x5,
+        "overlapping sel=10110 must pick a1"
+    );
+    let active_ces = ce_nets.iter().filter(|n| v_overlap[n]).count();
+    assert_eq!(
+        active_ces, 1,
+        "only lo lane CE should be high when lo_we=1, hi_we=0"
+    );
+
+    let v_def = eval_mapped(&[
+        ("sel", 0b00000),
+        ("en", 0),
+        ("lo_we", 1),
+        ("hi_we", 1),
+        base_inputs[0],
+        base_inputs[1],
+        base_inputs[2],
+        base_inputs[3],
+        base_inputs[4],
+        base_inputs[5],
+    ]);
+    assert_eq!(read_pmux(&v_def), 0x7, "sel=00000 must pick def_v");
+    let active_ces_off = ce_nets.iter().filter(|n| v_def[n]).count();
+    assert_eq!(active_ces_off, 0, "both lane CEs must be low when en=0");
+}

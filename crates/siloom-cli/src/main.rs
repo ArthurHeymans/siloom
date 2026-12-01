@@ -21,7 +21,6 @@ use siloom_physdb::{ChipDb, DeviceView, MockArch, archcheck};
 use siloom_place::{BaselinePlacer, Placer};
 use siloom_route::{PathFinderRouter, Router};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
-use siloom_synth::{AigLutMapper, LogicPass};
 use siloom_verify::{GowinWireResolver, Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
 use std::fs;
 use std::path::Path;
@@ -462,12 +461,14 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
             ..siloom_frontend::FrontendOptions::default()
         };
         fe_opts.single_unit = true;
-        let mut nl = siloom_frontend::elaborate_sv_args(&sv_args, &fe_opts)?;
-        AigLutMapper::with_library(lib.clone()).run(&mut nl)?;
-        nl
+        siloom_frontend::elaborate_sv_args(&sv_args, &fe_opts)?
     };
-    let opt_out = opt.optimize(raw_nl, &lib)?;
-    log_opt_outcome(&opt, &opt_out);
+    let effective_opt = OptFlags {
+        enabled: opt.enabled || args.json.is_none(),
+        ..opt
+    };
+    let opt_out = effective_opt.optimize(raw_nl, &lib)?;
+    log_opt_outcome(&effective_opt, &opt_out);
     let netlist = opt_out.netlist;
     let pcf_txt = fs::read_to_string(&args.pcf)?;
     let pcf = Ice40Pcf::parse(&pcf_txt)?;
@@ -752,12 +753,14 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
             ..siloom_frontend::FrontendOptions::default()
         };
         fe_opts.single_unit = true;
-        let mut nl = siloom_frontend::elaborate_sv_args(&sv_args, &fe_opts)?;
-        AigLutMapper::with_library(gowin_lib.clone()).run(&mut nl)?;
-        nl
+        siloom_frontend::elaborate_sv_args(&sv_args, &fe_opts)?
     };
-    let opt_out = opt.optimize(raw_nl, &gowin_lib)?;
-    log_opt_outcome(&opt, &opt_out);
+    let effective_opt = OptFlags {
+        enabled: opt.enabled || args.json.is_none(),
+        ..opt
+    };
+    let opt_out = effective_opt.optimize(raw_nl, &gowin_lib)?;
+    log_opt_outcome(&effective_opt, &opt_out);
     let mut netlist = opt_out.netlist;
     if args.auto_bufg {
         siloom_arch_gowin::promote_global_clocks(device, &mut netlist)?;
