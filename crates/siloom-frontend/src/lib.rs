@@ -46,15 +46,24 @@ pub struct TargetCapabilities {
     pub extended_dffs: bool,
     /// Infer synchronous 18Kbit SDP block RAMs (`SDPB`/`SDPX9B`) before memory blasting.
     pub infer_block_ram: bool,
+    /// Maximum number of `MULT9X9` DSP blocks to infer (`0` disables `MULT9X9`).
+    pub max_dsp_mult9x9: usize,
+    /// Maximum number of `MULT18X18` DSP blocks to infer (`0` disables `MULT18X18`).
+    pub max_dsp_mult18x18: usize,
+    /// Infer Gowin `RAM16SDP4` distributed SSRAMs for small (`4..=16`-deep) memories.
+    pub infer_ram16: bool,
 }
 
 impl TargetCapabilities {
-    /// Enable all optional target-assisted lowering passes (carry ALU, extended DFFs, block RAM).
+    /// Enable all optional target-assisted lowering passes (carry ALU, extended DFFs, block RAM, DSP, RAM16).
     pub const fn all() -> Self {
         Self {
             alu_carry_chains: true,
             extended_dffs: true,
             infer_block_ram: true,
+            max_dsp_mult9x9: usize::MAX,
+            max_dsp_mult18x18: usize::MAX,
+            infer_ram16: true,
         }
     }
 }
@@ -223,12 +232,13 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
             active_blackboxes.push(inst.definition.clone());
         }
     }
+    let defer_mem_blast = opts.target.infer_block_ram || opts.target.infer_ram16;
     let cfg = LowerConfig {
         top: opts.top.clone(),
-        // When Gowin primitives are enabled, keep memories unblasted until after
-        // BSRAM inference so eligible sync RAMs map to SDPB/SDPX9B and only
+        // When Gowin memory primitives are enabled, keep memories unblasted until after
+        // BSRAM / RAM16 inference so eligible arrays map to hard primitives and only
         // remaining small/multi-port arrays fall back to register blasting.
-        blast_memories_up_to: (!opts.target.infer_block_ram).then_some(opts.blast_memories_up_to),
+        blast_memories_up_to: (!defer_mem_blast).then_some(opts.blast_memories_up_to),
         black_box_modules: active_blackboxes.clone(),
         ..LowerConfig::default()
     };
@@ -251,27 +261,74 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
             return Err(FrontendError::Lower(msg));
         }
     };
-    if opts.target.infer_block_ram && !sv_nl.memories.is_empty() {
-        // Temporarily mark BSRAM-eligible memories with sentinel depth so
-        // `blast_memories` blasts only non-BSRAM memories and remaps MemIds cleanly.
-        let pre_plans = bsram::analyze_sdp_bsrams(&sv_nl);
-        let kept_depths: FxHashMap<String, u32> = pre_plans
-            .iter()
-            .map(|p| (p.mem_name.clone(), p.depth))
-            .collect();
+    if defer_mem_blast && !sv_nl.memories.is_empty() {
+        // Temporarily mark BSRAM/RAM16-eligible memories by `MemId` with a sentinel
+        // depth so `blast_memories` blasts only remaining memories and preserves
+        // relative order of kept memories (even when flattened names collide).
+        let mut kept_ids: FxHashSet<svlang::netlist::MemId> = FxHashSet::default();
+        if opts.target.infer_block_ram {
+            for p in bsram::analyze_sdp_bsrams(&sv_nl) {
+                kept_ids.insert(p.mem_id);
+            }
+        }
+        if opts.target.infer_ram16 {
+            let bb_roots = collect_bb_input_roots(&sv_nl, Some(&elab.design), &active_blackboxes);
+            for p in bsram::analyze_ram16s(&sv_nl, &kept_ids, &bb_roots) {
+                kept_ids.insert(p.mem_id);
+            }
+        }
+        let mut kept_depths: Vec<u32> = Vec::with_capacity(kept_ids.len());
         for m in &mut sv_nl.memories {
-            if kept_depths.contains_key(&m.name) {
+            if kept_ids.contains(&m.id) {
+                kept_depths.push(m.depth);
                 m.depth = u32::MAX;
             }
         }
         sv_nl.blast_memories(opts.blast_memories_up_to);
+        let mut kept_iter = kept_depths.into_iter();
         for m in &mut sv_nl.memories {
-            if let Some(&orig_depth) = kept_depths.get(&m.name) {
-                m.depth = orig_depth;
+            if m.depth == u32::MAX {
+                m.depth = kept_iter.next().expect("kept memory depth order preserved");
+            }
+        }
+        debug_assert!(kept_iter.next().is_none());
+    }
+    lower_sv_netlist_with_elab(&sv_nl, Some(&elab.design), &active_blackboxes, opts)
+}
+
+fn collect_bb_input_roots(
+    sv: &SvNetlist,
+    elab: Option<&ElaboratedDesign>,
+    active_blackboxes: &[String],
+) -> Vec<ValueId> {
+    let Some(design) = elab else {
+        return Vec::new();
+    };
+    if active_blackboxes.is_empty() {
+        return Vec::new();
+    }
+    let sym_to_val: FxHashMap<SymbolId, ValueId> = sv.symbol_values.iter().copied().collect();
+    let bb_set: FxHashSet<&str> = active_blackboxes.iter().map(String::as_str).collect();
+    let mut roots = Vec::new();
+    for inst in &design.instances {
+        if !bb_set.contains(inst.definition.as_str()) {
+            continue;
+        }
+        for &sym_id in &inst.ports {
+            let sym = design.symbol(sym_id);
+            if matches!(
+                sym.kind,
+                SymbolKind::Port {
+                    dir: SvPortDir::Input,
+                    ..
+                }
+            ) && let Some(&vid) = sym_to_val.get(&sym_id)
+            {
+                roots.push(vid);
             }
         }
     }
-    lower_sv_netlist_with_elab(&sv_nl, Some(&elab.design), &active_blackboxes, opts)
+    roots
 }
 
 /// Bit-blast a word-level [`svlang::Netlist`] into a technology-mapped [`siloom_ir::Netlist`].
@@ -337,8 +394,15 @@ fn lower_sv_netlist_with_elab(
     } else {
         Vec::new()
     };
-    let inferred_mems: FxHashSet<svlang::netlist::MemId> =
+    let mut inferred_mems: FxHashSet<svlang::netlist::MemId> =
         bsram_plans.iter().map(|p| p.mem_id).collect();
+    let ram16_plans = if opts.target.infer_ram16 && !sv.memories.is_empty() {
+        let bb_roots = collect_bb_input_roots(sv, elab, active_blackboxes);
+        bsram::analyze_ram16s(sv, &inferred_mems, &bb_roots)
+    } else {
+        Vec::new()
+    };
+    inferred_mems.extend(ram16_plans.iter().map(|p| p.mem_id));
     if let Some(unhandled) = sv.memories.iter().find(|m| !inferred_mems.contains(&m.id)) {
         return Err(FrontendError::Unsupported(format!(
             "unblasted memory array `{}` ({}x{}) is not yet supported in bit-blasting",
@@ -353,7 +417,30 @@ fn lower_sv_netlist_with_elab(
         .iter()
         .flat_map(|p| p.reads.iter().map(|r| r.mem_read_vid))
         .collect();
-    let mut b = Blaster::new(&sv.top, &opts.lib, opts.target.alu_carry_chains)?;
+    let mut b = Blaster::new(
+        &sv.top,
+        &opts.lib,
+        opts.target.alu_carry_chains,
+        opts.target.max_dsp_mult9x9,
+        opts.target.max_dsp_mult18x18,
+    )?;
+
+    // Pre-allocate output nets for inferred `RAM16SDP4` async read ports so
+    // Step 3 (`ValueKind::MemRead`) can wire consumers before Step 4d emits cells.
+    let mut ram16_read_bits: FxHashMap<ValueId, Vec<Signal>> = FxHashMap::default();
+    for plan in &ram16_plans {
+        for (ri, rp) in plan.reads.iter().enumerate() {
+            let mut bits = Vec::with_capacity(plan.width as usize);
+            for bit in 0..plan.width {
+                let n = b.nl.add_net(format!(
+                    "{}$m{}$ram16_r{ri}_do[{bit}]",
+                    plan.mem_name, plan.mem_id.0
+                ));
+                bits.push(Signal::Net(n));
+            }
+            ram16_read_bits.insert(rp.mem_read_vid, bits);
+        }
+    }
 
     // 0. Identify synthetic top-level `inout` triples (`P__siloom_{in,out,oe}`)
     //    rewritten by `inout::rewrite_inout_source`.
@@ -478,6 +565,7 @@ fn lower_sv_netlist_with_elab(
         &bb_insts,
         &sym_to_val,
         &bsram_plans,
+        &ram16_plans,
         &bsram_states,
         &dff_ctrls,
     );
@@ -628,6 +716,15 @@ fn lower_sv_netlist_with_elab(
             }
         }
     }
+    for plan in &ram16_plans {
+        mark_root(plan.write.wr_clk);
+        mark_root(plan.write.wr_en);
+        mark_root(plan.write.wr_addr);
+        mark_root(plan.write.wr_data);
+        for rp in &plan.reads {
+            mark_root(rp.rd_addr);
+        }
+    }
     if let Some(design) = elab {
         for inst in &bb_insts {
             for &sym_id in &inst.ports {
@@ -740,6 +837,8 @@ fn lower_sv_netlist_with_elab(
             ValueKind::MemRead { .. } => {
                 if bsram_mem_reads.contains(&vid) {
                     vec![Signal::Const(ConstBit::Zero); v.width as usize]
+                } else if let Some(bits) = ram16_read_bits.get(&vid) {
+                    bits.clone()
                 } else {
                     return Err(FrontendError::Unsupported(
                         "unblasted memory read is not supported".into(),
@@ -1067,10 +1166,12 @@ fn lower_sv_netlist_with_elab(
 
             for (si, slice) in plan.slices.iter().enumerate() {
                 let cname = match (plan.reads.len() == 1, plan.slices.len() == 1) {
-                    (true, true) => format!("{}$bsram", plan.mem_name),
-                    (true, false) => format!("{}$bsram_s{si}", plan.mem_name),
-                    (false, true) => format!("{}$bsram_{ri}", plan.mem_name),
-                    (false, false) => format!("{}$bsram_{ri}_s{si}", plan.mem_name),
+                    (true, true) => format!("{}$m{}$bsram", plan.mem_name, plan.mem_id.0),
+                    (true, false) => format!("{}$m{}$bsram_s{si}", plan.mem_name, plan.mem_id.0),
+                    (false, true) => format!("{}$m{}$bsram_{ri}", plan.mem_name, plan.mem_id.0),
+                    (false, false) => {
+                        format!("{}$m{}$bsram_{ri}_s{si}", plan.mem_name, plan.mem_id.0)
+                    }
                 };
                 let cid = b.nl.add_cell(cname, slice.prim_kind);
                 {
@@ -1188,6 +1289,92 @@ fn lower_sv_netlist_with_elab(
                 for i in 0..(slice.bit_hi - slice.bit_lo) as usize {
                     if let Some(&q_sig) = q_bits.get(slice.bit_lo as usize + i) {
                         b.connect(cid, &format!("DO[{i}]"), PortDir::Output, q_sig)?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4d. Emit inferred Gowin `RAM16SDP4` distributed SSRAM primitives (with optional INIT_0..3).
+    for plan in &ram16_plans {
+        let mem = &sv.memories[plan.mem_id.0 as usize];
+        let wr_clk = val_bits[plan.write.wr_clk.0 as usize][0];
+        if let Signal::Net(cn) = wr_clk {
+            b.nl.nets[cn.0 as usize].is_clock = true;
+        }
+        let wr_en = val_bits[plan.write.wr_en.0 as usize][0];
+        let wr_addr = &val_bits[plan.write.wr_addr.0 as usize];
+        let wr_data = &val_bits[plan.write.wr_data.0 as usize];
+        let num_slices = plan.width.div_ceil(4) as usize;
+
+        for (ri, rp) in plan.reads.iter().enumerate() {
+            let rd_addr = &val_bits[rp.rd_addr.0 as usize];
+            let do_bits = &ram16_read_bits[&rp.mem_read_vid];
+
+            for si in 0..num_slices {
+                let bit_lo = (si * 4) as u32;
+                let bit_hi = ((si + 1) * 4).min(plan.width as usize) as u32;
+                let cname = match (plan.reads.len() == 1, num_slices == 1) {
+                    (true, true) => format!("{}$m{}$ram16", plan.mem_name, plan.mem_id.0),
+                    (true, false) => format!("{}$m{}$ram16_s{si}", plan.mem_name, plan.mem_id.0),
+                    (false, true) => format!("{}$m{}$ram16_r{ri}", plan.mem_name, plan.mem_id.0),
+                    (false, false) => {
+                        format!("{}$m{}$ram16_r{ri}_s{si}", plan.mem_name, plan.mem_id.0)
+                    }
+                };
+                let cid = b.nl.add_cell(cname, "RAM16SDP4");
+                {
+                    let params = &mut b.nl.cells[cid.0 as usize].params;
+                    let mut init_rows = [[b'0'; 16]; 4];
+                    if plan.has_init {
+                        for &(word_idx, ref cval) in &mem.init {
+                            if word_idx >= 16 {
+                                continue;
+                            }
+                            for local_bit in 0..(bit_hi - bit_lo) {
+                                let src_bit = bit_lo + local_bit;
+                                if src_bit < cval.w && cval.bit_state(src_bit) == BitState::One {
+                                    // `gowin_pack` reads `INIT_{i}` MSB-first (`init[::-1]`),
+                                    // so address `word_idx` sits at index `15 - word_idx`.
+                                    init_rows[local_bit as usize][15 - word_idx as usize] = b'1';
+                                }
+                            }
+                        }
+                    }
+                    for (i, row) in init_rows.iter().enumerate() {
+                        params.insert(
+                            format!("INIT_{i}"),
+                            String::from_utf8(row.to_vec()).unwrap_or_default(),
+                        );
+                    }
+                }
+                b.connect(cid, "CLK", PortDir::Input, wr_clk)?;
+                b.connect(cid, "WRE", PortDir::Input, wr_en)?;
+                for k in 0..4usize {
+                    let wa = wr_addr
+                        .get(k)
+                        .copied()
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    let ra = rd_addr
+                        .get(k)
+                        .copied()
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    b.connect(cid, &format!("WAD[{k}]"), PortDir::Input, wa)?;
+                    b.connect(cid, &format!("RAD[{k}]"), PortDir::Input, ra)?;
+                }
+                for k in 0..4usize {
+                    let word_bit = bit_lo as usize + k;
+                    let di = if word_bit < bit_hi as usize {
+                        wr_data
+                            .get(word_bit)
+                            .copied()
+                            .unwrap_or(Signal::Const(ConstBit::Zero))
+                    } else {
+                        Signal::Const(ConstBit::Zero)
+                    };
+                    b.connect(cid, &format!("DI[{k}]"), PortDir::Input, di)?;
+                    if let Some(&do_sig) = do_bits.get(word_bit) {
+                        b.connect(cid, &format!("DO[{k}]"), PortDir::Output, do_sig)?;
                     }
                 }
             }
@@ -1493,23 +1680,39 @@ struct Blaster<'a> {
     lib: &'a TechLibrary,
     next_id: u32,
     alu_carry_chains: bool,
+    rem_mult9x9: usize,
+    rem_mult18x18: usize,
+    shared_dsp_macros: bool,
     onehot_cache: FxHashMap<ValueId, Vec<Signal>>,
     lut_memo: FxHashMap<(Vec<Signal>, u16), NetId>,
     alu_memo: FxHashMap<AluMemoKey, AluMemoVal>,
 }
 
 impl<'a> Blaster<'a> {
-    fn new(top: &str, lib: &'a TechLibrary, alu_carry_chains: bool) -> Result<Self, FrontendError> {
+    fn new(
+        top: &str,
+        lib: &'a TechLibrary,
+        alu_carry_chains: bool,
+        max_dsp_mult9x9: usize,
+        max_dsp_mult18x18: usize,
+    ) -> Result<Self, FrontendError> {
         if lib.luts.is_empty() || lib.flops.is_empty() {
             return Err(FrontendError::Unsupported(
                 "TechLibrary must define at least one LUT and one flip-flop".into(),
             ));
         }
+        // On GW1N/GW2A, each DSP macro holds either 1 MULT18X18 or 2 MULT9X9s.
+        let shared_dsp_macros = max_dsp_mult18x18 > 0
+            && max_dsp_mult18x18 < usize::MAX
+            && max_dsp_mult9x9 == max_dsp_mult18x18.saturating_mul(2);
         Ok(Self {
             nl: Netlist::new(top),
             lib,
             next_id: 0,
             alu_carry_chains,
+            rem_mult9x9: max_dsp_mult9x9,
+            rem_mult18x18: max_dsp_mult18x18,
+            shared_dsp_macros,
             onehot_cache: FxHashMap::default(),
             lut_memo: FxHashMap::default(),
             alu_memo: FxHashMap::default(),
@@ -2256,8 +2459,103 @@ impl<'a> Blaster<'a> {
                 .0),
             NetOp::Sub => Ok(self.ripple_sub(arg(0), arg(1))?.0),
             NetOp::Mul => {
-                let mut a = arg(0).clone();
-                let mut b = arg(1).clone();
+                let raw_a = arg(0);
+                let raw_b = arg(1);
+                let active_w = |v: &[Signal]| -> usize {
+                    v.iter()
+                        .take(width)
+                        .rposition(|s| !matches!(s, Signal::Const(ConstBit::Zero)))
+                        .map_or(0, |i| i + 1)
+                };
+                let is_const = |v: &[Signal]| -> bool {
+                    v.iter().take(width).all(|s| matches!(s, Signal::Const(_)))
+                };
+                let aw = active_w(raw_a);
+                let bw = active_w(raw_b);
+                let dsp_choice = if width >= 5
+                    && (5..=18).contains(&aw)
+                    && (5..=18).contains(&bw)
+                    && !is_const(raw_a)
+                    && !is_const(raw_b)
+                {
+                    if aw <= 9 && bw <= 9 && self.rem_mult9x9 > 0 {
+                        if self.rem_mult9x9 != usize::MAX {
+                            self.rem_mult9x9 -= 1;
+                            if self.shared_dsp_macros && self.rem_mult9x9 % 2 == 1 {
+                                self.rem_mult18x18 = self.rem_mult18x18.saturating_sub(1);
+                            }
+                        }
+                        Some(("MULT9X9", 9usize, 18usize))
+                    } else if self.rem_mult18x18 > 0 {
+                        if self.rem_mult18x18 != usize::MAX {
+                            self.rem_mult18x18 -= 1;
+                            if self.shared_dsp_macros {
+                                self.rem_mult9x9 = self.rem_mult9x9.saturating_sub(2);
+                            }
+                        }
+                        Some(("MULT18X18", 18usize, 36usize))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((kind, in_w, out_w)) = dsp_choice {
+                    let cname = self.fresh_name("dsp_mul");
+                    let cid = self.nl.add_cell(cname, kind);
+                    {
+                        let params = &mut self.nl.cells[cid.0 as usize].params;
+                        for reg_p in [
+                            "AREG",
+                            "BREG",
+                            "OUT_REG",
+                            "PIPE_REG",
+                            "ASIGN_REG",
+                            "BSIGN_REG",
+                            "ASEL_REG",
+                            "BSEL_REG",
+                        ] {
+                            params.insert(reg_p.into(), "0".into());
+                        }
+                        params.insert("MULT_RESET_MODE".into(), "SYNC".into());
+                    }
+                    let zero = Signal::Const(ConstBit::Zero);
+                    for i in 0..in_w {
+                        let sa = if i < width {
+                            raw_a.get(i).copied().unwrap_or(zero)
+                        } else {
+                            zero
+                        };
+                        let sb = if i < width {
+                            raw_b.get(i).copied().unwrap_or(zero)
+                        } else {
+                            zero
+                        };
+                        self.connect(cid, &format!("A[{i}]"), PortDir::Input, sa)?;
+                        self.connect(cid, &format!("B[{i}]"), PortDir::Input, sb)?;
+                    }
+                    for ctrl in ["ASIGN", "BSIGN", "ASEL", "BSEL", "CLK", "CE", "RESET"] {
+                        self.connect(cid, ctrl, PortDir::Input, zero)?;
+                    }
+                    let mut out = Vec::with_capacity(width);
+                    let active_out = width.min(out_w);
+                    for i in 0..active_out {
+                        let net_name = self.fresh_name("dsp_dout");
+                        let nid = self.nl.add_net(net_name);
+                        self.connect(
+                            cid,
+                            &format!("DOUT[{i}]"),
+                            PortDir::Output,
+                            Signal::Net(nid),
+                        )?;
+                        out.push(Signal::Net(nid));
+                    }
+                    out.resize(width, zero);
+                    return Ok(out);
+                }
+
+                let mut a = raw_a.clone();
+                let mut b = raw_b.clone();
                 let nz = |v: &[Signal]| {
                     v.iter()
                         .filter(|s| !matches!(s, Signal::Const(ConstBit::Zero)))

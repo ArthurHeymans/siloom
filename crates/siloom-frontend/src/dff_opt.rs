@@ -11,7 +11,7 @@ use svlang::semantic::elab_ir::{
     ElaboratedDesign, Instance, PortDir as SvPortDir, SymbolId, SymbolKind,
 };
 
-use crate::bsram::InferredBsram;
+use crate::bsram::{InferredBsram, InferredRam16};
 
 /// Extracted synchronous reset/set and clock-enable controls for one [`State`].
 #[derive(Debug, Clone)]
@@ -85,12 +85,14 @@ pub(crate) fn extract_dff_ctrl(sv: &SvNetlist, sid: StateId) -> ExtractedDffCtrl
 /// Backward reachability from primary outputs, black-box inputs, and BSRAM ports.
 /// Returns `(live_values, live_states)` so dead registers and peeled muxes are
 /// never bit-blasted into LUTs or DFFs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_liveness(
     sv: &SvNetlist,
     elab: Option<&ElaboratedDesign>,
     bb_insts: &[&Instance],
     sym_to_val: &FxHashMap<SymbolId, ValueId>,
     bsram_plans: &[InferredBsram],
+    ram16_plans: &[InferredRam16],
     bsram_states: &FxHashSet<StateId>,
     dff_ctrls: &[Option<ExtractedDffCtrl>],
 ) -> (Vec<bool>, Vec<bool>) {
@@ -140,6 +142,16 @@ pub(crate) fn compute_liveness(
             if let Some((en_vid, _)) = rp.rd_en {
                 enqueue(en_vid, &mut live_val, &mut q);
             }
+        }
+    }
+    for plan in ram16_plans {
+        enqueue(plan.write.wr_clk, &mut live_val, &mut q);
+        enqueue(plan.write.wr_en, &mut live_val, &mut q);
+        enqueue(plan.write.wr_addr, &mut live_val, &mut q);
+        enqueue(plan.write.wr_data, &mut live_val, &mut q);
+        for rp in &plan.reads {
+            enqueue(rp.rd_addr, &mut live_val, &mut q);
+            enqueue(rp.mem_read_vid, &mut live_val, &mut q);
         }
     }
 

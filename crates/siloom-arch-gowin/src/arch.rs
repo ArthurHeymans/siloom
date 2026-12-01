@@ -42,6 +42,8 @@ pub const ALU0_Z: u16 = 30;
 pub const ALUS_PER_TILE: usize = 6;
 /// `z` of `BUFG0` (matches nextpnr `gowin_arch_gen.py` `BUFG_Z = 76`).
 pub const BUFG_Z: u16 = 76;
+/// `z` of `RAM16SDP4` distributed SSRAM BELs (one per logic tile, occupying CLS 0..3).
+pub const RAM16_Z: u16 = 64;
 /// `z` of `BSRAM` BELs (matches nextpnr `gowin_arch_gen.py` `BSRAM_Z = 100`).
 pub const BSRAM_Z: u16 = 100;
 /// `z` of `OSC*` BELs (matches nextpnr `gowin_arch_gen.py` `OSC_Z = 274`).
@@ -119,6 +121,7 @@ impl Arch for GowinArch {
                 | "DP"
                 | "DPB"
                 | "DPX9B"
+                | "RAM16SDP4"
                 | "rPLL"
                 | "PLLVR"
                 | "PLLA"
@@ -137,6 +140,9 @@ impl Arch for GowinArch {
             port,
             "CLK" | "CLKA" | "CLKB" | "CLKIN" | "CLKFB" | "CLK0" | "CLK1" | "CLK2" | "CLK3"
         )
+    }
+    fn is_comb_input_on_endpoint(&self, cell_kind: &str, port: &str) -> bool {
+        cell_kind == "RAM16SDP4" && port.starts_with("RAD")
     }
     fn generated_clocks(
         &self,
@@ -271,7 +277,10 @@ impl Arch for GowinArch {
         matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
     }
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
-        if is_gowin_dff(cell_kind) && matches!(port, "D" | "CE" | "RESET" | "SET") {
+        if (is_gowin_dff(cell_kind) && matches!(port, "D" | "CE" | "RESET" | "SET"))
+            || (cell_kind == "RAM16SDP4"
+                && (port == "WRE" || port.starts_with("DI") || port.starts_with("WAD")))
+        {
             DelayPs(self.timing.dff_setup_ps)
         } else {
             DelayPs(0)
@@ -309,6 +318,17 @@ impl Arch for GowinArch {
             "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" => {
                 GowinTiming::pair(t.bram_clk_q)
             }
+            "RAM16SDP4" => match in_port {
+                "CLK" => DelayPair {
+                    min: DelayPs(450),
+                    max: DelayPs(700),
+                },
+                p if p.starts_with("RAD0") => GowinTiming::pair(t.lut_i[0]),
+                p if p.starts_with("RAD1") => GowinTiming::pair(t.lut_i[1]),
+                p if p.starts_with("RAD2") => GowinTiming::pair(t.lut_i[2]),
+                p if p.starts_with("RAD3") => GowinTiming::pair(t.lut_i[3]),
+                _ => GowinTiming::pair(t.lut_i[0]),
+            },
             k if is_gowin_dsp(k) => DelayPair {
                 min: DelayPs(1200),
                 max: DelayPs(1800),
@@ -330,6 +350,7 @@ impl Arch for GowinArch {
             | ("BUFG", "BUFG")
             | ("PINCFG", "PINCFG") => true,
             ("BSRAM", "SP" | "SDP" | "DP") => true,
+            ("RAM16SDP4", "RAM16SDP4") => true,
             ("rPLL", "rPLL") | ("PLLVR", "PLLVR") | ("PLLA", "PLLA") => true,
             ("MULT9X9", "MULT9X9")
             | ("MULT18X18", "MULT18X18")

@@ -303,6 +303,20 @@ impl GowinDevice {
         let width = u16::try_from(cols).map_err(|_| db_err("cols overflow u16"))?;
         let height = u16::try_from(rows).map_err(|_| db_err("rows overflow u16"))?;
 
+        // Parse `tile_types["M"]` (SSRAM-capable tile type IDs). Apycula clears
+        // `tile_types["M"]` on families without distributed RAM (e.g. GW5AT-60B)
+        // even when raw `RAM16` BEL portmaps remain in the tile records.
+        let mut ssram_tile_types: FxHashSet<i64> = FxHashSet::default();
+        if let Some(tt_map) = map_get(&root, "tile_types")
+            && let Some(m_list) = map_get(tt_map, "M").and_then(|v| v.as_array())
+        {
+            for item in m_list {
+                if let Ok(tt) = as_i64(item, "tile_types[M] entry") {
+                    ssram_tile_types.insert(tt);
+                }
+            }
+        }
+
         // 2. Resolve `(pkg, variant, speed)` from `packages[part]`
         let pkgs_val = map_get(&root, "packages").ok_or_else(|| db_err("missing `packages`"))?;
         let part_entry = map_get(pkgs_val, part)
@@ -665,8 +679,24 @@ impl GowinDevice {
                     let mut portmap = BTreeMap::new();
                     if let Some(pm) = map_get(bv, "portmap").and_then(Value::as_map) {
                         for (pk, pv) in pm {
-                            if let (Some(pn), Some(wn)) = (pk.as_str(), pv.as_str()) {
+                            let Some(pn) = pk.as_str() else {
+                                continue;
+                            };
+                            if let Some(wn) = pv.as_str() {
                                 portmap.insert(pn.to_owned(), wn.to_owned());
+                            } else if let Some(arr) = pv.as_array() {
+                                for (i, elem) in arr.iter().enumerate() {
+                                    if let Some(wn) = elem.as_str() {
+                                        portmap.insert(format!("{pn}{i}"), wn.to_owned());
+                                    } else if let Some(inner) = elem.as_array() {
+                                        for (j, sub) in inner.iter().enumerate() {
+                                            if let Some(wn) = sub.as_str() {
+                                                portmap
+                                                    .insert(format!("{pn}{i}_{j}"), wn.to_owned());
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -970,6 +1000,22 @@ impl GowinDevice {
                             pins.insert(pn.clone(), get_wire(r, c, wn));
                         }
                         push_bel(c as u16, r as u16, crate::PLL_Z, bel_kind, "PLL", pins);
+                    } else if bname == "RAM16"
+                        && !portmap.is_empty()
+                        && ssram_tile_types.contains(tile_name)
+                    {
+                        let mut pins = BTreeMap::new();
+                        for (pn, wn) in portmap {
+                            pins.insert(pn.clone(), get_wire(r, c, wn));
+                        }
+                        push_bel(
+                            c as u16,
+                            r as u16,
+                            crate::arch::RAM16_Z,
+                            "RAM16SDP4",
+                            "RAM16SDP4",
+                            pins,
+                        );
                     } else if let Some((dsp_kind, dsp_z)) = dsp_bel_spec(bname)
                         && !portmap.is_empty()
                     {

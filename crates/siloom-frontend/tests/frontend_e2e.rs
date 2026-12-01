@@ -1344,3 +1344,311 @@ endmodule
         "all 16 IOBUFs should share the same inverted scalar OE net"
     );
 }
+
+#[test]
+fn gowin_infers_mult9x9_and_mult18x18_dsp_blocks() {
+    let sv = r#"
+module top(
+    input  wire [7:0]  a8,
+    input  wire [7:0]  b8,
+    input  wire [11:0] a12,
+    input  wire [11:0] b12,
+    input  wire [3:0]  a4,
+    input  wire [3:0]  b4,
+    output wire [15:0] p8,
+    output wire [23:0] p12,
+    output wire [15:0] p_const,
+    output wire [7:0]  p4
+);
+    assign p8      = a8 * b8;
+    assign p12     = a12 * b12;
+    assign p_const = a8 * 8'd13;
+    assign p4      = a4 * b4;
+endmodule
+"#;
+    let opts = FrontendOptions {
+        lib: TechLibrary::generic(),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let mut nl = elaborate_sv_source("dsp_infer.sv", sv, &opts).expect("elaborate DSP");
+    AigLutMapper::with_library(opts.lib.clone())
+        .run(&mut nl)
+        .expect("map DSP");
+
+    let mult9: Vec<_> = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "MULT9X9")
+        .collect();
+    let mult18: Vec<_> = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "MULT18X18")
+        .collect();
+    assert_eq!(mult9.len(), 1, "8x8 non-const mul should infer 1 MULT9X9");
+    assert_eq!(
+        mult18.len(),
+        1,
+        "12x12 non-const mul should infer 1 MULT18X18 (const and 4x4 stay in fabric)"
+    );
+    assert_eq!(mult9[0].params.get("AREG").map(String::as_str), Some("0"));
+    assert_eq!(
+        mult9[0].params.get("OUT_REG").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        mult18[0].params.get("MULT_RESET_MODE").map(String::as_str),
+        Some("SYNC")
+    );
+
+    // Verify `p8` top port bits are directly driven by the MULT9X9 DOUT outputs.
+    let p8_port = nl.top_ports.iter().find(|p| p.name == "p8").unwrap();
+    assert_eq!(p8_port.bits.len(), 16);
+    for (i, &sig) in p8_port.bits.iter().enumerate() {
+        let siloom_ir::Signal::Net(nid) = sig else {
+            panic!("expected net for p8[{i}]");
+        };
+        let drv = nl.nets[nid.0 as usize].driver.as_ref().unwrap();
+        assert_eq!(drv.cell, mult9[0].id);
+        assert_eq!(nl.interner.resolve(drv.port), format!("DOUT[{i}]"));
+    }
+
+    // Disabling DSP budgets falls back cleanly to fabric multipliers.
+    let no_dsp_opts = FrontendOptions {
+        target: TargetCapabilities {
+            max_dsp_mult9x9: 0,
+            max_dsp_mult18x18: 0,
+            ..TargetCapabilities::all()
+        },
+        ..opts.clone()
+    };
+    let no_dsp = elaborate_sv_source("dsp_off.sv", sv, &no_dsp_opts).expect("elaborate no-DSP");
+    assert!(
+        !no_dsp
+            .cells
+            .iter()
+            .any(|c| no_dsp.interner.resolve(c.kind).starts_with("MULT")),
+        "zero DSP budgets must emit no MULT* cells"
+    );
+
+    // Budgeted DSP inference: 0 MULT9X9 + 1 MULT18X18 uses at most 1 MULT18X18
+    // (never emitting unplaceable MULT9X9) and leaves excess multiplies in fabric.
+    let budgeted_opts = FrontendOptions {
+        target: TargetCapabilities {
+            max_dsp_mult9x9: 0,
+            max_dsp_mult18x18: 1,
+            ..TargetCapabilities::all()
+        },
+        ..opts
+    };
+    let budgeted =
+        elaborate_sv_source("dsp_budget.sv", sv, &budgeted_opts).expect("elaborate budgeted DSP");
+    assert_eq!(
+        budgeted
+            .cells
+            .iter()
+            .filter(|c| budgeted.interner.resolve(c.kind) == "MULT9X9")
+            .count(),
+        0,
+        "max_dsp_mult9x9=0 must emit no MULT9X9"
+    );
+    assert_eq!(
+        budgeted
+            .cells
+            .iter()
+            .filter(|c| budgeted.interner.resolve(c.kind) == "MULT18X18")
+            .count(),
+        1,
+        "max_dsp_mult18x18=1 must cap MULT18X18 at 1"
+    );
+}
+
+#[test]
+fn gowin_infers_ram16sdp4_distributed_ram_and_init() {
+    let sv = r#"
+module top(
+    input  wire       clk,
+    input  wire       we_a,
+    input  wire [3:0] wa_a,
+    input  wire [7:0] wd_a,
+    input  wire [3:0] ra_a,
+    output wire [7:0] rd_a,
+    input  wire       we_s,
+    input  wire [2:0] wa_s,
+    input  wire [7:0] wd_s,
+    input  wire [2:0] ra_s,
+    output reg  [7:0] rd_s
+);
+    // 16x8 async-read distributed RAM with initial contents.
+    reg [7:0] mem_async [0:15];
+    initial begin
+        mem_async[0]  = 8'hA5; // bit0=1, bit1=0, bit2=1, bit3=0 | bit4=0, bit5=1, bit6=0, bit7=1
+        mem_async[15] = 8'h3C; // bit0=0, bit1=0, bit2=1, bit3=1 | bit4=1, bit5=1, bit6=0, bit7=0
+    end
+    always @(posedge clk) begin
+        if (we_a)
+            mem_async[wa_a] <= wd_a;
+    end
+    assign rd_a = mem_async[ra_a];
+
+    // 8x8 sync-read distributed RAM (64 bits < 512-bit BSRAM threshold).
+    reg [7:0] mem_sync [0:7];
+    always @(posedge clk) begin
+        if (we_s)
+            mem_sync[wa_s] <= wd_s;
+        rd_s <= mem_sync[ra_s];
+    end
+endmodule
+"#;
+    let opts = FrontendOptions {
+        lib: TechLibrary::generic(),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let mut nl = elaborate_sv_source("ram16_infer.sv", sv, &opts).expect("elaborate RAM16");
+    AigLutMapper::with_library(opts.lib.clone())
+        .run(&mut nl)
+        .expect("map RAM16");
+
+    let ram16s: Vec<_> = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "RAM16SDP4")
+        .collect();
+    // 16x8 -> 2 RAM16SDP4 slices; 8x8 -> 2 RAM16SDP4 slices = 4 total.
+    assert_eq!(ram16s.len(), 4, "expected 4 RAM16SDP4 cells");
+
+    // Only the 8-bit `rd_s` output register should be DFFs (not 16*8 + 8*8 = 192 storage DFFs).
+    let dff_count = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind).starts_with("DFF"))
+        .count();
+    assert_eq!(dff_count, 8, "expected only 8 DFFs for registered rd_s");
+
+    // Verify MSB-first `INIT_0..INIT_3` encoding for `mem_async` low slice (bits 0..4).
+    let lo_slice = ram16s
+        .iter()
+        .find(|c| c.hier_name.contains("mem_async") && c.hier_name.ends_with("$ram16_s0"))
+        .expect("mem_async low slice");
+    // bit 0: addr 0 = 1, addr 15 = 0 -> "0000000000000001"
+    assert_eq!(
+        lo_slice.params.get("INIT_0").map(String::as_str),
+        Some("0000000000000001")
+    );
+    // bit 1: addr 0 = 0, addr 15 = 0 -> "0000000000000000"
+    assert_eq!(
+        lo_slice.params.get("INIT_1").map(String::as_str),
+        Some("0000000000000000")
+    );
+    // bit 2: addr 0 = 1, addr 15 = 1 -> "1000000000000001"
+    assert_eq!(
+        lo_slice.params.get("INIT_2").map(String::as_str),
+        Some("1000000000000001")
+    );
+    // bit 3: addr 0 = 0, addr 15 = 1 -> "1000000000000000"
+    assert_eq!(
+        lo_slice.params.get("INIT_3").map(String::as_str),
+        Some("1000000000000000")
+    );
+
+    // Disabling `infer_ram16` blasts both small memories to registers cleanly.
+    let no_ram16_opts = FrontendOptions {
+        target: TargetCapabilities {
+            infer_ram16: false,
+            ..TargetCapabilities::all()
+        },
+        ..opts
+    };
+    let no_ram16 =
+        elaborate_sv_source("ram16_off.sv", sv, &no_ram16_opts).expect("elaborate no-RAM16");
+    assert!(
+        !no_ram16
+            .cells
+            .iter()
+            .any(|c| no_ram16.interner.resolve(c.kind) == "RAM16SDP4"),
+        "infer_ram16=false must emit no RAM16SDP4 cells"
+    );
+}
+
+#[test]
+fn ram16_handles_colliding_names_and_skips_dead_reads() {
+    // 1. Two distinct memories whose flattened names both become `top.u.m`
+    //    (submodule `u` RAM `m` + top-level escaped `\u.m` RAM) must get unique
+    //    cell names and both drive their outputs.
+    let sv_dup = r#"
+module sub(
+    input  wire       clk,
+    input  wire       we,
+    input  wire [3:0] wa,
+    input  wire [3:0] wd,
+    input  wire [3:0] ra,
+    output wire [3:0] rd
+);
+    reg [3:0] m [0:15];
+    always @(posedge clk) if (we) m[wa] <= wd;
+    assign rd = m[ra];
+endmodule
+
+module top(
+    input  wire       clk,
+    input  wire       we,
+    input  wire [3:0] wa,
+    input  wire [3:0] wd,
+    input  wire [3:0] ra,
+    output wire [3:0] rd0,
+    output wire [3:0] rd1
+);
+    sub u(.clk(clk), .we(we), .wa(wa), .wd(wd), .ra(ra), .rd(rd0));
+    reg [3:0] \u.m [0:15];
+    always @(posedge clk) if (we) \u.m [wa] <= ~wd;
+    assign rd1 = \u.m [ra];
+endmodule
+"#;
+    let opts = FrontendOptions {
+        lib: TechLibrary::generic(),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("dup_ram16.sv", sv_dup, &opts).expect("elaborate colliding RAM16");
+    let ram_names: rustc_hash::FxHashSet<&str> = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "RAM16SDP4")
+        .map(|c| c.hier_name.as_str())
+        .collect();
+    assert_eq!(
+        ram_names.len(),
+        2,
+        "colliding flattened memory names must produce 2 distinct RAM16SDP4 cell names"
+    );
+
+    // 2. A RAM whose only read is dead must not allocate any RAM16SDP4.
+    let sv_dead = r#"
+module top(
+    input  wire       clk,
+    input  wire       we,
+    input  wire [3:0] wa,
+    input  wire [7:0] wd,
+    input  wire [3:0] ra,
+    input  wire       x,
+    output wire       y
+);
+    reg [7:0] dead_mem [0:15];
+    always @(posedge clk) if (we) dead_mem[wa] <= wd;
+    wire [7:0] unused_rd = dead_mem[ra];
+    assign y = x;
+endmodule
+"#;
+    let dead_nl = elaborate_sv_source("dead_ram16.sv", sv_dead, &opts).expect("elaborate dead RAM");
+    assert_eq!(
+        dead_nl
+            .cells
+            .iter()
+            .filter(|c| dead_nl.interner.resolve(c.kind) == "RAM16SDP4")
+            .count(),
+        0,
+        "dead RAM read must not allocate physical RAM16SDP4"
+    );
+}

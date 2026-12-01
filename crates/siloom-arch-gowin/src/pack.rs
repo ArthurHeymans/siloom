@@ -740,6 +740,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "DP"
                 | "DPB"
                 | "DPX9B"
+                | "RAM16SDP4"
                 | "rPLL"
                 | "PLLVR"
                 | "PLLA"
@@ -1593,6 +1594,30 @@ fn reject_connected_dsp_cascade_ports(
     Ok(())
 }
 
+/// Pack a Gowin `RAM16SDP4` distributed SSRAM cell onto its Apycula BEL pinout:
+/// strips brackets on `DI`/`WAD`/`DO`, fans each `RAD[k]` bit onto `RAD{k}_0..3`
+/// (broadcasting read address bit `k` to all 4 LUTs), and defaults `INIT_0..3`.
+fn pack_ram16_cell(nl: &mut Netlist, cell: CellId) -> Result<(), PackError> {
+    strip_port_brackets(nl, cell);
+    for k in 0..4 {
+        let pname = format!("RAD{k}");
+        if let Some(net) = port_net(nl, cell, &pname) {
+            disconnect_port(nl, cell, &pname);
+            for lut in 0..4 {
+                nl.connect(cell, &format!("RAD{k}_{lut}"), PortDir::Input, net)
+                    .map_err(|e| PackError::Failed(e.to_string()))?;
+            }
+        }
+    }
+    let params = &mut nl.cells[cell.0 as usize].params;
+    for i in 0..4 {
+        params
+            .entry(format!("INIT_{i}"))
+            .or_insert_with(|| "0000000000000000".to_owned());
+    }
+    Ok(())
+}
+
 /// Pack a Gowin DSP cell (`MULT9X9`, `MULT18X18`, `MULTALU18X18`) onto its Apycula
 /// BEL pinout and set the attributes/parameters required by `gowin_pack`.
 fn pack_dsp_cell(nl: &mut Netlist, consts: &mut ConstNets, cell: CellId) -> Result<(), PackError> {
@@ -1720,6 +1745,7 @@ impl Packer for GowinPacker<'_> {
         let mut pll_cells: Vec<CellId> = Vec::new();
         let mut osc_cells: Vec<CellId> = Vec::new();
         let mut dsp_cells: Vec<CellId> = Vec::new();
+        let mut ram16_cells: Vec<CellId> = Vec::new();
         let mut has_gsr = false;
         let mut has_pincfg = false;
 
@@ -1748,6 +1774,7 @@ impl Packer for GowinPacker<'_> {
                 "rPLL" | "PLLVR" | "PLLA" => pll_cells.push(cell_id),
                 k if is_gowin_osc(k) => osc_cells.push(cell_id),
                 k if is_gowin_dsp(k) => dsp_cells.push(cell_id),
+                "RAM16SDP4" => ram16_cells.push(cell_id),
                 "PINCFG" => {
                     has_pincfg = true;
                     if let Some(bel) = (0..self.device.num_bels())
@@ -1872,6 +1899,9 @@ impl Packer for GowinPacker<'_> {
         }
         for dsp in dsp_cells {
             pack_dsp_cell(&mut packed_nl, &mut consts, dsp)?;
+        }
+        for ram16 in ram16_cells {
+            pack_ram16_cell(&mut packed_nl, ram16)?;
         }
 
         // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs before wide-LUT packing.

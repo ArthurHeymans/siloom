@@ -100,6 +100,8 @@ fn check_single_tile(
 ) -> Result<(), String> {
     let mut slices = [SliceOcc::default(); 8];
     let mut cls_dffs: [Option<CellId>; 4] = [None; 4];
+    let mut ram16_cell: Option<CellId> = None;
+    let mut has_cfu_cell = false;
     let mut dsp_mask: u8 = 0;
     let mut dsp_macro_kind: [Option<&'static str>; 2] = [None; 2];
     let mut pair9_sig: [Option<[Option<NetId>; 7]>; 4] = [None; 4];
@@ -152,13 +154,24 @@ fn check_single_tile(
             continue;
         }
         match kind {
+            "RAM16SDP4" => {
+                if let Some(prev) = ram16_cell {
+                    return Err(format!(
+                        "multiple RAM16SDP4 cells (`{}` and `{}`) on tile X{x}Y{y}",
+                        nl.cells[prev.0 as usize].hier_name, nl.cells[cid.0 as usize].hier_name
+                    ));
+                }
+                ram16_cell = Some(cid);
+            }
             "LUT4" => {
+                has_cfu_cell = true;
                 let si = (z / 2) as usize;
                 if si < 8 {
                     slices[si].lut = Some(cid);
                 }
             }
             "DFF" => {
+                has_cfu_cell = true;
                 let si = (z / 2) as usize;
                 if si < 8 {
                     slices[si].ff = Some(cid);
@@ -180,13 +193,26 @@ fn check_single_tile(
                 }
             }
             "ALU" if z >= ALU0_Z => {
+                has_cfu_cell = true;
                 let si = (z - ALU0_Z) as usize;
                 if si < 8 {
                     slices[si].alu = Some(cid);
                 }
             }
+            "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8" => {
+                has_cfu_cell = true;
+            }
             _ => {}
         }
+    }
+
+    if let Some(rc) = ram16_cell
+        && has_cfu_cell
+    {
+        return Err(format!(
+            "RAM16SDP4 `{}` cannot share logic tile X{x}Y{y} with LUT/DFF/ALU/MUX cells",
+            nl.cells[rc.0 as usize].hier_name
+        ));
     }
 
     let name = |c: CellId| nl.cells[c.0 as usize].hier_name.as_str();
