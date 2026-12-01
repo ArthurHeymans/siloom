@@ -613,18 +613,22 @@ name = "siloom-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde_json",
  "siloom-arch-gowin",
  "siloom-arch-ice40",
  "siloom-archive",
+ "siloom-board",
  "siloom-flow",
  "siloom-frontend",
  "siloom-ir",
  "siloom-pack",
  "siloom-physdb",
  "siloom-place",
+ "siloom-report",
  "siloom-route",
  "siloom-sta",
  "siloom-synth",
+ "siloom-verify",
 ]
 
 [[package]]

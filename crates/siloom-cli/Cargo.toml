@@ -10,7 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+serde_json.workspace = true
 siloom-ir.workspace = true
+siloom-board.workspace = true
 siloom-physdb.workspace = true
 siloom-archive.workspace = true
 siloom-pack.workspace = true
@@ -19,6 +21,8 @@ siloom-route.workspace = true
 siloom-sta.workspace = true
 siloom-synth.workspace = true
 siloom-frontend.workspace = true
+siloom-verify.workspace = true
+siloom-report.workspace = true
 siloom-arch-ice40.workspace = true
 siloom-arch-gowin.workspace = true
 siloom-flow.workspace = true

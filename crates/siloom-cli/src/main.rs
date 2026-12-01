@@ -1,12 +1,15 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod commands;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use siloom_arch_gowin::{
     GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
     GowinNamesArchive, GowinPacker, LoadedGowinNames, gowin_tech_library,
 };
 use siloom_arch_ice40::{
-    Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
+    Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, Ice40SpeedGrade,
+    ice40_primitive_stub_list, ice40_tech_library,
 };
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_flow::{
@@ -14,19 +17,21 @@ use siloom_flow::{
 };
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
-use siloom_physdb::{Arch, ChipDb, DeviceView, MockArch, archcheck};
+use siloom_physdb::{ChipDb, DeviceView, MockArch, archcheck};
 use siloom_place::{BaselinePlacer, Placer};
 use siloom_route::{PathFinderRouter, Router};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
 use siloom_synth::{AigLutMapper, LogicPass};
+use siloom_verify::{GowinWireResolver, Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "siloom",
-    about = "Pure-Rust FPGA synthesis, placement, routing, and STA"
+    about = "Pure-Rust FPGA synthesis, placement, routing, STA, and verification"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -37,14 +42,18 @@ struct Cli {
 enum Command {
     /// Run a small synthetic mock-grid smoke flow.
     Mock,
-    /// Place, route, and emit `.asc` for Lattice iCE40.
+    /// Synthesize (optional `--sv`), place, route, and emit `.asc` for Lattice iCE40.
     Ice40(Ice40Args),
     /// Synthesize (optional `--sv`), place, route, and emit PNR JSON for Gowin.
     Gowin(GowinArgs),
+    /// Run board-aware electrical & PCB preflight checks on `.cst` or `.pcf` constraints.
+    Preflight(commands::PreflightArgs),
+    /// Independently decode emitted `.asc` or Gowin PNR JSON and prove functional equivalence.
+    Verify(commands::VerifyArgs),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-enum EffortArg {
+pub(crate) enum EffortArg {
     Fast,
     #[default]
     Default,
@@ -61,26 +70,43 @@ impl From<EffortArg> for Effort {
     }
 }
 
-#[derive(Debug, Args)]
-struct CommonOptArgs {
-    /// Enable AIG LUT optimization before packing.
-    #[arg(long)]
-    opt: bool,
-    /// Enable AIG LUT optimization and formally verify equivalence.
-    #[arg(long)]
-    verify_opt: bool,
-    /// Run post-PnR critical-cone physical LUT remapping.
-    #[arg(long)]
-    phys_remap: bool,
-    /// PnR optimization effort preset.
-    #[arg(long, value_enum, default_value_t = EffortArg::Default)]
-    effort: EffortArg,
-    /// Number of router worker threads.
-    #[arg(long, default_value_t = 4)]
-    threads: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Ice40SpeedArg {
+    Hx,
+    Lp,
+    Up5k,
 }
 
-fn log_opt_outcome(opt: &OptFlags, out: &OptOutcome) {
+impl From<Ice40SpeedArg> for Ice40SpeedGrade {
+    fn from(value: Ice40SpeedArg) -> Self {
+        match value {
+            Ice40SpeedArg::Hx => Ice40SpeedGrade::Hx,
+            Ice40SpeedArg::Lp => Ice40SpeedGrade::Lp,
+            Ice40SpeedArg::Up5k => Ice40SpeedGrade::Up5k,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CommonOptArgs {
+    /// Enable AIG LUT optimization before packing.
+    #[arg(long)]
+    pub(crate) opt: bool,
+    /// Enable AIG LUT optimization and formally verify equivalence.
+    #[arg(long)]
+    pub(crate) verify_opt: bool,
+    /// Run post-PnR critical-cone physical LUT remapping.
+    #[arg(long)]
+    pub(crate) phys_remap: bool,
+    /// PnR optimization effort preset.
+    #[arg(long, value_enum, default_value_t = EffortArg::Default)]
+    pub(crate) effort: EffortArg,
+    /// Number of router worker threads.
+    #[arg(long, default_value_t = 4)]
+    pub(crate) threads: usize,
+}
+
+pub(crate) fn log_opt_outcome(opt: &OptFlags, out: &OptOutcome) {
     if opt.enabled {
         if out.verified {
             println!("siloom: LUT optimization equivalence verified");
@@ -89,14 +115,14 @@ fn log_opt_outcome(opt: &OptFlags, out: &OptOutcome) {
     }
 }
 
-fn print_diagnostics(diagnostics: &[String]) {
+pub(crate) fn print_diagnostics(diagnostics: &[String]) {
     for msg in diagnostics {
         eprintln!("siloom: {msg}");
     }
 }
 
 impl CommonOptArgs {
-    fn opt_flags(&self) -> OptFlags {
+    pub(crate) fn opt_flags(&self) -> OptFlags {
         OptFlags {
             enabled: self.opt || self.verify_opt,
             verify: self.verify_opt,
@@ -110,9 +136,21 @@ struct Ice40Args {
     /// Path to IceStorm text chipdb (`chipdb-*.txt`).
     #[arg(long)]
     chipdb: String,
-    /// Path to Yosys JSON netlist.
+    /// Path to Yosys JSON netlist (mutually exclusive with `--sv` / `-f` / `-F`).
     #[arg(long)]
-    json: String,
+    json: Option<String>,
+    /// SystemVerilog / Verilog source file(s) (pure-Rust `svlang` frontend).
+    #[arg(long = "sv", alias = "verilog")]
+    sv: Vec<String>,
+    /// SystemVerilog filelist (`-f`, repeatable).
+    #[arg(short = 'f')]
+    filelist: Vec<String>,
+    /// SystemVerilog relative filelist (`-F`, repeatable).
+    #[arg(short = 'F')]
+    rel_filelist: Vec<String>,
+    /// Explicit top-level module name for `--sv`.
+    #[arg(long)]
+    top: Option<String>,
     /// Path to `.pcf` pin constraint file.
     #[arg(long)]
     pcf: String,
@@ -128,6 +166,21 @@ struct Ice40Args {
     /// Package name (default: `sg48`).
     #[arg(long, default_value = "sg48")]
     package: String,
+    /// Optional speed grade override (`hx`, `lp`, `up5k`).
+    #[arg(long, value_enum)]
+    speed: Option<Ice40SpeedArg>,
+    /// Optional board profile (`mch2022` or `.toml` path) for electrical preflight checks.
+    #[arg(long)]
+    board: Option<String>,
+    /// Print the N worst setup/hold timing paths with HDL provenance (0 = off).
+    #[arg(long, default_value_t = 0)]
+    report_timing: usize,
+    /// Optional path to write a self-contained HTML floorplan/timing report.
+    #[arg(long)]
+    html_report: Option<String>,
+    /// Run independent post-emit functional equivalence verification on the emitted `.asc`.
+    #[arg(long)]
+    verify: bool,
     #[command(flatten)]
     common: CommonOptArgs,
 }
@@ -182,9 +235,18 @@ struct GowinArgs {
     /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` instead of passthrough `LUT1`s.
     #[arg(long)]
     ff_d_from_sel: bool,
-    /// Print the N worst timing endpoints after STA (0 = off).
+    /// Optional board profile (`tangnano9k` or `.toml` path) for electrical preflight checks.
+    #[arg(long)]
+    board: Option<String>,
+    /// Print the N worst setup/hold timing paths with HDL provenance (0 = off).
     #[arg(long, default_value_t = 0)]
     report_timing: usize,
+    /// Optional path to write a self-contained HTML floorplan/timing report.
+    #[arg(long)]
+    html_report: Option<String>,
+    /// Run independent post-emit functional equivalence verification on the emitted PNR JSON.
+    #[arg(long)]
+    verify: bool,
     #[command(flatten)]
     common: CommonOptArgs,
 }
@@ -236,7 +298,7 @@ fn run_mock() -> FlowResult<()> {
 
 /// Outcome of resolving `--archive <path>` against the source DB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArchiveUse {
+pub(crate) enum ArchiveUse {
     TextOnly,
     Hit,
     Rebuilt,
@@ -252,7 +314,7 @@ impl std::fmt::Display for ArchiveUse {
     }
 }
 
-fn load_chip_archive(path: &str, digest: u64) -> Result<LoadedArchive, String> {
+pub(crate) fn load_chip_archive(path: &str, digest: u64) -> Result<LoadedArchive, String> {
     let loaded = LoadedArchive::from_file(path).map_err(|e| e.to_string())?;
     if loaded.upstream_digest() != digest {
         return Err(format!(
@@ -263,7 +325,7 @@ fn load_chip_archive(path: &str, digest: u64) -> Result<LoadedArchive, String> {
     Ok(loaded)
 }
 
-fn write_file_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -306,7 +368,11 @@ fn write_file_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> std::io::Result<()
     res
 }
 
-fn write_chip_archive(view: &dyn DeviceView, digest: u64, path: &str) -> FlowResult<LoadedArchive> {
+pub(crate) fn write_chip_archive(
+    view: &dyn DeviceView,
+    digest: u64,
+    path: &str,
+) -> FlowResult<LoadedArchive> {
     let bytes = ChipArchive::from_device_view(view, digest).to_bytes()?;
     write_file_atomic(path, &bytes)?;
     Ok(LoadedArchive::from_bytes(&bytes)?)
@@ -314,10 +380,36 @@ fn write_chip_archive(view: &dyn DeviceView, digest: u64, path: &str) -> FlowRes
 
 fn run_ice40(args: Ice40Args) -> FlowResult<()> {
     let opt = args.common.opt_flags();
+    let mut sv_args: Vec<String> = Vec::new();
+    for f in &args.filelist {
+        sv_args.push("-f".to_owned());
+        sv_args.push(f.clone());
+    }
+    for f in &args.rel_filelist {
+        sv_args.push("-F".to_owned());
+        sv_args.push(f.clone());
+    }
+    sv_args.extend(args.sv.iter().cloned());
+
+    if args.json.is_some() && !sv_args.is_empty() {
+        return Err("cannot combine --json with --sv/--verilog/-f/-F".into());
+    }
+    if args.json.is_none() && sv_args.is_empty() {
+        return Err("missing --json <path> or --sv <path>".into());
+    }
+    if let Some(ref board) = args.board {
+        commands::check_board_preflight(board, &args.pcf, false, false)?;
+    }
+
     let t0 = Instant::now();
     let chipdb_raw = fs::read(&args.chipdb)?;
     let chipdb_txt = std::str::from_utf8(&chipdb_raw)?;
-    let device = Ice40Device::from_icestorm_chipdb(chipdb_txt, &args.package)?;
+    let device = match args.speed {
+        Some(sp) => {
+            Ice40Device::from_icestorm_chipdb_with_speed(chipdb_txt, &args.package, sp.into())?
+        }
+        None => Ice40Device::from_icestorm_chipdb(chipdb_txt, &args.package)?,
+    };
     let t_text = t0.elapsed();
 
     let t_arch = Instant::now();
@@ -356,22 +448,36 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
         None => &device,
     };
 
-    let json_txt = fs::read_to_string(&args.json)?;
-    let opt_out = opt.optimize(
-        Netlist::from_yosys_json(&json_txt, None)?,
-        &ice40_tech_library(),
-    )?;
+    let lib = ice40_tech_library();
+    let raw_nl = if let Some(ref jp) = args.json {
+        Netlist::from_yosys_json(&fs::read_to_string(jp)?, None)?
+    } else {
+        let mut fe_opts = siloom_frontend::FrontendOptions {
+            lib: lib.clone(),
+            top: args.top.clone(),
+            black_box_stubs: ice40_primitive_stub_list()
+                .iter()
+                .map(|&(n, s)| (n.to_owned(), s.to_owned()))
+                .collect(),
+            ..siloom_frontend::FrontendOptions::default()
+        };
+        fe_opts.single_unit = true;
+        let mut nl = siloom_frontend::elaborate_sv_args(&sv_args, &fe_opts)?;
+        AigLutMapper::with_library(lib.clone()).run(&mut nl)?;
+        nl
+    };
+    let opt_out = opt.optimize(raw_nl, &lib)?;
     log_opt_outcome(&opt, &opt_out);
     let netlist = opt_out.netlist;
-    let pcf = Ice40Pcf::parse(&fs::read_to_string(&args.pcf)?)?;
+    let pcf_txt = fs::read_to_string(&args.pcf)?;
+    let pcf = Ice40Pcf::parse(&pcf_txt)?;
     let sdc = match &args.sdc {
         Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
         None => SdcConstraints::default(),
     };
 
     let t_pnr = Instant::now();
-    let arch = Ice40Arch;
-    let lib = ice40_tech_library();
+    let arch = Ice40Arch::for_device(&device);
     let packer = Ice40Packer {
         device: &device,
         pcf: &pcf,
@@ -403,7 +509,7 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
 
     let emitter = Ice40Emitter { device: &device };
     let asc = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
-    fs::write(&args.asc, asc)?;
+    fs::write(&args.asc, &asc)?;
     let t_pnr = t_pnr.elapsed();
     let phys_remap_str = if opt.phys_remap {
         if phys_remap_accepted {
@@ -421,7 +527,7 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
     };
 
     println!(
-        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?}{} device={} text_db_load={}ms archive_load={}ms place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
+        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps whs={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?}{} device={} text_db_load={}ms archive_load={}ms place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         outcome.packed.netlist.cells.len(),
@@ -432,6 +538,7 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
         if outcome.td_place { "yes" } else { "no" },
         phys_remap_str,
         outcome.report.wns_ps,
+        outcome.report.whs_ps,
         outcome.report.fmax_mhz,
         outcome.report.reg_to_reg_fmax_mhz,
         outcome.initial_reg_fmax,
@@ -452,6 +559,47 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
         t_pnr.as_millis(),
         t0.elapsed().as_millis()
     );
+    if args.report_timing > 0 {
+        commands::print_detailed_timing_report(
+            "ice40",
+            view,
+            &arch,
+            &outcome.packed,
+            &outcome.pr,
+            &sdc,
+            args.report_timing,
+        )?;
+    }
+    if args.verify {
+        let bit_db = Ice40BitDb::parse(chipdb_txt)?;
+        let mut bmap = siloom_verify::BoundaryMap::new();
+        for cell in &outcome.packed.netlist.cells {
+            if outcome.packed.netlist.interner.resolve(cell.kind) == "ICESTORM_LC"
+                && cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1")
+                && let Some(&bel) = outcome.pr.cell_to_bel.get(&cell.id)
+                && let (Some(coord), Some(z)) = (view.bel_coord(bel), view.bel_z(bel))
+            {
+                bmap.insert(cell.hier_name.clone(), (coord.x, coord.y, z as u8));
+            }
+        }
+        let bmap_opt = (!bmap.ref_flop_to_site.is_empty()).then_some(&bmap);
+        let verdict = verify_ice40_asc(&netlist, &asc, &bit_db, &pcf_txt, &args.package, bmap_opt);
+        commands::report_verdict("ice40", &verdict)?;
+    }
+    if let Some(ref html_path) = args.html_report {
+        let html_db: Arc<dyn DeviceView> = match archive {
+            Some(a) => Arc::new(a),
+            None => Arc::new(device),
+        };
+        commands::maybe_write_html_report(
+            Some(html_path.as_str()),
+            html_db,
+            Arc::new(arch),
+            &outcome.packed,
+            &outcome.pr,
+            &sdc,
+        )?;
+    }
     Ok(())
 }
 
@@ -484,6 +632,9 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
     }
     if args.json.is_none() && sv_args.is_empty() {
         return Err("missing --json <path> or --sv <path>".into());
+    }
+    if let Some(ref board) = args.board {
+        commands::check_board_preflight(board, &args.cst, true, false)?;
     }
 
     let is_apycula = args.db.ends_with(".msgpack.xz");
@@ -518,13 +669,13 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
     };
 
     let t0 = Instant::now();
-    let text_device;
-    let archived_device;
-    let (device, archive_use): (&dyn GowinDb, ArchiveUse) = match &args.archive {
+    let mut text_device: Option<GowinDevice> = None;
+    let mut archived_device: Option<GowinArchivedDevice> = None;
+    let archive_use = match &args.archive {
         None => {
             let raw = fs::read(&args.db)?;
-            text_device = load_gowin_source(&raw)?;
-            (&text_device, ArchiveUse::TextOnly)
+            text_device = Some(load_gowin_source(&raw)?);
+            ArchiveUse::TextOnly
         }
         Some(ap) => {
             let raw = fs::read(&args.db)?;
@@ -546,8 +697,8 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
             };
             match load_gowin_archive(ap, digest) {
                 Ok(dev) => {
-                    archived_device = dev;
-                    (&archived_device, ArchiveUse::Hit)
+                    archived_device = Some(dev);
+                    ArchiveUse::Hit
                 }
                 Err(reason) => {
                     eprintln!("siloom gowin: rebuilding archive `{ap}` ({reason})");
@@ -556,11 +707,16 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
                     let names_bytes = GowinNamesArchive::from_device(&dev, digest)?.to_bytes()?;
                     write_file_atomic(gowin_names_path(ap), &names_bytes)?;
                     let names = LoadedGowinNames::from_bytes(&names_bytes)?;
-                    archived_device = GowinArchivedDevice::new(view, names)?;
-                    (&archived_device, ArchiveUse::Rebuilt)
+                    archived_device = Some(GowinArchivedDevice::new(view, names)?);
+                    ArchiveUse::Rebuilt
                 }
             }
         }
+    };
+    let device: &dyn GowinDb = match (&text_device, &archived_device) {
+        (Some(d), _) => d,
+        (_, Some(d)) => d,
+        (None, None) => unreachable!("gowin device always initialized"),
     };
     let view: &dyn DeviceView = device;
     let t_db = t0.elapsed();
@@ -633,7 +789,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
 
     let emitter = GowinEmitter { device };
     let pnr_json = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
-    fs::write(&args.pnr_json, pnr_json)?;
+    fs::write(&args.pnr_json, &pnr_json)?;
     let t_pnr = t_pnr.elapsed();
     let phys_remap_str = if opt.phys_remap {
         if phys_remap_accepted {
@@ -651,7 +807,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
     };
 
     println!(
-        "siloom gowin OK: part={} pkg={} speed={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?}{} device={} db_load={}ms place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
+        "siloom gowin OK: part={} pkg={} speed={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps whs={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?}{} device={} db_load={}ms place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         view.meta().speed_grade,
@@ -663,6 +819,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         if outcome.td_place { "yes" } else { "no" },
         phys_remap_str,
         outcome.report.wns_ps,
+        outcome.report.whs_ps,
         outcome.report.fmax_mhz,
         outcome.report.reg_to_reg_fmax_mhz,
         outcome.initial_reg_fmax,
@@ -683,117 +840,82 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         t0.elapsed().as_millis()
     );
     if args.report_timing > 0 {
-        let nl = &outcome.packed.netlist;
-        let mut worst: Vec<(i32, i32, siloom_ir::CellId, &str)> = outcome
-            .report
-            .sink_slack_ps
-            .iter()
-            .filter_map(|((cid, port), &slack)| {
-                let cell = &nl.cells[cid.0 as usize];
-                let kind = nl.interner.resolve(cell.kind);
-                let arr = outcome
-                    .report
-                    .sink_arrival_max
-                    .get(&(*cid, port.clone()))
-                    .map_or(0, |d| d.0);
-                (arch.is_timing_endpoint(nl, cell)
-                    && !arch.is_io_endpoint(nl, cell)
-                    && !arch.is_clock_port(kind, port))
-                .then_some((slack, arr, *cid, port.as_str()))
-            })
-            .collect();
-        worst.sort_by_key(|&(slack, arr, cid, _)| (slack, std::cmp::Reverse(arr), cid));
-        println!(
-            "siloom gowin top {} worst-slack reg endpoints:",
-            args.report_timing.min(worst.len())
-        );
-        for (idx, (slack, arr, cid, port)) in worst.into_iter().take(args.report_timing).enumerate()
-        {
-            let cell = &nl.cells[cid.0 as usize];
-            let kind = nl.interner.resolve(cell.kind);
-            let bel = outcome
-                .pr
-                .cell_to_bel
-                .get(&cid)
-                .and_then(|&b| {
-                    view.bel_coord(b)
-                        .map(|c| format!("X{}Y{}/{}", c.x, c.y, device.bel_name(b)))
-                })
-                .unwrap_or_else(|| "?".into());
-            println!(
-                "  slack={slack}ps  arrival={arr}ps  {} ({kind}) .{port} @ {bel}",
-                cell.hier_name
-            );
-            if idx == 0 {
-                // Backtrace the #1 worst-slack reg-to-reg path using STA's per-pin slack/arrivals.
-                let mut cur_cid = cid;
-                let mut cur_port = port.to_owned();
-                for _ in 0..40 {
-                    let cur_arr = outcome
-                        .report
-                        .sink_arrival_max
-                        .get(&(cur_cid, cur_port.clone()))
-                        .map_or(0, |d| d.0);
-                    let cur_cell = &nl.cells[cur_cid.0 as usize];
-                    let in_nid = cur_cell.ports.iter().find_map(|p| {
-                        (nl.interner.resolve(p.port) == cur_port)
-                            .then_some(p.signal)
-                            .and_then(|s| match s {
-                                siloom_ir::Signal::Net(n) => Some(n),
-                                _ => None,
-                            })
-                    });
-                    let Some(nid) = in_nid else { break };
-                    let drv_arr = outcome
-                        .report
-                        .driver_arrival_max
-                        .get(&nid)
-                        .map_or(0, |d| d.0);
-                    let wire_ps = cur_arr - drv_arr;
-                    let fanout = nl.nets[nid.0 as usize].users.len();
-                    let Some(drv) = &nl.nets[nid.0 as usize].driver else {
-                        break;
-                    };
-                    let dcell = &nl.cells[drv.cell.0 as usize];
-                    let dkind = nl.interner.resolve(dcell.kind);
-                    let dport = nl.interner.resolve(drv.port);
-                    let dbel = outcome
-                        .pr
-                        .cell_to_bel
-                        .get(&drv.cell)
-                        .and_then(|&b| {
-                            view.bel_coord(b)
-                                .map(|c| format!("X{}Y{}/{}", c.x, c.y, device.bel_name(b)))
-                        })
-                        .unwrap_or_else(|| "?".into());
-                    let pips = outcome.pr.net_pips.get(&nid).map_or(0, Vec::len);
-                    println!(
-                        "    <- arr={drv_arr}ps (+{wire_ps}ps wire, {pips}pips, fo={fanout}) {} ({dkind}) .{dport} @ {dbel}",
-                        dcell.hier_name
-                    );
-                    if arch.is_timing_endpoint(nl, dcell) {
-                        break;
-                    }
-                    let next = dcell
-                        .ports
-                        .iter()
-                        .filter(|p| p.dir == siloom_ir::PortDir::Input)
-                        .filter_map(|p| {
-                            let pname = nl.interner.resolve(p.port).to_owned();
-                            let s = outcome
-                                .report
-                                .sink_slack_ps
-                                .get(&(drv.cell, pname.clone()))
-                                .copied()?;
-                            Some((s, drv.cell, pname))
-                        })
-                        .min_by_key(|&(s, _, _)| s);
-                    let Some((_, nc, np)) = next else { break };
-                    cur_cid = nc;
-                    cur_port = np;
+        commands::print_detailed_timing_report(
+            "gowin",
+            view,
+            &arch,
+            &outcome.packed,
+            &outcome.pr,
+            &sdc,
+            args.report_timing,
+        )?;
+    }
+    if args.verify {
+        struct GowinDeviceWireResolver {
+            bel_pins: std::collections::BTreeMap<(String, String), String>,
+            pips: std::collections::BTreeMap<String, (String, String)>,
+        }
+        impl GowinWireResolver for GowinDeviceWireResolver {
+            fn bel_pin_wire(&self, bel: &str, port: &str) -> Option<String> {
+                self.bel_pins
+                    .get(&(bel.to_owned(), port.to_owned()))
+                    .cloned()
+            }
+            fn pip_endpoints(&self, pip_name: &str) -> Option<(String, String)> {
+                self.pips.get(pip_name).cloned()
+            }
+            fn const_wire(&self, wire_name: &str) -> Option<bool> {
+                if wire_name.ends_with("/VSS") {
+                    Some(false)
+                } else if wire_name.ends_with("/VCC") {
+                    Some(true)
+                } else {
+                    None
                 }
             }
         }
+        let mut bel_pins = std::collections::BTreeMap::new();
+        for &bel in outcome.pr.cell_to_bel.values() {
+            let Some(t) = device.bel_coord(bel) else {
+                continue;
+            };
+            let bel_full = format!("X{}Y{}/{}", t.x, t.y, device.bel_name(bel));
+            for (pin_name, wire) in device.bel_pins(bel) {
+                bel_pins.insert(
+                    (bel_full.clone(), pin_name.to_owned()),
+                    device.wire_name(wire),
+                );
+            }
+        }
+        let mut pips = std::collections::BTreeMap::new();
+        for pip_list in outcome.pr.net_pips.values() {
+            for &pip in pip_list {
+                if let (Some(src), Some(dst)) = (device.pip_src(pip), device.pip_dst(pip)) {
+                    pips.insert(
+                        device.pip_name(pip),
+                        (device.wire_name(src), device.wire_name(dst)),
+                    );
+                }
+            }
+        }
+        let resolver = GowinDeviceWireResolver { bel_pins, pips };
+        let verdict = verify_gowin_pnr_json(&netlist, &pnr_json, None, Some(&resolver));
+        commands::report_verdict("gowin", &verdict)?;
+    }
+    if let Some(ref html_path) = args.html_report {
+        let html_db: Arc<dyn DeviceView> = match (text_device, archived_device) {
+            (Some(d), _) => Arc::new(d),
+            (_, Some(d)) => Arc::new(d),
+            (None, None) => unreachable!("gowin device always initialized"),
+        };
+        commands::maybe_write_html_report(
+            Some(html_path.as_str()),
+            html_db,
+            Arc::new(arch),
+            &outcome.packed,
+            &outcome.pr,
+            &sdc,
+        )?;
     }
     Ok(())
 }
@@ -804,6 +926,8 @@ fn main() -> FlowResult<()> {
         Command::Mock => run_mock(),
         Command::Ice40(args) => run_ice40(args),
         Command::Gowin(args) => run_gowin(args),
+        Command::Preflight(args) => commands::run_preflight(args),
+        Command::Verify(args) => commands::run_verify(args),
     }
 }
 
@@ -898,5 +1022,150 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
         let _ = DelayPs(0);
+    }
+
+    #[test]
+    fn clap_parses_all_integrated_subcommands() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "siloom",
+                "ice40",
+                "--chipdb",
+                "chipdb-5k.txt",
+                "--sv",
+                "top.sv",
+                "--pcf",
+                "mch2022.pcf",
+                "--asc",
+                "out.asc",
+                "--speed",
+                "up5k",
+                "--board",
+                "mch2022",
+                "--verify",
+            ])
+            .unwrap()
+            .command,
+            Some(Command::Ice40(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "siloom",
+                "preflight",
+                "--board",
+                "tangnano9k",
+                "--cst",
+                "board.cst",
+            ])
+            .unwrap()
+            .command,
+            Some(Command::Preflight(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "siloom",
+                "verify",
+                "gowin",
+                "--json",
+                "in.json",
+                "--pnr-json",
+                "out.json",
+            ])
+            .unwrap()
+            .command,
+            Some(Command::Verify(_))
+        ));
+    }
+
+    #[test]
+    fn cli_preflight_and_verify_work_on_checked_in_benchmarks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let gowin_cst = root.join("benchmarks/gowin_smoke/tangnano9k.cst");
+        commands::run_preflight(commands::PreflightArgs {
+            board: "tangnano9k".into(),
+            cst: Some(gowin_cst.to_string_lossy().into_owned()),
+            pcf: None,
+            strict: false,
+        })
+        .expect("tangnano9k smoke cst preflight should pass");
+
+        let mch_pcf = root.join("benchmarks/ice40_smoke/mch2022.pcf");
+        commands::run_preflight(commands::PreflightArgs {
+            board: "mch2022".into(),
+            cst: None,
+            pcf: Some(mch_pcf.to_string_lossy().into_owned()),
+            strict: false,
+        })
+        .expect("mch2022 smoke pcf preflight should pass");
+
+        let tmp = std::env::temp_dir().join(format!("siloom_cli_verify_{}", std::process::id()));
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let gowin_json = r#"{
+          "creator": "siloom",
+          "modules": {
+            "top": {
+              "attributes": { "top": "00000000000000000000000000000001" },
+              "ports": {
+                "a": { "direction": "input", "bits": [2] },
+                "b": { "direction": "input", "bits": [3] },
+                "y": { "direction": "output", "bits": [4] }
+              },
+              "cells": {
+                "a_ibuf": {
+                  "type": "IBUF",
+                  "parameters": { "NET_I": "NET", "NET_O": "NET" },
+                  "attributes": { "NEXTPNR_BEL": "X0Y1/IOBA" },
+                  "port_directions": { "I": "input", "O": "output" },
+                  "connections": { "I": [2], "O": [5] }
+                },
+                "b_ibuf": {
+                  "type": "IBUF",
+                  "parameters": { "NET_I": "NET", "NET_O": "NET" },
+                  "attributes": { "NEXTPNR_BEL": "X0Y2/IOBA" },
+                  "port_directions": { "I": "input", "O": "output" },
+                  "connections": { "I": [3], "O": [6] }
+                },
+                "u_nand": {
+                  "type": "LUT4",
+                  "parameters": { "INIT": "0000111111111111" },
+                  "attributes": { "NEXTPNR_BEL": "X1Y1/LUT0" },
+                  "port_directions": { "I2": "input", "I3": "input", "F": "output" },
+                  "connections": { "I2": [5], "I3": [6], "F": [7] }
+                },
+                "y_obuf": {
+                  "type": "OBUF",
+                  "parameters": { "NET_I": "NET", "NET_O": "NET" },
+                  "attributes": { "NEXTPNR_BEL": "X0Y3/IOBA" },
+                  "port_directions": { "I": "input", "O": "output" },
+                  "connections": { "I": [7], "O": [4] }
+                }
+              },
+              "netnames": {
+                "a_buf": { "bits": [5], "attributes": { "ROUTING": "X0Y1/O;;1;X1Y1/C0;P_A_TO_C0;1" } },
+                "b_buf": { "bits": [6], "attributes": { "ROUTING": "X0Y2/O;;1;X1Y1/D0;P_B_TO_D0;1" } },
+                "y_lut": { "bits": [7], "attributes": { "ROUTING": "X1Y1/F0;;1;X0Y3/I;P_F0_TO_Y;1" } },
+                "$PACKER_GND": { "bits": [0], "attributes": { "ROUTING": "" } },
+                "$PACKER_VCC": { "bits": [1], "attributes": { "ROUTING": "" } }
+              }
+            }
+          }
+        }"#;
+        let gowin_in = tmp.join("inv_and.json");
+        let gowin_pnr = tmp.join("inv_and_pnr.json");
+        fs::write(&gowin_in, gowin_json).expect("write ref json");
+        fs::write(&gowin_pnr, gowin_json).expect("write pnr json");
+        commands::run_verify(commands::VerifyArgs {
+            target: commands::VerifyTarget::Gowin {
+                json: gowin_in.to_string_lossy().into_owned(),
+                pnr_json: gowin_pnr.to_string_lossy().into_owned(),
+                top: None,
+            },
+        })
+        .expect("gowin inv_and post-emit verification should pass");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
