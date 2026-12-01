@@ -322,12 +322,139 @@ impl Ice40Packer<'_> {
     }
 }
 
+fn map_generic_dff_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "DFF" => Some("SB_DFF"),
+        "DFFN" => Some("SB_DFFN"),
+        "DFFE" => Some("SB_DFFE"),
+        "DFFNE" => Some("SB_DFFNE"),
+        "DFFC" => Some("SB_DFFR"),
+        "DFFP" => Some("SB_DFFS"),
+        "DFFNC" => Some("SB_DFFNR"),
+        "DFFNP" => Some("SB_DFFNS"),
+        "DFFR" => Some("SB_DFFSR"),
+        "DFFS" => Some("SB_DFFSS"),
+        "DFFNR" => Some("SB_DFFNSR"),
+        "DFFNS" => Some("SB_DFFNSS"),
+        _ => None,
+    }
+}
+
+fn generic_lut_arity(kind: &str) -> Option<usize> {
+    match kind {
+        "LUT1" => Some(1),
+        "LUT2" => Some(2),
+        "LUT3" => Some(3),
+        "LUT4" => Some(4),
+        _ => None,
+    }
+}
+
+/// Normalize generic SV-frontend `LUT1..4` and `DFF*` cells into `SB_LUT4` and
+/// `SB_DFF*` equivalents. Returns `Ok(None)` when the netlist already uses
+/// native iCE40 primitives (zero-copy fast path for Yosys `synth_ice40` JSON).
+fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, PackError> {
+    let needs_norm = netlist.cells.iter().any(|c| {
+        let k = netlist.interner.resolve(c.kind);
+        generic_lut_arity(k).is_some() || map_generic_dff_kind(k).is_some()
+    });
+    if !needs_norm {
+        return Ok(None);
+    }
+
+    let mut norm = netlist.clone();
+    let sym_sb_lut4 = norm.interner.intern("SB_LUT4");
+    let sym_o = norm.interner.intern("O");
+    let sym_c = norm.interner.intern("C");
+    let sym_e = norm.interner.intern("E");
+    let sym_r = norm.interner.intern("R");
+    let sym_s = norm.interner.intern("S");
+
+    for c_idx in 0..norm.cells.len() {
+        let old_kind = norm.interner.resolve(norm.cells[c_idx].kind).to_owned();
+        if let Some(arity) = generic_lut_arity(&old_kind) {
+            let expected_bits = 1usize << arity;
+            let raw_init = norm.cells[c_idx]
+                .params
+                .get("INIT")
+                .or_else(|| norm.cells[c_idx].params.get("LUT_INIT"))
+                .cloned()
+                .ok_or_else(|| {
+                    PackError::Failed(format!(
+                        "{old_kind} `{}` missing INIT",
+                        norm.cells[c_idx].hier_name
+                    ))
+                })?;
+            let mask = parse_exact_bin_param(&raw_init, expected_bits, "INIT")? as u16;
+            // Replicate the 2^arity truth table across unused upper inputs so the
+            // resulting 16-bit SB_LUT4 truth table is independent of I{arity}..I3.
+            let mut full_mask = 0u16;
+            let mut shift = 0usize;
+            while shift < 16 {
+                full_mask |= mask << shift;
+                shift += expected_bits;
+            }
+            norm.cells[c_idx].kind = sym_sb_lut4;
+            norm.cells[c_idx]
+                .params
+                .insert("LUT_INIT".into(), format!("{full_mask:016b}"));
+
+            let cell_id = norm.cells[c_idx].id;
+            for p_idx in 0..norm.cells[c_idx].ports.len() {
+                if norm.interner.resolve(norm.cells[c_idx].ports[p_idx].port) == "F" {
+                    let sig = norm.cells[c_idx].ports[p_idx].signal;
+                    norm.cells[c_idx].ports[p_idx].port = sym_o;
+                    if let Signal::Net(nid) = sig
+                        && let Some(drv) = &mut norm.nets[nid.0 as usize].driver
+                        && drv.cell == cell_id
+                    {
+                        drv.port = sym_o;
+                    }
+                }
+            }
+        } else if let Some(sb_dff) = map_generic_dff_kind(&old_kind) {
+            let sym_kind = norm.interner.intern(sb_dff);
+            norm.cells[c_idx].kind = sym_kind;
+            let cell_id = norm.cells[c_idx].id;
+            for p_idx in 0..norm.cells[c_idx].ports.len() {
+                let pname = norm
+                    .interner
+                    .resolve(norm.cells[c_idx].ports[p_idx].port)
+                    .to_owned();
+                let new_sym = match pname.as_str() {
+                    "CLK" => Some(sym_c),
+                    "CE" => Some(sym_e),
+                    "CLEAR" | "RESET" => Some(sym_r),
+                    "PRESET" | "SET" => Some(sym_s),
+                    _ => None,
+                };
+                if let Some(ns) = new_sym {
+                    let old_sym = norm.cells[c_idx].ports[p_idx].port;
+                    let sig = norm.cells[c_idx].ports[p_idx].signal;
+                    norm.cells[c_idx].ports[p_idx].port = ns;
+                    if let Signal::Net(nid) = sig {
+                        for u in &mut norm.nets[nid.0 as usize].users {
+                            if u.cell == cell_id && u.port == old_sym {
+                                u.port = ns;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(norm))
+}
+
 impl Packer for Ice40Packer<'_> {
     fn family(&self) -> &str {
         "ice40"
     }
 
     fn pack(&self, netlist: &Netlist, _db: &dyn DeviceView) -> Result<PackedDesign, PackError> {
+        let normalized = normalize_generic_sv_cells(netlist)?;
+        let netlist = normalized.as_ref().unwrap_or(netlist);
         let mut out = Netlist::new(netlist.top_module.clone());
         out.revision = netlist.revision;
         out.provenance = netlist.provenance.clone();
