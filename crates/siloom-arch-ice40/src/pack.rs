@@ -628,14 +628,30 @@ fn promote_ice40_globals(
             PromoKind::Sr => &[0, 2, 4, 6],
             PromoKind::Cen => &[1, 3, 5, 7],
         };
-        let Some((glb, gb_bel)) = allowed_glbs.iter().copied().find_map(|g| {
-            if reserved_globals.contains(&g) {
+        // If `orig_net` is driven by a bare `SB_IO` sitting on a dedicated
+        // `.gbufpin` pad, prefer its hardwired global buffer (`FOR_PAD_IN=1`)
+        // when no non-global fabric sinks remain on `orig_net`.
+        let drv_info = out.nets[orig_net.0 as usize].driver.as_ref().map(|d| {
+            (
+                d.cell,
+                out.interner.resolve(out.cells[d.cell.0 as usize].kind) == "SB_IO",
+                out.interner.resolve(d.port) == "D_IN_0",
+            )
+        });
+        let pad_gbuf = drv_info.and_then(|(drv_cid, is_io, is_din0)| {
+            if !is_io || !is_din0 {
                 return None;
             }
-            device.gb_bel_by_net[g as usize].map(|bel| (g, bel))
-        }) else {
-            continue;
-        };
+            let &io_bel = fixed_bels.get(&drv_cid)?;
+            let coord = device.bel_coord(io_bel)?;
+            let z = u8::try_from(device.bel_z(io_bel)?).ok()?;
+            let &g = device.gbufpin.get(&(coord.x, coord.y, z))?;
+            if !allowed_glbs.contains(&g) || reserved_globals.contains(&g) {
+                return None;
+            }
+            let gb_bel = device.gb_bel_by_net[g as usize]?;
+            Some((drv_cid, g, gb_bel))
+        });
 
         let is_target_port = |pname: &str| match pkind {
             PromoKind::Clk => matches!(pname, "CLK" | "RCLK" | "WCLK"),
@@ -660,6 +676,23 @@ fn promote_ice40_globals(
         }
         out.nets[orig_net.0 as usize].users = kept_users;
 
+        let use_pad_in = out.nets[orig_net.0 as usize].users.is_empty() && pad_gbuf.is_some();
+        let (glb, gb_bel) = if use_pad_in {
+            let (_, g, bel) = pad_gbuf.unwrap();
+            (g, bel)
+        } else {
+            let Some(found) = allowed_glbs.iter().copied().find_map(|g| {
+                if reserved_globals.contains(&g) {
+                    return None;
+                }
+                device.gb_bel_by_net[g as usize].map(|bel| (g, bel))
+            }) else {
+                out.nets[orig_net.0 as usize].users.extend(moved_users);
+                continue;
+            };
+            found
+        };
+
         let glb_net = out.add_net(format!("{orig_name}$glb"));
         out.nets[glb_net.0 as usize].is_clock = true;
 
@@ -675,13 +708,29 @@ fn promote_ice40_globals(
         out.nets[glb_net.0 as usize].users = moved_users;
 
         let gb_cid = out.add_cell(format!("$auto_gb_{}", orig_net.0), "SB_GB");
-        out.connect(
-            gb_cid,
-            "USER_SIGNAL_TO_GLOBAL_BUFFER",
-            PortDir::Input,
-            orig_net,
-        )
-        .map_err(|e| PackError::Failed(e.to_string()))?;
+        if use_pad_in {
+            let (drv_cid, _, _) = pad_gbuf.unwrap();
+            out.cells[drv_cid.0 as usize]
+                .ports
+                .retain(|p| p.signal != Signal::Net(orig_net));
+            out.cells[drv_cid.0 as usize]
+                .params
+                .insert("FORCE_IE".into(), "1".into());
+            out.nets[orig_net.0 as usize].driver = None;
+            out.cells[gb_cid.0 as usize]
+                .params
+                .insert("FOR_PAD_IN".into(), "1".into());
+            out.connect(gb_cid, "PACKAGE_PIN", PortDir::Output, orig_net)
+                .map_err(|e| PackError::Failed(e.to_string()))?;
+        } else {
+            out.connect(
+                gb_cid,
+                "USER_SIGNAL_TO_GLOBAL_BUFFER",
+                PortDir::Input,
+                orig_net,
+            )
+            .map_err(|e| PackError::Failed(e.to_string()))?;
+        }
         out.connect(gb_cid, "GLOBAL_BUFFER_OUTPUT", PortDir::Output, glb_net)
             .map_err(|e| PackError::Failed(e.to_string()))?;
         fixed_bels.insert(gb_cid, gb_bel);
@@ -925,7 +974,9 @@ impl Packer for Ice40Packer<'_> {
                     }
                 }
 
+                type ChainDffCtrl = (Option<Signal>, Option<Signal>, Option<Signal>, bool);
                 let mut last_co_net: Option<NetId> = None;
+                let mut chain_dff_ctrl: Option<ChainDffCtrl> = None;
                 for (step_idx, &carry_cid) in chain.iter().enumerate() {
                     let c = &netlist.cells[carry_cid.0 as usize];
                     let ci_sig = cell_port_signal(netlist, c, "CI");
@@ -1012,8 +1063,108 @@ impl Packer for Ice40Packer<'_> {
                             }
                         }
                         if let Some(Signal::Net(o_net)) = cell_port_signal(netlist, lcell, "O") {
-                            out.connect(lc_cid, "O", PortDir::Output, o_net)
-                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            let fused_dff = if !top_port_net_to_key.contains_key(&o_net)
+                                && netlist.nets[o_net.0 as usize].users.len() == 1
+                            {
+                                let u = &netlist.nets[o_net.0 as usize].users[0];
+                                if !consumed_cells.contains(&u.cell)
+                                    && netlist.interner.resolve(u.port) == "D"
+                                {
+                                    let dcell = &netlist.cells[u.cell.0 as usize];
+                                    let dkind = netlist.interner.resolve(dcell.kind);
+                                    classify_sb_dff(dkind).and_then(|dff| {
+                                        let ctrl = (
+                                            cell_port_signal(netlist, dcell, "C"),
+                                            if dff.has_en {
+                                                cell_port_signal(netlist, dcell, "E")
+                                            } else {
+                                                None
+                                            },
+                                            if dff.has_sr {
+                                                cell_port_signal(netlist, dcell, "R").or_else(
+                                                    || cell_port_signal(netlist, dcell, "S"),
+                                                )
+                                            } else {
+                                                None
+                                            },
+                                            dff.neg_clk,
+                                        );
+                                        if chain_dff_ctrl.is_none() || chain_dff_ctrl == Some(ctrl)
+                                        {
+                                            chain_dff_ctrl = Some(ctrl);
+                                            Some((u.cell, dff))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                            if let Some((dff_cid, dff)) = fused_dff {
+                                consumed_cells.insert(dff_cid);
+                                let dcell = &netlist.cells[dff_cid.0 as usize];
+                                let dkind = netlist.interner.resolve(dcell.kind);
+                                out.cells[lc_cid.0 as usize]
+                                    .params
+                                    .insert("DFF_ENABLE".into(), "1".into());
+                                if dff.set_noreset {
+                                    out.cells[lc_cid.0 as usize]
+                                        .params
+                                        .insert("SET_NORESET".into(), "1".into());
+                                }
+                                if dff.async_sr {
+                                    out.cells[lc_cid.0 as usize]
+                                        .params
+                                        .insert("ASYNC_SR".into(), "1".into());
+                                }
+                                if dff.neg_clk {
+                                    out.cells[lc_cid.0 as usize]
+                                        .params
+                                        .insert("NEG_CLK".into(), "1".into());
+                                }
+                                for dp in &dcell.ports {
+                                    let dpname = netlist.interner.resolve(dp.port);
+                                    if dpname == "D" {
+                                        continue;
+                                    }
+                                    let mapped = match dpname {
+                                        "C" => ("CLK", PortDir::Input),
+                                        "Q" => ("O", PortDir::Output),
+                                        "E" if dff.has_en => ("CEN", PortDir::Input),
+                                        "R" | "S" if dff.has_sr => ("SR", PortDir::Input),
+                                        other => {
+                                            return Err(PackError::Failed(format!(
+                                                "unexpected port `{other}` on {dkind} `{}`",
+                                                dcell.hier_name
+                                            )));
+                                        }
+                                    };
+                                    let nid = match dp.signal {
+                                        Signal::Net(n) => n,
+                                        Signal::Const(ConstBit::Zero) => {
+                                            get_const_net(&mut out, false)?
+                                        }
+                                        Signal::Const(ConstBit::One) => {
+                                            get_const_net(&mut out, true)?
+                                        }
+                                        Signal::Const(ConstBit::X | ConstBit::Z) => {
+                                            return Err(PackError::Failed(format!(
+                                                "unsupported X/Z constant on {dkind} `{}` port `{dpname}`",
+                                                dcell.hier_name
+                                            )));
+                                        }
+                                    };
+                                    out.connect(lc_cid, mapped.0, mapped.1, nid)
+                                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                                }
+                            } else {
+                                out.connect(lc_cid, "O", PortDir::Output, o_net)
+                                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                            }
                         }
                         if let Some(ded_in) = prev_ded_cout {
                             out.connect(lc_cid, "I3", PortDir::Input, ded_in)

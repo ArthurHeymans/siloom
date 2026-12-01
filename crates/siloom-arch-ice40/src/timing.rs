@@ -105,6 +105,7 @@ pub struct Ice40Timing {
     pub pip_clk_mux: i32,
     pub pip_ce_mux: i32,
     pub pip_sr_mux: i32,
+    pub pip_carry_in_mux: i32,
 }
 
 impl Ice40Timing {
@@ -166,6 +167,7 @@ pub const ICE40_TIMING_HX: Ice40Timing = Ice40Timing {
     pip_clk_mux: 309,
     pip_ce_mux: 603,
     pip_sr_mux: 463,
+    pip_carry_in_mux: 196,
 };
 
 /// `iCE40LP` (`timings_lp1k.txt` / `timings_lp8k.txt`) timing table.
@@ -209,6 +211,7 @@ pub const ICE40_TIMING_LP: Ice40Timing = Ice40Timing {
     pip_clk_mux: 455,
     pip_ce_mux: 889,
     pip_sr_mux: 682,
+    pip_carry_in_mux: 289,
 };
 
 /// `iCE40UP5K` (`timings_up5k.txt`) timing table.
@@ -252,4 +255,5 @@ pub const ICE40_TIMING_UP5K: Ice40Timing = Ice40Timing {
     pip_clk_mux: 927,
     pip_ce_mux: 702,
     pip_sr_mux: 636,
+    pip_carry_in_mux: 556,
 };

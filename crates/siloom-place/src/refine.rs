@@ -956,7 +956,7 @@ impl RelocCtx<'_, '_> {
         ext_edges: &[(CellId, CellId, u32)],
     ) -> Result<(), PlaceError> {
         const CRIT_MIN: u32 = 750;
-        const PASSES: usize = 4;
+        const PASSES: usize = 6;
         const MAX_CRIT_UNITS: usize = 256;
         const MAX_CANDIDATES: usize = 64;
 
@@ -1117,9 +1117,9 @@ impl RelocCtx<'_, '_> {
                         let dwns = after_wns.saturating_sub(before_wns);
                         let dtns = after_tns.saturating_sub(before_tns);
                         let max_pos_delta = if before_wns < 500 && dwns > 0 {
-                            (i64::from(dwns) * 16).min(8_000)
+                            (i64::from(dwns) * 20).min(12_000)
                         } else if before_wns < 500 && dwns == 0 && dtns > 0 {
-                            (dtns * 4).min(2_000)
+                            (dtns * 5).min(3_000)
                         } else {
                             -1
                         };

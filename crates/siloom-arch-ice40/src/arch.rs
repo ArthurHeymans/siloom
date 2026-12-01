@@ -176,7 +176,7 @@ impl Arch for Ice40Arch {
     fn is_comb_arc_on_endpoint(&self, cell_kind: &str, in_port: &str, out_port: &str) -> bool {
         if cell_kind == "ICESTORM_LC" {
             match out_port {
-                "COUT" => matches!(in_port, "I1" | "I2" | "CIN"),
+                "COUT" => matches!(in_port, "I1" | "I2" | "I3" | "CIN"),
                 "LO" => matches!(in_port, "I0" | "I1" | "I2" | "I3" | "CIN"),
                 _ => false,
             }

@@ -209,8 +209,8 @@ fn incremental_timing_repair(
     const CRIT_THRESHOLD: u32 = 800;
     const MAX_REPAIR_NETS: usize = 32;
     const MAX_REPAIR_FANOUT: usize = 64;
-    const MAX_FALLBACK_NETS: usize = 6;
-    const MAX_PASSES: usize = 3;
+    const MAX_FALLBACK_NETS: usize = 4;
+    const MAX_PASSES: usize = 2;
 
     if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
         return Ok((report, 0));
@@ -524,10 +524,10 @@ pub fn place_route_and_refine(
                 }
             }
         }
-        // Run up to 3 closed-loop routed-timing placement refinement + TD reroute
+        // Run up to 2 closed-loop routed-timing placement refinement + TD reroute
         // passes when failing timing or auto-tightening Fmax, accepting only on
         // strict gain and stopping as soon as a pass stops improving.
-        for refine_round in 0..3u64 {
+        for refine_round in 0..2u64 {
             if !((primary_wns(&report) < 0 || auto_tighten)
                 && report.worst_reg_period_ps > 0
                 && !report.net_criticality.is_empty())

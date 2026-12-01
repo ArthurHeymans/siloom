@@ -2,7 +2,7 @@
 
 use crate::canon::VerifyError;
 use crate::ice40::chipdb::TileKind;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A single parsed tile bit grid from an `.asc` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,16 +33,18 @@ impl AscTile {
 pub struct AscFile {
     pub device_code: String,
     pub tiles: BTreeMap<(u16, u16), AscTile>,
+    pub extra_bits: BTreeSet<(u8, u16, u16)>,
 }
 
 impl AscFile {
     /// Parse an IceStorm `.asc` text file strictly.
     ///
-    /// Rejects duplicate `.device`, duplicate tile coordinates, `.extra_bit`,
-    /// `.ram_data`, unknown directives, ragged tile rows, and non-binary data.
+    /// Rejects duplicate `.device`, duplicate tile coordinates, `.ram_data`,
+    /// unknown directives, ragged tile rows, and non-binary data.
     pub fn parse(text: &str) -> Result<Self, VerifyError> {
         let mut device_code: Option<String> = None;
         let mut tiles: BTreeMap<(u16, u16), AscTile> = BTreeMap::new();
+        let mut extra_bits: BTreeSet<(u8, u16, u16)> = BTreeSet::new();
         let mut current: Option<AscTile> = None;
 
         let flush_tile = |current: &mut Option<AscTile>,
@@ -98,7 +100,41 @@ impl AscFile {
                             )));
                         }
                     }
-                    ".extra_bit" | ".ram_data" => {
+                    ".extra_bit" => {
+                        let b_s = parts.next().ok_or_else(|| {
+                            VerifyError::Decode(format!(
+                                ".asc line {line_no}: missing extra_bit bank"
+                            ))
+                        })?;
+                        let x_s = parts.next().ok_or_else(|| {
+                            VerifyError::Decode(format!(".asc line {line_no}: missing extra_bit x"))
+                        })?;
+                        let y_s = parts.next().ok_or_else(|| {
+                            VerifyError::Decode(format!(".asc line {line_no}: missing extra_bit y"))
+                        })?;
+                        if parts.next().is_some() {
+                            return Err(VerifyError::Decode(format!(
+                                ".asc line {line_no}: extra tokens in .extra_bit"
+                            )));
+                        }
+                        let bank = b_s.parse::<u8>().map_err(|_| {
+                            VerifyError::Decode(format!(
+                                ".asc line {line_no}: invalid extra_bit bank `{b_s}`"
+                            ))
+                        })?;
+                        let ax = x_s.parse::<u16>().map_err(|_| {
+                            VerifyError::Decode(format!(
+                                ".asc line {line_no}: invalid extra_bit x `{x_s}`"
+                            ))
+                        })?;
+                        let ay = y_s.parse::<u16>().map_err(|_| {
+                            VerifyError::Decode(format!(
+                                ".asc line {line_no}: invalid extra_bit y `{y_s}`"
+                            ))
+                        })?;
+                        extra_bits.insert((bank, ax, ay));
+                    }
+                    ".ram_data" => {
                         return Err(VerifyError::Unsupported(format!(
                             ".asc line {line_no}: unsupported directive `{directive}`"
                         )));
@@ -165,6 +201,10 @@ impl AscFile {
 
         let device_code = device_code
             .ok_or_else(|| VerifyError::Decode(".asc missing required .device directive".into()))?;
-        Ok(Self { device_code, tiles })
+        Ok(Self {
+            device_code,
+            tiles,
+            extra_bits,
+        })
     }
 }

@@ -120,6 +120,8 @@ pub struct Ice40BitDb {
     pub wire_to_net: BTreeMap<(u16, u16, String), u32>,
     /// All `.buffer` and `.routing` switches.
     pub switches: Vec<Switch>,
+    /// `(bank, addr_x, addr_y) -> name` from `.extra_bits`.
+    pub extra_bits: BTreeMap<(u8, u16, u16), String>,
 }
 
 fn parse_cbit(tok: &str, line: usize) -> Result<CBit, VerifyError> {
@@ -190,6 +192,7 @@ impl Ice40BitDb {
         let mut net_segments: BTreeMap<u32, Vec<NetSegment>> = BTreeMap::new();
         let mut wire_to_net: BTreeMap<(u16, u16, String), u32> = BTreeMap::new();
         let mut switches: Vec<Switch> = Vec::new();
+        let mut extra_bits: BTreeMap<(u8, u16, u16), String> = BTreeMap::new();
 
         let mut section = Section::None;
 
@@ -232,7 +235,7 @@ impl Ice40BitDb {
                     ".extra_bits" => section = Section::ExtraBits,
                     ".extra_cell" | ".sym" => {
                         // Ignore diagnostic/unused metadata sections if present.
-                        section = Section::ExtraBits;
+                        section = Section::None;
                     }
                     ".net" => {
                         if toks.len() < 2 {
@@ -328,7 +331,16 @@ impl Ice40BitDb {
 
             let toks: Vec<&str> = line.split_whitespace().collect();
             match &section {
-                Section::None | Section::ExtraBits => {}
+                Section::None => {}
+                Section::ExtraBits => {
+                    if toks.len() >= 4 {
+                        let name = toks[0].to_owned();
+                        let bank = parse_u8(toks[1], line_no, "extra_bit bank")?;
+                        let ax = parse_u16(toks[2], line_no, "extra_bit x")?;
+                        let ay = parse_u16(toks[3], line_no, "extra_bit y")?;
+                        extra_bits.insert((bank, ax, ay), name);
+                    }
+                }
                 Section::Pins(pkg) => {
                     if toks.len() < 4 {
                         return Err(VerifyError::Decode(format!(
@@ -513,6 +525,7 @@ impl Ice40BitDb {
             net_segments,
             wire_to_net,
             switches,
+            extra_bits,
         })
     }
 }

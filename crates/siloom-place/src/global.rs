@@ -35,20 +35,30 @@ impl SteeringNets {
         let mut by_cell = vec![Vec::new(); nl.cells.len()];
         for n in &nl.nets {
             let pin_count = n.users.len() + usize::from(n.driver.is_some());
+            // Keep 2-pin pad-to-global-buffer feeds (e.g. `SB_IO -> SB_GB`) in
+            // steering nets so the global buffer is placed beside its input pad.
+            let is_clk_buf_feed = n.users.len() == 1
+                && arch
+                    .clock_buffer_ports(
+                        nl.interner
+                            .resolve(nl.cells[n.users[0].cell.0 as usize].kind),
+                    )
+                    .is_some_and(|(in_p, _)| nl.interner.resolve(n.users[0].port) == in_p);
             if !(2..=MAX_NET_PINS).contains(&pin_count)
-                || n.is_clock
+                || (n.is_clock && !is_clk_buf_feed)
                 || n.driver.as_ref().is_some_and(|p| {
                     matches!(
                         nl.interner.resolve(nl.cells[p.cell.0 as usize].kind),
                         "VCC" | "GND"
                     )
                 })
-                || n.users.iter().any(|p| {
-                    arch.is_clock_port(
-                        nl.interner.resolve(nl.cells[p.cell.0 as usize].kind),
-                        nl.interner.resolve(p.port),
-                    )
-                })
+                || (!is_clk_buf_feed
+                    && n.users.iter().any(|p| {
+                        arch.is_clock_port(
+                            nl.interner.resolve(nl.cells[p.cell.0 as usize].kind),
+                            nl.interner.resolve(p.port),
+                        )
+                    }))
             {
                 continue;
             }
