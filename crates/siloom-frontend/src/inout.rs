@@ -227,11 +227,11 @@ pub fn rewrite_inout_source_with_children(
                     let f_t = f_expr.trim();
                     if is_z_literal(f_t) {
                         rewritten = Some(format!(
-                            "{indent}assign {p}{OUT_SUFFIX}{slice} = {t_t};\n{indent}assign {p}{OE_SUFFIX}{slice} = {cond_t};"
+                            "{indent}assign {p}{OUT_SUFFIX}{slice} = {t_t};\n{indent}assign {p}{OE_SUFFIX}{slice} = ({cond_t}) ? '1 : '0;"
                         ));
                     } else if is_z_literal(t_t) {
                         rewritten = Some(format!(
-                            "{indent}assign {p}{OUT_SUFFIX}{slice} = {f_t};\n{indent}assign {p}{OE_SUFFIX}{slice} = !({cond_t});"
+                            "{indent}assign {p}{OUT_SUFFIX}{slice} = {f_t};\n{indent}assign {p}{OE_SUFFIX}{slice} = ({cond_t}) ? '0 : '1;"
                         ));
                     }
                 }
