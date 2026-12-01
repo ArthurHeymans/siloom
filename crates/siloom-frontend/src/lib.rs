@@ -202,7 +202,9 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
     let (diags, elab) = comp.check();
     let errs: Vec<String> = diags
         .iter()
-        .filter(|d| d.severity == Severity::Error)
+        .filter(|d| {
+            d.severity == Severity::Error && !d.message.ends_with("used before its declaration")
+        })
         .map(ToString::to_string)
         .collect();
     if !errs.is_empty() {
@@ -230,7 +232,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         black_box_modules: active_blackboxes.clone(),
         ..LowerConfig::default()
     };
-    let mut sv_nl = match comp.lower_netlist(&cfg) {
+    let mut sv_nl = match svlang::netlist::lower_design(comp.trees(), &elab.design, &cfg) {
         LowerOutcome::Lowered(nl) => nl,
         LowerOutcome::Unsupported(ds) => {
             let msg = ds
@@ -575,10 +577,12 @@ fn lower_sv_netlist_with_elab(
         }
     }
     for plan in &bsram_plans {
-        mark_root(plan.wr_clk);
-        mark_root(plan.wr_en);
-        mark_root(plan.wr_addr);
-        mark_root(plan.wr_data);
+        if let Some(wp) = plan.write {
+            mark_root(wp.wr_clk);
+            mark_root(wp.wr_en);
+            mark_root(wp.wr_addr);
+            mark_root(wp.wr_data);
+        }
         for rp in &plan.reads {
             mark_root(rp.rd_clk);
             mark_root(rp.rd_addr);
@@ -879,67 +883,22 @@ fn lower_sv_netlist_with_elab(
         }
     }
 
-    // 4c. Emit inferred Gowin BSRAM (`SDPB` / `SDPX9B`) primitives.
+    // 4c. Emit inferred Gowin BSRAM (`SDPB` / `SDPX9B`) primitives (with optional width slicing & INIT_RAM_*).
     for plan in &bsram_plans {
-        let wr_clk = val_bits[plan.wr_clk.0 as usize][0];
-        if let Signal::Net(cn) = wr_clk {
-            b.nl.nets[cn.0 as usize].is_clock = true;
-        }
-        let wr_en = val_bits[plan.wr_en.0 as usize][0];
-        let wr_addr = &val_bits[plan.wr_addr.0 as usize];
-        let wr_data = &val_bits[plan.wr_data.0 as usize];
+        let mem = &sv.memories[plan.mem_id.0 as usize];
+        let write_sigs = plan.write.map(|wp| {
+            let wr_clk = val_bits[wp.wr_clk.0 as usize][0];
+            if let Signal::Net(cn) = wr_clk {
+                b.nl.nets[cn.0 as usize].is_clock = true;
+            }
+            (
+                wr_clk,
+                val_bits[wp.wr_en.0 as usize][0],
+                &val_bits[wp.wr_addr.0 as usize],
+                &val_bits[wp.wr_data.0 as usize],
+            )
+        });
         for (ri, rp) in plan.reads.iter().enumerate() {
-            let cname = if plan.reads.len() == 1 {
-                format!("{}$bsram", plan.mem_name)
-            } else {
-                format!("{}$bsram_{ri}", plan.mem_name)
-            };
-            let cid = b.nl.add_cell(cname, plan.prim_kind);
-            {
-                let params = &mut b.nl.cells[cid.0 as usize].params;
-                params.insert("BIT_WIDTH_0".into(), plan.bit_width.to_string());
-                params.insert("BIT_WIDTH_1".into(), plan.bit_width.to_string());
-                params.insert("READ_MODE".into(), "0".into());
-                params.insert("BLK_SEL_0".into(), "000".into());
-                params.insert("BLK_SEL_1".into(), "000".into());
-                params.insert("RESET_MODE".into(), "SYNC".into());
-            }
-
-            // Port A (write)
-            b.connect(cid, "CLKA", PortDir::Input, wr_clk)?;
-            b.connect(cid, "CEA", PortDir::Input, wr_en)?;
-            b.connect(cid, "RESETA", PortDir::Input, Signal::Const(ConstBit::Zero))?;
-            for k in 0..3 {
-                b.connect(
-                    cid,
-                    &format!("BLKSELA[{k}]"),
-                    PortDir::Input,
-                    Signal::Const(ConstBit::Zero),
-                )?;
-            }
-            for bit_idx in 0..14u32 {
-                let sig = if (plan.bit_width == 16 || plan.bit_width == 18) && bit_idx < 2
-                    || (plan.bit_width == 32 || plan.bit_width == 36) && bit_idx < 4
-                {
-                    Signal::Const(ConstBit::One)
-                } else if bit_idx >= plan.addr_shift
-                    && ((bit_idx - plan.addr_shift) as usize) < wr_addr.len()
-                {
-                    wr_addr[(bit_idx - plan.addr_shift) as usize]
-                } else {
-                    Signal::Const(ConstBit::Zero)
-                };
-                b.connect(cid, &format!("ADA[{bit_idx}]"), PortDir::Input, sig)?;
-            }
-            for i in 0..plan.bit_width as usize {
-                let sig = wr_data
-                    .get(i)
-                    .copied()
-                    .unwrap_or(Signal::Const(ConstBit::Zero));
-                b.connect(cid, &format!("DI[{i}]"), PortDir::Input, sig)?;
-            }
-
-            // Port B (read)
             let rd_clk = val_bits[rp.rd_clk.0 as usize][0];
             if let Signal::Net(cn) = rd_clk {
                 b.nl.nets[cn.0 as usize].is_clock = true;
@@ -950,31 +909,133 @@ fn lower_sv_netlist_with_elab(
                 Some((s, false)) => b.not1(val_bits[s.0 as usize][0])?,
             };
             let rd_addr = &val_bits[rp.rd_addr.0 as usize];
-            b.connect(cid, "CLKB", PortDir::Input, rd_clk)?;
-            b.connect(cid, "CEB", PortDir::Input, rd_en)?;
-            b.connect(cid, "RESETB", PortDir::Input, Signal::Const(ConstBit::Zero))?;
-            b.connect(cid, "OCE", PortDir::Input, Signal::Const(ConstBit::One))?;
-            for k in 0..3 {
-                b.connect(
-                    cid,
-                    &format!("BLKSELB[{k}]"),
-                    PortDir::Input,
-                    Signal::Const(ConstBit::Zero),
-                )?;
-            }
-            for bit_idx in 0..14u32 {
-                let sig = if bit_idx >= plan.addr_shift
-                    && ((bit_idx - plan.addr_shift) as usize) < rd_addr.len()
-                {
-                    rd_addr[(bit_idx - plan.addr_shift) as usize]
-                } else {
-                    Signal::Const(ConstBit::Zero)
-                };
-                b.connect(cid, &format!("ADB[{bit_idx}]"), PortDir::Input, sig)?;
-            }
             let q_bits = &state_q[rp.state_id.0 as usize];
-            for (i, &q_sig) in q_bits.iter().enumerate() {
-                b.connect(cid, &format!("DO[{i}]"), PortDir::Output, q_sig)?;
+
+            for (si, slice) in plan.slices.iter().enumerate() {
+                let cname = match (plan.reads.len() == 1, plan.slices.len() == 1) {
+                    (true, true) => format!("{}$bsram", plan.mem_name),
+                    (true, false) => format!("{}$bsram_s{si}", plan.mem_name),
+                    (false, true) => format!("{}$bsram_{ri}", plan.mem_name),
+                    (false, false) => format!("{}$bsram_{ri}_s{si}", plan.mem_name),
+                };
+                let cid = b.nl.add_cell(cname, slice.prim_kind);
+                {
+                    let params = &mut b.nl.cells[cid.0 as usize].params;
+                    params.insert("BIT_WIDTH_0".into(), slice.bit_width.to_string());
+                    params.insert("BIT_WIDTH_1".into(), slice.bit_width.to_string());
+                    params.insert("READ_MODE".into(), "0".into());
+                    params.insert("BLK_SEL_0".into(), "000".into());
+                    params.insert("BLK_SEL_1".into(), "000".into());
+                    params.insert("RESET_MODE".into(), "SYNC".into());
+                    if plan.has_init {
+                        let row_width: usize = if slice.prim_kind == "SDPX9B" {
+                            288
+                        } else {
+                            256
+                        };
+                        let mut rows: std::collections::BTreeMap<usize, Vec<u8>> =
+                            std::collections::BTreeMap::new();
+                        let bw = slice.bit_width as usize;
+                        for &(word_idx, ref cval) in &mem.init {
+                            let base_bit = (word_idx as usize) * bw;
+                            for local_bit in 0..(slice.bit_hi - slice.bit_lo) {
+                                let src_bit = slice.bit_lo + local_bit;
+                                if src_bit < cval.w && cval.bit_state(src_bit) == BitState::One {
+                                    let bit_pos = base_bit + local_bit as usize;
+                                    let row_idx = bit_pos / row_width;
+                                    let col_idx = bit_pos % row_width;
+                                    if row_idx < 64 {
+                                        let row = rows
+                                            .entry(row_idx)
+                                            .or_insert_with(|| vec![b'0'; row_width]);
+                                        row[row_width - 1 - col_idx] = b'1';
+                                    }
+                                }
+                            }
+                        }
+                        // Always emit `INIT_RAM_00` when any row is non-zero (Apycula
+                        // gates all BSRAM init processing on the presence of `INIT_RAM_00`).
+                        if !rows.is_empty() {
+                            rows.entry(0).or_insert_with(|| vec![b'0'; row_width]);
+                        }
+                        for (row_idx, bits) in rows {
+                            let s = String::from_utf8(bits).unwrap_or_default();
+                            params.insert(format!("INIT_RAM_{row_idx:02X}"), s);
+                        }
+                    }
+                }
+
+                // Port A (write; tied disabled for read-only ROMs)
+                let (wr_clk, wr_en, wr_addr_opt, wr_data_opt) = match write_sigs {
+                    Some((c, e, a, d)) => (c, e, Some(a), Some(d)),
+                    None => (rd_clk, Signal::Const(ConstBit::Zero), None, None),
+                };
+                b.connect(cid, "CLKA", PortDir::Input, wr_clk)?;
+                b.connect(cid, "CEA", PortDir::Input, wr_en)?;
+                b.connect(cid, "RESETA", PortDir::Input, Signal::Const(ConstBit::Zero))?;
+                for k in 0..3 {
+                    b.connect(
+                        cid,
+                        &format!("BLKSELA[{k}]"),
+                        PortDir::Input,
+                        Signal::Const(ConstBit::Zero),
+                    )?;
+                }
+                for bit_idx in 0..14u32 {
+                    let sig = if (slice.bit_width == 16 || slice.bit_width == 18) && bit_idx < 2
+                        || (slice.bit_width == 32 || slice.bit_width == 36) && bit_idx < 4
+                    {
+                        Signal::Const(ConstBit::One)
+                    } else if let Some(wr_addr) = wr_addr_opt
+                        && bit_idx >= slice.addr_shift
+                        && ((bit_idx - slice.addr_shift) as usize) < wr_addr.len()
+                    {
+                        wr_addr[(bit_idx - slice.addr_shift) as usize]
+                    } else {
+                        Signal::Const(ConstBit::Zero)
+                    };
+                    b.connect(cid, &format!("ADA[{bit_idx}]"), PortDir::Input, sig)?;
+                }
+                for i in 0..slice.bit_width as usize {
+                    let word_bit = slice.bit_lo as usize + i;
+                    let sig = if word_bit < slice.bit_hi as usize {
+                        wr_data_opt
+                            .and_then(|wd| wd.get(word_bit).copied())
+                            .unwrap_or(Signal::Const(ConstBit::Zero))
+                    } else {
+                        Signal::Const(ConstBit::Zero)
+                    };
+                    b.connect(cid, &format!("DI[{i}]"), PortDir::Input, sig)?;
+                }
+
+                // Port B (read)
+                b.connect(cid, "CLKB", PortDir::Input, rd_clk)?;
+                b.connect(cid, "CEB", PortDir::Input, rd_en)?;
+                b.connect(cid, "RESETB", PortDir::Input, Signal::Const(ConstBit::Zero))?;
+                b.connect(cid, "OCE", PortDir::Input, Signal::Const(ConstBit::One))?;
+                for k in 0..3 {
+                    b.connect(
+                        cid,
+                        &format!("BLKSELB[{k}]"),
+                        PortDir::Input,
+                        Signal::Const(ConstBit::Zero),
+                    )?;
+                }
+                for bit_idx in 0..14u32 {
+                    let sig = if bit_idx >= slice.addr_shift
+                        && ((bit_idx - slice.addr_shift) as usize) < rd_addr.len()
+                    {
+                        rd_addr[(bit_idx - slice.addr_shift) as usize]
+                    } else {
+                        Signal::Const(ConstBit::Zero)
+                    };
+                    b.connect(cid, &format!("ADB[{bit_idx}]"), PortDir::Input, sig)?;
+                }
+                for i in 0..(slice.bit_hi - slice.bit_lo) as usize {
+                    if let Some(&q_sig) = q_bits.get(slice.bit_lo as usize + i) {
+                        b.connect(cid, &format!("DO[{i}]"), PortDir::Output, q_sig)?;
+                    }
+                }
             }
         }
     }
@@ -1375,6 +1436,39 @@ impl<'a> Blaster<'a> {
         mut carry: Signal,
     ) -> Result<(Vec<Signal>, Signal), FrontendError> {
         let n = a.len();
+        // Constant-fold immediately when all operand bits and carry-in are constant
+        // so downstream ops (especially shifts and muxes) never emit hardware on constants.
+        if let Some(mut c) = match carry {
+            Signal::Const(ConstBit::Zero) => Some(0u8),
+            Signal::Const(ConstBit::One) => Some(1u8),
+            _ => None,
+        } && a
+            .iter()
+            .all(|s| matches!(s, Signal::Const(ConstBit::Zero | ConstBit::One)))
+            && b.iter()
+                .all(|s| matches!(s, Signal::Const(ConstBit::Zero | ConstBit::One)))
+        {
+            let mut out = Vec::with_capacity(n);
+            for (&ab, &bb) in a.iter().zip(b.iter()) {
+                let av = u8::from(matches!(ab, Signal::Const(ConstBit::One)));
+                let bv = u8::from(matches!(bb, Signal::Const(ConstBit::One)));
+                let sum = av + bv + c;
+                out.push(Signal::Const(if (sum & 1) != 0 {
+                    ConstBit::One
+                } else {
+                    ConstBit::Zero
+                }));
+                c = sum >> 1;
+            }
+            return Ok((
+                out,
+                Signal::Const(if c != 0 {
+                    ConstBit::One
+                } else {
+                    ConstBit::Zero
+                }),
+            ));
+        }
         let mut out = vec![Signal::Const(ConstBit::Zero); n];
         // Trim trailing positions where carry==0 and at least one operand bit is 0.
         let mut lo = 0usize;
@@ -1432,6 +1526,33 @@ impl<'a> Blaster<'a> {
         b: &[Signal],
     ) -> Result<(Vec<Signal>, Signal), FrontendError> {
         let n = a.len();
+        if a.iter()
+            .all(|s| matches!(s, Signal::Const(ConstBit::Zero | ConstBit::One)))
+            && b.iter()
+                .all(|s| matches!(s, Signal::Const(ConstBit::Zero | ConstBit::One)))
+        {
+            let mut out = Vec::with_capacity(n);
+            let mut c = 1u8;
+            for (&ab, &bb) in a.iter().zip(b.iter()) {
+                let av = u8::from(matches!(ab, Signal::Const(ConstBit::One)));
+                let bv = u8::from(!matches!(bb, Signal::Const(ConstBit::One)));
+                let sum = av + bv + c;
+                out.push(Signal::Const(if (sum & 1) != 0 {
+                    ConstBit::One
+                } else {
+                    ConstBit::Zero
+                }));
+                c = sum >> 1;
+            }
+            return Ok((
+                out,
+                Signal::Const(if c != 0 {
+                    ConstBit::One
+                } else {
+                    ConstBit::Zero
+                }),
+            ));
+        }
         let mut out = vec![Signal::Const(ConstBit::Zero); n];
         // Trailing positions where b[lo] == 0 have diff = a[lo] and no borrow (cout = 1).
         let mut lo = 0usize;
@@ -1849,16 +1970,58 @@ impl<'a> Blaster<'a> {
                     NetOp::AShr => cur.last().copied().unwrap_or(Signal::Const(ConstBit::Zero)),
                     _ => Signal::Const(ConstBit::Zero),
                 };
+                // Fast path: constant shift amount produces zero LUTs.
+                let const_shift =
+                    sh.iter()
+                        .enumerate()
+                        .try_fold(0usize, |acc, (bit, &s)| match s {
+                            Signal::Const(ConstBit::Zero) => Some(acc),
+                            Signal::Const(ConstBit::One) => Some(
+                                1usize
+                                    .checked_shl(bit as u32)
+                                    .map_or(usize::MAX, |v| acc.saturating_add(v)),
+                            ),
+                            _ => None,
+                        });
+                if let Some(s) = const_shift {
+                    let mut out = Vec::with_capacity(width);
+                    for i in 0..width {
+                        let bit = match op {
+                            NetOp::Shl if i >= s => cur[i - s],
+                            NetOp::LShr | NetOp::AShr if i.saturating_add(s) < width => cur[i + s],
+                            _ => fill,
+                        };
+                        out.push(bit);
+                    }
+                    return Ok(out);
+                }
+                let mut overflow_bits: Vec<Signal> = Vec::new();
                 for (stage, &sbit) in sh.iter().enumerate() {
+                    if matches!(sbit, Signal::Const(ConstBit::Zero)) {
+                        continue;
+                    }
                     let shift = 1usize.checked_shl(stage as u32);
+                    if shift.is_none_or(|s| s >= width) {
+                        overflow_bits.push(sbit);
+                        continue;
+                    }
+                    let s = shift.unwrap();
                     let mut next = Vec::with_capacity(width);
                     for i in 0..width {
-                        let shifted = match (op, shift) {
-                            (NetOp::Shl, Some(s)) if i >= s => cur[i - s],
-                            (NetOp::LShr | NetOp::AShr, Some(s)) if i + s < width => cur[i + s],
+                        let shifted = match op {
+                            NetOp::Shl if i >= s => cur[i - s],
+                            NetOp::LShr | NetOp::AShr if i + s < width => cur[i + s],
                             _ => fill,
                         };
                         next.push(self.mux2(sbit, shifted, cur[i])?);
+                    }
+                    cur = next;
+                }
+                if !overflow_bits.is_empty() {
+                    let ov = self.red_or(&overflow_bits)?;
+                    let mut next = Vec::with_capacity(width);
+                    for bit in cur {
+                        next.push(self.mux2(ov, fill, bit)?);
                     }
                     cur = next;
                 }

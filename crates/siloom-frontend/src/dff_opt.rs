@@ -125,10 +125,12 @@ pub(crate) fn compute_liveness(
         }
     }
     for plan in bsram_plans {
-        enqueue(plan.wr_clk, &mut live_val, &mut q);
-        enqueue(plan.wr_en, &mut live_val, &mut q);
-        enqueue(plan.wr_addr, &mut live_val, &mut q);
-        enqueue(plan.wr_data, &mut live_val, &mut q);
+        if let Some(wp) = plan.write {
+            enqueue(wp.wr_clk, &mut live_val, &mut q);
+            enqueue(wp.wr_en, &mut live_val, &mut q);
+            enqueue(wp.wr_addr, &mut live_val, &mut q);
+            enqueue(wp.wr_data, &mut live_val, &mut q);
+        }
         for rp in &plan.reads {
             live_state[rp.state_id.0 as usize] = true;
             enqueue(rp.rd_clk, &mut live_val, &mut q);

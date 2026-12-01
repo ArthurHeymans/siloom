@@ -504,3 +504,65 @@ fn gowin_plla_stub_and_hierarchical_inout_passthrough() {
             .any(|p| p.name == "pad_dq" && p.dir == siloom_ir::PortDir::Inout && p.bits.len() == 2)
     );
 }
+
+#[test]
+fn gowin_use_before_declare_wide_bsram_slice_and_init_rom() {
+    let sv = r#"
+        module top(
+            input wire clk,
+            input wire we,
+            input wire [4:0] waddr,
+            input wire [49:0] wdata,
+            input wire [4:0] raddr,
+            output reg [49:0] rdata,
+            input wire [5:0] rom_addr,
+            output reg [35:0] rom_data,
+            output wire forward_ref_out
+        );
+            assign forward_ref_out = later_sig;
+            wire later_sig = we;
+
+            reg [49:0] wide_ram [0:31];
+            always @(posedge clk) begin
+                if (we) wide_ram[waddr] <= wdata;
+                rdata <= wide_ram[raddr];
+            end
+
+            reg [35:0] init_rom [0:63];
+            integer i;
+            initial for (i = 0; i < 64; i = i + 1)
+                init_rom[i] = {18'h12345, 18'h2aaaa} ^ i[35:0];
+            always @(posedge clk) begin
+                rom_data <= init_rom[rom_addr];
+            end
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate wide BSRAM + ROM");
+    let bsrams: Vec<_> = nl
+        .cells
+        .iter()
+        .filter(|c| {
+            let k = nl.interner.resolve(c.kind);
+            k == "SDPB" || k == "SDPX9B"
+        })
+        .collect();
+    // 50-bit RAM slices into 2 BSRAMs (36 + 16), 36-bit initialized ROM slices into 2x 18-bit SDPX9B.
+    assert_eq!(
+        bsrams.len(),
+        4,
+        "expected 2 wide-RAM + 2 init-ROM BSRAM slices"
+    );
+    let init_bsrams = bsrams
+        .iter()
+        .filter(|c| c.params.keys().any(|k| k.starts_with("INIT_RAM_")))
+        .count();
+    assert_eq!(
+        init_bsrams, 2,
+        "initialized ROM slices must emit INIT_RAM_*"
+    );
+}

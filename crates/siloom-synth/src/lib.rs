@@ -118,7 +118,57 @@ impl Aig {
             }
             break;
         }
-        let (l, r) = if a <= b { (a, b) } else { (b, a) };
+        let (mut l, mut r) = if a <= b { (a, b) } else { (b, a) };
+        // Brummayer-Biere 2-level AIG rewriting (O(1) local algebraic rules).
+        // 1. Contradiction / idempotency / substitution against direct AND children.
+        for _ in 0..2 {
+            if !r.is_inverted()
+                && let AigNode::And(c, d) = self.nodes[r.node_index()]
+            {
+                if l == c || l == d {
+                    return r;
+                }
+                if l == c.inv() || l == d.inv() {
+                    return AigLit::FALSE;
+                }
+            }
+            if r.is_inverted()
+                && let AigNode::And(c, d) = self.nodes[r.node_index()]
+            {
+                if l == c {
+                    return self.add_and(l, d.inv());
+                }
+                if l == d {
+                    return self.add_and(l, c.inv());
+                }
+                if l == c.inv() || l == d.inv() {
+                    return l;
+                }
+            }
+            std::mem::swap(&mut l, &mut r);
+        }
+        // 2. Resolution: `!(a & b) & !(!a & b) == !b`.
+        if l.is_inverted()
+            && r.is_inverted()
+            && let (AigNode::And(a1, b1), AigNode::And(a2, b2)) =
+                (self.nodes[l.node_index()], self.nodes[r.node_index()])
+        {
+            if a1 == a2.inv() && b1 == b2 {
+                return b1.inv();
+            }
+            if a1 == b2.inv() && b1 == a2 {
+                return b1.inv();
+            }
+            if b1 == a2.inv() && a1 == b2 {
+                return a1.inv();
+            }
+            if b1 == b2.inv() && a1 == a2 {
+                return a1.inv();
+            }
+        }
+        if l > r {
+            std::mem::swap(&mut l, &mut r);
+        }
         if let Some(&id) = self.strash.get(&(l, r)) {
             return AigLit(id << 1);
         }
