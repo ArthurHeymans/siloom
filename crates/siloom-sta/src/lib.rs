@@ -306,19 +306,25 @@ impl StaEngine {
         let kind = netlist.interner.resolve(cell.kind);
         let out_port = netlist.interner.resolve(drv.port);
 
-        if arch.is_timing_endpoint(netlist, cell) {
-            return arch.cell_delay(kind, "CLK", out_port);
-        }
-
+        let is_endpoint = arch.is_timing_endpoint(netlist, cell);
         let mut best_max = 0i32;
         let mut best_min = i32::MAX;
         let mut has_input = false;
+        if is_endpoint {
+            let clk_cd = arch.cell_delay(kind, "CLK", out_port);
+            best_max = clk_cd.max.0;
+            best_min = clk_cd.min.0;
+            has_input = true;
+        }
         for p in &cell.ports {
             if p.dir == PortDir::Input
                 && let Signal::Net(_) = p.signal
             {
-                has_input = true;
                 let in_port = netlist.interner.resolve(p.port);
+                if is_endpoint && !arch.is_comb_input_on_endpoint(kind, in_port) {
+                    continue;
+                }
+                has_input = true;
                 let sym_key = (cell.id, p.port);
                 let in_max = self.sink_arrival_max_sym.get(&sym_key).map_or(0, |d| d.0);
                 let in_min = self.sink_arrival_min_sym.get(&sym_key).map_or(0, |d| d.0);
@@ -361,7 +367,11 @@ impl StaEngine {
         while let Some(nid) = bfs.pop_front() {
             for user in &netlist.nets[nid.0 as usize].users {
                 let cell = &netlist.cells[user.cell.0 as usize];
-                if arch.is_timing_endpoint(netlist, cell) {
+                let kind = netlist.interner.resolve(cell.kind);
+                let uport = netlist.interner.resolve(user.port);
+                if arch.is_timing_endpoint(netlist, cell)
+                    && !arch.is_comb_input_on_endpoint(kind, uport)
+                {
                     continue;
                 }
                 for p in &cell.ports {
@@ -385,7 +395,11 @@ impl StaEngine {
         for &nid in &cone_list {
             for user in &netlist.nets[nid.0 as usize].users {
                 let cell = &netlist.cells[user.cell.0 as usize];
-                if arch.is_timing_endpoint(netlist, cell) {
+                let kind = netlist.interner.resolve(cell.kind);
+                let uport = netlist.interner.resolve(user.port);
+                if arch.is_timing_endpoint(netlist, cell)
+                    && !arch.is_comb_input_on_endpoint(kind, uport)
+                {
                     continue;
                 }
                 for p in &cell.ports {
@@ -1492,7 +1506,11 @@ impl StaEngine {
         for net in &netlist.nets {
             for u in &net.users {
                 let ucell = &netlist.cells[u.cell.0 as usize];
-                if arch.is_timing_endpoint(netlist, ucell) {
+                let ukind = netlist.interner.resolve(ucell.kind);
+                let uport = netlist.interner.resolve(u.port);
+                if arch.is_timing_endpoint(netlist, ucell)
+                    && !arch.is_comb_input_on_endpoint(ukind, uport)
+                {
                     continue;
                 }
                 for p in &ucell.ports {
@@ -1797,7 +1815,8 @@ impl StaEngine {
                 let dcell = &netlist.cells[drv.cell.0 as usize];
                 let dkind = netlist.interner.resolve(dcell.kind);
                 let out_port = netlist.interner.resolve(drv.port);
-                if arch.is_timing_endpoint(netlist, dcell) {
+                let is_endpoint = arch.is_timing_endpoint(netlist, dcell);
+                if is_endpoint {
                     if !arch.is_io_endpoint(netlist, dcell) {
                         let clk_info = cell_pin_clock_info(dcell, out_port);
                         let cd = arch.cell_delay(dkind, "CLK", out_port);
@@ -1861,18 +1880,21 @@ impl StaEngine {
                             }),
                         );
                     }
-                    continue;
                 }
 
-                // Combinational cell: propagate all active classes from inputs.
+                // Combinational cell (or combinational-through-endpoint inputs such as
+                // `RAM16SDP4`'s async read address `RAD*`): propagate all active classes from inputs.
                 let mut has_net_input = false;
                 updates.clear();
                 for p in &dcell.ports {
                     if p.dir == PortDir::Input
                         && let Signal::Net(in_nid) = p.signal
                     {
-                        has_net_input = true;
                         let in_port = netlist.interner.resolve(p.port);
+                        if is_endpoint && !arch.is_comb_input_on_endpoint(dkind, in_port) {
+                            continue;
+                        }
+                        has_net_input = true;
                         let route_d = self
                             .sink_route_delay_sym
                             .get(&(dcell.id, p.port))
@@ -1920,7 +1942,7 @@ impl StaEngine {
                         }
                     }
                 }
-                if !has_net_input && !constrained_io_nets.contains(&nid) {
+                if !is_endpoint && !has_net_input && !constrained_io_nets.contains(&nid) {
                     let from_matches =
                         compute_from_matches(None, Some(dcell.id), Some(out_port), nid, None);
                     let cid = intern_class(ClassKey {
@@ -2025,7 +2047,9 @@ impl StaEngine {
             for p in &cell.ports {
                 if p.dir == PortDir::Input {
                     let pname = netlist.interner.resolve(p.port);
-                    if arch.is_clock_port(kind, pname) {
+                    if arch.is_clock_port(kind, pname)
+                        || arch.is_comb_input_on_endpoint(kind, pname)
+                    {
                         continue;
                     }
                     if let Signal::Net(nid) = p.signal {
@@ -2650,32 +2674,36 @@ impl StaEngine {
                     && let Some(drv) = &net.driver
                 {
                     let dcell = &netlist.cells[drv.cell.0 as usize];
-                    if !arch.is_timing_endpoint(netlist, dcell) {
-                        let dkind = netlist.interner.resolve(dcell.kind);
-                        let out_port = netlist.interner.resolve(drv.port);
-                        for p in &dcell.ports {
-                            if p.dir == PortDir::Input
-                                && let Signal::Net(in_nid) = p.signal
-                                && class_arrival_get(&net_arrivals[in_nid.0 as usize], cid)
-                                    .is_some_and(|a| a.max.is_some())
-                            {
-                                let in_port = netlist.interner.resolve(p.port);
-                                let cd = i64::from(arch.cell_delay(dkind, in_port, out_port).max.0);
-                                let ikey = (cid, (dcell.id, p.port));
-                                if let Some(br) = best_req {
-                                    let ireq = br.saturating_sub(cd);
-                                    class_sink_req
-                                        .entry(ikey)
-                                        .and_modify(|r| *r = (*r).min(ireq))
-                                        .or_insert(ireq);
-                                }
-                                if let Some(bsr) = best_same_req {
-                                    let ireq = bsr.saturating_sub(cd);
-                                    same_clock_sink_req
-                                        .entry(ikey)
-                                        .and_modify(|r| *r = (*r).min(ireq))
-                                        .or_insert(ireq);
-                                }
+                    let d_is_endpoint = arch.is_timing_endpoint(netlist, dcell);
+                    let dkind = netlist.interner.resolve(dcell.kind);
+                    let out_port = netlist.interner.resolve(drv.port);
+                    for p in &dcell.ports {
+                        if p.dir == PortDir::Input
+                            && let Signal::Net(in_nid) = p.signal
+                            && (!d_is_endpoint
+                                || arch.is_comb_input_on_endpoint(
+                                    dkind,
+                                    netlist.interner.resolve(p.port),
+                                ))
+                            && class_arrival_get(&net_arrivals[in_nid.0 as usize], cid)
+                                .is_some_and(|a| a.max.is_some())
+                        {
+                            let in_port = netlist.interner.resolve(p.port);
+                            let cd = i64::from(arch.cell_delay(dkind, in_port, out_port).max.0);
+                            let ikey = (cid, (dcell.id, p.port));
+                            if let Some(br) = best_req {
+                                let ireq = br.saturating_sub(cd);
+                                class_sink_req
+                                    .entry(ikey)
+                                    .and_modify(|r| *r = (*r).min(ireq))
+                                    .or_insert(ireq);
+                            }
+                            if let Some(bsr) = best_same_req {
+                                let ireq = bsr.saturating_sub(cd);
+                                same_clock_sink_req
+                                    .entry(ikey)
+                                    .and_modify(|r| *r = (*r).min(ireq))
+                                    .or_insert(ireq);
                             }
                         }
                     }
@@ -4725,5 +4753,123 @@ mod tests {
             det.report.sink_criticality.get(&(lut, "I0".into())),
             Some(&1000)
         );
+    }
+
+    #[test]
+    fn async_read_ram_times_rad_to_do_and_write_captures_without_rad_capture() {
+        struct AsyncRamArch;
+        impl Arch for AsyncRamArch {
+            fn name(&self) -> &str {
+                "async_ram"
+            }
+            fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+                matches!(netlist.interner.resolve(cell.kind), "DFF" | "RAM16SDP4")
+            }
+            fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
+                port == "CLK"
+            }
+            fn is_comb_input_on_endpoint(&self, cell_kind: &str, port: &str) -> bool {
+                cell_kind == "RAM16SDP4" && port.starts_with("RAD")
+            }
+            fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
+                if cell_kind == "DFF" && port == "D"
+                    || cell_kind == "RAM16SDP4" && matches!(port, "DI0" | "WAD0" | "WRE")
+                {
+                    DelayPs(150)
+                } else {
+                    DelayPs(0)
+                }
+            }
+            fn cell_delay(&self, cell_kind: &str, in_port: &str, _out_port: &str) -> DelayPair {
+                match (cell_kind, in_port) {
+                    ("DFF", _) => DelayPair::uniform(300),
+                    ("RAM16SDP4", "CLK") => DelayPair::uniform(500),
+                    ("RAM16SDP4", p) if p.starts_with("RAD") => DelayPair::uniform(400),
+                    _ => DelayPair::uniform(100),
+                }
+            }
+            fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
+                MockArch.bel_accepts_cell(bel_kind, cell_kind)
+            }
+        }
+
+        let db = ChipDb::mock_grid(2, 2);
+        let arch = AsyncRamArch;
+        let mut nl = Netlist::new("ram16_sta");
+        let clk = nl.add_net("clk");
+        let addr_q = nl.add_net("addr_q");
+        let ram_do = nl.add_net("ram_do");
+        let data_q = nl.add_net("data_q");
+
+        let addr_ff = nl.add_cell("addr_ff", "DFF");
+        let ram = nl.add_cell("u_ram", "RAM16SDP4");
+        let data_ff = nl.add_cell("data_ff", "DFF");
+
+        nl.connect(addr_ff, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(addr_ff, "Q", PortDir::Output, addr_q).unwrap();
+
+        nl.connect(ram, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(ram, "RAD0_0", PortDir::Input, addr_q).unwrap();
+        nl.connect(ram, "DI0", PortDir::Input, data_q).unwrap();
+        nl.connect(ram, "DO0", PortDir::Output, ram_do).unwrap();
+
+        nl.connect(data_ff, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(data_ff, "D", PortDir::Input, ram_do).unwrap();
+        nl.connect(data_ff, "Q", PortDir::Output, data_q).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        let pr = PlacedRouted::default();
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk\n").unwrap();
+        let mut sta = StaEngine::default();
+        let det = sta
+            .full_analyze_detailed(&db, &arch, &packed, &pr, &sdc, 8)
+            .unwrap();
+
+        // RAD0_0 must NOT be a capture endpoint (neither setup nor hold).
+        assert!(
+            det.details
+                .setup_paths
+                .iter()
+                .chain(&det.details.hold_paths)
+                .all(|p| !p.endpoint_name.contains("RAD")),
+            "RAM16SDP4 RAD must not be a capture endpoint: setup={:?}, hold={:?}",
+            det.details.setup_paths,
+            det.details.hold_paths
+        );
+        // Full path addr_ff.Q (300) -> u_ram.RAD0_0->DO0 (400) -> data_ff.D (setup 150) = 850 ps.
+        // Slack = 10000 - 850 = 9150 ps (beats CLK->DO0 = 500 + 150 = 650 ps).
+        let read_path = det
+            .details
+            .setup_paths
+            .iter()
+            .find(|p| p.endpoint_name == "data_ff/D")
+            .expect("data_ff/D capture path");
+        assert!(
+            read_path
+                .stages
+                .first()
+                .is_some_and(|s| s.cell_name == "addr_ff"),
+            "expected addr_ff startpoint, got {:?}",
+            read_path.stages
+        );
+        assert_eq!(read_path.arrival_ps, 700);
+        assert_eq!(read_path.slack_ps, 9150);
+
+        // Write-side DI0 IS a capture endpoint with 150 ps setup (300 + 150 = 450 -> slack 9550).
+        let write_path = det
+            .details
+            .setup_paths
+            .iter()
+            .find(|p| p.endpoint_name == "u_ram/DI0")
+            .expect("u_ram/DI0 write capture path");
+        assert!(
+            write_path
+                .stages
+                .first()
+                .is_some_and(|s| s.cell_name == "data_ff"),
+            "expected data_ff startpoint, got {:?}",
+            write_path.stages
+        );
+        assert_eq!(write_path.slack_ps, 9550);
     }
 }

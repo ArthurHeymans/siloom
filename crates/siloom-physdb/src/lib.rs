@@ -459,6 +459,12 @@ pub trait Arch: Send + Sync {
     }
     /// Whether `port` on `cell_kind` is a clock pin (not a data capture endpoint).
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool;
+    /// Whether input `port` on a timing-endpoint `cell_kind` (such as `RAM16SDP4`'s
+    /// asynchronous read address `RAD*`) propagates combinationally to its outputs
+    /// rather than acting as a synchronous capture pin.
+    fn is_comb_input_on_endpoint(&self, _cell_kind: &str, _port: &str) -> bool {
+        false
+    }
     /// Optional `(input_port, output_port)` pair if `cell_kind` is a pure
     /// input/clock buffer through which SDC clock constraints propagate.
     fn clock_buffer_ports(&self, _cell_kind: &str) -> Option<(&'static str, &'static str)> {

@@ -2238,3 +2238,114 @@ fn gowin_production_stubs_elaborate_with_frontend() {
             .any(|c| nl.interner.resolve(c.kind) == "rPLL")
     );
 }
+
+#[test]
+fn ram16sdp4_pack_place_legality_and_emit() {
+    let db = GowinDevice::from_gwdb(
+        "DEVICE GW5A-25A P MBGA121N C1/I0 2 2 14 5 0\n\
+         W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\n\
+         W 1 1 X1Y1/A0\nW 1 1 X1Y1/A1\nW 1 1 X1Y1/A2\nW 1 1 X1Y1/A3\n\
+         W 1 1 X1Y1/A4\nW 1 1 X1Y1/A5\nW 1 1 X1Y1/F0\nW 1 1 X1Y1/CLK2\nW 1 1 X1Y1/LSR2\n\
+         W 1 1 X1Y1/F1\n\
+         W 1 0 X1Y0/A0\nW 1 0 X1Y0/F0\n\
+         B 0 0 900 VCC VCC V=0\n\
+         B 0 0 901 GND GND G=1\n\
+         B 1 1 64 RAM16SDP4 RAM16SDP4 RAD0_0=2 RAD0_1=3 RAD0_2=4 RAD0_3=5 WAD0=6 DI0=7 DO0=8 CLK=9 WRE=10\n\
+         B 1 1 0 LUT4 LUT0 I0=2 F=11\n\
+         B 1 0 0 LUT4 LUT0 I0=12 F=13\n",
+    )
+    .unwrap();
+    let cst = GowinCst::default();
+    let packer = GowinPacker {
+        device: &db,
+        cst: &cst,
+    };
+
+    assert!(GowinArch::default().bel_accepts_cell("RAM16SDP4", "RAM16SDP4"));
+    assert!(GowinArch::default().is_clock_port("RAM16SDP4", "CLK"));
+
+    let mut nl = Netlist::new("ram16_test");
+    let (clk, wre, wa0, ra0, di0, do0, lut_o) = (
+        nl.add_net("clk"),
+        nl.add_net("wre"),
+        nl.add_net("wa0"),
+        nl.add_net("ra0"),
+        nl.add_net("di0"),
+        nl.add_net("do0"),
+        nl.add_net("lut_o"),
+    );
+    let r = nl.add_cell("u_ram", "RAM16SDP4");
+    nl.connect(r, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(r, "WRE", PortDir::Input, wre).unwrap();
+    nl.connect(r, "WAD[0]", PortDir::Input, wa0).unwrap();
+    nl.connect(r, "RAD[0]", PortDir::Input, ra0).unwrap();
+    nl.connect(r, "DI[0]", PortDir::Input, di0).unwrap();
+    nl.connect(r, "DO[0]", PortDir::Output, do0).unwrap();
+
+    let l = nl.add_cell("u_lut", "LUT1");
+    nl.cells[l.0 as usize]
+        .params
+        .insert("INIT".into(), "01".into());
+    nl.connect(l, "I0", PortDir::Input, do0).unwrap();
+    nl.connect(l, "F", PortDir::Output, lut_o).unwrap();
+
+    let packed = packer.pack(&nl, &db).expect("pack RAM16SDP4");
+    let ram_id = packed
+        .netlist
+        .cells
+        .iter()
+        .find(|c| c.hier_name == "u_ram")
+        .unwrap()
+        .id;
+    let lut_id = packed
+        .netlist
+        .cells
+        .iter()
+        .find(|c| c.hier_name == "u_lut")
+        .unwrap()
+        .id;
+    // Packed RAM16SDP4 must fan RAD[0] onto RAD0_0..RAD0_3 and default INIT_0..3.
+    let ram_cell = &packed.netlist.cells[ram_id.0 as usize];
+    for i in 0..4 {
+        assert!(
+            ram_cell
+                .ports
+                .iter()
+                .any(|p| packed.netlist.interner.resolve(p.port) == format!("RAD0_{i}")),
+            "expected fanned RAD0_{i}"
+        );
+        assert_eq!(
+            ram_cell
+                .params
+                .get(&format!("INIT_{i}"))
+                .map(String::as_str),
+            Some("0000000000000000")
+        );
+    }
+
+    // Co-locating RAM16SDP4 and LUT4 on the same tile must fail legality.
+    let mut bad_pr = PlacedRouted::default();
+    bad_pr.cell_to_bel.insert(ram_id, BelId(2));
+    bad_pr.cell_to_bel.insert(lut_id, BelId(3));
+    assert!(
+        check_gowin_slice_legality(&db, &packed.netlist, &bad_pr.cell_to_bel).is_err(),
+        "RAM16SDP4 sharing tile with LUT4 must be rejected"
+    );
+
+    // Placing RAM16SDP4 alone on X1Y1 (and LUT on X1Y0) is legal and emits cleanly.
+    let mut pr = PlacedRouted::default();
+    for (&c, &b) in &packed.fixed_bels {
+        pr.cell_to_bel.insert(c, b);
+    }
+    pr.cell_to_bel.insert(ram_id, BelId(2));
+    pr.cell_to_bel.insert(lut_id, BelId(4));
+    check_gowin_slice_legality(&db, &packed.netlist, &pr.cell_to_bel)
+        .expect("standalone RAM16SDP4 is legal");
+    let json_txt = GowinEmitter { device: &db }
+        .emit_config(&db, &packed, &pr)
+        .expect("emit PNR JSON");
+    let v: Value = serde_json::from_str(&json_txt).unwrap();
+    let u_ram = &v["modules"]["ram16_test"]["cells"]["u_ram"];
+    assert_eq!(u_ram["type"], "RAM16SDP4");
+    assert_eq!(u_ram["attributes"]["NEXTPNR_BEL"], "X1Y1/RAM16SDP4");
+}

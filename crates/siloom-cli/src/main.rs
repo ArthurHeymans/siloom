@@ -693,7 +693,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         }
         Some(ap) => {
             let raw = fs::read(&args.db)?;
-            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v11-gw5a-snew-nodes";
+            const GOWIN_IMPORTER_REV: &[u8] = b"gowin-apycula-v12-ram16sdp4";
             let digest = if is_apycula {
                 let mut key = Vec::with_capacity(
                     raw.len() + GOWIN_IMPORTER_REV.len() + family_code.len() + args.part.len() + 3,
@@ -739,13 +739,23 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
     let raw_nl = if let Some(ref jp) = args.json {
         Netlist::from_yosys_json(&fs::read_to_string(jp)?, None)?
     } else {
+        let count_bel_kind = |kind: &str| {
+            (0..view.num_bels())
+                .filter(|&i| view.bel_kind(siloom_physdb::BelId(i as u32)) == Some(kind))
+                .count()
+        };
         let mut fe_opts = siloom_frontend::FrontendOptions {
             lib: gowin_lib.clone(),
             top: args.top.clone(),
             io_buffers: Some(("IBUF".into(), "OBUF".into())),
             iobuf_kind: Some("IOBUF".into()),
             blast_memories_up_to: 256,
-            target: siloom_frontend::TargetCapabilities::all(),
+            target: siloom_frontend::TargetCapabilities {
+                max_dsp_mult9x9: count_bel_kind("MULT9X9"),
+                max_dsp_mult18x18: count_bel_kind("MULT18X18"),
+                infer_ram16: count_bel_kind("RAM16SDP4") > 0,
+                ..siloom_frontend::TargetCapabilities::all()
+            },
             black_box_stubs: siloom_arch_gowin::gowin_primitive_stub_list()
                 .iter()
                 .map(|&(n, s)| (n.to_owned(), s.to_owned()))

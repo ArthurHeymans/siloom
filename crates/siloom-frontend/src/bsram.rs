@@ -59,7 +59,6 @@ pub(crate) struct InferredBsramSlice {
 pub(crate) struct InferredBsram {
     pub mem_id: MemId,
     pub mem_name: String,
-    pub depth: u32,
     /// Physical width slices (1 for narrow memories, multiple for wide memories).
     pub slices: Vec<InferredBsramSlice>,
     /// Optional write port (`None` for initialized read-only synchronous ROMs).
@@ -332,10 +331,161 @@ fn try_infer_one(
     Some(InferredBsram {
         mem_id: mem.id,
         mem_name: mem.name.clone(),
-        depth: mem.depth,
         slices,
         write,
         reads,
         has_init,
     })
+}
+
+/// One asynchronous read port on an inferred Gowin `RAM16SDP4` distributed RAM.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InferredRam16Read {
+    /// The `ValueId` of the `ValueKind::MemRead` node.
+    pub mem_read_vid: ValueId,
+    /// Zero-based read address `ValueId` (4-bit zero-extended on `RAD[3:0]`).
+    pub rd_addr: ValueId,
+}
+
+/// One Gowin `RAM16SDP4` distributed SSRAM plan for a small [`Memory`] (`depth <= 16`).
+#[derive(Debug, Clone)]
+pub(crate) struct InferredRam16 {
+    pub mem_id: MemId,
+    pub mem_name: String,
+    pub width: u32,
+    pub write: InferredWritePort,
+    pub reads: Vec<InferredRam16Read>,
+    pub has_init: bool,
+}
+
+/// Compute backward reachability from primary outputs and `extra_roots` (e.g.
+/// black-box inputs) so dead `ValueKind::MemRead` nodes never allocate physical
+/// `RAM16SDP4` banks.
+fn reachable_values(sv: &SvNetlist, extra_roots: &[ValueId]) -> Vec<bool> {
+    let mut live = vec![false; sv.values.len()];
+    let mut live_state = vec![false; sv.states.len()];
+    let mut live_mem = vec![false; sv.memories.len()];
+    let mut q = std::collections::VecDeque::new();
+    let enqueue = |vid: ValueId, live: &mut [bool], q: &mut std::collections::VecDeque<ValueId>| {
+        let idx = vid.0 as usize;
+        if idx < live.len() && !live[idx] {
+            live[idx] = true;
+            q.push_back(vid);
+        }
+    };
+    for out in &sv.outputs {
+        enqueue(out.value, &mut live, &mut q);
+    }
+    for &r in extra_roots {
+        enqueue(r, &mut live, &mut q);
+    }
+    while let Some(vid) = q.pop_front() {
+        match &sv.values[vid.0 as usize].kind {
+            ValueKind::Op { args, .. } => {
+                for &a in args {
+                    enqueue(a, &mut live, &mut q);
+                }
+            }
+            ValueKind::StateOut(sid) => {
+                let si = sid.0 as usize;
+                if si < live_state.len() && !live_state[si] {
+                    live_state[si] = true;
+                    let st = &sv.states[si];
+                    enqueue(st.next, &mut live, &mut q);
+                    if let Some(clk) = st.clock {
+                        enqueue(clk.signal, &mut live, &mut q);
+                    }
+                    if let Some(ar) = &st.async_reset {
+                        enqueue(ar.signal, &mut live, &mut q);
+                    }
+                }
+            }
+            ValueKind::MemRead { mem, addr } => {
+                enqueue(*addr, &mut live, &mut q);
+                let mi = mem.0 as usize;
+                if mi < live_mem.len() && !live_mem[mi] {
+                    live_mem[mi] = true;
+                    for wp in &sv.memories[mi].writes {
+                        if let Some(clk) = wp.clock {
+                            enqueue(clk.signal, &mut live, &mut q);
+                        }
+                        enqueue(wp.enable, &mut live, &mut q);
+                        enqueue(wp.addr, &mut live, &mut q);
+                        enqueue(wp.data, &mut live, &mut q);
+                    }
+                }
+            }
+            ValueKind::Input(_)
+            | ValueKind::Const(_)
+            | ValueKind::Undriven(_)
+            | ValueKind::Sampled(_) => {}
+        }
+    }
+    live
+}
+
+/// Infer Gowin `RAM16SDP4` distributed SSRAMs from remaining small memories
+/// (`4 <= depth <= 16`, `1 <= width <= 64`, `width * depth >= 32`, 1 rising-edge
+/// write port, `1..=4` live read ports). Memories already claimed by BSRAM inference
+/// are skipped via `excluded`.
+pub(crate) fn analyze_ram16s(
+    sv: &SvNetlist,
+    excluded: &FxHashSet<MemId>,
+    extra_roots: &[ValueId],
+) -> Vec<InferredRam16> {
+    let live = reachable_values(sv, extra_roots);
+    let mut mem_reads: FxHashMap<MemId, Vec<InferredRam16Read>> = FxHashMap::default();
+    for (vi, v) in sv.values.iter().enumerate() {
+        if live[vi]
+            && let ValueKind::MemRead { mem, addr } = v.kind
+        {
+            mem_reads.entry(mem).or_default().push(InferredRam16Read {
+                mem_read_vid: ValueId(vi as u32),
+                rd_addr: addr,
+            });
+        }
+    }
+
+    let mut plans = Vec::new();
+    for mem in &sv.memories {
+        if excluded.contains(&mem.id) {
+            continue;
+        }
+        let total_bits = u64::from(mem.width).saturating_mul(u64::from(mem.depth));
+        if !(4..=16).contains(&mem.depth)
+            || !(1..=64).contains(&mem.width)
+            || total_bits < 32
+            || mem.writes.len() != 1
+        {
+            continue;
+        }
+        let wp = &mem.writes[0];
+        let Some(ClockSpec {
+            signal: wr_clk,
+            edge: Edge::Posedge,
+        }) = wp.clock
+        else {
+            continue;
+        };
+        let Some(reads) = mem_reads.get(&mem.id) else {
+            continue;
+        };
+        if reads.is_empty() || reads.len() > 4 {
+            continue;
+        }
+        plans.push(InferredRam16 {
+            mem_id: mem.id,
+            mem_name: mem.name.clone(),
+            width: mem.width,
+            write: InferredWritePort {
+                wr_clk,
+                wr_en: wp.enable,
+                wr_addr: wp.addr,
+                wr_data: wp.data,
+            },
+            reads: reads.clone(),
+            has_init: !mem.init.is_empty(),
+        });
+    }
+    plans
 }
