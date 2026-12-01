@@ -47,44 +47,38 @@ fn require_real_db() -> bool {
         .unwrap_or(false)
 }
 
-fn find_ice40_chipdb_5k() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_ICE40_CHIPDB") {
+fn find_ice40_chipdb(code: &str, env_var: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(env_var) {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);
         }
     }
+    let file = format!("chipdb-{code}.txt");
     if let Ok(prefix) = std::env::var("ICESTORM_INSTALL_PREFIX") {
-        let pb = PathBuf::from(prefix).join("share/icebox/chipdb-5k.txt");
+        let base = PathBuf::from(prefix);
+        for rel in ["share/icebox", "share/fpga-icestorm/chipdb"] {
+            let pb = base.join(rel).join(&file);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    for dir in ["/usr/share/icebox", "/usr/share/fpga-icestorm/chipdb"] {
+        let pb = PathBuf::from(dir).join(&file);
         if pb.is_file() {
             return Some(pb);
         }
-    }
-    let sys = PathBuf::from("/usr/share/icebox/chipdb-5k.txt");
-    if sys.is_file() {
-        return Some(sys);
     }
     None
 }
 
+fn find_ice40_chipdb_5k() -> Option<PathBuf> {
+    find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB")
+}
+
 fn find_ice40_chipdb_8k() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_ICE40_CHIPDB_8K") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(prefix) = std::env::var("ICESTORM_INSTALL_PREFIX") {
-        let pb = PathBuf::from(prefix).join("share/icebox/chipdb-8k.txt");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    let sys = PathBuf::from("/usr/share/icebox/chipdb-8k.txt");
-    if sys.is_file() {
-        return Some(sys);
-    }
-    None
+    find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K")
 }
 
 fn find_attosoc_dir() -> Option<PathBuf> {

@@ -425,15 +425,21 @@ fn find_ice40_chipdb(code: &str, env_var: &str) -> Option<PathBuf> {
             return Some(pb);
         }
     }
+    let file = format!("chipdb-{code}.txt");
     if let Ok(prefix) = std::env::var("ICESTORM_INSTALL_PREFIX") {
-        let pb = PathBuf::from(prefix).join(format!("share/icebox/chipdb-{code}.txt"));
+        let base = PathBuf::from(prefix);
+        for rel in ["share/icebox", "share/fpga-icestorm/chipdb"] {
+            let pb = base.join(rel).join(&file);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    for dir in ["/usr/share/icebox", "/usr/share/fpga-icestorm/chipdb"] {
+        let pb = PathBuf::from(dir).join(&file);
         if pb.is_file() {
             return Some(pb);
         }
-    }
-    let sys = PathBuf::from(format!("/usr/share/icebox/chipdb-{code}.txt"));
-    if sys.is_file() {
-        return Some(sys);
     }
     None
 }
