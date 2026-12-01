@@ -3,6 +3,7 @@
 pkgs.mkShell {
   buildInputs = with pkgs; [
     icestorm
+    iverilog
     yosys
     nextpnr
     python3Packages.apycula

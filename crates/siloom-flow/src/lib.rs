@@ -4,8 +4,11 @@ pub mod conformance;
 
 use siloom_ir::{NetId, Netlist};
 use siloom_pack::Packer;
-use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted, archcheck};
-use siloom_place::{AnalyticalPlacer, placement_sink_criticality_with_clocks};
+use siloom_physdb::{Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck};
+use siloom_place::{
+    AnalyticalPlacer, placement_sink_criticality_with_clocks_and_delay,
+    placement_worst_reg_period_with_delay,
+};
 use siloom_route::{RouteStats, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use siloom_synth::{
@@ -215,6 +218,7 @@ fn incremental_timing_repair(
     if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
         return Ok((report, 0));
     }
+    let stop_when_met = primary_wns(&report) < 0;
     let mut total_accepted = 0usize;
     for _pass in 0..MAX_PASSES {
         let mut crit_nets: Vec<(u32, NetId)> = report
@@ -260,7 +264,7 @@ fn incremental_timing_repair(
             *pr = cand;
             report = cand_report;
             total_accepted += 1;
-            if primary_wns(&report) >= 0 {
+            if stop_when_met && primary_wns(&report) >= 0 {
                 break;
             }
             continue;
@@ -297,14 +301,70 @@ fn incremental_timing_repair(
                 *pr = single;
                 report = cand_report;
                 pass_accepted += 1;
-                if primary_wns(&report) >= 0 {
+                if stop_when_met && primary_wns(&report) >= 0 {
                     break;
                 }
             }
         }
         total_accepted += pass_accepted;
-        if pass_accepted == 0 || primary_wns(&report) >= 0 {
+        if pass_accepted == 0 || (stop_when_met && primary_wns(&report) >= 0) {
             break;
+        }
+    }
+
+    // Single-branch ripup (`router2::ripup_arc` style) for the top critical
+    // sinks on high-fanout nets (`fanout > MAX_REPAIR_FANOUT`, e.g. `SR`/`CE`)
+    // that were skipped by whole-net repair.
+    let mut hf_sinks: Vec<(u32, NetId, siloom_physdb::WireId)> = Vec::new();
+    for net in &packed.netlist.nets {
+        if net.is_clock || net.users.len() <= MAX_REPAIR_FANOUT {
+            continue;
+        }
+        for u in &net.users {
+            let port = packed.netlist.interner.resolve(u.port);
+            if let Some(&c) = report.sink_criticality.get(&(u.cell, port.to_owned()))
+                && c >= 900
+                && let Some(&bel) = pr.cell_to_bel.get(&u.cell)
+                && let Some(wire) = view.bel_pin_wire(bel, packed.physical_pin(u.cell, port))
+            {
+                hf_sinks.push((c, net.id, wire));
+            }
+        }
+    }
+    hf_sinks.sort_by_key(|&(c, nid, w)| (std::cmp::Reverse(c), nid, w));
+    hf_sinks.dedup_by_key(|&mut (_, nid, w)| (nid, w));
+    for (_, nid, sink_wire) in hf_sinks.into_iter().take(4) {
+        let mut single = pr.clone();
+        if router_ctx
+            .reroute_sink_branch(
+                view,
+                arch,
+                packed,
+                &mut single,
+                nid,
+                sink_wire,
+                &report.net_criticality,
+                &report.sink_criticality,
+                8,
+            )
+            .is_ok()
+            && archcheck(view, arch, packed, &single).is_ok()
+            && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &single, sdc)
+            && td_candidate_better(
+                &cand_report,
+                total_pips(&single),
+                0,
+                &report,
+                total_pips(pr),
+                0,
+            )
+        {
+            *pr = single;
+            report = cand_report;
+            total_accepted += 1;
+            if stop_when_met && primary_wns(&report) >= 0 {
+                break;
+            }
         }
     }
     Ok((report, total_accepted))
@@ -376,7 +436,9 @@ pub fn place_route_and_refine(
 ) -> FlowResult<PnrOutcome> {
     let placer = AnalyticalPlacer::default();
     let parallel = threads > 1;
-    let mut router_ctx = RouterCtx::new_for_arch(view, arch, threads);
+    let delay_table = DelayTable::build_for_arch(view, arch);
+    let mut router_ctx =
+        RouterCtx::new_for_arch_with_delay(view, arch, delay_table.clone(), threads);
     let mut sta = StaEngine::default();
     let mut timings = StageTimings::default();
 
@@ -384,28 +446,93 @@ pub fn place_route_and_refine(
     let clock_periods = siloom_sta::resolve_clock_periods(arch, &best_packed.netlist, sdc);
 
     let t_place = Instant::now();
-    let mut best_state = placer.place_with_options(
-        view,
-        arch,
-        &best_packed,
-        1,
-        &BTreeMap::new(),
-        &clock_periods,
-    )?;
+    let num_seeds = if parallel && effort != Effort::Fast && best_packed.netlist.cells.len() >= 64 {
+        threads.min(4)
+    } else {
+        1
+    };
+    let mut best_state = if num_seeds == 1 {
+        placer.place_with_options_and_delay(
+            view,
+            arch,
+            &best_packed,
+            1,
+            &BTreeMap::new(),
+            &clock_periods,
+            &delay_table,
+        )?
+    } else {
+        let empty_weights = BTreeMap::new();
+        let results: Vec<
+            Result<(u64, siloom_place::PhysState, i32, u64), siloom_place::PlaceError>,
+        > = std::thread::scope(|s| {
+            let handles: Vec<_> = (1..=num_seeds as u64)
+                .map(|seed| {
+                    let placer = &placer;
+                    let packed_ref = &best_packed;
+                    let cp_ref = &clock_periods;
+                    let dt_ref = &delay_table;
+                    let ew_ref = &empty_weights;
+                    s.spawn(move || {
+                        let st = placer.place_with_options_and_delay(
+                            view, arch, packed_ref, seed, ew_ref, cp_ref, dt_ref,
+                        )?;
+                        let worst_reg = placement_worst_reg_period_with_delay(
+                            view, arch, packed_ref, &st, cp_ref, dt_ref,
+                        );
+                        let hpwl = st.hpwl(view, &packed_ref.netlist);
+                        Ok((seed, st, worst_reg, hpwl))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("placement seed worker panicked"))
+                .collect()
+        });
+        let mut ok_seeds: Vec<(u64, siloom_place::PhysState, i32, u64)> =
+            Vec::with_capacity(results.len());
+        for res in results {
+            ok_seeds.push(res?);
+        }
+        let min_hpwl = ok_seeds.iter().map(|s| s.3).min().unwrap_or(0);
+        let hpwl_cap = min_hpwl.saturating_add(min_hpwl / 20);
+        let best_idx = ok_seeds
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &(seed, _, worst_reg, hpwl))| {
+                let over_cap = hpwl > hpwl_cap;
+                (
+                    over_cap,
+                    if worst_reg > 0 { worst_reg } else { i32::MAX },
+                    hpwl,
+                    seed,
+                )
+            })
+            .map(|(i, _)| i)
+            .expect("at least one seed");
+        ok_seeds.swap_remove(best_idx).1
+    };
     let mut best_pr = best_state.to_placed_routed();
     let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
-    let mut preroute_swaps =
-        pre_swapper.assign_pins_preroute(view, arch, &mut best_packed, &best_pr);
+    let mut preroute_swaps = pre_swapper.assign_pins_preroute_with_delay(
+        view,
+        arch,
+        &mut best_packed,
+        &best_pr,
+        &delay_table,
+    );
     let mut best_hpwl = best_state.hpwl(view, &best_packed.netlist);
     timings.place_ms = t_place.elapsed().as_millis();
 
     let t_route = Instant::now();
-    let (raw_net_crit, raw_sink_crit) = placement_sink_criticality_with_clocks(
+    let (raw_net_crit, raw_sink_crit) = placement_sink_criticality_with_clocks_and_delay(
         view,
         arch,
         &best_packed,
         &best_state,
         &clock_periods,
+        &delay_table,
     );
     let init_net_crit: BTreeMap<NetId, u32> = raw_net_crit
         .into_iter()
@@ -475,7 +602,10 @@ pub fn place_route_and_refine(
         } else {
             (initial, 0)
         };
-        if primary_wns(&report) < 0 {
+        let auto_tighten = report.worst_reg_period_ps > 0
+            && !report.net_criticality.is_empty()
+            && best_packed.netlist.cells.len() <= 4000;
+        if primary_wns(&report) < 0 || auto_tighten {
             let mut post_packed = best_packed.clone();
             let mut post_pr = best_pr.clone();
             let mut post_sta = StaEngine::default();
@@ -504,7 +634,7 @@ pub fn place_route_and_refine(
                 best_pr = post_pr;
                 report = post_report;
                 best_pin_swaps += routed_swaps;
-                if primary_wns(&report) < 0 {
+                if primary_wns(&report) < 0 || auto_tighten {
                     let (rep, extra) = incremental_timing_repair(
                         view,
                         arch,
@@ -520,27 +650,38 @@ pub fn place_route_and_refine(
                 }
             }
         }
-        // If still failing timing, run a single closed-loop routed-timing
-        // placement refinement + full TD reroute (evicting non-critical
-        // occupants from contested critical tiles) and accept only on strict gain.
-        if primary_wns(&report) < 0
-            && report.worst_reg_period_ps > 0
-            && !report.net_criticality.is_empty()
-            && let Ok(cand_state) = placer.refine_timing(
+        // Run up to 2 closed-loop routed-timing placement refinement + TD reroute
+        // passes when failing timing or auto-tightening Fmax, accepting only on
+        // strict gain and stopping as soon as a pass stops improving.
+        for refine_round in 0..2u64 {
+            if !((primary_wns(&report) < 0 || auto_tighten)
+                && report.worst_reg_period_ps > 0
+                && !report.net_criticality.is_empty())
+            {
+                break;
+            }
+            let Ok(cand_state) = placer.refine_timing_with_delay(
                 view,
                 arch,
                 &best_packed,
                 &best_state,
-                10,
+                10 + refine_round,
                 &report.net_criticality,
                 &report.sink_criticality,
                 &clock_periods,
-            )
-        {
+                &delay_table,
+            ) else {
+                break;
+            };
             let mut cand_packed = best_packed.clone();
             let mut cand_pr = cand_state.to_placed_routed();
-            let cand_pre_swaps =
-                pin_swapper.assign_pins_preroute(view, arch, &mut cand_packed, &cand_pr);
+            let cand_pre_swaps = pin_swapper.assign_pins_preroute_with_delay(
+                view,
+                arch,
+                &mut cand_packed,
+                &cand_pr,
+                &delay_table,
+            );
             // `assign_pins_preroute` permutes `(cell, I0..I3)` pins, which would
             // invalidate `report.sink_criticality` keys; fall back to real routed
             // `report.net_criticality` when pins changed so no critical sink gets
@@ -642,10 +783,36 @@ pub fn place_route_and_refine(
                         archcheck(view, arch, &cand_packed, &cand_pr).is_ok()
                     };
             }
+            let mut accepted_round = false;
             if routed_ok
-                && let Ok(cand_report) = sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
+                && let Ok(mut cand_report) =
+                    sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
             {
-                let cand_swaps = cand_pre_swaps;
+                // Judge `cand` fairly against `best` (which already received
+                // post-route LUT pin swaps) when `cand` is already competitive.
+                let mut cand_swaps = cand_pre_swaps;
+                let within_strike = report.worst_reg_period_ps > 0
+                    && cand_report.worst_reg_period_ps
+                        <= report.worst_reg_period_ps + (report.worst_reg_period_ps / 8).max(1_000);
+                if best_pin_swaps > 0 && within_strike {
+                    let mut cand_sta = StaEngine::default();
+                    if let Ok(rs) = pin_swapper.run_routed_aware_with_ctx(
+                        view,
+                        arch,
+                        &mut cand_packed,
+                        &mut cand_pr,
+                        sdc,
+                        &mut cand_sta,
+                        &mut router_ctx,
+                    ) && rs > 0
+                        && archcheck(view, arch, &cand_packed, &cand_pr).is_ok()
+                        && let Ok(swapped_rep) =
+                            cand_sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
+                    {
+                        cand_swaps += rs;
+                        cand_report = swapped_rep;
+                    }
+                }
                 let cand_hpwl = cand_state.hpwl(view, &cand_packed.netlist);
                 if td_candidate_better(
                     &cand_report,
@@ -655,14 +822,62 @@ pub fn place_route_and_refine(
                     total_pips(&best_pr),
                     best_hpwl,
                 ) {
+                    best_state = cand_state;
                     best_packed = cand_packed;
                     best_pr = cand_pr;
                     best_hpwl = cand_hpwl;
                     report = cand_report;
                     best_pin_swaps += cand_swaps;
                     td_place = true;
+                    accepted_round = true;
                 }
             }
+            if !accepted_round {
+                break;
+            }
+        }
+        if td_place && (primary_wns(&report) < 0 || auto_tighten) {
+            let mut post_packed = best_packed.clone();
+            let mut post_pr = best_pr.clone();
+            let mut post_sta = StaEngine::default();
+            if let Ok(routed_swaps) = pin_swapper.run_routed_aware_with_ctx(
+                view,
+                arch,
+                &mut post_packed,
+                &mut post_pr,
+                sdc,
+                &mut post_sta,
+                &mut router_ctx,
+            ) && routed_swaps > 0
+                && archcheck(view, arch, &post_packed, &post_pr).is_ok()
+                && let Ok(post_report) =
+                    post_sta.full_analyze(view, arch, &post_packed, &post_pr, sdc)
+                && td_candidate_better(
+                    &post_report,
+                    total_pips(&post_pr),
+                    best_hpwl,
+                    &report,
+                    total_pips(&best_pr),
+                    best_hpwl,
+                )
+            {
+                best_packed = post_packed;
+                best_pr = post_pr;
+                report = post_report;
+                best_pin_swaps += routed_swaps;
+            }
+            let (rep, extra) = incremental_timing_repair(
+                view,
+                arch,
+                &best_packed,
+                &mut best_pr,
+                &mut router_ctx,
+                &mut sta,
+                sdc,
+                report,
+            )?;
+            report = rep;
+            td_passes += extra;
         }
         route_stats = router_ctx.last_stats();
         timings.refine_ms = t_ref.elapsed().as_millis();
@@ -702,7 +917,7 @@ pub fn place_route_and_refine(
 
     if best_report.worst_reg_period_ps > 0 && !best_report.net_criticality.is_empty() {
         for pass in 0..2usize {
-            match placer.refine_timing(
+            match placer.refine_timing_with_delay(
                 view,
                 arch,
                 &best_packed,
@@ -711,6 +926,7 @@ pub fn place_route_and_refine(
                 &best_report.net_criticality,
                 &best_report.sink_criticality,
                 &clock_periods,
+                &delay_table,
             ) {
                 Ok(cand_state) => {
                     let mut cand_packed = best_packed.clone();

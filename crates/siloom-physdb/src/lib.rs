@@ -465,6 +465,25 @@ pub trait Arch: Send + Sync {
     fn is_comb_input_on_endpoint(&self, _cell_kind: &str, _port: &str) -> bool {
         false
     }
+    /// Whether `(in_port -> out_port)` on a timing-endpoint `cell_kind` is a
+    /// purely combinational arc (such as `ICESTORM_LC`'s `I1`/`I2`/`CIN -> COUT`
+    /// when `DFF_ENABLE=1`, or `RAM16SDP4`'s `RAD* -> DO*`).
+    fn is_comb_arc_on_endpoint(&self, cell_kind: &str, in_port: &str, _out_port: &str) -> bool {
+        self.is_comb_input_on_endpoint(cell_kind, in_port)
+    }
+    /// Whether output `out_port` on a timing-endpoint `cell_kind` is purely
+    /// combinational (not launched from the cell's clock pin, e.g. `ICESTORM_LC`
+    /// `COUT` and `LO` when `DFF_ENABLE=1`).
+    fn is_comb_output_on_endpoint(&self, _cell_kind: &str, _out_port: &str) -> bool {
+        false
+    }
+    /// Whether pre-route pin assignment and multi-target free-pin routing are
+    /// safe for `cell_kind`. Return `false` on architectures with asymmetric
+    /// local switchbox pin access (e.g. iCE40 `ICESTORM_LC`) so pin swapping
+    /// runs only post-route with routed rollback.
+    fn allow_preroute_pin_swap(&self, _cell_kind: &str) -> bool {
+        true
+    }
     /// Optional `(input_port, output_port)` pair if `cell_kind` is a pure
     /// input/clock buffer through which SDC clock constraints propagate.
     fn clock_buffer_ports(&self, _cell_kind: &str) -> Option<(&'static str, &'static str)> {
@@ -1007,9 +1026,42 @@ impl DelayTable {
         let stride = max_dx + 1;
         let grid_len = stride * (max_dy + 1);
         let mut raw_min = vec![i32::MAX; grid_len];
+        let mut sink_min = vec![i32::MAX; grid_len];
         let mut first_hop = i32::MAX;
 
         let num_wires = db.num_wires();
+        let mut is_sink_pin = vec![false; num_wires];
+        for bi in 0..db.num_bels() {
+            let bel = BelId(bi as u32);
+            let Some(kind) = db.bel_kind(bel) else {
+                continue;
+            };
+            let is_logic = if let Some(a) = arch {
+                a.delay_seed_pin(kind).is_some()
+            } else {
+                matches!(
+                    kind,
+                    "LUT4"
+                        | "LUT6"
+                        | "LUT"
+                        | "LUT1"
+                        | "LUT2"
+                        | "LUT3"
+                        | "ICESTORM_LC"
+                        | "TRELLIS_SLICE"
+                )
+            };
+            if !is_logic {
+                continue;
+            }
+            for pin in ["I0", "I1", "I2", "I3", "A", "B", "C", "D"] {
+                if let Some(w) = db.bel_pin_wire(bel, pin)
+                    && (w.0 as usize) < num_wires
+                {
+                    is_sink_pin[w.0 as usize] = true;
+                }
+            }
+        }
         let mut dist = vec![i32::MAX; num_wires];
         let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<i32>, WireId)> =
             std::collections::BinaryHeap::new();
@@ -1026,9 +1078,12 @@ impl DelayTable {
                     let dx = usize::from(uc.x.abs_diff(seed_coord.x));
                     let dy = usize::from(uc.y.abs_diff(seed_coord.y));
                     if dx <= max_dx && dy <= max_dy {
-                        let slot = &mut raw_min[dy * stride + dx];
-                        if d < *slot {
-                            *slot = d;
+                        let idx = dy * stride + dx;
+                        if d < raw_min[idx] {
+                            raw_min[idx] = d;
+                        }
+                        if is_sink_pin[u.0 as usize] && d < sink_min[idx] {
+                            sink_min[idx] = d;
                         }
                     }
                 }
@@ -1069,9 +1124,12 @@ impl DelayTable {
                     let dx = usize::from(uc.x.abs_diff(seed_coord.x));
                     let dy = usize::from(uc.y.abs_diff(seed_coord.y));
                     if dx <= max_dx && dy <= max_dy {
-                        let slot = &mut raw_min[dy * stride + dx];
-                        if d < *slot {
-                            *slot = d;
+                        let idx = dy * stride + dx;
+                        if d < raw_min[idx] {
+                            raw_min[idx] = d;
+                        }
+                        if is_sink_pin[u.0 as usize] && d < sink_min[idx] {
+                            sink_min[idx] = d;
                         }
                     }
                 }
@@ -1150,13 +1208,17 @@ impl DelayTable {
             }
         }
 
-        // Build `est_ps` (BEL-to-BEL) and strictly monotonic `lookahead_ps` (admissible lower bound).
+        // Build `est_ps` (BEL-output-to-BEL-input when available, capturing real
+        // local-vs-span4 step delays) and strictly monotonic `lookahead_ps`
+        // (admissible lower bound from `raw_min`).
         let mut est_ps = vec![0i32; grid_len];
         let mut lookahead_ps = vec![0i32; grid_len];
         for dy in 0..=max_dy {
             for dx in 0..=max_dx {
                 let idx = dy * stride + dx;
-                est_ps[idx] = if dx == 0 && dy == 0 {
+                est_ps[idx] = if sink_min[idx] < i32::MAX {
+                    sink_min[idx]
+                } else if dx == 0 && dy == 0 {
                     filled[0]
                 } else {
                     filled[idx].saturating_add(first_hop)

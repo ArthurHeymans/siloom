@@ -307,10 +307,11 @@ impl StaEngine {
         let out_port = netlist.interner.resolve(drv.port);
 
         let is_endpoint = arch.is_timing_endpoint(netlist, cell);
+        let is_seq_launch = is_endpoint && !arch.is_comb_output_on_endpoint(kind, out_port);
         let mut best_max = 0i32;
         let mut best_min = i32::MAX;
         let mut has_input = false;
-        if is_endpoint {
+        if is_seq_launch {
             let clk_cd = arch.cell_delay(kind, "CLK", out_port);
             best_max = clk_cd.max.0;
             best_min = clk_cd.min.0;
@@ -321,7 +322,7 @@ impl StaEngine {
                 && let Signal::Net(_) = p.signal
             {
                 let in_port = netlist.interner.resolve(p.port);
-                if is_endpoint && !arch.is_comb_input_on_endpoint(kind, in_port) {
+                if is_endpoint && !arch.is_comb_arc_on_endpoint(kind, in_port, out_port) {
                     continue;
                 }
                 has_input = true;
@@ -369,15 +370,20 @@ impl StaEngine {
                 let cell = &netlist.cells[user.cell.0 as usize];
                 let kind = netlist.interner.resolve(cell.kind);
                 let uport = netlist.interner.resolve(user.port);
-                if arch.is_timing_endpoint(netlist, cell)
-                    && !arch.is_comb_input_on_endpoint(kind, uport)
-                {
-                    continue;
-                }
+                let is_ep = arch.is_timing_endpoint(netlist, cell);
                 for p in &cell.ports {
                     if p.dir == PortDir::Output
                         && let Signal::Net(out_net) = p.signal
                     {
+                        if is_ep
+                            && !arch.is_comb_arc_on_endpoint(
+                                kind,
+                                uport,
+                                netlist.interner.resolve(p.port),
+                            )
+                        {
+                            continue;
+                        }
                         let oi = out_net.0 as usize;
                         if !in_cone[oi] {
                             in_cone[oi] = true;
@@ -397,16 +403,21 @@ impl StaEngine {
                 let cell = &netlist.cells[user.cell.0 as usize];
                 let kind = netlist.interner.resolve(cell.kind);
                 let uport = netlist.interner.resolve(user.port);
-                if arch.is_timing_endpoint(netlist, cell)
-                    && !arch.is_comb_input_on_endpoint(kind, uport)
-                {
-                    continue;
-                }
+                let is_ep = arch.is_timing_endpoint(netlist, cell);
                 for p in &cell.ports {
                     if p.dir == PortDir::Output
                         && let Signal::Net(out_net) = p.signal
                         && in_cone[out_net.0 as usize]
                     {
+                        if is_ep
+                            && !arch.is_comb_arc_on_endpoint(
+                                kind,
+                                uport,
+                                netlist.interner.resolve(p.port),
+                            )
+                        {
+                            continue;
+                        }
                         edges.entry(nid).or_default().push(out_net);
                         indegree[out_net.0 as usize] += 1;
                     }
@@ -1508,15 +1519,20 @@ impl StaEngine {
                 let ucell = &netlist.cells[u.cell.0 as usize];
                 let ukind = netlist.interner.resolve(ucell.kind);
                 let uport = netlist.interner.resolve(u.port);
-                if arch.is_timing_endpoint(netlist, ucell)
-                    && !arch.is_comb_input_on_endpoint(ukind, uport)
-                {
-                    continue;
-                }
+                let is_ep = arch.is_timing_endpoint(netlist, ucell);
                 for p in &ucell.ports {
                     if p.dir == PortDir::Output
                         && let Signal::Net(on) = p.signal
                     {
+                        if is_ep
+                            && !arch.is_comb_arc_on_endpoint(
+                                ukind,
+                                uport,
+                                netlist.interner.resolve(p.port),
+                            )
+                        {
+                            continue;
+                        }
                         net_succs[net.id.0 as usize].push(on);
                         indeg[on.0 as usize] += 1;
                     }
@@ -1816,7 +1832,7 @@ impl StaEngine {
                 let dkind = netlist.interner.resolve(dcell.kind);
                 let out_port = netlist.interner.resolve(drv.port);
                 let is_endpoint = arch.is_timing_endpoint(netlist, dcell);
-                if is_endpoint {
+                if is_endpoint && !arch.is_comb_output_on_endpoint(dkind, out_port) {
                     if !arch.is_io_endpoint(netlist, dcell) {
                         let clk_info = cell_pin_clock_info(dcell, out_port);
                         let cd = arch.cell_delay(dkind, "CLK", out_port);
@@ -1891,7 +1907,7 @@ impl StaEngine {
                         && let Signal::Net(in_nid) = p.signal
                     {
                         let in_port = netlist.interner.resolve(p.port);
-                        if is_endpoint && !arch.is_comb_input_on_endpoint(dkind, in_port) {
+                        if is_endpoint && !arch.is_comb_arc_on_endpoint(dkind, in_port, out_port) {
                             continue;
                         }
                         has_net_input = true;
@@ -2681,9 +2697,10 @@ impl StaEngine {
                         if p.dir == PortDir::Input
                             && let Signal::Net(in_nid) = p.signal
                             && (!d_is_endpoint
-                                || arch.is_comb_input_on_endpoint(
+                                || arch.is_comb_arc_on_endpoint(
                                     dkind,
                                     netlist.interner.resolve(p.port),
+                                    out_port,
                                 ))
                             && class_arrival_get(&net_arrivals[in_nid.0 as usize], cid)
                                 .is_some_and(|a| a.max.is_some())
@@ -4871,5 +4888,124 @@ mod tests {
             write_path.stages
         );
         assert_eq!(write_path.slack_ps, 9550);
+    }
+
+    #[test]
+    fn deterministic_fuzz_incremental_sta_matches_full_analyze() {
+        let db = ChipDb::mock_grid(8, 8);
+        let arch = MockArch;
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+
+        let mut rng: u64 = 0x51a0_0f00_d123_4567;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+
+        for seed in 0..25u32 {
+            let mut nl = Netlist::new(format!("sta_fuzz_{seed}"));
+            let clk = nl.add_net("clk");
+            let n_launch = 2 + (next_u64(&mut rng) as usize % 3);
+            let layers = 2 + (next_u64(&mut rng) as usize % 4);
+            let width = 3 + (next_u64(&mut rng) as usize % 4);
+
+            let mut avail_nets = Vec::new();
+            for i in 0..n_launch {
+                let ff = nl.add_cell(format!("src_{i}"), "DFF");
+                let q = nl.add_net(format!("q_{i}"));
+                nl.connect(ff, "CLK", PortDir::Input, clk).unwrap();
+                nl.connect(ff, "Q", PortDir::Output, q).unwrap();
+                avail_nets.push(q);
+            }
+
+            let mut lut_idx = 0usize;
+            for _layer in 0..layers {
+                let mut next_layer = Vec::new();
+                for _w in 0..width {
+                    let lut = nl.add_cell(format!("l_{lut_idx}"), "LUT4");
+                    let out = nl.add_net(format!("n_{lut_idx}"));
+                    lut_idx += 1;
+                    let arity = 1 + (next_u64(&mut rng) as usize % 4);
+                    let mut used = Vec::new();
+                    for p in 0..arity {
+                        let pick = avail_nets[next_u64(&mut rng) as usize % avail_nets.len()];
+                        if !used.contains(&pick) {
+                            used.push(pick);
+                            nl.connect(lut, &format!("I{p}"), PortDir::Input, pick)
+                                .unwrap();
+                        }
+                    }
+                    nl.connect(lut, "F", PortDir::Output, out).unwrap();
+                    next_layer.push(out);
+                }
+                avail_nets.extend(next_layer);
+            }
+
+            for i in 0..n_launch {
+                let dst = nl.add_cell(format!("dst_{i}"), "DFF");
+                let pick = avail_nets[next_u64(&mut rng) as usize % avail_nets.len()];
+                nl.connect(dst, "CLK", PortDir::Input, clk).unwrap();
+                nl.connect(dst, "D", PortDir::Input, pick).unwrap();
+            }
+
+            let packed = PackedDesign::from_netlist(nl);
+            let mut pr = PlacedRouted::default();
+            let all_pips: Vec<siloom_physdb::PipId> = (0..db.pips.len().min(64))
+                .map(|i| siloom_physdb::PipId(i as u32))
+                .collect();
+            for net in &packed.netlist.nets {
+                if net.id == clk {
+                    continue;
+                }
+                let k = (next_u64(&mut rng) as usize) % 4;
+                if k > 0 {
+                    let mut pips = Vec::with_capacity(k);
+                    for _ in 0..k {
+                        pips.push(all_pips[next_u64(&mut rng) as usize % all_pips.len()]);
+                    }
+                    pr.net_pips.insert(net.id, pips);
+                }
+            }
+
+            let mut sta = StaEngine::default();
+            let _base = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+
+            // Apply 8 random single/multi-net route mutations and verify incremental == fresh full.
+            let data_nets: Vec<NetId> = packed
+                .netlist
+                .nets
+                .iter()
+                .map(|n| n.id)
+                .filter(|&id| id != clk)
+                .collect();
+            for m in 0..8usize {
+                let mut dirty = Vec::new();
+                let count = 1 + (next_u64(&mut rng) as usize % 3).min(data_nets.len());
+                for _ in 0..count {
+                    let nid = data_nets[next_u64(&mut rng) as usize % data_nets.len()];
+                    let k = (next_u64(&mut rng) as usize) % 5;
+                    if k == 0 {
+                        pr.net_pips.remove(&nid);
+                    } else {
+                        let pips: Vec<siloom_physdb::PipId> = (0..k)
+                            .map(|_| all_pips[next_u64(&mut rng) as usize % all_pips.len()])
+                            .collect();
+                        pr.net_pips.insert(nid, pips);
+                    }
+                    dirty.push(nid);
+                }
+                let inc = sta
+                    .incremental_update(&db, &arch, &packed, &pr, &sdc, &dirty)
+                    .unwrap();
+                let mut fresh = StaEngine::default();
+                let full = fresh.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+                assert_eq!(
+                    inc, full,
+                    "incremental STA diverged from fresh full_analyze on seed={seed} mut={m}"
+                );
+            }
+        }
     }
 }

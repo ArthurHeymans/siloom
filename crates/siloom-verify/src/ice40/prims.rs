@@ -92,6 +92,27 @@ fn check_allowed_ports(nl: &Netlist, cell: &Cell, allowed: &[&str]) -> Result<()
     Ok(())
 }
 
+fn classify_generic_dff_for_ice40(
+    kind: &str,
+) -> Option<(SbDffInfo, &'static str, &'static str, &'static str)> {
+    let (sb_kind, sr_pin) = match kind {
+        "DFF" => ("SB_DFF", "R"),
+        "DFFN" => ("SB_DFFN", "R"),
+        "DFFE" => ("SB_DFFE", "R"),
+        "DFFNE" => ("SB_DFFNE", "R"),
+        "DFFC" => ("SB_DFFR", "CLEAR"),
+        "DFFP" => ("SB_DFFS", "PRESET"),
+        "DFFNC" => ("SB_DFFNR", "CLEAR"),
+        "DFFNP" => ("SB_DFFNS", "PRESET"),
+        "DFFR" => ("SB_DFFSR", "RESET"),
+        "DFFS" => ("SB_DFFSS", "SET"),
+        "DFFNR" => ("SB_DFFNSR", "RESET"),
+        "DFFNS" => ("SB_DFFNSS", "SET"),
+        _ => return None,
+    };
+    Some((classify_sb_dff(sb_kind)?, "CLK", "CE", sr_pin))
+}
+
 /// Lower a pre-PnR iCE40 [`Netlist`] into canonical form (`LUT1..4` + `CANON_DFF`).
 ///
 /// Fails closed on any unsupported primitive, parameter, constant (`X`/`Z`),
@@ -175,6 +196,45 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
         let kind = reference.interner.resolve(cell.kind);
         match kind {
             "VCC" | "GND" => {}
+            "LUT1" | "LUT2" | "LUT3" | "LUT4" => {
+                let arity = match kind {
+                    "LUT1" => 1,
+                    "LUT2" => 2,
+                    "LUT3" => 3,
+                    _ => 4,
+                };
+                let allowed: &[&str] = match arity {
+                    1 => &["I0", "F"],
+                    2 => &["I0", "I1", "F"],
+                    3 => &["I0", "I1", "I2", "F"],
+                    _ => &["I0", "I1", "I2", "I3", "F"],
+                };
+                check_allowed_ports(reference, cell, allowed)?;
+                if cell.params.len() != 1 || !cell.params.contains_key("INIT") {
+                    return Err(VerifyError::Unsupported(format!(
+                        "{kind} `{}` has unsupported parameters: {:?}",
+                        cell.hier_name,
+                        cell.params.keys().collect::<Vec<_>>()
+                    )));
+                }
+                let raw_init = &cell.params["INIT"];
+                let table = parse_flex_init(raw_init, arity).ok_or_else(|| {
+                    VerifyError::Decode(format!(
+                        "{kind} `{}` has invalid INIT `{raw_init}`",
+                        cell.hier_name
+                    ))
+                })?;
+                let mut ins = Vec::with_capacity(arity);
+                for idx in 0..arity {
+                    let pname = ["I0", "I1", "I2", "I3"][idx];
+                    ins.push(map_sig(find_port(reference, cell, pname, PortDir::Input)?)?);
+                }
+                let out = map_out_net(
+                    find_port(reference, cell, "F", PortDir::Output)?,
+                    &cell.hier_name,
+                )?;
+                builder.add_lut_to(cell.hier_name.clone(), &ins, table, out)?;
+            }
             "SB_LUT4" => {
                 check_allowed_ports(reference, cell, &["I0", "I1", "I2", "I3", "O"])?;
                 if cell.params.len() != 1 || !cell.params.contains_key("LUT_INIT") {
@@ -217,6 +277,42 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     &cell.hier_name,
                 )?;
                 builder.add_maj3_to(cell.hier_name.clone(), i0, i1, ci, co)?;
+            }
+            "ALU" => {
+                check_allowed_ports(reference, cell, &["I0", "I1", "I3", "CIN", "SUM", "COUT"])?;
+                let mode = cell
+                    .params
+                    .get("ALU_MODE")
+                    .map(String::as_str)
+                    .unwrap_or("0");
+                if mode != "0" && mode != "1" {
+                    return Err(VerifyError::Unsupported(format!(
+                        "ALU `{}` has unsupported ALU_MODE `{mode}`",
+                        cell.hier_name
+                    )));
+                }
+                let i0 = map_sig(find_port(reference, cell, "I0", PortDir::Input)?)?;
+                let mut i1 = map_sig(find_port(reference, cell, "I1", PortDir::Input)?)?;
+                if mode == "1" {
+                    let inv_net = builder.add_net(format!("{}$inv_i1", cell.hier_name));
+                    builder.add_lut_to(format!("{}$inv", cell.hier_name), &[i1], 0b01, inv_net)?;
+                    i1 = Signal::Net(inv_net);
+                }
+                let cin = map_sig(find_port(reference, cell, "CIN", PortDir::Input)?)?;
+                if let Ok(sum_sig) = find_port(reference, cell, "SUM", PortDir::Output) {
+                    let sum = map_out_net(sum_sig, &cell.hier_name)?;
+                    // I0 ^ I1 ^ CIN = 0b1001_0110
+                    builder.add_lut_to(
+                        format!("{}$sum", cell.hier_name),
+                        &[i0, i1, cin],
+                        0b1001_0110,
+                        sum,
+                    )?;
+                }
+                if let Ok(cout_sig) = find_port(reference, cell, "COUT", PortDir::Output) {
+                    let cout = map_out_net(cout_sig, &cell.hier_name)?;
+                    builder.add_maj3_to(format!("{}$co", cell.hier_name), i0, i1, cin, cout)?;
+                }
             }
             "SB_GB" => {
                 check_allowed_ports(
@@ -294,6 +390,78 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     other => other,
                 };
 
+                builder.add_canon_dff(CanonDffSpec {
+                    hier_name: cell.hier_name.clone(),
+                    q_net,
+                    d,
+                    clk,
+                    neg_clk: info.neg_clk,
+                    ce,
+                    sr,
+                    sr_val: info.sr_val,
+                    async_sr: info.async_sr,
+                    sync_priority: SyncPriority::CeGatesSr,
+                    init_val: false,
+                })?;
+            }
+            _ if classify_generic_dff_for_ice40(kind).is_some() => {
+                let (info, clk_pin, ce_pin, sr_pin) =
+                    classify_generic_dff_for_ice40(kind).expect("checked above");
+                if !cell.params.is_empty() {
+                    return Err(VerifyError::Unsupported(format!(
+                        "{kind} `{}` has unexpected parameters",
+                        cell.hier_name
+                    )));
+                }
+                if let Some(init_attr) = cell.attrs.get("init")
+                    && init_attr.trim() != "0"
+                {
+                    return Err(VerifyError::Unsupported(format!(
+                        "{kind} `{}` requests non-zero init `{init_attr}` (iCE40 powers up to 0)",
+                        cell.hier_name
+                    )));
+                }
+                let mut allowed = vec!["D", clk_pin, "Q"];
+                if info.has_en {
+                    allowed.push(ce_pin);
+                }
+                if info.has_sr {
+                    allowed.push(sr_pin);
+                }
+                check_allowed_ports(reference, cell, &allowed)?;
+
+                let d = map_sig(find_port(reference, cell, "D", PortDir::Input)?)?;
+                let clk = map_sig(find_port(reference, cell, clk_pin, PortDir::Input)?)?;
+                let q_net = map_out_net(
+                    find_port(reference, cell, "Q", PortDir::Output)?,
+                    &cell.hier_name,
+                )?;
+                let ce = if info.has_en {
+                    match Some(map_sig(find_port(
+                        reference,
+                        cell,
+                        ce_pin,
+                        PortDir::Input,
+                    )?)?) {
+                        Some(Signal::Const(ConstBit::One)) => None,
+                        other => other,
+                    }
+                } else {
+                    None
+                };
+                let sr = if info.has_sr {
+                    match Some(map_sig(find_port(
+                        reference,
+                        cell,
+                        sr_pin,
+                        PortDir::Input,
+                    )?)?) {
+                        Some(Signal::Const(ConstBit::Zero)) => None,
+                        other => other,
+                    }
+                } else {
+                    None
+                };
                 builder.add_canon_dff(CanonDffSpec {
                     hier_name: cell.hier_name.clone(),
                     q_net,

@@ -93,23 +93,61 @@ impl AnalyticalPlacer {
         net_weights: &BTreeMap<NetId, u32>,
         clock_periods: &BTreeMap<NetId, i32>,
     ) -> Result<PhysState, PlaceError> {
-        let ctx = PlacementCtx::new(db, arch, packed);
         let delay_table = DelayTable::build_for_arch(db, arch);
+        self.place_with_options_and_delay(
+            db,
+            arch,
+            packed,
+            seed,
+            net_weights,
+            clock_periods,
+            &delay_table,
+        )
+    }
+
+    /// Like [`Self::place_with_options`], reusing a prebuilt [`DelayTable`] so
+    /// multi-seed runs and flow passes avoid repeating the device delay BFS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_with_options_and_delay(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        seed: u64,
+        net_weights: &BTreeMap<NetId, u32>,
+        clock_periods: &BTreeMap<NetId, i32>,
+        delay_table: &DelayTable,
+    ) -> Result<PhysState, PlaceError> {
+        let ctx = PlacementCtx::new(db, arch, packed);
         let pt = timing::PlacementTiming::with_clock_periods_and_delay(
             arch,
             &packed.netlist,
             clock_periods,
-            delay_table,
+            delay_table.clone(),
         );
         let nets = global::SteeringNets::new(arch, &packed.netlist, net_weights);
-        let positions = global::relax(
-            &ctx,
-            &nets,
-            self.iterations,
-            net_weights.is_empty().then_some(&pt),
-        );
-        let mut state = ctx.legalize(Some(&positions))?;
-        refine::RelocCtx::new(&ctx, &nets).run(
+        let timing_opt = net_weights.is_empty().then_some(&pt);
+        let positions = global::relax(&ctx, &nets, self.iterations, timing_opt, seed, None, None);
+        let mut state = if self.iterations > 0
+            && let Some(mut macro_state) = ctx.legalize_macros(&positions)?
+        {
+            let stage2_pos = global::relax(
+                &ctx,
+                &nets,
+                (self.iterations / 2).max(10),
+                timing_opt,
+                seed,
+                Some(&macro_state),
+                Some(&positions),
+            );
+            match ctx.legalize_remaining(&mut macro_state, &stage2_pos) {
+                Ok(()) => macro_state,
+                Err(_) => ctx.legalize(Some(&stage2_pos))?,
+            }
+        } else {
+            ctx.legalize(Some(&positions))?
+        };
+        refine::RelocCtx::new(&ctx, &nets, delay_table.clone()).run(
             &mut state,
             self.anneal_moves_per_unit,
             self.refine_passes,
@@ -135,13 +173,40 @@ impl AnalyticalPlacer {
         sink_crits: &BTreeMap<(CellId, String), u32>,
         clock_periods: &BTreeMap<NetId, i32>,
     ) -> Result<PhysState, PlaceError> {
-        let ctx = PlacementCtx::new(db, arch, packed);
         let delay_table = DelayTable::build_for_arch(db, arch);
+        self.refine_timing_with_delay(
+            db,
+            arch,
+            packed,
+            state,
+            seed,
+            net_crits,
+            sink_crits,
+            clock_periods,
+            &delay_table,
+        )
+    }
+
+    /// Like [`Self::refine_timing`], reusing a prebuilt [`DelayTable`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_timing_with_delay(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        state: &PhysState,
+        seed: u64,
+        net_crits: &BTreeMap<NetId, u32>,
+        sink_crits: &BTreeMap<(CellId, String), u32>,
+        clock_periods: &BTreeMap<NetId, i32>,
+        delay_table: &DelayTable,
+    ) -> Result<PhysState, PlaceError> {
+        let ctx = PlacementCtx::new(db, arch, packed);
         let pt = timing::PlacementTiming::with_clock_periods_and_delay(
             arch,
             &packed.netlist,
             clock_periods,
-            delay_table,
+            delay_table.clone(),
         );
         let nets = global::SteeringNets::new(arch, &packed.netlist, net_crits);
         // Extract per-edge critical pairs `(drv_cell, sink_cell, crit)` directly
@@ -164,7 +229,7 @@ impl AnalyticalPlacer {
             }
         }
         let mut refined = state.clone();
-        refine::RelocCtx::new(&ctx, &nets).run_incremental_timing(
+        refine::RelocCtx::new(&ctx, &nets, delay_table.clone()).run_incremental_timing(
             &mut refined,
             seed,
             &pt,
@@ -224,17 +289,63 @@ pub fn placement_sink_criticality_with_clocks(
     BTreeMap<NetId, u32>,
     BTreeMap<(siloom_ir::CellId, String), u32>,
 ) {
+    let delay_table = DelayTable::build_for_arch(db, arch);
+    placement_sink_criticality_with_clocks_and_delay(
+        db,
+        arch,
+        packed,
+        state,
+        clock_periods,
+        &delay_table,
+    )
+}
+
+/// Like [`placement_sink_criticality_with_clocks`], reusing a prebuilt [`DelayTable`].
+#[allow(clippy::type_complexity)]
+pub fn placement_sink_criticality_with_clocks_and_delay(
+    db: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: &PackedDesign,
+    state: &PhysState,
+    clock_periods: &BTreeMap<NetId, i32>,
+    delay_table: &DelayTable,
+) -> (
+    BTreeMap<NetId, u32>,
+    BTreeMap<(siloom_ir::CellId, String), u32>,
+) {
     let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
         .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
         .collect();
-    let delay_table = DelayTable::build_for_arch(db, arch);
     timing::PlacementTiming::with_clock_periods_and_delay(
         arch,
         &packed.netlist,
         clock_periods,
-        delay_table,
+        delay_table.clone(),
     )
     .placement_criticality_with_sinks(state, &coords)
+}
+
+/// Fast O(V + E) placement-estimated worst register-to-register path delay (ps)
+/// for ranking multi-seed placements before routing.
+pub fn placement_worst_reg_period_with_delay(
+    db: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: &PackedDesign,
+    state: &PhysState,
+    clock_periods: &BTreeMap<NetId, i32>,
+    delay_table: &DelayTable,
+) -> i32 {
+    let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
+        .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
+        .collect();
+    let pt = timing::PlacementTiming::with_clock_periods_and_delay(
+        arch,
+        &packed.netlist,
+        clock_periods,
+        delay_table.clone(),
+    );
+    let (_, _, snap) = pt.placement_critical_edges_with_snapshot(state, &coords, 1000);
+    snap.worst_reg
 }
 
 impl Placer for AnalyticalPlacer {

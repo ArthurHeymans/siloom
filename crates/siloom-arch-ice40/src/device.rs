@@ -114,6 +114,8 @@ enum WireClass {
     Span12,
     Local,
     LcIn,
+    CarryOut,
+    CarryInMux,
     Clk,
     IpClk,
     Cen,
@@ -164,6 +166,10 @@ impl WireClass {
             || name == "ram/WE"
         {
             Self::Sr
+        } else if name == "carry_in_mux" {
+            Self::CarryInMux
+        } else if name == "carry_in" || (name.starts_with("lutff_") && name.ends_with("/cout")) {
+            Self::CarryOut
         } else if (name.starts_with("lutff_") && name.contains("/in_"))
             || name.starts_with("ram/MASK_")
             || name.starts_with("ram/RADDR_")
@@ -187,12 +193,13 @@ impl WireClass {
             Self::Span4H | Self::Span4V => 2,
             Self::Span12 => 3,
             Self::LcIn | Self::IoOut => 4,
-            Self::Cen | Self::Sr => 5,
-            Self::IpClk => 6,
-            Self::Clk => 7,
-            Self::Fabout => 8,
-            Self::Glb2Local => 9,
-            Self::Global => 10,
+            Self::CarryOut | Self::CarryInMux => 5,
+            Self::Cen | Self::Sr => 6,
+            Self::IpClk => 7,
+            Self::Clk => 8,
+            Self::Fabout => 9,
+            Self::Glb2Local => 10,
+            Self::Global => 11,
         }
     }
 }
@@ -907,6 +914,9 @@ impl Ice40Device {
                     let delay_ps = match (src_cls, dst_cls) {
                         (_, WireClass::Fabout | WireClass::IpClk) => 0,
                         (WireClass::Global, WireClass::Glb2Local) => 0,
+                        (WireClass::CarryOut, WireClass::LcIn | WireClass::CarryOut) => 0,
+                        (WireClass::CarryInMux, WireClass::LcIn) => 0,
+                        (WireClass::CarryOut, WireClass::CarryInMux) => timing.pip_carry_in_mux,
                         (WireClass::Span12, WireClass::Span4H | WireClass::Span4V) => {
                             timing.pip_sp12_to_4
                         }

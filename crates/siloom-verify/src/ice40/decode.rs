@@ -151,6 +151,27 @@ pub fn decode_asc(
         .get(package)
         .ok_or_else(|| VerifyError::Decode(format!("package `{package}` not found in chipdb")))?;
 
+    // Validate all `.extra_bit` entries fail-closed: only `padin_glb_netwk.<g>`
+    // (hardwired global-buffer pad-in) is supported here.
+    let mut active_padin_glbs: BTreeSet<u8> = BTreeSet::new();
+    for &eb in &asc.extra_bits {
+        let Some(name) = db.extra_bits.get(&eb) else {
+            return Err(VerifyError::Unsupported(format!(
+                ".asc contains unknown .extra_bit {} {} {}",
+                eb.0, eb.1, eb.2
+            )));
+        };
+        if let Some(rest) = name.strip_prefix("padin_glb_netwk.")
+            && let Ok(g) = rest.parse::<u8>()
+        {
+            active_padin_glbs.insert(g);
+        } else {
+            return Err(VerifyError::Unsupported(format!(
+                ".asc contains unsupported .extra_bit `{name}`"
+            )));
+        }
+    }
+
     // 1. Validate tile grid completeness and dimensions, and initialize bit-accounting tracker.
     let mut claimed: BTreeMap<(u16, u16), Vec<Vec<bool>>> = BTreeMap::new();
     for (&coord, &expected_kind) in &db.tiles {
@@ -635,6 +656,24 @@ pub fn decode_asc(
                 let wire_name = format!("io_{}/D_IN_0", site.2);
                 if let Some(&chip_net) = db.wire_to_net.get(&(site.0, site.1, wire_name)) {
                     register_source(chip_net, ElectricalSource::PrimaryInput(pi_net), &mut uf);
+                }
+                if let Some(&g) = db.gbufpin.get(&site)
+                    && active_padin_glbs.contains(&g)
+                {
+                    let glb_name = format!("glb_netwk_{g}");
+                    if let Some(&glb_net) =
+                        db.wire_to_net
+                            .get(&(site.0, site.1, glb_name.clone()))
+                            .or_else(|| {
+                                db.gbufin.iter().find(|&(_, &gi)| gi == g).and_then(
+                                    |(&(gx, gy), _)| {
+                                        db.wire_to_net.get(&(gx, gy, glb_name.clone()))
+                                    },
+                                )
+                            })
+                    {
+                        register_source(glb_net, ElectricalSource::PrimaryInput(pi_net), &mut uf);
+                    }
                 }
             }
             0b011000 | 0b011001 => {

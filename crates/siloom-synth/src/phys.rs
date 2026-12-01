@@ -206,6 +206,24 @@ pub struct PhysicalPinSwapper {
     library: TechLibrary,
 }
 
+/// Cells participating in hardwired `RelativeCluster`s (e.g. carry chains or
+/// wide-MUX trees) have dedicated inter-BEL pins (like `I3 <- COUT`) that must
+/// never be permuted by LUT pin swapping.
+fn clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
+    let mut mask = vec![false; packed.netlist.cells.len()];
+    for cl in &packed.clusters {
+        if let Some(slot) = mask.get_mut(cl.root.0 as usize) {
+            *slot = true;
+        }
+        for &(cid, _, _, _) in &cl.members {
+            if let Some(slot) = mask.get_mut(cid.0 as usize) {
+                *slot = true;
+            }
+        }
+    }
+    mask
+}
+
 impl PhysicalPinSwapper {
     pub fn with_library(library: TechLibrary) -> Self {
         Self { library }
@@ -224,12 +242,24 @@ impl PhysicalPinSwapper {
         packed: &mut PackedDesign,
         pr: &PlacedRouted,
     ) -> usize {
+        let delay_table = DelayTable::build_for_arch(db, arch);
+        self.assign_pins_preroute_with_delay(db, arch, packed, pr, &delay_table)
+    }
+
+    /// Like [`Self::assign_pins_preroute`], reusing a prebuilt [`DelayTable`].
+    pub fn assign_pins_preroute_with_delay(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &mut PackedDesign,
+        pr: &PlacedRouted,
+        delay_table: &DelayTable,
+    ) -> usize {
         let num_cells = packed.netlist.cells.len();
         let num_nets = packed.netlist.nets.len();
         if num_cells == 0 || num_nets == 0 {
             return 0;
         }
-        let delay_table = DelayTable::build_for_arch(db, arch);
         let cell_coord: Vec<Option<TileCoord>> = (0..num_cells)
             .map(|ci| {
                 pr.cell_to_bel
@@ -289,6 +319,7 @@ impl PhysicalPinSwapper {
             return 0;
         }
 
+        let clustered = clustered_cells_mask(packed);
         let mut total_swaps = 0usize;
         for nid in topo {
             let ni = nid.0 as usize;
@@ -300,9 +331,18 @@ impl PhysicalPinSwapper {
                 continue;
             }
             let c_coord = cell_coord[cid.0 as usize];
-            let parsed = parse_lut_partial(&packed.netlist, cell, &self.library)
-                .ok()
-                .flatten();
+            let kind = packed.netlist.interner.resolve(cell.kind);
+            let carry_enabled = cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1");
+            let parsed = if clustered[cid.0 as usize]
+                || carry_enabled
+                || !arch.allow_preroute_pin_swap(kind)
+            {
+                None
+            } else {
+                parse_lut_partial(&packed.netlist, cell, &self.library)
+                    .ok()
+                    .flatten()
+            };
 
             if let Some((spec_idx, gate)) = parsed
                 && gate.inputs.len() >= 2
@@ -609,19 +649,25 @@ impl PhysicalPinSwapper {
         let mut report = sta
             .full_analyze(db, arch, packed, pr, sdc)
             .map_err(sta_error)?;
+        let stop_when_met = report.wns_ps < 0;
 
+        let clustered = clustered_cells_mask(packed);
         let mut total_accepted = 0usize;
         for _pass in 0..MAX_PASSES {
             let mut candidates = Vec::new();
-            for idx in 0..packed.netlist.cells.len() {
+            for (idx, &is_clustered) in clustered.iter().enumerate() {
+                if is_clustered {
+                    continue;
+                }
                 let cell = &packed.netlist.cells[idx];
+                if cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1") {
+                    continue;
+                }
                 let id = cell.id;
                 let Some(&bel) = pr.cell_to_bel.get(&id) else {
                     continue;
                 };
-                if arch.is_timing_endpoint(&packed.netlist, cell) {
-                    continue;
-                }
+                let is_ep = arch.is_timing_endpoint(&packed.netlist, cell);
                 let Ok(Some((spec_idx, gate))) =
                     parse_lut_partial(&packed.netlist, cell, &self.library)
                 else {
@@ -631,24 +677,38 @@ impl PhysicalPinSwapper {
                 if n < 2 {
                     continue;
                 }
-                let out_crit = if report.net_criticality.is_empty() {
-                    0
-                } else {
-                    let crit = report
-                        .net_criticality
-                        .get(&gate.output)
-                        .copied()
-                        .unwrap_or(0);
-                    if crit < ROUTED_CRIT_THRESHOLD {
-                        continue;
-                    }
-                    crit
-                };
+                let out_crit =
+                    if report.net_criticality.is_empty() && report.sink_criticality.is_empty() {
+                        0
+                    } else {
+                        let crit = if is_ep {
+                            INPUTS[..n]
+                                .iter()
+                                .filter_map(|pin| report.sink_criticality.get(&(id, (*pin).into())))
+                                .copied()
+                                .max()
+                                .unwrap_or(0)
+                        } else {
+                            report
+                                .net_criticality
+                                .get(&gate.output)
+                                .copied()
+                                .unwrap_or(0)
+                        };
+                        if crit < ROUTED_CRIT_THRESHOLD {
+                            continue;
+                        }
+                        crit
+                    };
                 let spec = &self.library.luts[spec_idx];
                 let kind = packed.netlist.interner.resolve(cell.kind);
                 let mut delays = [0; 4];
                 for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
-                    *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
+                    *delay = if is_ep {
+                        arch.setup_time(kind, pin).0
+                    } else {
+                        arch.cell_delay(kind, pin, spec.output_port).max.0
+                    };
                 }
                 if delays[..n].iter().all(|&delay| delay == delays[0]) {
                     continue;
@@ -699,7 +759,7 @@ impl PhysicalPinSwapper {
                 *sta = next_sta;
                 report = cand_report;
                 total_accepted += swaps;
-                if report.wns_ps >= 0 {
+                if stop_when_met && report.wns_ps >= 0 {
                     break;
                 }
                 continue;
@@ -731,7 +791,7 @@ impl PhysicalPinSwapper {
                 }
             }
             total_accepted += pass_accepted;
-            if pass_accepted == 0 || report.wns_ps >= 0 {
+            if pass_accepted == 0 || (stop_when_met && report.wns_ps >= 0) {
                 break;
             }
         }
@@ -756,9 +816,17 @@ impl PhysicalPinSwapper {
         net_crit: &BTreeMap<NetId, u32>,
         full_perm_crit: u32,
     ) -> FreePinAlts {
+        let clustered = clustered_cells_mask(packed);
         let mut out = FreePinAlts::new();
         for cell in &packed.netlist.cells {
             let id = cell.id;
+            let kind = packed.netlist.interner.resolve(cell.kind);
+            if clustered[id.0 as usize]
+                || !arch.allow_preroute_pin_swap(kind)
+                || cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1")
+            {
+                continue;
+            }
             let Some(&bel) = pr.cell_to_bel.get(&id) else {
                 continue;
             };
@@ -772,7 +840,6 @@ impl PhysicalPinSwapper {
                 continue;
             }
             let spec = &self.library.luts[spec_idx];
-            let kind = packed.netlist.interner.resolve(cell.kind);
             let out_crit = net_crit.get(&gate.output).copied().unwrap_or(0);
 
             let mut used: Vec<(usize, WireId, NetId)> = Vec::new();

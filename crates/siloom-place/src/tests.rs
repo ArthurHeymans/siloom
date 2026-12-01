@@ -326,9 +326,13 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         let ctx = PlacementCtx::new(&db, &MockArch, &packed);
         let nets = SteeringNets::new(&MockArch, &packed.netlist, &BTreeMap::new());
         // No post-anneal refinement: only an SA swap can improve this fixture.
-        RelocCtx::new(&ctx, &nets)
-            .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
-            .unwrap();
+        RelocCtx::new(
+            &ctx,
+            &nets,
+            siloom_physdb::DelayTable::build_for_arch(ctx.db, ctx.arch),
+        )
+        .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
+        .unwrap();
         assert_eq!(state.hpwl(&db, &packed.netlist), 2);
         assert_eq!(state.cell_to_bel[a.0 as usize], Some(bel(1, 0)));
         assert_eq!(state.cell_to_bel[b.0 as usize], Some(bel(2, 0)));
@@ -365,7 +369,7 @@ fn global_spreading_distributes_an_overfull_center_by_tile_capacity() {
     let ctx = PlacementCtx::new(&db, &MockArch, &packed);
     let nets = SteeringNets::new(&MockArch, &packed.netlist, &BTreeMap::new());
     assert_eq!(nets.nets.len(), 1, "32-pin ordinary net must still steer");
-    let positions = relax(&ctx, &nets, 30, None);
+    let positions = relax(&ctx, &nets, 30, None, 1, None, None);
     let mut bins = BTreeMap::new();
     for (x, y) in positions {
         *bins
@@ -579,4 +583,71 @@ fn pure_combinational_anneal_restores_costs_when_timing_is_empty() {
             .is_ok()
     );
     assert!(state.hpwl(&db, &packed.netlist) < 20);
+}
+
+#[test]
+fn deterministic_fuzz_random_netlists_place_legal_and_deterministic() {
+    use siloom_ir::PortDir;
+    use siloom_physdb::{ChipDb, MockArch};
+
+    let db = ChipDb::mock_grid(8, 8);
+    let arch = MockArch;
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let next_u64 = |s: &mut u64| -> u64 {
+        *s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *s
+    };
+
+    for seed in 0..12u64 {
+        let mut nl = Netlist::new(format!("place_fuzz_{seed}"));
+        let n_dffs = 4 + (next_u64(&mut rng) as usize % 6);
+        let n_luts = 8 + (next_u64(&mut rng) as usize % 16);
+
+        let mut nets = Vec::new();
+        for i in 0..n_dffs {
+            let ff = nl.add_cell(format!("ff_{i}"), "DFF");
+            let q = nl.add_net(format!("q_{i}"));
+            nl.connect(ff, "Q", PortDir::Output, q).unwrap();
+            nets.push(q);
+        }
+        for i in 0..n_luts {
+            let lut = nl.add_cell(format!("l_{i}"), "LUT4");
+            let o = nl.add_net(format!("o_{i}"));
+            let arity = 1 + (next_u64(&mut rng) as usize % 3);
+            let mut used = Vec::new();
+            for p in 0..arity {
+                let pick = nets[next_u64(&mut rng) as usize % nets.len()];
+                if !used.contains(&pick) {
+                    used.push(pick);
+                    nl.connect(lut, &format!("I{p}"), PortDir::Input, pick)
+                        .unwrap();
+                }
+            }
+            nl.connect(lut, "F", PortDir::Output, o).unwrap();
+            nets.push(o);
+        }
+        for i in 0..n_dffs {
+            let ff = CellId(i as u32);
+            let pick = nets[next_u64(&mut rng) as usize % nets.len()];
+            nl.connect(ff, "D", PortDir::Input, pick).unwrap();
+        }
+
+        let packed = PackedDesign::from_netlist(nl);
+        let st_a = AnalyticalPlacer::default()
+            .place(&db, &arch, &packed, seed + 1)
+            .expect("analytical place A");
+        let st_b = AnalyticalPlacer::default()
+            .place(&db, &arch, &packed, seed + 1)
+            .expect("analytical place B");
+        let pr_a = st_a.to_placed_routed();
+        let pr_b = st_b.to_placed_routed();
+        assert_eq!(
+            pr_a.cell_to_bel, pr_b.cell_to_bel,
+            "placement non-deterministic on seed {seed}"
+        );
+        arch.check_placement_legality(&db, &packed, &pr_a.cell_to_bel)
+            .expect("placement must be legal");
+    }
 }

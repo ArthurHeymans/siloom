@@ -34,6 +34,13 @@ pub fn ice40_tech_library() -> siloom_synth::TechLibrary {
         init_param: "LUT_INIT",
         family: "sb_lut4",
     });
+    lib.luts.push(siloom_synth::LutSpec {
+        kind: "ICESTORM_LC",
+        arity: 4,
+        output_port: "O",
+        init_param: "LUT_INIT",
+        family: "icestorm_lc",
+    });
     lib.flops.push(siloom_synth::FlopSchema {
         kind_prefix: "SB_DFF",
         suffixes: &["", "E", "R", "S", "SR", "SS", "ER", "ES", "ESR", "ESS"],
@@ -160,6 +167,26 @@ impl Arch for Ice40Arch {
 
     fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         netlist.interner.resolve(cell.kind) == "SB_IO"
+    }
+
+    fn is_comb_output_on_endpoint(&self, cell_kind: &str, out_port: &str) -> bool {
+        cell_kind == "ICESTORM_LC" && matches!(out_port, "COUT" | "LO")
+    }
+
+    fn is_comb_arc_on_endpoint(&self, cell_kind: &str, in_port: &str, out_port: &str) -> bool {
+        if cell_kind == "ICESTORM_LC" {
+            match out_port {
+                "COUT" => matches!(in_port, "I1" | "I2" | "I3" | "CIN"),
+                "LO" => matches!(in_port, "I0" | "I1" | "I2" | "I3" | "CIN"),
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    fn allow_preroute_pin_swap(&self, cell_kind: &str) -> bool {
+        cell_kind != "ICESTORM_LC"
     }
 
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
@@ -541,6 +568,109 @@ impl Arch for Ice40Arch {
                 return Err(format!(
                     "ICESTORM_PLL {pll_cid:?} ({port_label}) conflicts with SB_IO {io_cid:?} sharing input path wire {pll_din_wire:?}"
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_move_legality(
+        &self,
+        db: &dyn DeviceView,
+        packed: &PackedDesign,
+        cell_to_bel: &[Option<BelId>],
+        bel_to_cell: &[Option<CellId>],
+        tile_bels: &siloom_physdb::TileBelIndex,
+        moved: &[CellId],
+    ) -> Result<(), String> {
+        let netlist = &packed.netlist;
+        // Fast O(1) tile-local path when all moved cells are `ICESTORM_LC`s.
+        let all_lc = moved.iter().all(|&cid| {
+            netlist
+                .cells
+                .get(cid.0 as usize)
+                .is_some_and(|c| netlist.interner.resolve(c.kind) == "ICESTORM_LC")
+        });
+        if !all_lc {
+            let map: BTreeMap<CellId, BelId> = cell_to_bel
+                .iter()
+                .enumerate()
+                .filter_map(|(ci, &b)| b.map(|bel| (CellId(ci as u32), bel)))
+                .collect();
+            return self.check_placement_legality(db, packed, &map);
+        }
+
+        let lc_ctrl = |cell: &siloom_ir::Cell| -> Option<TileControlSet> {
+            if !cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1") {
+                return None;
+            }
+            let (mut clk, mut cen, mut sr) = (None, None, None);
+            for p in &cell.ports {
+                if let Signal::Net(nid) = p.signal {
+                    match netlist.interner.resolve(p.port) {
+                        "CLK" => clk = Some(nid),
+                        "CEN" => cen = Some(nid),
+                        "SR" => sr = Some(nid),
+                        _ => {}
+                    }
+                }
+            }
+            Some(TileControlSet {
+                clk,
+                cen,
+                sr,
+                neg_clk: cell.params.get("NEG_CLK").is_some_and(|v| v == "1"),
+            })
+        };
+
+        let mut checked_tiles: Vec<TileCoord> = Vec::with_capacity(moved.len());
+        for &cid in moved {
+            let Some(bid) = cell_to_bel.get(cid.0 as usize).copied().flatten() else {
+                continue;
+            };
+            let cell = &netlist.cells[cid.0 as usize];
+            if cell.params.get("CIN_CONST").is_some_and(|v| v == "1") {
+                let z = db
+                    .bel_z(bid)
+                    .ok_or_else(|| format!("out-of-range BEL {bid:?}"))?;
+                if z != 0 {
+                    return Err(format!(
+                        "cell {cid:?} has CIN_CONST=1 but is placed at z={z} (must be z=0)"
+                    ));
+                }
+            }
+            if !cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1") {
+                continue;
+            }
+            let coord = db
+                .bel_coord(bid)
+                .ok_or_else(|| format!("out-of-range BEL {bid:?}"))?;
+            if checked_tiles.contains(&coord) {
+                continue;
+            }
+            checked_tiles.push(coord);
+
+            let mut expected: Option<TileControlSet> = None;
+            for &tb in tile_bels.tile_bels(coord.x, coord.y) {
+                let Some(occ) = bel_to_cell.get(tb.0 as usize).copied().flatten() else {
+                    continue;
+                };
+                let occ_cell = &netlist.cells[occ.0 as usize];
+                if netlist.interner.resolve(occ_cell.kind) != "ICESTORM_LC" {
+                    continue;
+                }
+                let Some(ctrl) = lc_ctrl(occ_cell) else {
+                    continue;
+                };
+                if let Some(prev) = expected {
+                    if prev != ctrl {
+                        return Err(format!(
+                            "logic tile ({}, {}) has incompatible DFF control sets: {:?} vs {:?}",
+                            coord.x, coord.y, prev, ctrl
+                        ));
+                    }
+                } else {
+                    expected = Some(ctrl);
+                }
             }
         }
         Ok(())
