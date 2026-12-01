@@ -312,6 +312,11 @@ impl Packer for GowinPacker<'_> {
         let mut clusters: Vec<RelativeCluster> = Vec::new();
         let mut matched_cst: FxHashSet<String> = FxHashSet::default();
 
+        // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs and Shannon-decomposable
+        // cones BEFORE collecting CellIds so dead-cell compaction preserves indices.
+        infer_gowin_wide_muxes(&mut packed_nl, &fixed_bels)?;
+        promote_small_luts_to_fast_pins(&mut packed_nl)?;
+
         // Map top-port net -> (top-port name, direction) for matching IBUF/OBUF to CST IO_LOC.
         let mut port_net_to_info: FxHashMap<NetId, (String, PortDir)> = FxHashMap::default();
         for tp in &packed_nl.top_ports {
@@ -809,9 +814,6 @@ impl Packer for GowinPacker<'_> {
             dqs_cell_info.insert(dqs, info);
         }
         lock_dll_for_dqs_lanes(&packed_nl, self.device, &dll_to_dqs_coords, &mut fixed_bels)?;
-        // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs before wide-LUT packing.
-        infer_gowin_wide_muxes(&mut packed_nl, &fixed_bels)?;
-        promote_small_luts_to_fast_pins(&mut packed_nl)?;
         let mut absorbed_luts: FxHashSet<CellId> = FxHashSet::default();
         for iol in iologic_cells {
             pack_iologic_cell(
@@ -993,6 +995,42 @@ impl Packer for GowinPacker<'_> {
             } else if self.cst.ff_d_from_sel {
                 // Leave DFF unpaired so the router uses the tile-local `SEL{i} -> XD{i}` bypass.
                 continue;
+            } else if let Some((clone_kind, clone_init, clone_inputs)) =
+                packed_nl.nets[d_net].driver.as_ref().and_then(|drv| {
+                    let drv_cell = &packed_nl.cells[drv.cell];
+                    let dk = packed_nl.interner.resolve(drv_cell.kind);
+                    let dp = packed_nl.interner.resolve(drv.port);
+                    if !is_gowin_lut(dk) || dp != "F" {
+                        return None;
+                    }
+                    let init = drv_cell.params.get("INIT")?.clone();
+                    let mut inputs: Vec<(String, NetId)> = Vec::new();
+                    for p in &drv_cell.ports {
+                        if p.dir == PortDir::Input {
+                            let Signal::Net(nid) = p.signal else {
+                                return None;
+                            };
+                            inputs.push((packed_nl.interner.resolve(p.port).to_owned(), nid));
+                        }
+                    }
+                    Some((dk.to_owned(), init, inputs))
+                })
+            {
+                // Clone the driving LUT into the DFF's own slot instead of inserting
+                // a passthrough buffer: same 1-LUT site cost, one fewer logic level
+                // and one fewer routing hop on the DFF input.
+                let clone_lut = packed_nl.add_cell(format!("{dff_name}$clone_lut"), &clone_kind);
+                packed_nl.cells[clone_lut]
+                    .params
+                    .insert("INIT".into(), clone_init);
+                for (pname, nid) in clone_inputs {
+                    packed_nl.connect(clone_lut, &pname, PortDir::Input, nid)?;
+                }
+                let clone_net = packed_nl.add_net(format!("{dff_name}$clone_d"));
+                rewire_port(&mut packed_nl, dff_id, "D", PortDir::Input, clone_net)?;
+                packed_nl.connect(clone_lut, "F", PortDir::Output, clone_net)?;
+                paired_luts.insert(clone_lut);
+                clone_lut
             } else {
                 // Insert pass-through LUT4 on the fastest input pin (`F = I3`, INIT = 0xFF00)
                 // instead of `I0` (`a_f` is ~400 ps slower than `d_f`).

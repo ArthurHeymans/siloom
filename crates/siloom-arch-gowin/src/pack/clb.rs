@@ -252,6 +252,7 @@ pub(super) fn infer_gowin_wide_muxes(
             nl.connect(cid, "O", PortDir::Output, nf)?;
         }
     }
+    crate::shannon::infer_shannon_wide_muxes(nl, &mut claimed)?;
     Ok(())
 }
 

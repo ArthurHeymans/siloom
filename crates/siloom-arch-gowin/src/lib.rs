@@ -13,6 +13,7 @@ mod device;
 mod emit;
 mod legality;
 mod pack;
+mod shannon;
 pub mod stubs;
 #[cfg(test)]
 mod tests;
