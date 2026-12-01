@@ -526,8 +526,20 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
         format!(" derived_clocks={}", outcome.report.derived_clocks.len())
     };
 
+    let clock_domains_str = if outcome.report.clock_domains.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = outcome
+            .report
+            .clock_domains
+            .iter()
+            .map(|(name, d)| format!("{name}:{}MHz(wns={}ps)", d.fmax_mhz, d.wns_ps))
+            .collect();
+        format!(" clocks=[{}]", items.join(", "))
+    };
+
     println!(
-        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps whs={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?}{} device={} text_db_load={}ms archive_load={}ms place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
+        "siloom ice40 OK: part={} pkg={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps whs={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}){} unconstrained={} unmatched_clocks={:?}{} device={} text_db_load={}ms archive_load={}ms place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         outcome.packed.netlist.cells.len(),
@@ -544,6 +556,7 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
         outcome.initial_reg_fmax,
         outcome.initial_wns,
         outcome.td_passes,
+        clock_domains_str,
         outcome.report.unconstrained_endpoints,
         outcome.report.unmatched_clocks,
         derived_clocks_str,
@@ -806,8 +819,20 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         format!(" derived_clocks={}", outcome.report.derived_clocks.len())
     };
 
+    let clock_domains_str = if outcome.report.clock_domains.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = outcome
+            .report
+            .clock_domains
+            .iter()
+            .map(|(name, d)| format!("{name}:{}MHz(wns={}ps)", d.fmax_mhz, d.wns_ps))
+            .collect();
+        format!(" clocks=[{}]", items.join(", "))
+    };
+
     println!(
-        "siloom gowin OK: part={} pkg={} speed={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps whs={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}) unconstrained={} unmatched_clocks={:?}{} device={} db_load={}ms place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
+        "siloom gowin OK: part={} pkg={} speed={} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{} wns={}ps whs={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}){} unconstrained={} unmatched_clocks={:?}{} device={} db_load={}ms place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
         view.meta().part,
         view.meta().package,
         view.meta().speed_grade,
@@ -825,6 +850,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         outcome.initial_reg_fmax,
         outcome.initial_wns,
         outcome.td_passes,
+        clock_domains_str,
         outcome.report.unconstrained_endpoints,
         outcome.report.unmatched_clocks,
         derived_clocks_str,
@@ -940,10 +966,14 @@ mod tests {
     fn report(worst_reg_period_ps: i32, wns_ps: i32) -> TimingReport {
         TimingReport {
             wns_ps,
+            fixable_wns_ps: wns_ps,
+            same_clock_wns_ps: wns_ps,
+            same_clock_tns_ps: i64::from(wns_ps.min(0)),
             whs_ps: 0,
             fmax_mhz: 0,
             reg_to_reg_fmax_mhz: 0,
             worst_reg_period_ps,
+            clock_domains: Default::default(),
             unconstrained_endpoints: 0,
             unmatched_clocks: Vec::new(),
             derived_clocks: Default::default(),

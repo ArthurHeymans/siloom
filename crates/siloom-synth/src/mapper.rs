@@ -242,8 +242,11 @@ fn emit_cover(
 struct Cut {
     leaves: Vec<usize>,
     table: u16,
+    arrival: i64,
     area_flow: f64,
 }
+
+const MAX_STORED_CUTS: usize = 8;
 
 fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -> Vec<Option<Cut>> {
     let mut arrivals = vec![0i64; aig.nodes().len()];
@@ -270,11 +273,14 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
                 }
             }
             let mut min_arrival = i64::MAX;
-            let mut candidates = Vec::new();
-            for leaves in &merged {
-                let lits: Vec<_> = leaves.iter().map(|&j| AigLit((j as u32) << 1)).collect();
+            let mut candidates: Vec<(Cut, Vec<usize>)> = Vec::with_capacity(merged.len());
+            for raw_leaves in merged {
+                let lits: Vec<_> = raw_leaves
+                    .iter()
+                    .map(|&j| AigLit((j as u32) << 1))
+                    .collect();
                 let table = aig.truth_table(AigLit((i as u32) << 1), &lits).unwrap();
-                let (leaves, table) = reduce_support(leaves.clone(), table);
+                let (leaves, table) = reduce_support(raw_leaves.clone(), table);
                 let arrival = leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0)
                     + i64::from(lut_delay_ps);
                 // Fractional area counts a mapped LUT once across an estimate
@@ -285,29 +291,70 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
                         area_flow += cut.area_flow / f64::from(fanout[j].max(1));
                     }
                 }
-                if arrival < min_arrival {
-                    candidates.clear();
-                    min_arrival = arrival;
-                }
-                if arrival == min_arrival {
-                    candidates.push(Cut {
+                min_arrival = min_arrival.min(arrival);
+                candidates.push((
+                    Cut {
                         leaves,
                         table,
+                        arrival,
                         area_flow,
-                    });
-                }
+                    },
+                    raw_leaves,
+                ));
             }
             arrivals[i] = min_arrival;
-            let mut merged: Vec<_> = merged.into_iter().collect();
-            merged.push(vec![i]); // Unit cut for fanouts, never for this LUT.
-            cuts.push(merged);
-            candidates.sort_by(|a, b| {
-                a.area_flow.total_cmp(&b.area_flow).then_with(|| {
-                    (a.leaves.len(), &a.leaves, a.table).cmp(&(b.leaves.len(), &b.leaves, b.table))
-                })
+            // Keep priority cuts sorted by arrival first, then area flow, while
+            // also retaining the best area-flow cuts for slack-aware recovery.
+            candidates.sort_by(|(a, _), (b, _)| {
+                a.arrival
+                    .cmp(&b.arrival)
+                    .then_with(|| a.area_flow.total_cmp(&b.area_flow))
+                    .then_with(|| {
+                        (a.leaves.len(), &a.leaves, a.table).cmp(&(
+                            b.leaves.len(),
+                            &b.leaves,
+                            b.table,
+                        ))
+                    })
             });
-            candidates.dedup_by(|a, b| a.leaves == b.leaves && a.table == b.table);
-            choices.push(candidates);
+            candidates.dedup_by(|(a, _), (b, _)| a.leaves == b.leaves && a.table == b.table);
+            if candidates.len() > MAX_STORED_CUTS {
+                // Keep the top delay-optimal cuts plus the lowest area-flow cuts.
+                let mut by_area: Vec<usize> = (0..candidates.len()).collect();
+                by_area.sort_by(|&a, &b| {
+                    candidates[a]
+                        .0
+                        .area_flow
+                        .total_cmp(&candidates[b].0.area_flow)
+                        .then_with(|| candidates[a].0.arrival.cmp(&candidates[b].0.arrival))
+                });
+                let mut keep = BTreeSet::new();
+                for idx in 0..(MAX_STORED_CUTS / 2).min(candidates.len()) {
+                    keep.insert(idx);
+                }
+                for idx in by_area {
+                    if keep.len() >= MAX_STORED_CUTS {
+                        break;
+                    }
+                    keep.insert(idx);
+                }
+                let mut pruned = Vec::with_capacity(keep.len());
+                for (idx, item) in candidates.into_iter().enumerate() {
+                    if keep.contains(&idx) {
+                        pruned.push(item);
+                    }
+                }
+                candidates = pruned;
+            }
+            let mut stored_cuts: Vec<Vec<usize>> = Vec::with_capacity(candidates.len() + 1);
+            let mut node_choices: Vec<Cut> = Vec::with_capacity(candidates.len());
+            for (cut, raw_leaves) in candidates {
+                stored_cuts.push(raw_leaves);
+                node_choices.push(cut);
+            }
+            stored_cuts.push(vec![i]); // Unit cut for fanouts, never for this LUT.
+            cuts.push(stored_cuts);
+            choices.push(node_choices);
         } else {
             if let AigNode::Pi(net) = *node {
                 arrivals[i] = i64::from(arrivals_ps.get(&NetId(net)).copied().unwrap_or(0));
@@ -316,7 +363,7 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
             choices.push(Vec::new());
         }
     }
-    let selected = recover_area(aig, &choices);
+    let selected = recover_area(aig, &choices, &arrivals, lut_delay_ps);
     choices
         .into_iter()
         .zip(selected)
@@ -324,17 +371,26 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
         .collect()
 }
 
-/// Refine the arrival-optimal cover using the exact marginal number of LUTs,
-/// including fanout sharing and boundary drivers. This is local area recovery,
-/// not a claim of global minimum area on a reconvergent multi-output DAG.
-fn recover_area(aig: &Aig, choices: &[Vec<Cut>]) -> Vec<usize> {
+/// Refine the arrival-optimal cover using slack-aware exact marginal LUT area
+/// recovery (ABC `if`-style): nodes on non-critical paths may pick any cut whose
+/// arrival stays within the node's required time, dramatically reducing logic
+/// duplication without worsening the critical path delay.
+fn recover_area(
+    aig: &Aig,
+    choices: &[Vec<Cut>],
+    arrivals: &[i64],
+    lut_delay_ps: i32,
+) -> Vec<usize> {
     let mut selected = vec![0; choices.len()];
     let mut refs = vec![0; choices.len()];
     let mut roots = vec![false; choices.len()];
     let mut anchored = vec![false; choices.len()];
+    let mut max_po_arrival = 0i64;
     for &lit in &aig.pos {
-        roots[lit.node_index()] = true;
-        anchored[lit.node_index()] |= !lit.is_inverted();
+        let idx = lit.node_index();
+        roots[idx] = true;
+        anchored[idx] |= !lit.is_inverted();
+        max_po_arrival = max_po_arrival.max(arrivals[idx]);
     }
     for i in (0..choices.len()).rev() {
         if (roots[i] || refs[i] != 0)
@@ -367,22 +423,52 @@ fn recover_area(aig: &Aig, choices: &[Vec<Cut>]) -> Vec<usize> {
         }
         area
     };
-    for i in (0..choices.len()).rev() {
-        if choices[i].len() <= 1 || (!roots[i] && refs[i] == 0) {
-            continue;
+    let delay = i64::from(lut_delay_ps);
+    for _pass in 0..2 {
+        // Compute required times from POs for the current cover.
+        let mut required = vec![i64::MAX; choices.len()];
+        for &lit in &aig.pos {
+            let idx = lit.node_index();
+            required[idx] = required[idx].min(max_po_arrival);
         }
-        let mut best_area = update(&mut refs, &selected, &choices[i][0].leaves, false);
-        let mut best = 0;
-        for (j, cut) in choices[i].iter().enumerate().skip(1) {
-            let area = update(&mut refs, &selected, &cut.leaves, true);
-            update(&mut refs, &selected, &cut.leaves, false);
-            if area < best_area {
-                best = j;
-                best_area = area;
+        for i in (0..choices.len()).rev() {
+            if !roots[i] && refs[i] == 0 {
+                continue;
+            }
+            let req_i = required[i];
+            if choices[i].len() > 1 {
+                let cur = selected[i];
+                let mut best_area = update(&mut refs, &selected, &choices[i][cur].leaves, false);
+                let mut best = cur;
+                let mut best_infeasible = choices[i][cur].arrival > req_i;
+                let mut best_arr = choices[i][cur].arrival;
+                let mut best_len = choices[i][cur].leaves.len();
+                for (j, cut) in choices[i].iter().enumerate() {
+                    if j == cur || cut.arrival > req_i {
+                        continue;
+                    }
+                    let area = update(&mut refs, &selected, &cut.leaves, true);
+                    update(&mut refs, &selected, &cut.leaves, false);
+                    if (false, area, cut.arrival, cut.leaves.len())
+                        < (best_infeasible, best_area, best_arr, best_len)
+                    {
+                        best = j;
+                        best_infeasible = false;
+                        best_area = area;
+                        best_arr = cut.arrival;
+                        best_len = cut.leaves.len();
+                    }
+                }
+                selected[i] = best;
+                update(&mut refs, &selected, &choices[i][best].leaves, true);
+            }
+            if let Some(cut) = choices[i].get(selected[i]) {
+                let leaf_req = req_i.saturating_sub(delay);
+                for &leaf in &cut.leaves {
+                    required[leaf] = required[leaf].min(leaf_req);
+                }
             }
         }
-        selected[i] = best;
-        update(&mut refs, &selected, &choices[i][best].leaves, true);
     }
     selected
 }

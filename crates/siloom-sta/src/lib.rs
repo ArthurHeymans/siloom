@@ -48,10 +48,39 @@ pub enum StaError {
 /// Sink pin key: `(cell, logical_port_name)`.
 pub type SinkPinKey = (CellId, String);
 
+/// Per-clock same-domain timing summary (`launch_clock == capture_clock`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClockDomainTiming {
+    /// Target clock period in picoseconds.
+    pub target_period_ps: i32,
+    /// Worst same-clock reg-to-reg path delay in picoseconds (divided by `n_setup` for multicycle).
+    pub worst_period_ps: i32,
+    /// Achieved Fmax in MHz (`1_000_000 / worst_period_ps`, or 0 if no reg-to-reg paths).
+    pub fmax_mhz: u32,
+    /// Worst setup slack (ps) across constrained same-clock endpoints in this domain.
+    pub wns_ps: i32,
+    /// Total negative setup slack (ps, `<= 0`) across constrained same-clock endpoints.
+    pub tns_ps: i64,
+    /// Number of constrained same-clock endpoints in this domain.
+    pub endpoints: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TimingReport {
     /// Worst Negative Slack (setup) across constrained endpoints, in picoseconds.
     pub wns_ps: i32,
+    /// Worst Negative Slack (setup) across constrained endpoints whose launch/capture
+    /// clocks are either identical or commensurable (`setup_edge >= 10%` of the faster
+    /// clock period), excluding unfixable near-zero asynchronous LCM edge alignments.
+    #[serde(default)]
+    pub fixable_wns_ps: i32,
+    /// Worst Negative Slack (setup) across constrained same-clock endpoints
+    /// (`launch_clock == capture_clock`), or `wns_ps` when none exist.
+    #[serde(default)]
+    pub same_clock_wns_ps: i32,
+    /// Total Negative Slack (setup, `<= 0`) across constrained same-clock endpoints, in ps.
+    #[serde(default)]
+    pub same_clock_tns_ps: i64,
     /// Worst Hold Slack (signed) across constrained endpoints, in picoseconds
     /// (0 if no eligible hold checks exist).
     pub whs_ps: i32,
@@ -62,6 +91,9 @@ pub struct TimingReport {
     pub reg_to_reg_fmax_mhz: u32,
     /// Worst reg-to-reg path delay in picoseconds (0 if no reg-to-reg paths).
     pub worst_reg_period_ps: i32,
+    /// Per-clock same-domain timing summary (`clock_name -> ClockDomainTiming`).
+    #[serde(default)]
+    pub clock_domains: BTreeMap<String, ClockDomainTiming>,
     /// Number of data capture endpoints lacking a matching clock constraint.
     pub unconstrained_endpoints: usize,
     /// SDC clock targets that matched no net in the netlist.
@@ -1498,19 +1530,54 @@ impl StaEngine {
             return Err(StaError::CombinationalLoop(loop_net));
         }
 
-        let cell_clock_info = |cell: &siloom_ir::Cell| -> Option<ClockInfo> {
+        let cell_pin_clock_info = |cell: &siloom_ir::Cell, pin_name: &str| -> Option<ClockInfo> {
             let kind = netlist.interner.resolve(cell.kind);
+            let preferred_clk: Option<&str> = if pin_name.starts_with("ADB")
+                || pin_name.starts_with("DOB")
+                || pin_name.starts_with("DO[")
+                || pin_name == "DO"
+                || pin_name.starts_with("BLKSELB")
+                || matches!(pin_name, "CEB" | "WREB" | "RESETB" | "OCE" | "OCEB")
+            {
+                Some("CLKB")
+            } else if pin_name.starts_with("ADA")
+                || pin_name.starts_with("DI")
+                || pin_name.starts_with("DOA")
+                || pin_name.starts_with("BLKSELA")
+                || matches!(pin_name, "CEA" | "WREA" | "RESETA" | "OCEA")
+            {
+                Some("CLKA")
+            } else if pin_name.starts_with("RADDR")
+                || pin_name.starts_with("RDATA")
+                || matches!(pin_name, "RCLKE" | "RE")
+            {
+                Some("RCLK")
+            } else if pin_name.starts_with("WADDR")
+                || pin_name.starts_with("WDATA")
+                || pin_name.starts_with("MASK")
+                || matches!(pin_name, "WCLKE" | "WE")
+            {
+                Some("WCLK")
+            } else {
+                None
+            };
+            let mut first_clk: Option<ClockInfo> = None;
             for p in &cell.ports {
                 if p.dir == PortDir::Input {
                     let pname = netlist.interner.resolve(p.port);
                     if arch.is_clock_port(kind, pname)
                         && let Signal::Net(nid) = p.signal
                     {
-                        return net_to_clock.get(&nid).cloned();
+                        if preferred_clk == Some(pname) {
+                            return net_to_clock.get(&nid).cloned();
+                        }
+                        if first_clk.is_none() {
+                            first_clk = net_to_clock.get(&nid).cloned();
+                        }
                     }
                 }
             }
-            None
+            first_clk
         };
 
         // Intern launch classes.
@@ -1732,7 +1799,7 @@ impl StaEngine {
                 let out_port = netlist.interner.resolve(drv.port);
                 if arch.is_timing_endpoint(netlist, dcell) {
                     if !arch.is_io_endpoint(netlist, dcell) {
-                        let clk_info = cell_clock_info(dcell);
+                        let clk_info = cell_pin_clock_info(dcell, out_port);
                         let cd = arch.cell_delay(dkind, "CLK", out_port);
                         let from_matches = compute_from_matches(
                             clk_info.as_ref().map(|c| c.name.as_str()),
@@ -1936,7 +2003,6 @@ impl StaEngine {
                 continue;
             }
             let is_io = arch.is_io_endpoint(netlist, cell);
-            let cell_clk = cell_clock_info(cell);
 
             // Check if an I/O output cell's output/pad net has a `set_output_delay`.
             let pad_output_delay = if is_io {
@@ -2010,7 +2076,7 @@ impl StaEngine {
                                 io_out_port: None,
                                 net: nid,
                                 io_net: None,
-                                capture_clock: cell_clk.clone(),
+                                capture_clock: cell_pin_clock_info(cell, pname),
                                 is_io,
                                 output_delay: None,
                                 io_cell_delay: DelayPair::default(),
@@ -2132,6 +2198,7 @@ impl StaEngine {
         let mut worst_path_max = 0i64;
         let mut worst_reg_max = 0i64;
         let mut worst_constrained_setup_slack: Option<i64> = None;
+        let mut worst_fixable_setup_slack: Option<i64> = None;
         let mut worst_all_setup_slack: Option<i64> = None;
         let mut worst_hold_slack: Option<i64> = None;
         let mut unconstrained = 0usize;
@@ -2139,6 +2206,14 @@ impl StaEngine {
         let mut ep_hold_slack_i64: BTreeMap<SinkPinKey, i64> = BTreeMap::new();
         let mut setup_candidates: Vec<PathCandidate> = Vec::new();
         let mut hold_candidates: Vec<PathCandidate> = Vec::new();
+        struct DomainAcc {
+            target_period_ps: i64,
+            worst_period_ps: i64,
+            wns_ps: Option<i64>,
+            tns_ps: i64,
+            endpoints: usize,
+        }
+        let mut domain_acc: BTreeMap<String, DomainAcc> = BTreeMap::new();
 
         struct EndpointReqSeed {
             class_id: usize,
@@ -2166,6 +2241,7 @@ impl StaEngine {
             let mut any_arriving = false;
             let mut any_non_cut = false;
             let mut best_ep_hold_slack: Option<i64> = None;
+            let mut ep_same_clk_worst: Option<(&str, i64, i64, i64)> = None;
 
             for &(cid, ref arr) in &net_arrivals[cap.net.0 as usize] {
                 any_arriving = true;
@@ -2198,6 +2274,7 @@ impl StaEngine {
                     let arr_max = pin_max.saturating_add(io_cd_max);
                     let eff_max = arr_max.saturating_add(setup_off);
                     worst_path_max = worst_path_max.max(eff_max);
+                    let mut eff_reg_for_domain = 0i64;
                     if is_physical_reg_to_reg {
                         let raw_reg = pin_max.saturating_add(cap.setup_time_ps);
                         let eff_reg = if n_setup > 1 && raw_reg > 0 {
@@ -2206,6 +2283,7 @@ impl StaEngine {
                         } else {
                             raw_reg
                         };
+                        eff_reg_for_domain = eff_reg;
                         worst_reg_max = worst_reg_max.max(eff_reg);
                     }
                     if let Some(c_info) = &cap.capture_clock {
@@ -2221,6 +2299,30 @@ impl StaEngine {
                             worst_constrained_setup_slack = Some(
                                 worst_constrained_setup_slack.map_or(slack, |cur| cur.min(slack)),
                             );
+                            let min_clk_period = i64::from(l_info.period_ps.min(c_info.period_ps));
+                            let is_fixable_clock_pair =
+                                l_info.name == c_info.name || setup_edge >= min_clk_period / 10;
+                            if is_fixable_clock_pair {
+                                worst_fixable_setup_slack = Some(
+                                    worst_fixable_setup_slack.map_or(slack, |cur| cur.min(slack)),
+                                );
+                            }
+                            if l_info.name == c_info.name {
+                                match &mut ep_same_clk_worst {
+                                    Some((_, _, cur_slack, cur_reg)) => {
+                                        *cur_slack = (*cur_slack).min(slack);
+                                        *cur_reg = (*cur_reg).max(eff_reg_for_domain);
+                                    }
+                                    None => {
+                                        ep_same_clk_worst = Some((
+                                            c_info.name.as_str(),
+                                            i64::from(c_info.period_ps),
+                                            slack,
+                                            eff_reg_for_domain,
+                                        ));
+                                    }
+                                }
+                            }
                             if max_paths > 0 {
                                 setup_candidates.push(PathCandidate {
                                     check: CheckKind::Setup,
@@ -2341,6 +2443,23 @@ impl StaEngine {
             if cap.capture_clock.is_none() && (!any_arriving || any_non_cut) {
                 unconstrained += 1;
             }
+            if let Some((clk_name, period_ps, ep_slack, ep_reg)) = ep_same_clk_worst {
+                let entry = domain_acc
+                    .entry(clk_name.to_owned())
+                    .or_insert_with(|| DomainAcc {
+                        target_period_ps: period_ps,
+                        worst_period_ps: 0,
+                        wns_ps: None,
+                        tns_ps: 0,
+                        endpoints: 0,
+                    });
+                entry.worst_period_ps = entry.worst_period_ps.max(ep_reg);
+                entry.wns_ps = Some(entry.wns_ps.map_or(ep_slack, |cur| cur.min(ep_slack)));
+                if ep_slack < 0 {
+                    entry.tns_ps = entry.tns_ps.saturating_add(ep_slack);
+                }
+                entry.endpoints += 1;
+            }
             if let Some(hs) = best_ep_hold_slack {
                 worst_hold_slack = Some(worst_hold_slack.map_or(hs, |cur| cur.min(hs)));
                 if need_details {
@@ -2354,6 +2473,38 @@ impl StaEngine {
 
         let worst_slack = worst_constrained_setup_slack.or(worst_all_setup_slack);
         let wns_ps = worst_slack.map_or(0, clamp_i64_to_i32);
+        let fixable_wns_ps = worst_fixable_setup_slack
+            .or(worst_slack)
+            .map_or(0, clamp_i64_to_i32);
+        let clock_domains: BTreeMap<String, ClockDomainTiming> = domain_acc
+            .into_iter()
+            .map(|(name, acc)| {
+                let fmax_mhz = if acc.worst_period_ps > 0 {
+                    (1_000_000i64 / acc.worst_period_ps).clamp(0, i64::from(u32::MAX)) as u32
+                } else {
+                    0
+                };
+                (
+                    name,
+                    ClockDomainTiming {
+                        target_period_ps: clamp_i64_to_i32(acc.target_period_ps),
+                        worst_period_ps: clamp_i64_to_i32(acc.worst_period_ps),
+                        fmax_mhz,
+                        wns_ps: acc.wns_ps.map_or(0, clamp_i64_to_i32),
+                        tns_ps: acc.tns_ps,
+                        endpoints: acc.endpoints,
+                    },
+                )
+            })
+            .collect();
+        let same_clock_wns_ps = clock_domains
+            .values()
+            .map(|d| d.wns_ps)
+            .min()
+            .unwrap_or(wns_ps);
+        let same_clock_tns_ps: i64 = clock_domains
+            .values()
+            .fold(0i64, |acc, d| acc.saturating_add(d.tns_ps));
 
         let hold_wns_ps = clamp_i64_to_i32(worst_hold_slack.unwrap_or(0));
         let hold_tns_ps: i64 = if need_details {
@@ -2698,10 +2849,14 @@ impl StaEngine {
 
         let report = TimingReport {
             wns_ps,
+            fixable_wns_ps,
+            same_clock_wns_ps,
+            same_clock_tns_ps,
             whs_ps,
             fmax_mhz,
             reg_to_reg_fmax_mhz,
             worst_reg_period_ps: clamp_i64_to_i32(worst_reg_max),
+            clock_domains,
             unconstrained_endpoints: unconstrained,
             unmatched_clocks,
             derived_clocks,

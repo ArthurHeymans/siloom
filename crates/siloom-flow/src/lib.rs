@@ -117,19 +117,36 @@ pub fn total_pips(pr: &PlacedRouted) -> usize {
     pr.net_pips.values().map(Vec::len).sum()
 }
 
+/// Primary setup WNS for optimization: uses `fixable_wns_ps` when clock domains
+/// exist (covering all same-clock and related commensurable cross-clock paths, while
+/// excluding unfixable near-zero asynchronous LCM edge alignments).
+fn primary_wns(report: &TimingReport) -> i32 {
+    if report.clock_domains.is_empty() {
+        report.wns_ps
+    } else {
+        report.fixable_wns_ps
+    }
+}
+
 /// Whether `new` is at least as good as `old`.
 ///
-/// When either report has negative setup slack (`wns_ps < 0`), WNS is the
-/// primary objective so an improvement on a failing fast clock domain is never
-/// rejected by a small shift on a passing slower clock domain.
+/// When either report has negative setup slack on its primary domain objective,
+/// `(same_clock_wns_ps, same_clock_tns_ps)` is the primary objective so an
+/// improvement on a failing fast clock domain is never rejected by an unfixable
+/// cross-clock CDC path or a small shift on a passing slower clock domain.
 pub fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
-    if old.wns_ps < 0 || new.wns_ps < 0 {
-        if new.wns_ps != old.wns_ps {
-            return new.wns_ps > old.wns_ps;
+    let new_wns = primary_wns(new);
+    let old_wns = primary_wns(old);
+    if old_wns < 0 || new_wns < 0 {
+        if new_wns != old_wns {
+            return new_wns > old_wns;
+        }
+        if new.same_clock_tns_ps != old.same_clock_tns_ps {
+            return new.same_clock_tns_ps > old.same_clock_tns_ps;
         }
         return new.worst_reg_period_ps <= old.worst_reg_period_ps;
     }
-    new.worst_reg_period_ps <= old.worst_reg_period_ps && new.wns_ps >= old.wns_ps
+    new.worst_reg_period_ps <= old.worst_reg_period_ps && new_wns >= old_wns
 }
 
 /// Whether a closed-loop candidate strictly beats the current best.
@@ -144,14 +161,18 @@ pub fn td_candidate_better(
     if !timing_not_worse(cand_report, best_report) {
         return false;
     }
-    if best_report.wns_ps < 0 || cand_report.wns_ps < 0 {
+    let cand_wns = primary_wns(cand_report);
+    let best_wns = primary_wns(best_report);
+    if best_wns < 0 || cand_wns < 0 {
         return (
-            cand_report.wns_ps,
+            cand_wns,
+            cand_report.same_clock_tns_ps,
             std::cmp::Reverse(cand_report.worst_reg_period_ps),
             std::cmp::Reverse(cand_pips),
             std::cmp::Reverse(cand_hpwl),
         ) > (
-            best_report.wns_ps,
+            best_wns,
+            best_report.same_clock_tns_ps,
             std::cmp::Reverse(best_report.worst_reg_period_ps),
             std::cmp::Reverse(best_pips),
             std::cmp::Reverse(best_hpwl),
@@ -159,12 +180,12 @@ pub fn td_candidate_better(
     }
     (
         std::cmp::Reverse(cand_report.worst_reg_period_ps),
-        cand_report.wns_ps,
+        cand_wns,
         std::cmp::Reverse(cand_pips),
         std::cmp::Reverse(cand_hpwl),
     ) > (
         std::cmp::Reverse(best_report.worst_reg_period_ps),
-        best_report.wns_ps,
+        best_wns,
         std::cmp::Reverse(best_pips),
         std::cmp::Reverse(best_hpwl),
     )
@@ -239,7 +260,7 @@ fn incremental_timing_repair(
             *pr = cand;
             report = cand_report;
             total_accepted += 1;
-            if report.wns_ps >= 0 {
+            if primary_wns(&report) >= 0 {
                 break;
             }
             continue;
@@ -276,13 +297,13 @@ fn incremental_timing_repair(
                 *pr = single;
                 report = cand_report;
                 pass_accepted += 1;
-                if report.wns_ps >= 0 {
+                if primary_wns(&report) >= 0 {
                     break;
                 }
             }
         }
         total_accepted += pass_accepted;
-        if pass_accepted == 0 || report.wns_ps >= 0 {
+        if pass_accepted == 0 || primary_wns(&report) >= 0 {
             break;
         }
     }
@@ -438,7 +459,7 @@ pub fn place_route_and_refine(
 
     if effort == Effort::Default {
         let pin_swapper = PhysicalPinSwapper::with_library(lib);
-        let (mut report, mut td_passes) = if initial.wns_ps < 0
+        let (mut report, mut td_passes) = if primary_wns(&initial) < 0
             || (initial.worst_reg_period_ps > 0 && best_packed.netlist.cells.len() <= 4000)
         {
             incremental_timing_repair(
@@ -454,7 +475,7 @@ pub fn place_route_and_refine(
         } else {
             (initial, 0)
         };
-        if report.wns_ps < 0 {
+        if primary_wns(&report) < 0 {
             let mut post_packed = best_packed.clone();
             let mut post_pr = best_pr.clone();
             let mut post_sta = StaEngine::default();
@@ -483,7 +504,7 @@ pub fn place_route_and_refine(
                 best_pr = post_pr;
                 report = post_report;
                 best_pin_swaps += routed_swaps;
-                if report.wns_ps < 0 {
+                if primary_wns(&report) < 0 {
                     let (rep, extra) = incremental_timing_repair(
                         view,
                         arch,
@@ -502,7 +523,7 @@ pub fn place_route_and_refine(
         // If still failing timing, run a single closed-loop routed-timing
         // placement refinement + full TD reroute (evicting non-critical
         // occupants from contested critical tiles) and accept only on strict gain.
-        if report.wns_ps < 0
+        if primary_wns(&report) < 0
             && report.worst_reg_period_ps > 0
             && !report.net_criticality.is_empty()
             && let Ok(cand_state) = placer.refine_timing(
@@ -664,7 +685,7 @@ pub fn place_route_and_refine(
     // Effort::High: fast incremental TD repair + closed-loop TD re-placement +
     // full TD reroute + routed-aware pin swap.
     let pin_swapper = PhysicalPinSwapper::with_library(lib);
-    let (mut best_report, mut td_passes) = if initial.wns_ps < 0 {
+    let (mut best_report, mut td_passes) = if primary_wns(&initial) < 0 {
         incremental_timing_repair(
             view,
             arch,
@@ -722,7 +743,7 @@ pub fn place_route_and_refine(
                                     match sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
                                     {
                                         Ok(mut cand_report) => {
-                                            if cand_report.wns_ps < 0
+                                            if primary_wns(&cand_report) < 0
                                                 && let Ok((rep, extra)) = incremental_timing_repair(
                                                     view,
                                                     arch,
@@ -757,7 +778,7 @@ pub fn place_route_and_refine(
                                                 best_hpwl = cand_hpwl;
                                                 best_pin_swaps += moved;
                                                 td_place = true;
-                                                if best_report.wns_ps >= 0 {
+                                                if primary_wns(&best_report) >= 0 {
                                                     break;
                                                 }
                                             } else {
@@ -993,10 +1014,14 @@ mod tests {
     fn dummy_report(wns_ps: i32, worst_reg_period_ps: i32) -> TimingReport {
         TimingReport {
             wns_ps,
+            fixable_wns_ps: wns_ps,
+            same_clock_wns_ps: wns_ps,
+            same_clock_tns_ps: i64::from(wns_ps.min(0)),
             whs_ps: 0,
             fmax_mhz: 0,
             reg_to_reg_fmax_mhz: 0,
             worst_reg_period_ps,
+            clock_domains: Default::default(),
             unconstrained_endpoints: 0,
             unmatched_clocks: Vec::new(),
             derived_clocks: Default::default(),
@@ -1039,6 +1064,40 @@ mod tests {
         assert!(td_candidate_better(&base, 99, 200, &base, 100, 100));
         assert!(td_candidate_better(&base, 100, 99, &base, 100, 100));
         assert!(!td_candidate_better(&base, 100, 100, &base, 100, 100));
+    }
+
+    #[test]
+    fn td_candidate_better_uses_same_clock_wns_and_tns_when_domains_present() {
+        let mut base = dummy_report(-10_000, 9000);
+        base.fixable_wns_ps = -500;
+        base.same_clock_wns_ps = -500;
+        base.same_clock_tns_ps = -2000;
+        base.clock_domains.insert(
+            "clk".into(),
+            siloom_sta::ClockDomainTiming {
+                target_period_ps: 8333,
+                worst_period_ps: 8833,
+                fmax_mhz: 113,
+                wns_ps: -500,
+                tns_ps: -2000,
+                endpoints: 10,
+            },
+        );
+        let mut better_wns = base.clone();
+        better_wns.fixable_wns_ps = -300;
+        better_wns.same_clock_wns_ps = -300;
+        better_wns.same_clock_tns_ps = -1500;
+        assert!(td_candidate_better(&better_wns, 120, 200, &base, 100, 100));
+
+        let mut better_tns = base.clone();
+        better_tns.same_clock_tns_ps = -1200;
+        assert!(td_candidate_better(&better_tns, 120, 200, &base, 100, 100));
+
+        let mut worse_same = base.clone();
+        worse_same.wns_ps = -5000;
+        worse_same.fixable_wns_ps = -600;
+        worse_same.same_clock_wns_ps = -600;
+        assert!(!td_candidate_better(&worse_same, 80, 80, &base, 100, 100));
     }
 
     #[test]
