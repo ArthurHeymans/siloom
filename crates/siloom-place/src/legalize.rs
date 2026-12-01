@@ -206,11 +206,74 @@ impl<'a> PlacementCtx<'a> {
     }
 
     pub fn legalize(&self, positions: Option<&[Point]>) -> Result<PhysState, PlaceError> {
+        let mut state = self.init_fixed_state()?;
+        self.legalize_units(&mut state, positions, None)?;
+        Ok(state)
+    }
+
+    /// Stage 1.5 of two-stage HeAP placement: legalize fixed-column/scarce
+    /// macros (BRAMs, DSPs, PLLs, global buffers) and multi-cell rigid clusters
+    /// (carry chains, wide-LUT muxes) first so a second analytical pass can
+    /// solve logic positions around their actual legal tiles.
+    ///
+    /// Returns `Ok(None)` when the design has no movable macros or no movable
+    /// non-macro logic units (so a single legalization pass suffices).
+    pub fn legalize_macros(&self, positions: &[Point]) -> Result<Option<PhysState>, PlaceError> {
+        let compatible = self.compatible_bel_counts();
+        let max_bels = compatible.values().copied().max().unwrap_or(0);
+        if max_bels == 0 {
+            return Ok(None);
+        }
+        let scarce_limit = (max_bels / 4).max(1);
+        let is_macro = |u: &Unit| -> bool {
+            if u.cells().any(|c| self.packed.fixed_bels.contains_key(&c)) {
+                return false;
+            }
+            if !u.members.is_empty() {
+                return true;
+            }
+            let kind = self.cell_kinds[u.root.0 as usize];
+            compatible.get(kind).copied().unwrap_or(0) < scarce_limit
+        };
+        let mut has_macro = false;
+        let mut has_logic = false;
+        let mask: Vec<bool> = self
+            .units
+            .iter()
+            .map(|u| {
+                let m = is_macro(u);
+                if m {
+                    has_macro = true;
+                } else if !u.cells().any(|c| self.packed.fixed_bels.contains_key(&c)) {
+                    has_logic = true;
+                }
+                m
+            })
+            .collect();
+        if !has_macro || !has_logic {
+            return Ok(None);
+        }
+        let mut state = self.init_fixed_state()?;
+        self.legalize_units(&mut state, Some(positions), Some(&mask))?;
+        Ok(Some(state))
+    }
+
+    /// Stage 2.5: legalize all remaining unplaced units into a partially
+    /// legalized `state` (after macro-anchored analytical re-solve).
+    pub fn legalize_remaining(
+        &self,
+        state: &mut PhysState,
+        positions: &[Point],
+    ) -> Result<(), PlaceError> {
+        self.legalize_units(state, Some(positions), None)
+    }
+
+    fn init_fixed_state(&self) -> Result<PhysState, PlaceError> {
         let mut state = PhysState::new(self.cell_kinds.len(), self.db.num_bels());
         for (&cell, &bel) in &self.packed.fixed_bels {
             state.place_cell(cell, bel, None)?;
         }
-        let mut moved: Vec<_> = self.packed.fixed_bels.keys().copied().collect();
+        let moved: Vec<_> = self.packed.fixed_bels.keys().copied().collect();
         if !moved.is_empty() && !self.is_legal(&state, &moved) {
             return Err(PlaceError::InsufficientBels {
                 kind: "fixed BEL locks".into(),
@@ -218,12 +281,43 @@ impl<'a> PlacementCtx<'a> {
                 avail: 0,
             });
         }
+        Ok(state)
+    }
+
+    fn compatible_bel_counts(&self) -> BTreeMap<&'a str, usize> {
+        let mut counts = BTreeMap::new();
+        for &kind in &self.cell_kinds {
+            counts.entry(kind).or_insert_with(|| {
+                self.bel_kinds
+                    .iter()
+                    .filter(|k| k.is_some_and(|bk| self.arch.bel_accepts_cell(bk, kind)))
+                    .count()
+            });
+        }
+        counts
+    }
+
+    fn legalize_units(
+        &self,
+        state: &mut PhysState,
+        positions: Option<&[Point]>,
+        unit_mask: Option<&[bool]>,
+    ) -> Result<(), PlaceError> {
+        let mut moved = Vec::new();
         let mut journal = UndoJournal::default();
         let mut assign = Vec::new();
         let mut compatible = BTreeMap::new();
-        for unit in &self.units {
+        for (ui, unit) in self.units.iter().enumerate() {
+            if let Some(mask) = unit_mask
+                && !mask[ui]
+            {
+                continue;
+            }
             let root_idx = unit.root.0 as usize;
-            if unit.members.is_empty() && state.cell_to_bel[root_idx].is_some() {
+            if unit
+                .cells()
+                .all(|c| state.cell_to_bel[c.0 as usize].is_some())
+            {
                 continue;
             }
             let kind = self.cell_kinds[root_idx];
@@ -239,7 +333,7 @@ impl<'a> PlacementCtx<'a> {
             });
             let fixed = state.cell_to_bel[root_idx];
             let mut try_bel = |bel| -> Result<bool, PlaceError> {
-                if !self.resolve(&state, unit, bel, &mut assign) {
+                if !self.resolve(state, unit, bel, &mut assign) {
                     return Ok(false);
                 }
                 moved.clear();
@@ -247,7 +341,7 @@ impl<'a> PlacementCtx<'a> {
                     state.place_cell(cell, bel, Some(&mut journal))?;
                     moved.push(cell);
                 }
-                if self.is_legal(&state, &moved) {
+                if self.is_legal(state, &moved) {
                     journal.clear();
                     Ok(true)
                 } else {
@@ -277,7 +371,7 @@ impl<'a> PlacementCtx<'a> {
                 });
             }
         }
-        Ok(state)
+        Ok(())
     }
 
     /// Visit candidate BELs in increasing (Euclidean distance, BelId) order,

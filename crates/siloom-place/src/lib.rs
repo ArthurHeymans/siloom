@@ -126,13 +126,27 @@ impl AnalyticalPlacer {
             delay_table.clone(),
         );
         let nets = global::SteeringNets::new(arch, &packed.netlist, net_weights);
-        let positions = global::relax(
-            &ctx,
-            &nets,
-            self.iterations,
-            net_weights.is_empty().then_some(&pt),
-        );
-        let mut state = ctx.legalize(Some(&positions))?;
+        let timing_opt = net_weights.is_empty().then_some(&pt);
+        let positions = global::relax(&ctx, &nets, self.iterations, timing_opt, seed, None, None);
+        let mut state = if self.iterations > 0
+            && let Some(mut macro_state) = ctx.legalize_macros(&positions)?
+        {
+            let stage2_pos = global::relax(
+                &ctx,
+                &nets,
+                (self.iterations / 2).max(10),
+                timing_opt,
+                seed,
+                Some(&macro_state),
+                Some(&positions),
+            );
+            match ctx.legalize_remaining(&mut macro_state, &stage2_pos) {
+                Ok(()) => macro_state,
+                Err(_) => ctx.legalize(Some(&stage2_pos))?,
+            }
+        } else {
+            ctx.legalize(Some(&positions))?
+        };
         refine::RelocCtx::new(&ctx, &nets, delay_table.clone()).run(
             &mut state,
             self.anneal_moves_per_unit,

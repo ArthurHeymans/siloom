@@ -369,7 +369,7 @@ fn global_spreading_distributes_an_overfull_center_by_tile_capacity() {
     let ctx = PlacementCtx::new(&db, &MockArch, &packed);
     let nets = SteeringNets::new(&MockArch, &packed.netlist, &BTreeMap::new());
     assert_eq!(nets.nets.len(), 1, "32-pin ordinary net must still steer");
-    let positions = relax(&ctx, &nets, 30, None);
+    let positions = relax(&ctx, &nets, 30, None, 1, None, None);
     let mut bins = BTreeMap::new();
     for (x, y) in positions {
         *bins
