@@ -447,6 +447,157 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
     Ok(Some(norm))
 }
 
+/// Automatically promote high-fanout clock, reset, and clock-enable nets onto
+/// dedicated iCE40 `SB_GB` global buffers (`glb_netwk_0..7`), mirroring
+/// `nextpnr-ice40`'s `promote_globals`.
+///
+/// Respects iCE40's hardware parity constraints:
+/// - `CLK`/`RCLK`/`WCLK` can use any `glb_netwk_0..7`.
+/// - `SR` (`lutff_global/s_r`) can only use even `glb_netwk_{0,2,4,6}`.
+/// - `CEN` (`lutff_global/cen`) can only use odd `glb_netwk_{1,3,5,7}`.
+/// Only the matching global control sinks are rewired onto `$glb`; any regular
+/// fabric/LUT sinks remain on the original net.
+fn promote_ice40_globals(
+    out: &mut Netlist,
+    device: &Ice40Device,
+    fixed_bels: &mut BTreeMap<CellId, BelId>,
+    reserved_globals: &mut FxHashSet<u8>,
+) -> Result<(), PackError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PromoKind {
+        Clk,
+        Sr,
+        Cen,
+    }
+
+    let total_gb_bels = device
+        .gb_bel_by_net
+        .iter()
+        .filter(|b| b.is_some())
+        .count();
+    if total_gb_bels == 0 {
+        return Ok(());
+    }
+    let existing_gbs = out
+        .cells
+        .iter()
+        .filter(|c| out.interner.resolve(c.kind) == "SB_GB")
+        .count();
+    let used_gbs = existing_gbs.max(reserved_globals.len());
+    let budget = total_gb_bels.saturating_sub(used_gbs).min(4);
+    if budget == 0 {
+        return Ok(());
+    }
+
+    // Score candidate nets: clocks (tier 0) first, then high-fanout SR/CEN (tier 1).
+    let mut candidates: Vec<(u8, usize, PromoKind, NetId)> = Vec::new();
+    for net in &out.nets {
+        let Some(drv) = &net.driver else {
+            continue;
+        };
+        let drv_kind = out.interner.resolve(out.cells[drv.cell.0 as usize].kind);
+        if drv_kind == "SB_GB" {
+            continue;
+        }
+        let mut clk_sinks = 0usize;
+        let mut sr_sinks = 0usize;
+        let mut ce_sinks = 0usize;
+        for u in &net.users {
+            match out.interner.resolve(u.port) {
+                "CLK" | "RCLK" | "WCLK" => clk_sinks += 1,
+                "SR" => sr_sinks += 1,
+                "CEN" => ce_sinks += 1,
+                _ => {}
+            }
+        }
+        if clk_sinks >= 4 {
+            candidates.push((0, clk_sinks, PromoKind::Clk, net.id));
+        } else if sr_sinks >= 16 && sr_sinks >= ce_sinks {
+            candidates.push((1, sr_sinks, PromoKind::Sr, net.id));
+        } else if ce_sinks >= 16 {
+            candidates.push((1, ce_sinks, PromoKind::Cen, net.id));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.3.0.cmp(&b.3.0))
+    });
+
+    let mut promoted = 0usize;
+    for &(_, _, pkind, orig_net) in &candidates {
+        if promoted >= budget {
+            break;
+        }
+        let allowed_glbs: &[u8] = match pkind {
+            PromoKind::Clk => &[0, 1, 2, 3, 4, 5, 6, 7],
+            PromoKind::Sr => &[0, 2, 4, 6],
+            PromoKind::Cen => &[1, 3, 5, 7],
+        };
+        let Some((glb, gb_bel)) = allowed_glbs.iter().copied().find_map(|g| {
+            if reserved_globals.contains(&g) {
+                return None;
+            }
+            device.gb_bel_by_net[g as usize].map(|bel| (g, bel))
+        }) else {
+            continue;
+        };
+
+        let is_target_port = |pname: &str| match pkind {
+            PromoKind::Clk => matches!(pname, "CLK" | "RCLK" | "WCLK"),
+            PromoKind::Sr => pname == "SR",
+            PromoKind::Cen => pname == "CEN",
+        };
+
+        let orig_name = out.nets[orig_net.0 as usize].hier_name.clone();
+        let all_users = std::mem::take(&mut out.nets[orig_net.0 as usize].users);
+        let mut kept_users = Vec::new();
+        let mut moved_users = Vec::new();
+        for u in all_users {
+            if is_target_port(out.interner.resolve(u.port)) {
+                moved_users.push(u);
+            } else {
+                kept_users.push(u);
+            }
+        }
+        if moved_users.is_empty() {
+            out.nets[orig_net.0 as usize].users = kept_users;
+            continue;
+        }
+        out.nets[orig_net.0 as usize].users = kept_users;
+
+        let glb_net = out.add_net(format!("{orig_name}$glb"));
+        out.nets[glb_net.0 as usize].is_clock = true;
+
+        for u in &moved_users {
+            let cell = &mut out.cells[u.cell.0 as usize];
+            for p in &mut cell.ports {
+                if p.dir == PortDir::Input
+                    && p.port == u.port
+                    && p.signal == Signal::Net(orig_net)
+                {
+                    p.signal = Signal::Net(glb_net);
+                }
+            }
+        }
+        out.nets[glb_net.0 as usize].users = moved_users;
+
+        let gb_cid = out.add_cell(format!("$auto_gb_{}", orig_net.0), "SB_GB");
+        out.connect(gb_cid, "USER_SIGNAL_TO_GLOBAL_BUFFER", PortDir::Input, orig_net)
+            .map_err(|e| PackError::Failed(e.to_string()))?;
+        out.connect(gb_cid, "GLOBAL_BUFFER_OUTPUT", PortDir::Output, glb_net)
+            .map_err(|e| PackError::Failed(e.to_string()))?;
+        fixed_bels.insert(gb_cid, gb_bel);
+        reserved_globals.insert(glb);
+        promoted += 1;
+    }
+
+    Ok(())
+}
+
 impl Packer for Ice40Packer<'_> {
     fn family(&self) -> &str {
         "ice40"
@@ -776,6 +927,10 @@ impl Packer for Ice40Packer<'_> {
                         } else if let Some(Signal::Net(ci_n)) = ci_sig {
                             out.connect(lc_cid, "I3", PortDir::Input, ci_n)
                                 .map_err(|e| PackError::Failed(e.to_string()))?;
+                        } else if let Some(Signal::Const(ConstBit::One)) = ci_sig {
+                            lut_init = fold_lut4_const(lut_init, 3, true);
+                        } else if let Some(Signal::Const(ConstBit::Zero)) = ci_sig {
+                            lut_init = fold_lut4_const(lut_init, 3, false);
                         }
                     } else if let Some(ded_in) = prev_ded_cout {
                         out.connect(lc_cid, "I3", PortDir::Input, ded_in)
@@ -1798,6 +1953,8 @@ impl Packer for Ice40Packer<'_> {
                 )));
             }
         }
+
+        promote_ice40_globals(&mut out, self.device, &mut fixed_bels, &mut reserved_globals)?;
 
         let mut pd = PackedDesign::from_netlist(out);
         pd.fixed_bels = fixed_bels;

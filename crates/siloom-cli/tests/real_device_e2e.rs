@@ -360,7 +360,58 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         );
     }
 
-    // 2. If Yosys is available, also synthesize & verify counter12.v end-to-end on real UP5K!
+    // 2. Pure-Rust SV frontend -> iCE40 UP5K counter12.v -> PnR -> archcheck -> Full ASC verify!
+    let c12_sv_opts = FrontendOptions {
+        lib: lib.clone(),
+        single_unit: true,
+        ..FrontendOptions::default()
+    };
+    let c12_sv_raw = elaborate_sv_args(
+        &[smoke_dir.join("counter12.v").to_string_lossy().into_owned()],
+        &c12_sv_opts,
+    )
+    .expect("elaborate counter12.v for iCE40");
+    let c12_sv_nl = OptFlags {
+        enabled: true,
+        verify: false,
+        phys_remap: false,
+    }
+    .optimize(c12_sv_raw, &lib)
+    .expect("optimize counter12.v for iCE40")
+    .netlist;
+    let c12_pcf_txt = fs::read_to_string(smoke_dir.join("counter12.pcf")).unwrap();
+    let c12_pcf = Ice40Pcf::parse(&c12_pcf_txt).unwrap();
+    let c12_sdc = SdcConstraints::parse_subset(
+        &fs::read_to_string(smoke_dir.join("counter12.sdc")).unwrap(),
+    )
+    .unwrap();
+    let c12_sv_packed = Ice40Packer {
+        device: &device,
+        pcf: &c12_pcf,
+    }
+    .pack(&c12_sv_nl, &device)
+    .expect("pack SV counter12");
+    let c12_sv_out = place_route_and_refine(
+        &device,
+        &arch,
+        c12_sv_packed,
+        lib.clone(),
+        &c12_sdc,
+        Effort::Default,
+        4,
+    )
+    .expect("PnR SV counter12");
+    archcheck(&device, &arch, &c12_sv_out.packed, &c12_sv_out.pr).expect("archcheck SV counter12");
+    let c12_sv_asc = emitter
+        .emit_config(&device, &c12_sv_out.packed, &c12_sv_out.pr)
+        .expect("emit SV counter12.asc");
+    let c12_sv_verdict = verify_ice40_asc(&c12_sv_nl, &c12_sv_asc, &bit_db, &c12_pcf_txt, "sg48", None);
+    assert!(
+        c12_sv_verdict.is_fully_verified(),
+        "SV counter12 failed independent ASC verification: {c12_sv_verdict:?}"
+    );
+
+    // 3. If Yosys is available, also synthesize & verify counter12.v end-to-end on real UP5K!
     if tool_in_path("yosys") {
         let c12_json = tmp_dir.join("counter12.json");
         let yosys_out = Command::new("yosys")

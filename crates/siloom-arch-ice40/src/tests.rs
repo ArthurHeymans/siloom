@@ -1080,3 +1080,193 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
         assert!(names.iter().any(|n| n == req), "missing stub for `{req}`");
     }
 }
+
+#[test]
+fn generic_sv_lut_and_dff_normalize_and_pack_on_ice40() {
+    let chipdb = "\
+.device 1k 3 3 20
+.pins tq144
+1 0 1 0
+2 0 1 1
+3 0 2 0
+.io_tile 0 1
+.io_tile 0 2
+.logic_tile 1 1
+.io_tile_bits 2 2
+IOB_0.PINTYPE_0 B0[0]
+IOB_1.PINTYPE_0 B0[1]
+.logic_tile_bits 20 2
+LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[2] B1[3] B1[4] B1[5] B1[6] B1[7] B1[8] B1[9]
+.net 0
+0 1 io_0/D_IN_0
+.net 1
+0 1 io_1/D_IN_0
+.net 2
+0 2 io_0/D_OUT_0
+.net 3
+1 1 lutff_0/in_0
+.net 4
+1 1 lutff_0/out
+.net 5
+1 1 lutff_global/clk
+.buffer 1 1 3 B0[0]
+1 0
+.buffer 1 1 5 B0[1]
+1 1
+.buffer 0 2 2 B0[0]
+1 4
+";
+    let dev = Ice40Device::from_icestorm_chipdb(chipdb, "tq144").unwrap();
+    let pcf = Ice40Pcf::parse("set_io d 1\nset_io clk 2\nset_io q 3\n").unwrap();
+
+    let mut nl = Netlist::new("top");
+    let d = nl.add_net("d");
+    let clk = nl.add_net("clk");
+    let q = nl.add_net("q");
+    let mid = nl.add_net("mid");
+    for (name, dir, net) in [
+        ("d", PortDir::Input, d),
+        ("clk", PortDir::Input, clk),
+        ("q", PortDir::Output, q),
+    ] {
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: name.into(),
+            dir,
+            bits: vec![Signal::Net(net)],
+        });
+    }
+    let lut = nl.add_cell("u_inv", "LUT1");
+    nl.cells[lut.0 as usize]
+        .params
+        .insert("INIT".into(), "01".into());
+    nl.connect(lut, "I0", PortDir::Input, d).unwrap();
+    nl.connect(lut, "F", PortDir::Output, mid).unwrap();
+
+    let ff = nl.add_cell("u_ff", "DFF");
+    nl.connect(ff, "D", PortDir::Input, mid).unwrap();
+    nl.connect(ff, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(ff, "Q", PortDir::Output, q).unwrap();
+
+    let packer = Ice40Packer {
+        device: &dev,
+        pcf: &pcf,
+    };
+    let packed = packer
+        .pack(&nl, &dev)
+        .expect("generic LUT1 + DFF should normalize and fuse into 1 ICESTORM_LC");
+    let lc_cells: Vec<_> = packed
+        .netlist
+        .cells
+        .iter()
+        .filter(|c| packed.netlist.interner.resolve(c.kind) == "ICESTORM_LC")
+        .collect();
+    assert_eq!(lc_cells.len(), 1, "expected LUT1->DFF fusion into 1 LC");
+    assert_eq!(lc_cells[0].params.get("DFF_ENABLE").map(String::as_str), Some("1"));
+    assert_eq!(
+        lc_cells[0].params.get("LUT_INIT").map(String::as_str),
+        Some("0101010101010101")
+    );
+}
+
+#[test]
+fn carry_bit0_with_const_one_ci_folds_i3_into_fused_lut_init() {
+    let chipdb = "\
+.device 1k 3 3 20
+.pins tq144
+1 0 1 0
+2 0 1 1
+3 0 2 0
+.io_tile 0 1
+.io_tile 0 2
+.logic_tile 1 1
+.io_tile_bits 2 2
+IOB_0.PINTYPE_0 B0[0]
+IOB_1.PINTYPE_0 B0[1]
+.logic_tile_bits 20 2
+LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[2] B1[3] B1[4] B1[5] B1[6] B1[7] B1[8] B1[9]
+CarryInSet B1[10]
+.net 0
+0 1 io_0/D_IN_0
+.net 1
+0 1 io_1/D_IN_0
+.net 2
+0 2 io_0/D_OUT_0
+.net 3
+1 1 lutff_0/in_1
+.net 4
+1 1 lutff_0/in_2
+.net 5
+1 1 lutff_0/out
+.buffer 1 1 3 B0[0]
+1 0
+.buffer 1 1 4 B0[1]
+1 1
+.buffer 0 2 2 B0[0]
+1 5
+";
+    let dev = Ice40Device::from_icestorm_chipdb(chipdb, "tq144").unwrap();
+    let pcf = Ice40Pcf::parse("set_io a 1\nset_io b 2\nset_io y 3\n").unwrap();
+
+    // Full-adder sum LUT (I1 ^ I2 ^ I3 = 0x9696) fused with SB_CARRY (CI = 1).
+    // With I3 folded to 1, output must be ~(I1 ^ I2) = 0x9999 (upper half replicated).
+    let mut nl = Netlist::new("sub0");
+    let a = nl.add_net("a");
+    let b = nl.add_net("b");
+    let y = nl.add_net("y");
+    let co = nl.add_net("co");
+    for (name, dir, net) in [
+        ("a", PortDir::Input, a),
+        ("b", PortDir::Input, b),
+        ("y", PortDir::Output, y),
+    ] {
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: name.into(),
+            dir,
+            bits: vec![Signal::Net(net)],
+        });
+    }
+    let carry = nl.add_cell("u_c0", "SB_CARRY");
+    nl.connect(carry, "I0", PortDir::Input, a).unwrap();
+    nl.connect(carry, "I1", PortDir::Input, b).unwrap();
+    nl.connect_signal(carry, "CI", PortDir::Input, Signal::Const(ConstBit::One))
+        .unwrap();
+    nl.connect(carry, "CO", PortDir::Output, co).unwrap();
+
+    let lut = nl.add_cell("u_s0", "SB_LUT4");
+    nl.cells[lut.0 as usize]
+        .params
+        .insert("LUT_INIT".into(), "1100001100111100".into()); // I1 ^ I2 ^ I3
+    nl.connect_signal(lut, "I0", PortDir::Input, Signal::Const(ConstBit::Zero))
+        .unwrap();
+    nl.connect(lut, "I1", PortDir::Input, a).unwrap();
+    nl.connect(lut, "I2", PortDir::Input, b).unwrap();
+    nl.connect_signal(lut, "I3", PortDir::Input, Signal::Const(ConstBit::One))
+        .unwrap();
+    nl.connect(lut, "O", PortDir::Output, y).unwrap();
+
+    let packed = Ice40Packer {
+        device: &dev,
+        pcf: &pcf,
+    }
+    .pack(&nl, &dev)
+    .expect("pack carry bit 0 with CI=1");
+    let lc = packed
+        .netlist
+        .cells
+        .iter()
+        .find(|c| packed.netlist.interner.resolve(c.kind) == "ICESTORM_LC")
+        .expect("packed ICESTORM_LC");
+    assert_eq!(lc.params.get("CIN_CONST").map(String::as_str), Some("1"));
+    assert_eq!(lc.params.get("CIN_SET").map(String::as_str), Some("1"));
+    // When I3=1 and I0=0, I1^I2^1: (I1,I2)=(0,0)->1, (1,0)->0, (0,1)->0, (1,1)->1 => 0b1001...
+    let init = u16::from_str_radix(lc.params.get("LUT_INIT").unwrap(), 2).unwrap();
+    // For I0=0, I3=0 (unrouted I3 defaults to 0): check every (I1, I2) pair!
+    for i1 in 0..2u16 {
+        for i2 in 0..2u16 {
+            let idx = (i1 << 1) | (i2 << 2);
+            let got = (init >> idx) & 1;
+            let expected = i1 ^ i2 ^ 1;
+            assert_eq!(got, expected, "wrong folded LUT bit for I1={i1} I2={i2}");
+        }
+    }
+}
