@@ -31,8 +31,8 @@ fn full_crit_cap(iter: usize) -> i64 {
         1 => 970,
         2 => 960,
         3 => 950,
-        4..=13 => (950 - 10 * (iter as i64 - 3)).max(900),
-        _ => (900 - 40 * (iter as i64 - 13)).max(600),
+        4..=6 => (950 - 15 * (iter as i64 - 3)).max(900),
+        _ => (905 - 45 * (iter as i64 - 6)).max(600),
     }
 }
 
@@ -1101,15 +1101,13 @@ impl CostModel<'_> {
         if eff_crit == 0 {
             return cong;
         }
-        let s = i64::from(CRITICALITY_SCALE);
-        // Quadratic congestion scaling (`max(0.05, 1 - crit^2)`, nextpnr router2 style)
-        // so high-criticality nets hold fast direct wires while low-criticality nets
-        // yield contested wires quickly.
-        let cong_w = ((s * s - eff_crit * eff_crit) / s).max(50);
-        let delay_w = s - cong_w;
-        let mixed = (i128::from(delay_w) * i128::from(delay)
-            + i128::from(cong_w) * i128::from(cong))
-            / i128::from(s);
+        // Map `eff_crit` from `0..=1000` to `0..=1024` (power-of-2) so the hot-loop
+        // timing/congestion mix uses shifts instead of `i128` `__divti3`.
+        let ec_q10 = ((eff_crit * 1049) >> 10).min(1024);
+        let cong_w = ((1024 * 1024 - ec_q10 * ec_q10) >> 10).max(51);
+        let delay_w = 1024 - cong_w;
+        let mixed =
+            (i128::from(delay_w) * i128::from(delay) + i128::from(cong_w) * i128::from(cong)) >> 10;
         i64::try_from(mixed).unwrap_or(i64::MAX)
     }
 
@@ -1169,8 +1167,8 @@ fn tree_seed_cost(is_clock: bool, sink_crit: i64, delay_ps: i64) -> i64 {
     if is_clock || sink_crit <= 0 || delay_ps <= 0 {
         return 0;
     }
-    let g = i128::from(sink_crit) * i128::from(delay_ps) * i128::from(COST_SCALE)
-        / i128::from(CRITICALITY_SCALE);
+    let sc_q10 = ((sink_crit * 1049) >> 10).min(1024);
+    let g = (i128::from(sc_q10) * i128::from(delay_ps) * i128::from(COST_SCALE)) >> 10;
     i64::try_from(g).unwrap_or(i64::MAX)
 }
 
@@ -2038,13 +2036,25 @@ impl RouterCtx {
     /// Prepare a reusable routing context calibrated for `arch` (using `arch`'s
     /// maximum fabric PIP span and logic-BEL delay seed pin).
     pub fn new_for_arch(db: &dyn DeviceView, arch: &dyn Arch, num_threads: usize) -> Self {
+        let delay_table = DelayTable::build_for_arch(db, arch);
+        Self::new_for_arch_with_delay(db, arch, delay_table, num_threads)
+    }
+
+    /// Prepare a reusable routing context using a prebuilt [`DelayTable`] so
+    /// callers can share one calibrated table across placement, pin swapping, and routing.
+    pub fn new_for_arch_with_delay(
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        delay_table: DelayTable,
+        num_threads: usize,
+    ) -> Self {
         let max_span = i64::from(arch.max_fabric_pip_span().max(1));
-        Self::new_with_parts(
-            db,
-            DelayTable::build_for_arch(db, arch),
-            max_span,
-            num_threads,
-        )
+        Self::new_with_parts(db, delay_table, max_span, num_threads)
+    }
+
+    /// Return the prebuilt `(dx, dy)` delay table held by this routing context.
+    pub fn delay_table(&self) -> &DelayTable {
+        &self.delay_table
     }
 
     fn new_with_parts(
@@ -2293,7 +2303,11 @@ impl RouterCtx {
                 };
                 return Ok(());
             }
-            pres_fac_fp = pres_fac_fp.saturating_mul(3) / 2;
+            pres_fac_fp = if iter < 3 {
+                pres_fac_fp.saturating_mul(3) / 2
+            } else {
+                pres_fac_fp.saturating_mul(2)
+            };
         }
         let bad = nets
             .iter()
@@ -2570,7 +2584,11 @@ impl RouterCtx {
                 };
                 return Ok(());
             }
-            pres_fac_fp = pres_fac_fp.saturating_mul(3) / 2;
+            pres_fac_fp = if iter < 3 {
+                pres_fac_fp.saturating_mul(3) / 2
+            } else {
+                pres_fac_fp.saturating_mul(2)
+            };
         }
 
         let bad = nets

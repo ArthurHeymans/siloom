@@ -326,9 +326,13 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         let ctx = PlacementCtx::new(&db, &MockArch, &packed);
         let nets = SteeringNets::new(&MockArch, &packed.netlist, &BTreeMap::new());
         // No post-anneal refinement: only an SA swap can improve this fixture.
-        RelocCtx::new(&ctx, &nets)
-            .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
-            .unwrap();
+        RelocCtx::new(
+            &ctx,
+            &nets,
+            siloom_physdb::DelayTable::build_for_arch(ctx.db, ctx.arch),
+        )
+        .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
+        .unwrap();
         assert_eq!(state.hpwl(&db, &packed.netlist), 2);
         assert_eq!(state.cell_to_bel[a.0 as usize], Some(bel(1, 0)));
         assert_eq!(state.cell_to_bel[b.0 as usize], Some(bel(2, 0)));

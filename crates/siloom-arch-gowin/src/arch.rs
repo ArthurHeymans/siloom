@@ -277,9 +277,15 @@ impl Arch for GowinArch {
         matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
     }
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
-        if (is_gowin_dff(cell_kind) && matches!(port, "D" | "CE" | "RESET" | "SET"))
-            || (cell_kind == "RAM16SDP4"
-                && (port == "WRE" || port.starts_with("DI") || port.starts_with("WAD")))
+        if is_gowin_dff(cell_kind) {
+            match port {
+                "D" | "RESET" | "SET" => DelayPs(self.timing.dff_setup_ps),
+                // Apycula `ce_clksetpos` is ~43 ps on GW1N-9C C6/I5 (vs 400 ps for D).
+                "CE" => DelayPs(43),
+                _ => DelayPs(0),
+            }
+        } else if cell_kind == "RAM16SDP4"
+            && (port == "WRE" || port.starts_with("DI") || port.starts_with("WAD"))
         {
             DelayPs(self.timing.dff_setup_ps)
         } else {

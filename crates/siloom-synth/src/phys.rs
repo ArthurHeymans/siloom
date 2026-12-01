@@ -242,12 +242,24 @@ impl PhysicalPinSwapper {
         packed: &mut PackedDesign,
         pr: &PlacedRouted,
     ) -> usize {
+        let delay_table = DelayTable::build_for_arch(db, arch);
+        self.assign_pins_preroute_with_delay(db, arch, packed, pr, &delay_table)
+    }
+
+    /// Like [`Self::assign_pins_preroute`], reusing a prebuilt [`DelayTable`].
+    pub fn assign_pins_preroute_with_delay(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &mut PackedDesign,
+        pr: &PlacedRouted,
+        delay_table: &DelayTable,
+    ) -> usize {
         let num_cells = packed.netlist.cells.len();
         let num_nets = packed.netlist.nets.len();
         if num_cells == 0 || num_nets == 0 {
             return 0;
         }
-        let delay_table = DelayTable::build_for_arch(db, arch);
         let cell_coord: Vec<Option<TileCoord>> = (0..num_cells)
             .map(|ci| {
                 pr.cell_to_bel

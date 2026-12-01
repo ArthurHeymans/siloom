@@ -46,7 +46,11 @@ struct Trial {
 }
 
 impl RelocCtx<'_, '_> {
-    pub fn new<'a, 'db>(ctx: &'a PlacementCtx<'db>, nets: &'a SteeringNets) -> RelocCtx<'a, 'db> {
+    pub fn new<'a, 'db>(
+        ctx: &'a PlacementCtx<'db>,
+        nets: &'a SteeringNets,
+        delay_table: DelayTable,
+    ) -> RelocCtx<'a, 'db> {
         let mut movable = Vec::new();
         let mut netted = Vec::new();
         let mut root_to_unit = vec![None; nets.by_cell.len()];
@@ -71,14 +75,22 @@ impl RelocCtx<'_, '_> {
             }
             unit_nets.push(incident);
         }
-        let delay_table = DelayTable::build_for_arch(ctx.db, ctx.arch);
         let same_tile_delay_ps = delay_table
             .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 0, y: 0 })
             .max(0) as u64;
-        let hop_raw = delay_table
+        let hop1_raw = delay_table
             .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: 0 })
             .max(0) as u64;
-        let hop_delay_ps = hop_raw.saturating_sub(same_tile_delay_ps).max(1);
+        let hop2_raw = delay_table
+            .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 2, y: 0 })
+            .max(0) as u64;
+        // On architectures with direct neighbor LocalMux (e.g. iCE40), `(0,0)`
+        // and `(1,0)` have identical sink-pin delay, so fall back to half the
+        // 2-tile span delay (floored at 150 ps) to avoid exploding `delay_q8`.
+        let hop_delay_ps = hop1_raw
+            .saturating_sub(same_tile_delay_ps)
+            .max(hop2_raw.saturating_sub(same_tile_delay_ps) / 2)
+            .max(150);
         RelocCtx {
             ctx,
             nets,

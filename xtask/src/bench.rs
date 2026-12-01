@@ -600,6 +600,8 @@ fn run_nextpnr_himbaechel_gowin_cmp(
         format!("cst={}", cst_path.display()),
         "--json".to_owned(),
         json_path.to_string_lossy().into_owned(),
+        "--freq".to_owned(),
+        "27".to_owned(),
         "--write".to_owned(),
         pnr_path.to_string_lossy().into_owned(),
     ];
