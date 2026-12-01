@@ -465,6 +465,25 @@ pub trait Arch: Send + Sync {
     fn is_comb_input_on_endpoint(&self, _cell_kind: &str, _port: &str) -> bool {
         false
     }
+    /// Whether `(in_port -> out_port)` on a timing-endpoint `cell_kind` is a
+    /// purely combinational arc (such as `ICESTORM_LC`'s `I1`/`I2`/`CIN -> COUT`
+    /// when `DFF_ENABLE=1`, or `RAM16SDP4`'s `RAD* -> DO*`).
+    fn is_comb_arc_on_endpoint(&self, cell_kind: &str, in_port: &str, _out_port: &str) -> bool {
+        self.is_comb_input_on_endpoint(cell_kind, in_port)
+    }
+    /// Whether output `out_port` on a timing-endpoint `cell_kind` is purely
+    /// combinational (not launched from the cell's clock pin, e.g. `ICESTORM_LC`
+    /// `COUT` and `LO` when `DFF_ENABLE=1`).
+    fn is_comb_output_on_endpoint(&self, _cell_kind: &str, _out_port: &str) -> bool {
+        false
+    }
+    /// Whether pre-route pin assignment and multi-target free-pin routing are
+    /// safe for `cell_kind`. Return `false` on architectures with asymmetric
+    /// local switchbox pin access (e.g. iCE40 `ICESTORM_LC`) so pin swapping
+    /// runs only post-route with routed rollback.
+    fn allow_preroute_pin_swap(&self, _cell_kind: &str) -> bool {
+        true
+    }
     /// Optional `(input_port, output_port)` pair if `cell_kind` is a pure
     /// input/clock buffer through which SDC clock constraints propagate.
     fn clock_buffer_ports(&self, _cell_kind: &str) -> Option<(&'static str, &'static str)> {

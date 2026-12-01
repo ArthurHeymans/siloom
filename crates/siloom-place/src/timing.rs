@@ -129,16 +129,30 @@ impl PlacementTiming {
                 let out_port = nl.interner.resolve(drv.port);
                 net_drv_cell[ni] = Some(drv.cell);
                 cell_out_nets[drv.cell.0 as usize].push(net.id);
-                if arch.is_timing_endpoint(nl, dcell) {
-                    if !arch.is_io_endpoint(nl, dcell) {
-                        reg_launch_ps[ni] = Some(arch.cell_delay(dkind, "CLK", out_port).max.0);
-                    }
-                } else {
+                let is_ep = arch.is_timing_endpoint(nl, dcell);
+                let is_comb_out = is_ep && arch.is_comb_output_on_endpoint(dkind, out_port);
+                if is_ep && !is_comb_out && !arch.is_io_endpoint(nl, dcell) {
+                    reg_launch_ps[ni] = Some(arch.cell_delay(dkind, "CLK", out_port).max.0);
+                }
+                if !is_ep
+                    || is_comb_out
+                    || dcell.ports.iter().any(|p| {
+                        p.dir == PortDir::Input
+                            && arch.is_comb_arc_on_endpoint(
+                                dkind,
+                                nl.interner.resolve(p.port),
+                                out_port,
+                            )
+                    })
+                {
                     for p in &dcell.ports {
                         if p.dir == PortDir::Input
                             && let Signal::Net(in_nid) = p.signal
                         {
                             let in_port = nl.interner.resolve(p.port);
+                            if is_ep && !arch.is_comb_arc_on_endpoint(dkind, in_port, out_port) {
+                                continue;
+                            }
                             let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
                             let in_drv_ref = nl.nets[in_nid.0 as usize].driver.as_ref();
                             let in_drv = in_drv_ref.map(|d| d.cell);

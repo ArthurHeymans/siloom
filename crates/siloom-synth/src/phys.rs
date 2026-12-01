@@ -319,7 +319,12 @@ impl PhysicalPinSwapper {
                 continue;
             }
             let c_coord = cell_coord[cid.0 as usize];
-            let parsed = if clustered[cid.0 as usize] {
+            let kind = packed.netlist.interner.resolve(cell.kind);
+            let carry_enabled = cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1");
+            let parsed = if clustered[cid.0 as usize]
+                || carry_enabled
+                || !arch.allow_preroute_pin_swap(kind)
+            {
                 None
             } else {
                 parse_lut_partial(&packed.netlist, cell, &self.library)
@@ -632,6 +637,7 @@ impl PhysicalPinSwapper {
         let mut report = sta
             .full_analyze(db, arch, packed, pr, sdc)
             .map_err(sta_error)?;
+        let stop_when_met = report.wns_ps < 0;
 
         let clustered = clustered_cells_mask(packed);
         let mut total_accepted = 0usize;
@@ -642,13 +648,14 @@ impl PhysicalPinSwapper {
                     continue;
                 }
                 let cell = &packed.netlist.cells[idx];
+                if cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1") {
+                    continue;
+                }
                 let id = cell.id;
                 let Some(&bel) = pr.cell_to_bel.get(&id) else {
                     continue;
                 };
-                if arch.is_timing_endpoint(&packed.netlist, cell) {
-                    continue;
-                }
+                let is_ep = arch.is_timing_endpoint(&packed.netlist, cell);
                 let Ok(Some((spec_idx, gate))) =
                     parse_lut_partial(&packed.netlist, cell, &self.library)
                 else {
@@ -658,24 +665,38 @@ impl PhysicalPinSwapper {
                 if n < 2 {
                     continue;
                 }
-                let out_crit = if report.net_criticality.is_empty() {
-                    0
-                } else {
-                    let crit = report
-                        .net_criticality
-                        .get(&gate.output)
-                        .copied()
-                        .unwrap_or(0);
-                    if crit < ROUTED_CRIT_THRESHOLD {
-                        continue;
-                    }
-                    crit
-                };
+                let out_crit =
+                    if report.net_criticality.is_empty() && report.sink_criticality.is_empty() {
+                        0
+                    } else {
+                        let crit = if is_ep {
+                            INPUTS[..n]
+                                .iter()
+                                .filter_map(|pin| report.sink_criticality.get(&(id, (*pin).into())))
+                                .copied()
+                                .max()
+                                .unwrap_or(0)
+                        } else {
+                            report
+                                .net_criticality
+                                .get(&gate.output)
+                                .copied()
+                                .unwrap_or(0)
+                        };
+                        if crit < ROUTED_CRIT_THRESHOLD {
+                            continue;
+                        }
+                        crit
+                    };
                 let spec = &self.library.luts[spec_idx];
                 let kind = packed.netlist.interner.resolve(cell.kind);
                 let mut delays = [0; 4];
                 for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
-                    *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
+                    *delay = if is_ep {
+                        arch.setup_time(kind, pin).0
+                    } else {
+                        arch.cell_delay(kind, pin, spec.output_port).max.0
+                    };
                 }
                 if delays[..n].iter().all(|&delay| delay == delays[0]) {
                     continue;
@@ -726,7 +747,7 @@ impl PhysicalPinSwapper {
                 *sta = next_sta;
                 report = cand_report;
                 total_accepted += swaps;
-                if report.wns_ps >= 0 {
+                if stop_when_met && report.wns_ps >= 0 {
                     break;
                 }
                 continue;
@@ -758,7 +779,7 @@ impl PhysicalPinSwapper {
                 }
             }
             total_accepted += pass_accepted;
-            if pass_accepted == 0 || report.wns_ps >= 0 {
+            if pass_accepted == 0 || (stop_when_met && report.wns_ps >= 0) {
                 break;
             }
         }
@@ -787,7 +808,11 @@ impl PhysicalPinSwapper {
         let mut out = FreePinAlts::new();
         for cell in &packed.netlist.cells {
             let id = cell.id;
-            if clustered[id.0 as usize] {
+            let kind = packed.netlist.interner.resolve(cell.kind);
+            if clustered[id.0 as usize]
+                || !arch.allow_preroute_pin_swap(kind)
+                || cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1")
+            {
                 continue;
             }
             let Some(&bel) = pr.cell_to_bel.get(&id) else {
@@ -803,7 +828,6 @@ impl PhysicalPinSwapper {
                 continue;
             }
             let spec = &self.library.luts[spec_idx];
-            let kind = packed.netlist.interner.resolve(cell.kind);
             let out_crit = net_crit.get(&gate.output).copied().unwrap_or(0);
 
             let mut used: Vec<(usize, WireId, NetId)> = Vec::new();

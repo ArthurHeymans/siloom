@@ -34,6 +34,13 @@ pub fn ice40_tech_library() -> siloom_synth::TechLibrary {
         init_param: "LUT_INIT",
         family: "sb_lut4",
     });
+    lib.luts.push(siloom_synth::LutSpec {
+        kind: "ICESTORM_LC",
+        arity: 4,
+        output_port: "O",
+        init_param: "LUT_INIT",
+        family: "icestorm_lc",
+    });
     lib.flops.push(siloom_synth::FlopSchema {
         kind_prefix: "SB_DFF",
         suffixes: &["", "E", "R", "S", "SR", "SS", "ER", "ES", "ESR", "ESS"],
@@ -160,6 +167,26 @@ impl Arch for Ice40Arch {
 
     fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         netlist.interner.resolve(cell.kind) == "SB_IO"
+    }
+
+    fn is_comb_output_on_endpoint(&self, cell_kind: &str, out_port: &str) -> bool {
+        cell_kind == "ICESTORM_LC" && matches!(out_port, "COUT" | "LO")
+    }
+
+    fn is_comb_arc_on_endpoint(&self, cell_kind: &str, in_port: &str, out_port: &str) -> bool {
+        if cell_kind == "ICESTORM_LC" {
+            match out_port {
+                "COUT" => matches!(in_port, "I1" | "I2" | "CIN"),
+                "LO" => matches!(in_port, "I0" | "I1" | "I2" | "I3" | "CIN"),
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    fn allow_preroute_pin_swap(&self, cell_kind: &str) -> bool {
+        cell_kind != "ICESTORM_LC"
     }
 
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {

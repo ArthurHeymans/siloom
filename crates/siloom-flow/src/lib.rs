@@ -209,12 +209,13 @@ fn incremental_timing_repair(
     const CRIT_THRESHOLD: u32 = 800;
     const MAX_REPAIR_NETS: usize = 32;
     const MAX_REPAIR_FANOUT: usize = 64;
-    const MAX_FALLBACK_NETS: usize = 4;
-    const MAX_PASSES: usize = 2;
+    const MAX_FALLBACK_NETS: usize = 6;
+    const MAX_PASSES: usize = 3;
 
     if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
         return Ok((report, 0));
     }
+    let stop_when_met = primary_wns(&report) < 0;
     let mut total_accepted = 0usize;
     for _pass in 0..MAX_PASSES {
         let mut crit_nets: Vec<(u32, NetId)> = report
@@ -260,7 +261,7 @@ fn incremental_timing_repair(
             *pr = cand;
             report = cand_report;
             total_accepted += 1;
-            if primary_wns(&report) >= 0 {
+            if stop_when_met && primary_wns(&report) >= 0 {
                 break;
             }
             continue;
@@ -297,13 +298,13 @@ fn incremental_timing_repair(
                 *pr = single;
                 report = cand_report;
                 pass_accepted += 1;
-                if primary_wns(&report) >= 0 {
+                if stop_when_met && primary_wns(&report) >= 0 {
                     break;
                 }
             }
         }
         total_accepted += pass_accepted;
-        if pass_accepted == 0 || primary_wns(&report) >= 0 {
+        if pass_accepted == 0 || (stop_when_met && primary_wns(&report) >= 0) {
             break;
         }
     }
@@ -507,7 +508,7 @@ pub fn place_route_and_refine(
                 best_pr = post_pr;
                 report = post_report;
                 best_pin_swaps += routed_swaps;
-                if primary_wns(&report) < 0 {
+                if primary_wns(&report) < 0 || auto_tighten {
                     let (rep, extra) = incremental_timing_repair(
                         view,
                         arch,
@@ -523,22 +524,28 @@ pub fn place_route_and_refine(
                 }
             }
         }
-        // Run a single closed-loop routed-timing placement refinement + TD reroute
-        // when failing timing or auto-tightening Fmax, accepting only on strict gain.
-        if (primary_wns(&report) < 0 || auto_tighten)
-            && report.worst_reg_period_ps > 0
-            && !report.net_criticality.is_empty()
-            && let Ok(cand_state) = placer.refine_timing(
+        // Run up to 3 closed-loop routed-timing placement refinement + TD reroute
+        // passes when failing timing or auto-tightening Fmax, accepting only on
+        // strict gain and stopping as soon as a pass stops improving.
+        for refine_round in 0..3u64 {
+            if !((primary_wns(&report) < 0 || auto_tighten)
+                && report.worst_reg_period_ps > 0
+                && !report.net_criticality.is_empty())
+            {
+                break;
+            }
+            let Ok(cand_state) = placer.refine_timing(
                 view,
                 arch,
                 &best_packed,
                 &best_state,
-                10,
+                10 + refine_round,
                 &report.net_criticality,
                 &report.sink_criticality,
                 &clock_periods,
-            )
-        {
+            ) else {
+                break;
+            };
             let mut cand_packed = best_packed.clone();
             let mut cand_pr = cand_state.to_placed_routed();
             let cand_pre_swaps =
@@ -644,6 +651,7 @@ pub fn place_route_and_refine(
                         archcheck(view, arch, &cand_packed, &cand_pr).is_ok()
                     };
             }
+            let mut accepted_round = false;
             if routed_ok
                 && let Ok(cand_report) = sta.full_analyze(view, arch, &cand_packed, &cand_pr, sdc)
             {
@@ -657,14 +665,62 @@ pub fn place_route_and_refine(
                     total_pips(&best_pr),
                     best_hpwl,
                 ) {
+                    best_state = cand_state;
                     best_packed = cand_packed;
                     best_pr = cand_pr;
                     best_hpwl = cand_hpwl;
                     report = cand_report;
                     best_pin_swaps += cand_swaps;
                     td_place = true;
+                    accepted_round = true;
                 }
             }
+            if !accepted_round {
+                break;
+            }
+        }
+        if td_place && (primary_wns(&report) < 0 || auto_tighten) {
+            let mut post_packed = best_packed.clone();
+            let mut post_pr = best_pr.clone();
+            let mut post_sta = StaEngine::default();
+            if let Ok(routed_swaps) = pin_swapper.run_routed_aware_with_ctx(
+                view,
+                arch,
+                &mut post_packed,
+                &mut post_pr,
+                sdc,
+                &mut post_sta,
+                &mut router_ctx,
+            ) && routed_swaps > 0
+                && archcheck(view, arch, &post_packed, &post_pr).is_ok()
+                && let Ok(post_report) =
+                    post_sta.full_analyze(view, arch, &post_packed, &post_pr, sdc)
+                && td_candidate_better(
+                    &post_report,
+                    total_pips(&post_pr),
+                    best_hpwl,
+                    &report,
+                    total_pips(&best_pr),
+                    best_hpwl,
+                )
+            {
+                best_packed = post_packed;
+                best_pr = post_pr;
+                report = post_report;
+                best_pin_swaps += routed_swaps;
+            }
+            let (rep, extra) = incremental_timing_repair(
+                view,
+                arch,
+                &best_packed,
+                &mut best_pr,
+                &mut router_ctx,
+                &mut sta,
+                sdc,
+                report,
+            )?;
+            report = rep;
+            td_passes += extra;
         }
         route_stats = router_ctx.last_stats();
         timings.refine_ms = t_ref.elapsed().as_millis();

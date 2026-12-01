@@ -307,10 +307,11 @@ impl StaEngine {
         let out_port = netlist.interner.resolve(drv.port);
 
         let is_endpoint = arch.is_timing_endpoint(netlist, cell);
+        let is_seq_launch = is_endpoint && !arch.is_comb_output_on_endpoint(kind, out_port);
         let mut best_max = 0i32;
         let mut best_min = i32::MAX;
         let mut has_input = false;
-        if is_endpoint {
+        if is_seq_launch {
             let clk_cd = arch.cell_delay(kind, "CLK", out_port);
             best_max = clk_cd.max.0;
             best_min = clk_cd.min.0;
@@ -321,7 +322,7 @@ impl StaEngine {
                 && let Signal::Net(_) = p.signal
             {
                 let in_port = netlist.interner.resolve(p.port);
-                if is_endpoint && !arch.is_comb_input_on_endpoint(kind, in_port) {
+                if is_endpoint && !arch.is_comb_arc_on_endpoint(kind, in_port, out_port) {
                     continue;
                 }
                 has_input = true;
@@ -369,15 +370,20 @@ impl StaEngine {
                 let cell = &netlist.cells[user.cell.0 as usize];
                 let kind = netlist.interner.resolve(cell.kind);
                 let uport = netlist.interner.resolve(user.port);
-                if arch.is_timing_endpoint(netlist, cell)
-                    && !arch.is_comb_input_on_endpoint(kind, uport)
-                {
-                    continue;
-                }
+                let is_ep = arch.is_timing_endpoint(netlist, cell);
                 for p in &cell.ports {
                     if p.dir == PortDir::Output
                         && let Signal::Net(out_net) = p.signal
                     {
+                        if is_ep
+                            && !arch.is_comb_arc_on_endpoint(
+                                kind,
+                                uport,
+                                netlist.interner.resolve(p.port),
+                            )
+                        {
+                            continue;
+                        }
                         let oi = out_net.0 as usize;
                         if !in_cone[oi] {
                             in_cone[oi] = true;
@@ -397,16 +403,21 @@ impl StaEngine {
                 let cell = &netlist.cells[user.cell.0 as usize];
                 let kind = netlist.interner.resolve(cell.kind);
                 let uport = netlist.interner.resolve(user.port);
-                if arch.is_timing_endpoint(netlist, cell)
-                    && !arch.is_comb_input_on_endpoint(kind, uport)
-                {
-                    continue;
-                }
+                let is_ep = arch.is_timing_endpoint(netlist, cell);
                 for p in &cell.ports {
                     if p.dir == PortDir::Output
                         && let Signal::Net(out_net) = p.signal
                         && in_cone[out_net.0 as usize]
                     {
+                        if is_ep
+                            && !arch.is_comb_arc_on_endpoint(
+                                kind,
+                                uport,
+                                netlist.interner.resolve(p.port),
+                            )
+                        {
+                            continue;
+                        }
                         edges.entry(nid).or_default().push(out_net);
                         indegree[out_net.0 as usize] += 1;
                     }
@@ -1508,15 +1519,20 @@ impl StaEngine {
                 let ucell = &netlist.cells[u.cell.0 as usize];
                 let ukind = netlist.interner.resolve(ucell.kind);
                 let uport = netlist.interner.resolve(u.port);
-                if arch.is_timing_endpoint(netlist, ucell)
-                    && !arch.is_comb_input_on_endpoint(ukind, uport)
-                {
-                    continue;
-                }
+                let is_ep = arch.is_timing_endpoint(netlist, ucell);
                 for p in &ucell.ports {
                     if p.dir == PortDir::Output
                         && let Signal::Net(on) = p.signal
                     {
+                        if is_ep
+                            && !arch.is_comb_arc_on_endpoint(
+                                ukind,
+                                uport,
+                                netlist.interner.resolve(p.port),
+                            )
+                        {
+                            continue;
+                        }
                         net_succs[net.id.0 as usize].push(on);
                         indeg[on.0 as usize] += 1;
                     }
@@ -1816,7 +1832,7 @@ impl StaEngine {
                 let dkind = netlist.interner.resolve(dcell.kind);
                 let out_port = netlist.interner.resolve(drv.port);
                 let is_endpoint = arch.is_timing_endpoint(netlist, dcell);
-                if is_endpoint {
+                if is_endpoint && !arch.is_comb_output_on_endpoint(dkind, out_port) {
                     if !arch.is_io_endpoint(netlist, dcell) {
                         let clk_info = cell_pin_clock_info(dcell, out_port);
                         let cd = arch.cell_delay(dkind, "CLK", out_port);
@@ -1891,7 +1907,7 @@ impl StaEngine {
                         && let Signal::Net(in_nid) = p.signal
                     {
                         let in_port = netlist.interner.resolve(p.port);
-                        if is_endpoint && !arch.is_comb_input_on_endpoint(dkind, in_port) {
+                        if is_endpoint && !arch.is_comb_arc_on_endpoint(dkind, in_port, out_port) {
                             continue;
                         }
                         has_net_input = true;
@@ -2681,9 +2697,10 @@ impl StaEngine {
                         if p.dir == PortDir::Input
                             && let Signal::Net(in_nid) = p.signal
                             && (!d_is_endpoint
-                                || arch.is_comb_input_on_endpoint(
+                                || arch.is_comb_arc_on_endpoint(
                                     dkind,
                                     netlist.interner.resolve(p.port),
+                                    out_port,
                                 ))
                             && class_arrival_get(&net_arrivals[in_nid.0 as usize], cid)
                                 .is_some_and(|a| a.max.is_some())

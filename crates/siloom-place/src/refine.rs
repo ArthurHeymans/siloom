@@ -6,7 +6,7 @@ use crate::{
     timing::PlacementTiming,
 };
 use siloom_ir::{CellId, NetId};
-use siloom_physdb::{BelId, TileCoord};
+use siloom_physdb::{BelId, DelayTable, TileCoord};
 use std::collections::BTreeMap;
 
 pub(crate) struct RelocCtx<'a, 'db> {
@@ -17,6 +17,9 @@ pub(crate) struct RelocCtx<'a, 'db> {
     netted: Vec<usize>,
     root_to_unit: Vec<Option<usize>>,
     cell_to_unit: Vec<Option<usize>>,
+    delay_table: DelayTable,
+    same_tile_delay_ps: u64,
+    hop_delay_ps: u64,
 }
 
 /// Per-edge critical timing term (`weight * manhattan(drv, sink)`) evaluated
@@ -68,6 +71,14 @@ impl RelocCtx<'_, '_> {
             }
             unit_nets.push(incident);
         }
+        let delay_table = DelayTable::build_for_arch(ctx.db, ctx.arch);
+        let same_tile_delay_ps = delay_table
+            .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 0, y: 0 })
+            .max(0) as u64;
+        let hop_raw = delay_table
+            .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: 0 })
+            .max(0) as u64;
+        let hop_delay_ps = hop_raw.saturating_sub(same_tile_delay_ps).max(1);
         RelocCtx {
             ctx,
             nets,
@@ -76,6 +87,9 @@ impl RelocCtx<'_, '_> {
             netted,
             root_to_unit,
             cell_to_unit,
+            delay_table,
+            same_tile_delay_ps,
+            hop_delay_ps,
         }
     }
 
@@ -221,6 +235,32 @@ impl RelocCtx<'_, '_> {
         let mut best_state = state.clone();
 
         for stage in 0..STAGES {
+            // Refresh live in-placer timing every 4 stages so secondary critical
+            // paths get pulled once the primary path shortens.
+            if stage > 0 && stage % 4 == 0 {
+                if total_cost > best_cost {
+                    state.cell_to_bel.copy_from_slice(&best_state.cell_to_bel);
+                    state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);
+                }
+                let (live_now, mut refreshed_edges) =
+                    pt.placement_critical_edges(state, &self.ctx.coords, 700);
+                refreshed_edges.extend_from_slice(ext_edges);
+                for (ni, net) in self.nets.nets.iter().enumerate() {
+                    let c = live_now
+                        .get(&net.id)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(ext_crits.get(&net.id).copied().unwrap_or(0));
+                    weights[ni] = smooth_crit_weight(c, net.pins.len());
+                    costs[ni] = self.net_cost(state, ni, weights[ni]);
+                }
+                self.rebuild_crit_edges(state, &refreshed_edges, &mut crit_edges);
+                total_cost = costs.iter().map(|&c| c as i64).sum::<i64>()
+                    + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
+                best_cost = total_cost;
+                best_state.cell_to_bel.copy_from_slice(&state.cell_to_bel);
+                best_state.bel_to_cell.copy_from_slice(&state.bel_to_cell);
+            }
             let greedy = stage + 1 == STAGES;
             let (mut proposed, mut accepted) = (0, 0);
             for _ in 0..per_stage {
@@ -311,9 +351,14 @@ impl RelocCtx<'_, '_> {
     fn edge_cost(&self, state: &PhysState, drv: CellId, sink: CellId, weight: u64) -> u64 {
         match (self.coord(state, drv), self.coord(state, sink)) {
             (Some(a), Some(b)) => {
-                let dx = u64::from(a.x.abs_diff(b.x));
-                let dy = u64::from(a.y.abs_diff(b.y));
-                weight * (dx + dy)
+                let manhattan = u64::from(a.x.abs_diff(b.x)) + u64::from(a.y.abs_diff(b.y));
+                let delay_ps = self.delay_table.est_delay_ps(a, b).max(0) as u64;
+                let rel_ps = delay_ps.saturating_sub(self.same_tile_delay_ps);
+                let delay_q8 = rel_ps.saturating_mul(256) / self.hop_delay_ps;
+                // Blend 75% calibrated (dx, dy) delay + 25% Manhattan tie-breaker so
+                // same-tile packing and anisotropic span delays are rewarded while
+                // flat span plateaus still converge toward the driver.
+                weight.saturating_mul(delay_q8 * 3 + manhattan * 256) >> 10
             }
             _ => 0,
         }
