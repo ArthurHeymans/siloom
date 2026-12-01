@@ -17,6 +17,7 @@ mod affine;
 mod blaster;
 mod bsram;
 mod dff_opt;
+mod escape;
 mod inout;
 mod lower;
 
@@ -150,8 +151,10 @@ pub fn elaborate_sv_source(
     if let Some(ref top) = opts.top {
         driver = driver.top(top);
     }
-    let effective = inout::rewrite_inout_source(src);
-    let body = effective.as_deref().unwrap_or(src);
+    let unescaped = escape::rewrite_escaped_identifiers(src);
+    let src_after_escape = unescaped.as_deref().unwrap_or(src);
+    let effective = inout::rewrite_inout_source(src_after_escape);
+    let body = effective.as_deref().unwrap_or(src_after_escape);
     driver = driver.add_source(name, body);
     for (mod_name, stub_src) in &opts.black_box_stubs {
         if body.contains(mod_name.as_str()) {
@@ -182,7 +185,7 @@ where
         driver = driver.top(top);
     }
     let mut pass_args: Vec<String> = Vec::new();
-    let mut hdl_files: Vec<(String, String)> = Vec::new();
+    let mut hdl_files: Vec<(String, String, bool)> = Vec::new();
     let mut child_inout_ports: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut all_text = String::new();
@@ -194,21 +197,27 @@ where
             Some("v" | "sv" | "vh" | "svh")
         );
         if is_hdl && p.is_file() {
-            let text = std::fs::read_to_string(p)
+            let raw_text = std::fs::read_to_string(p)
                 .map_err(|e| FrontendError::Driver(format!("cannot read `{s}`: {e}")))?;
+            let (text, escaped_changed) = match escape::rewrite_escaped_identifiers(&raw_text) {
+                Some(rewritten) => (rewritten, true),
+                None => (raw_text, false),
+            };
             all_text.push_str(&text);
             all_text.push('\n');
             child_inout_ports.extend(inout::collect_inout_ports(&text));
-            hdl_files.push((s.to_owned(), text));
+            hdl_files.push((s.to_owned(), text, escaped_changed));
             continue;
         }
         pass_args.push(s.to_owned());
     }
-    for (s, text) in hdl_files {
+    for (s, text, escaped_changed) in hdl_files {
         if let Some(rewritten) =
             inout::rewrite_inout_source_with_children(&text, &child_inout_ports)
         {
             driver = driver.add_source(s, rewritten);
+        } else if escaped_changed {
+            driver = driver.add_source(s, text);
         } else {
             pass_args.push(s);
         }

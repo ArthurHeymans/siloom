@@ -24,6 +24,8 @@ pub struct ClockConstraint {
     pub name: String,
     pub target: String,
     pub period_ps: i32,
+    #[serde(default)]
+    pub waveform_ps: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +107,8 @@ pub struct SdcConstraints {
     pub input_delay_entries: Vec<IoDelayEntry>,
     #[serde(default)]
     pub output_delay_entries: Vec<IoDelayEntry>,
+    #[serde(default)]
+    pub clock_latencies_ps: BTreeMap<String, i32>,
     #[serde(default)]
     pub generated_clocks: BTreeMap<String, GeneratedClockConstraint>,
     /// Each entry corresponds to one `set_clock_groups -asynchronous` command
@@ -451,6 +455,13 @@ fn ns_to_ps_checked(ns: f64) -> Result<i32, SdcError> {
     Ok(ps as i32)
 }
 
+fn parse_delay_ps(raw: &str, line: &str) -> Result<i32, SdcError> {
+    let parsed: f64 = raw
+        .parse()
+        .map_err(|_| SdcError::Malformed(line.to_owned()))?;
+    ns_to_ps_checked(parsed)
+}
+
 fn parse_period_ps(raw: &str, line: &str) -> Result<i32, SdcError> {
     let parsed: f64 = raw
         .parse()
@@ -491,6 +502,7 @@ impl SdcConstraints {
                 "set_clock_groups" => out.parse_clock_groups(&toks, &line)?,
                 "set_false_path" => out.parse_false_path(&toks, &line)?,
                 "set_multicycle_path" => out.parse_multicycle_path(&toks, &line)?,
+                "set_clock_latency" => out.parse_clock_latency(&toks, &line)?,
                 other => return Err(SdcError::UnsupportedCommand(other.to_owned())),
             }
         }
@@ -500,6 +512,7 @@ impl SdcConstraints {
     fn parse_create_clock(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
         let mut period_ps: Option<i32> = None;
         let mut name: Option<String> = None;
+        let mut waveform_ps: Option<(i32, i32)> = None;
         let mut target: Option<(TargetKind, String)> = None;
         let mut i = 1;
         while i < toks.len() {
@@ -525,6 +538,25 @@ impl SdcConstraints {
                     let (_, clean) = parse_single_target(v, &[], line)?;
                     name = Some(clean);
                 }
+                "-waveform" => {
+                    if waveform_ps.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    i += 1;
+                    let v = toks
+                        .get(i)
+                        .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                    let edges = parse_name_list(v, line)?;
+                    if edges.len() != 2 {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    let rise = parse_delay_ps(&edges[0], line)?;
+                    let fall = parse_delay_ps(&edges[1], line)?;
+                    if rise < 0 || fall <= rise {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    waveform_ps = Some((rise, fall));
+                }
                 other if other.starts_with('-') => {
                     return Err(SdcError::UnsupportedCommand(format!(
                         "create_clock {other}"
@@ -544,6 +576,11 @@ impl SdcConstraints {
             i += 1;
         }
         let period_ps = period_ps.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        if let Some((_, fall)) = waveform_ps
+            && fall >= period_ps
+        {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
         let (tgt_kind, tgt) = target.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
         let clk_name = name.unwrap_or_else(|| tgt.clone());
         if self.clocks.contains_key(&clk_name) || self.generated_clocks.contains_key(&clk_name) {
@@ -558,8 +595,46 @@ impl SdcConstraints {
                 name: clk_name,
                 target: tgt,
                 period_ps,
+                waveform_ps,
             },
         );
+        Ok(())
+    }
+
+    fn parse_clock_latency(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+        let mut latency_ps: Option<i32> = None;
+        let mut targets: Option<Vec<String>> = None;
+        let mut i = 1;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "-source" | "-early" | "-late" | "-min" | "-max" | "-rise" | "-fall" => {}
+                other if other.starts_with('-') => {
+                    return Err(SdcError::UnsupportedCommand(format!(
+                        "set_clock_latency {other}"
+                    )));
+                }
+                other => {
+                    if latency_ps.is_none() {
+                        latency_ps = Some(parse_delay_ps(other, line)?);
+                    } else if targets.is_none() {
+                        let (_, names) = parse_target_list(
+                            other,
+                            &["get_clocks", "get_ports", "get_nets", "get_pins"],
+                            line,
+                        )?;
+                        targets = Some(names);
+                    } else {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                }
+            }
+            i += 1;
+        }
+        let latency_ps = latency_ps.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let targets = targets.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        for clk in targets {
+            self.clock_latencies_ps.insert(clk, latency_ps);
+        }
         Ok(())
     }
 

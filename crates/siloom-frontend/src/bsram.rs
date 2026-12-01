@@ -18,14 +18,18 @@ use svlang::netlist::{
 pub(crate) struct InferredReadPort {
     /// The `ValueId` of the `ValueKind::MemRead` node.
     pub mem_read_vid: ValueId,
-    /// The registered `StateId` whose DFFs are absorbed into the BSRAM output.
-    pub state_id: StateId,
+    /// The registered output `StateId` absorbed into the BSRAM output (`Some` for
+    /// registered-data reads `q <= mem[addr]`; `None` for registered-address reads
+    /// `addr_q <= addr; assign q = mem[addr_q]`, where the BSRAM drives `mem_read_vid`).
+    pub state_id: Option<StateId>,
     /// Read clock signal (1-bit, rising edge).
     pub rd_clk: ValueId,
     /// Optional 1-bit read enable `(signal, active_high)` extracted from a hold mux.
     pub rd_en: Option<(ValueId, bool)>,
     /// Zero-based read address `ValueId`.
     pub rd_addr: ValueId,
+    /// When `true`, bitwise-invert `rd_addr` (descending-range `depth-1 - addr` for power-of-2 depth).
+    pub rd_addr_invert: bool,
 }
 
 /// Write port of an inferred SDP BSRAM (absent for read-only synchronous ROMs).
@@ -266,14 +270,129 @@ pub(crate) fn analyze_sdp_bsrams(sv: &SvNetlist) -> Vec<InferredBsram> {
 
     let mut plans = Vec::new();
     for mem in &sv.memories {
-        if let Some(plan) = try_infer_one(mem, &mem_reads, &read_to_state) {
+        if let Some(plan) = try_infer_one(sv, mem, &mem_reads, &read_to_state) {
             plans.push(plan);
         }
     }
     plans
 }
 
+fn cval_to_u64(cv: &svlang::CVal) -> Option<u64> {
+    if cv.w > 64 {
+        return None;
+    }
+    let mut acc = 0u64;
+    for i in 0..cv.w {
+        match cv.bit_state(i) {
+            svlang::BitState::Zero => {}
+            svlang::BitState::One => acc |= 1u64 << i,
+            _ => return None,
+        }
+    }
+    Some(acc)
+}
+
+struct RegisteredReadAddr {
+    rd_clk: ValueId,
+    rd_en: Option<(ValueId, bool)>,
+    rd_addr: ValueId,
+    rd_addr_invert: bool,
+}
+
+/// Extract registered read-address metadata if `addr_vid` is a rising-edge registered
+/// read address (`always @(posedge clk) addr_q <= raw_addr; assign q = mem[addr_q];`),
+/// unwrapping `Slice`/`ZeroExt`, `Sub(x, 0)`, and power-of-2 descending-range `Sub(2^k - 1, x)`.
+fn extract_registered_read_addr(sv: &SvNetlist, addr_vid: ValueId) -> Option<RegisteredReadAddr> {
+    let addr_w = sv.values[addr_vid.0 as usize].width;
+    let mut cur = addr_vid;
+    let mut rd_addr_invert = false;
+    for _ in 0..8 {
+        match &sv.values[cur.0 as usize].kind {
+            ValueKind::StateOut(addr_sid) => {
+                let st = &sv.states[addr_sid.0 as usize];
+                if st.latch_enable.is_some() || st.async_reset.is_some() {
+                    return None;
+                }
+                let ClockSpec {
+                    signal: rd_clk,
+                    edge: Edge::Posedge,
+                } = st.clock?
+                else {
+                    return None;
+                };
+                if let ValueKind::Op {
+                    op: NetOp::Mux,
+                    args,
+                } = &sv.values[st.next.0 as usize].kind
+                    && args.len() == 3
+                {
+                    let (sel, t_val, f_val) = (args[0], args[1], args[2]);
+                    let t_is_self = matches!(
+                        sv.values[t_val.0 as usize].kind,
+                        ValueKind::StateOut(s) if s == *addr_sid
+                    );
+                    let f_is_self = matches!(
+                        sv.values[f_val.0 as usize].kind,
+                        ValueKind::StateOut(s) if s == *addr_sid
+                    );
+                    if f_is_self {
+                        return Some(RegisteredReadAddr {
+                            rd_clk,
+                            rd_en: Some((sel, true)),
+                            rd_addr: t_val,
+                            rd_addr_invert,
+                        });
+                    }
+                    if t_is_self {
+                        return Some(RegisteredReadAddr {
+                            rd_clk,
+                            rd_en: Some((sel, false)),
+                            rd_addr: f_val,
+                            rd_addr_invert,
+                        });
+                    }
+                }
+                return Some(RegisteredReadAddr {
+                    rd_clk,
+                    rd_en: None,
+                    rd_addr: st.next,
+                    rd_addr_invert,
+                });
+            }
+            ValueKind::Op {
+                op: NetOp::Slice { lo: 0, .. } | NetOp::ZeroExt { .. } | NetOp::CastFourState { .. },
+                args,
+            } if args.len() == 1 => {
+                cur = args[0];
+            }
+            ValueKind::Op {
+                op: NetOp::Sub,
+                args,
+            } if args.len() == 2 => {
+                if let ValueKind::Const(cv) = &sv.values[args[1].0 as usize].kind
+                    && cval_to_u64(cv) == Some(0)
+                {
+                    cur = args[0];
+                } else if let ValueKind::Const(cv) = &sv.values[args[0].0 as usize].kind
+                    && addr_w > 0
+                    && addr_w <= 32
+                    && let Some(k) = cval_to_u64(cv)
+                    && k == (1u64 << addr_w) - 1
+                {
+                    rd_addr_invert = !rd_addr_invert;
+                    cur = args[1];
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn try_infer_one(
+    sv: &SvNetlist,
     mem: &Memory,
     mem_reads: &FxHashMap<MemId, Vec<(ValueId, ValueId)>>,
     read_to_state: &FxHashMap<ValueId, ReadStateBinding>,
@@ -284,10 +403,15 @@ fn try_infer_one(
     if mem.depth < 4 || total_bits < 512 || mem.writes.len() > 1 {
         return None;
     }
-    let has_init = !mem.init.is_empty();
+    let has_nonzero_init = mem
+        .init
+        .iter()
+        .any(|(_, cv)| (0..cv.w).any(|i| cv.bit_state(i) == svlang::BitState::One));
+    let has_init = has_nonzero_init;
     let write = if let Some(wp) = mem.writes.first() {
-        // Keep initialized writable RAMs on the fallback path unless collision-safe.
-        if has_init {
+        // Keep non-zero-initialized writable RAMs on the fallback path unless collision-safe;
+        // all-zero initializers (e.g. Amaranth/Yosys dumps) match Gowin BSRAM power-on state.
+        if has_nonzero_init {
             return None;
         }
         let ClockSpec {
@@ -303,7 +427,7 @@ fn try_infer_one(
             wr_addr: wp.addr,
             wr_data: wp.data,
         })
-    } else if has_init {
+    } else if !mem.init.is_empty() {
         None
     } else {
         return None;
@@ -316,17 +440,29 @@ fn try_infer_one(
     let mut reads = Vec::with_capacity(raw_reads.len());
     let mut seen_states = FxHashSet::default();
     for &(mr_vid, rd_addr) in raw_reads {
-        let &(state_id, rd_clk, rd_en) = read_to_state.get(&mr_vid)?;
-        if !seen_states.insert(state_id) {
-            return None;
+        if let Some(&(state_id, rd_clk, rd_en)) = read_to_state.get(&mr_vid) {
+            if !seen_states.insert(state_id) {
+                return None;
+            }
+            reads.push(InferredReadPort {
+                mem_read_vid: mr_vid,
+                state_id: Some(state_id),
+                rd_clk,
+                rd_en,
+                rd_addr,
+                rd_addr_invert: false,
+            });
+        } else {
+            let reg = extract_registered_read_addr(sv, rd_addr)?;
+            reads.push(InferredReadPort {
+                mem_read_vid: mr_vid,
+                state_id: None,
+                rd_clk: reg.rd_clk,
+                rd_en: reg.rd_en,
+                rd_addr: reg.rd_addr,
+                rd_addr_invert: reg.rd_addr_invert,
+            });
         }
-        reads.push(InferredReadPort {
-            mem_read_vid: mr_vid,
-            state_id,
-            rd_clk,
-            rd_en,
-            rd_addr,
-        });
     }
     Some(InferredBsram {
         mem_id: mem.id,

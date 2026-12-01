@@ -1585,3 +1585,130 @@ endmodule
         "dead RAM read must not allocate physical RAM16SDP4"
     );
 }
+
+#[test]
+fn elaborates_verilog_escaped_identifiers() {
+    let sv = r#"
+        module esc_top(
+            input wire clk,
+            input wire a,
+            input wire b,
+            output reg y
+        );
+            // comment with \$not_an_ident should stay untouched
+            wire \$111 ;
+            wire \type ;
+            reg \$auto$verilog_backend.cc:2083:dump_module$1 ;
+            assign \$111 = a & b;
+            assign \type = ~ \$111 ;
+            always @(posedge clk) begin
+                \$auto$verilog_backend.cc:2083:dump_module$1 <= \type ;
+                y <= \$auto$verilog_backend.cc:2083:dump_module$1 ;
+            end
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("esc_top".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("esc_top.v", sv, &opts).expect("elaborate escaped identifiers");
+    let dffs = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind).starts_with("DFF"))
+        .count();
+    assert_eq!(dffs, 2, "expected 2 DFFs from escaped-identifier pipeline");
+}
+
+#[test]
+fn gowin_infers_sdpb_for_registered_read_addr_and_zero_init_ram() {
+    let sv = r#"
+        module reg_addr_ram(
+            input wire clk,
+            input wire wr_en,
+            input wire [8:0] wr_addr,
+            input wire [7:0] wr_data,
+            input wire [8:0] rd_addr,
+            output wire [7:0] rd_data
+        );
+            reg [7:0] mem [511:0];
+            integer i;
+            initial begin
+                mem[0] = 8'h00;
+                mem[1] = 8'h00;
+            end
+            always @(posedge clk) begin
+                if (wr_en)
+                    mem[wr_addr] <= wr_data;
+            end
+            reg [8:0] addr_q;
+            always @(posedge clk) begin
+                addr_q <= rd_addr;
+            end
+            assign rd_data = mem[addr_q];
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("reg_addr_ram".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        blast_memories_up_to: 256,
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("reg_addr_ram.v", sv, &opts)
+        .expect("infer SDPB for registered read address");
+    let sdpb_cells: Vec<_> = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "SDPB")
+        .collect();
+    assert_eq!(sdpb_cells.len(), 1, "expected 1 inferred SDPB cell");
+    assert_eq!(sdpb_cells[0].params["BIT_WIDTH_0"], "8");
+    assert_eq!(sdpb_cells[0].params["BIT_WIDTH_1"], "8");
+    let dffs = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind).starts_with("DFF"))
+        .count();
+    assert_eq!(dffs, 0, "dead read-address register should be eliminated");
+}
+
+#[test]
+fn gowin_absorbs_inverted_clock_into_dffn() {
+    let sv = r#"
+        module inv_clk_top(
+            input wire clk,
+            input wire d,
+            output reg q
+        );
+            wire int_clk = ~clk;
+            always @(posedge int_clk) begin
+                q <= d;
+            end
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("inv_clk_top".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("inv_clk_top.v", sv, &opts).expect("absorb inverted clock");
+    let dffns: Vec<_> = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "DFFN")
+        .collect();
+    assert_eq!(dffns.len(), 1, "expected 1 DFFN cell");
+    let luts = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind).starts_with("LUT"))
+        .count();
+    assert_eq!(
+        luts, 0,
+        "expected 0 LUT inverters on clock path, got {luts}"
+    );
+}
