@@ -401,7 +401,12 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     &cell.hier_name,
                 )?;
                 let ce = if info.has_en {
-                    match Some(map_sig(find_port(reference, cell, ce_pin, PortDir::Input)?)?) {
+                    match Some(map_sig(find_port(
+                        reference,
+                        cell,
+                        ce_pin,
+                        PortDir::Input,
+                    )?)?) {
                         Some(Signal::Const(ConstBit::One)) => None,
                         other => other,
                     }
@@ -409,7 +414,12 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     None
                 };
                 let sr = if info.has_sr {
-                    match Some(map_sig(find_port(reference, cell, sr_pin, PortDir::Input)?)?) {
+                    match Some(map_sig(find_port(
+                        reference,
+                        cell,
+                        sr_pin,
+                        PortDir::Input,
+                    )?)?) {
                         Some(Signal::Const(ConstBit::Zero)) => None,
                         other => other,
                     }

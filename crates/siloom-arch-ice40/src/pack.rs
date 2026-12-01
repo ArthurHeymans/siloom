@@ -455,6 +455,7 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
 /// - `CLK`/`RCLK`/`WCLK` can use any `glb_netwk_0..7`.
 /// - `SR` (`lutff_global/s_r`) can only use even `glb_netwk_{0,2,4,6}`.
 /// - `CEN` (`lutff_global/cen`) can only use odd `glb_netwk_{1,3,5,7}`.
+///
 /// Only the matching global control sinks are rewired onto `$glb`; any regular
 /// fabric/LUT sinks remain on the original net.
 fn promote_ice40_globals(
@@ -470,11 +471,7 @@ fn promote_ice40_globals(
         Cen,
     }
 
-    let total_gb_bels = device
-        .gb_bel_by_net
-        .iter()
-        .filter(|b| b.is_some())
-        .count();
+    let total_gb_bels = device.gb_bel_by_net.iter().filter(|b| b.is_some()).count();
     if total_gb_bels == 0 {
         return Ok(());
     }
@@ -575,9 +572,7 @@ fn promote_ice40_globals(
         for u in &moved_users {
             let cell = &mut out.cells[u.cell.0 as usize];
             for p in &mut cell.ports {
-                if p.dir == PortDir::Input
-                    && p.port == u.port
-                    && p.signal == Signal::Net(orig_net)
+                if p.dir == PortDir::Input && p.port == u.port && p.signal == Signal::Net(orig_net)
                 {
                     p.signal = Signal::Net(glb_net);
                 }
@@ -586,8 +581,13 @@ fn promote_ice40_globals(
         out.nets[glb_net.0 as usize].users = moved_users;
 
         let gb_cid = out.add_cell(format!("$auto_gb_{}", orig_net.0), "SB_GB");
-        out.connect(gb_cid, "USER_SIGNAL_TO_GLOBAL_BUFFER", PortDir::Input, orig_net)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+        out.connect(
+            gb_cid,
+            "USER_SIGNAL_TO_GLOBAL_BUFFER",
+            PortDir::Input,
+            orig_net,
+        )
+        .map_err(|e| PackError::Failed(e.to_string()))?;
         out.connect(gb_cid, "GLOBAL_BUFFER_OUTPUT", PortDir::Output, glb_net)
             .map_err(|e| PackError::Failed(e.to_string()))?;
         fixed_bels.insert(gb_cid, gb_bel);
@@ -1954,7 +1954,12 @@ impl Packer for Ice40Packer<'_> {
             }
         }
 
-        promote_ice40_globals(&mut out, self.device, &mut fixed_bels, &mut reserved_globals)?;
+        promote_ice40_globals(
+            &mut out,
+            self.device,
+            &mut fixed_bels,
+            &mut reserved_globals,
+        )?;
 
         let mut pd = PackedDesign::from_netlist(out);
         pd.fixed_bels = fixed_bels;

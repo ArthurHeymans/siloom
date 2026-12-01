@@ -47,10 +47,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install IceStorm, Yosys & Apycula
+      - name: Install IceStorm, Yosys, Icarus Verilog & Apycula
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fpga-icestorm yosys python3-pip
+          sudo apt-get install -y --no-install-recommends fpga-icestorm yosys iverilog python3-pip
           pip install --break-system-packages apycula
       - name: Run real-device DB integrity & E2E verification
         run: cargo test --locked --release -p siloom-cli --test real_device_e2e

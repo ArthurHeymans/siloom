@@ -1161,7 +1161,10 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
         .filter(|c| packed.netlist.interner.resolve(c.kind) == "ICESTORM_LC")
         .collect();
     assert_eq!(lc_cells.len(), 1, "expected LUT1->DFF fusion into 1 LC");
-    assert_eq!(lc_cells[0].params.get("DFF_ENABLE").map(String::as_str), Some("1"));
+    assert_eq!(
+        lc_cells[0].params.get("DFF_ENABLE").map(String::as_str),
+        Some("1")
+    );
     assert_eq!(
         lc_cells[0].params.get("LUT_INIT").map(String::as_str),
         Some("0101010101010101")

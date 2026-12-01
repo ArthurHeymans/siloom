@@ -12,7 +12,8 @@ use siloom_arch_gowin::{
     gowin_tech_library, promote_global_clocks,
 };
 use siloom_arch_ice40::{
-    Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
+    Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, Ice40SpeedGrade,
+    ice40_tech_library,
 };
 use siloom_flow::{Effort, OptFlags, place_route_and_refine, total_pips};
 use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_args};
@@ -73,9 +74,16 @@ struct RealBenchRow {
     sta_ms: u128,
     refine_ms: u128,
     emit_ms: u128,
+    pnr_ms: u128,
     total_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
+    siloom_icetime_mhz: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     nextpnr_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nextpnr_fmax_mhz: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nextpnr_icetime_mhz: Option<f64>,
 }
 
 /// Canonical, version-stable FNV-1a 64-bit hash of placement & routing state.
@@ -410,20 +418,261 @@ pub fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-fn find_ice40_chipdb_5k() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_ICE40_CHIPDB") {
+fn find_ice40_chipdb(code: &str, env_var: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(env_var) {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);
         }
     }
     if let Ok(prefix) = std::env::var("ICESTORM_INSTALL_PREFIX") {
-        let pb = PathBuf::from(prefix).join("share/icebox/chipdb-5k.txt");
+        let pb = PathBuf::from(prefix).join(format!("share/icebox/chipdb-{code}.txt"));
         if pb.is_file() {
             return Some(pb);
         }
     }
+    let sys = PathBuf::from(format!("/usr/share/icebox/chipdb-{code}.txt"));
+    if sys.is_file() {
+        return Some(sys);
+    }
     None
+}
+
+fn find_attosoc_dir(root: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SILOOM_ATTOSOC_DIR") {
+        let pb = PathBuf::from(p);
+        if pb.join("attosoc.v").is_file() {
+            return Some(pb);
+        }
+    }
+    for candidate in [
+        root.parent()
+            .map(|p| p.join("nextpnr/ice40/smoketest/attosoc")),
+        root.parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|p| p.join("nextpnr/ice40/smoketest/attosoc")),
+    ] {
+        if let Some(dir) = candidate
+            && dir.join("attosoc.v").is_file()
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn tool_in_path(name: &str) -> bool {
+    Command::new("which")
+        .arg(name)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn parse_icetime_mhz(stdout: &str) -> Option<f64> {
+    for line in stdout.lines().rev() {
+        if let Some(open) = line.rfind('(')
+            && let Some(mhz_pos) = line[open..].find(" MHz)")
+        {
+            let num = line[open + 1..open + mhz_pos].trim();
+            if let Ok(v) = num.parse::<f64>() {
+                return Some((v * 10.0).round() / 10.0);
+            }
+        }
+    }
+    None
+}
+
+fn run_icetime_mhz(device: &str, asc_path: &Path) -> Option<f64> {
+    let out = Command::new("icetime")
+        .args(["-tmd", device, &asc_path.to_string_lossy()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_icetime_mhz(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_nextpnr_fmax_mhz(log: &str) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for line in log.lines() {
+        if let Some(pos) = line.find("Max frequency for clock")
+            && let Some(colon) = line[pos..].find(": ")
+        {
+            let rest = &line[pos + colon + 2..];
+            if let Some(mhz_pos) = rest.find(" MHz")
+                && let Ok(v) = rest[..mhz_pos].trim().parse::<f64>()
+            {
+                best = Some((v * 10.0).round() / 10.0);
+            }
+        }
+    }
+    best
+}
+
+struct NextpnrCmp {
+    wall_ms: u128,
+    fmax_mhz: Option<f64>,
+    icetime_mhz: Option<f64>,
+}
+
+fn run_nextpnr_ice40_cmp(
+    dev_flag: &str,
+    icetime_dev: &str,
+    pkg: &str,
+    json: &Path,
+    pcf: &Path,
+) -> Option<NextpnrCmp> {
+    let tmp_asc = std::env::temp_dir().join(format!("siloom_npnr_cmp_{}.asc", std::process::id()));
+    let t0 = Instant::now();
+    let out = Command::new("nextpnr-ice40")
+        .args([
+            dev_flag,
+            "--package",
+            pkg,
+            "--json",
+            &json.to_string_lossy(),
+            "--pcf",
+            &pcf.to_string_lossy(),
+            "--asc",
+            &tmp_asc.to_string_lossy(),
+        ])
+        .output()
+        .ok()?;
+    let wall_ms = t0.elapsed().as_millis();
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_asc);
+        return None;
+    }
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fmax_mhz = parse_nextpnr_fmax_mhz(&log);
+    let icetime_mhz = run_icetime_mhz(icetime_dev, &tmp_asc);
+    let _ = fs::remove_file(&tmp_asc);
+    Some(NextpnrCmp {
+        wall_ms,
+        fmax_mhz,
+        icetime_mhz,
+    })
+}
+
+fn run_nextpnr_himbaechel_gowin_cmp(
+    sv_path: &Path,
+    cst_path: &Path,
+    sdc_path: Option<&Path>,
+) -> Option<NextpnrCmp> {
+    if !tool_in_path("yosys") || !tool_in_path("nextpnr-himbaechel") {
+        return None;
+    }
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_npnr_gw_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let json_path = tmp_dir.join("design.json");
+    let pnr_path = tmp_dir.join("pnr.json");
+
+    let yosys_out = Command::new("yosys")
+        .args([
+            "-q",
+            "-p",
+            &format!(
+                "read_verilog -sv {}; synth_gowin -json {}",
+                sv_path.display(),
+                json_path.display()
+            ),
+        ])
+        .output()
+        .ok()?;
+    if !yosys_out.status.success() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return None;
+    }
+
+    let mut args = vec![
+        "--device".to_owned(),
+        "GW1NR-LV9QN88PC6/I5".to_owned(),
+        "--vopt".to_owned(),
+        "family=GW1N-9C".to_owned(),
+        "--vopt".to_owned(),
+        format!("cst={}", cst_path.display()),
+        "--json".to_owned(),
+        json_path.to_string_lossy().into_owned(),
+        "--write".to_owned(),
+        pnr_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(sdc) = sdc_path {
+        args.push("--sdc".to_owned());
+        args.push(sdc.to_string_lossy().into_owned());
+    }
+
+    let t0 = Instant::now();
+    let out = Command::new("nextpnr-himbaechel")
+        .args(&args)
+        .output()
+        .ok()?;
+    let wall_ms = t0.elapsed().as_millis();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if !out.status.success() {
+        return None;
+    }
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(NextpnrCmp {
+        wall_ms,
+        fmax_mhz: parse_nextpnr_fmax_mhz(&log),
+        icetime_mhz: None,
+    })
+}
+
+fn print_scorecard(rows: &[RealBenchRow]) {
+    eprintln!("\n=== Siloom Real-Device Speed & Routing-QoR Scorecard ===");
+    eprintln!(
+        "{:<7} {:<20} {:>6} {:>6} {:>6} {:>7} {:>7} {:>8} {:>9} {:>9}",
+        "Target",
+        "Design",
+        "Cells",
+        "HPWL",
+        "PIPs",
+        "PnR(ms)",
+        "Fmax",
+        "icetime",
+        "npnr(ms)",
+        "npnrFmax"
+    );
+    for r in rows {
+        let ice_s = r
+            .siloom_icetime_mhz
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "-".into());
+        let np_ms = r
+            .nextpnr_ms
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".into());
+        let np_fm = r
+            .nextpnr_icetime_mhz
+            .or(r.nextpnr_fmax_mhz)
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "-".into());
+        eprintln!(
+            "{:<7} {:<20} {:>6} {:>6} {:>6} {:>7} {:>7} {:>8} {:>9} {:>9}",
+            r.target,
+            r.design,
+            r.cells,
+            r.hpwl,
+            r.total_pips,
+            r.pnr_ms,
+            r.fmax_mhz,
+            ice_s,
+            np_ms,
+            np_fm
+        );
+    }
 }
 
 fn find_gowin_db_9c() -> Option<PathBuf> {
@@ -463,37 +712,16 @@ fn count_cells_by(nl: &Netlist, pred: impl Fn(&str) -> bool) -> usize {
         .count()
 }
 
-fn maybe_time_nextpnr_ice40(json: &Path, pcf: &Path) -> Option<u128> {
-    let tmp_asc = std::env::temp_dir().join(format!("siloom_npnr_cmp_{}.asc", std::process::id()));
-    let t0 = Instant::now();
-    let out = Command::new("nextpnr-ice40")
-        .args([
-            "--up5k",
-            "--package",
-            "sg48",
-            "--json",
-            &json.to_string_lossy(),
-            "--pcf",
-            &pcf.to_string_lossy(),
-            "--asc",
-            &tmp_asc.to_string_lossy(),
-            "--quiet",
-        ])
-        .output()
-        .ok()?;
-    let elapsed = t0.elapsed().as_millis();
-    let _ = fs::remove_file(&tmp_asc);
-    out.status.success().then_some(elapsed)
-}
-
 pub fn run_real_bench(
     root: &Path,
     compare_nextpnr: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut rows = Vec::new();
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_bench_real_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
 
-    // 1. iCE40 UP5K real-DB benchmarks
-    if let Some(chipdb_path) = find_ice40_chipdb_5k() {
+    // 1. iCE40 UP5K real-DB benchmarks (`inv_and`, `counter12_sv`, and optional `counter12_yosys`).
+    if let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") {
         let t_db = Instant::now();
         let chipdb_txt = fs::read_to_string(&chipdb_path)?;
         let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48")?;
@@ -501,77 +729,326 @@ pub fn run_real_bench(
         let bit_db = Ice40BitDb::parse(&chipdb_txt)?;
         let arch = Ice40Arch::for_device(&device);
         let lib = ice40_tech_library();
-
         let smoke_dir = root.join("benchmarks/ice40_smoke");
-        let json_path = smoke_dir.join("inv_and.json");
-        let pcf_path = smoke_dir.join("mch2022.pcf");
-        let t_all = Instant::now();
-        let t_fe = Instant::now();
-        let nl = Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?;
-        let pcf_txt = fs::read_to_string(&pcf_path)?;
-        let pcf = Ice40Pcf::parse(&pcf_txt)?;
-        let frontend_opt_ms = t_fe.elapsed().as_millis();
 
-        let t_pack = Instant::now();
-        let packed = Ice40Packer {
-            device: &device,
-            pcf: &pcf,
+        // 1a. inv_and (Yosys JSON)
+        {
+            let json_path = smoke_dir.join("inv_and.json");
+            let pcf_path = smoke_dir.join("mch2022.pcf");
+            let t_all = Instant::now();
+            let t_fe = Instant::now();
+            let nl = Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?;
+            let pcf_txt = fs::read_to_string(&pcf_path)?;
+            let pcf = Ice40Pcf::parse(&pcf_txt)?;
+            let frontend_opt_ms = t_fe.elapsed().as_millis();
+
+            let t_pack = Instant::now();
+            let packed = Ice40Packer {
+                device: &device,
+                pcf: &pcf,
+            }
+            .pack(&nl, &device)?;
+            let pack_ms = t_pack.elapsed().as_millis();
+
+            let outcome = place_route_and_refine(
+                &device,
+                &arch,
+                packed,
+                lib.clone(),
+                &SdcConstraints::default(),
+                Effort::Default,
+                4,
+            )?;
+            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let t_emit = Instant::now();
+            let asc = Ice40Emitter { device: &device }.emit_config(
+                &device,
+                &outcome.packed,
+                &outcome.pr,
+            )?;
+            let emit_ms = t_emit.elapsed().as_millis();
+            let pnr_ms = pack_ms
+                + outcome.timings.place_ms
+                + outcome.timings.route_ms
+                + outcome.timings.sta_ms
+                + outcome.timings.refine_ms
+                + emit_ms;
+            let verify_ok =
+                verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "sg48", None).is_fully_verified();
+            let asc_path = tmp_dir.join("inv_and.asc");
+            fs::write(&asc_path, &asc)?;
+            let siloom_icetime_mhz = run_icetime_mhz("up5k", &asc_path);
+            let total_ms = db_ms + t_all.elapsed().as_millis();
+            let npnr = if compare_nextpnr {
+                run_nextpnr_ice40_cmp("--up5k", "up5k", "sg48", &json_path, &pcf_path)
+            } else {
+                None
+            };
+
+            rows.push(RealBenchRow {
+                target: "ice40",
+                design: "inv_and".into(),
+                part: device.meta.part.clone(),
+                cells: outcome.packed.netlist.cells.len(),
+                luts: count_cells_by(&outcome.packed.netlist, |k| {
+                    k == "SB_LUT4" || k == "ICESTORM_LC"
+                }),
+                dffs: count_cells_by(&outcome.packed.netlist, |k| k.starts_with("SB_DFF")),
+                nets: outcome.packed.netlist.nets.len(),
+                hpwl: outcome.hpwl,
+                total_pips: total_pips(&outcome.pr),
+                wns_ps: outcome.report.wns_ps,
+                fmax_mhz: outcome.report.fmax_mhz,
+                archcheck_ok,
+                verify_ok: Some(verify_ok),
+                db_ms,
+                frontend_opt_ms,
+                pack_ms,
+                place_ms: outcome.timings.place_ms,
+                route_ms: outcome.timings.route_ms,
+                sta_ms: outcome.timings.sta_ms,
+                refine_ms: outcome.timings.refine_ms,
+                emit_ms,
+                pnr_ms,
+                total_ms,
+                siloom_icetime_mhz,
+                nextpnr_ms: npnr.as_ref().map(|c| c.wall_ms),
+                nextpnr_fmax_mhz: npnr.as_ref().and_then(|c| c.fmax_mhz),
+                nextpnr_icetime_mhz: npnr.as_ref().and_then(|c| c.icetime_mhz),
+            });
         }
-        .pack(&nl, &device)?;
-        let pack_ms = t_pack.elapsed().as_millis();
 
-        let outcome = place_route_and_refine(
-            &device,
-            &arch,
-            packed,
-            lib,
-            &SdcConstraints::default(),
-            Effort::Default,
-            4,
-        )?;
-        let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
-        let t_emit = Instant::now();
-        let asc =
-            Ice40Emitter { device: &device }.emit_config(&device, &outcome.packed, &outcome.pr)?;
-        let emit_ms = t_emit.elapsed().as_millis();
-        let verify_ok =
-            verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "sg48", None).is_fully_verified();
-        let total_ms = db_ms + t_all.elapsed().as_millis();
-        let nextpnr_ms = if compare_nextpnr {
-            maybe_time_nextpnr_ice40(&json_path, &pcf_path)
-        } else {
-            None
-        };
+        // 1b. counter12 (pure-Rust --sv frontend + Full ASC verification)
+        {
+            let sv_path = smoke_dir.join("counter12.v");
+            let pcf_path = smoke_dir.join("counter12.pcf");
+            let sdc_path = smoke_dir.join("counter12.sdc");
+            let t_all = Instant::now();
+            let t_fe = Instant::now();
+            let fe_opts = FrontendOptions {
+                lib: lib.clone(),
+                single_unit: true,
+                ..FrontendOptions::default()
+            };
+            let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
+            let nl = OptFlags {
+                enabled: true,
+                verify: false,
+                phys_remap: false,
+            }
+            .optimize(raw_nl, &lib)?
+            .netlist;
+            let frontend_opt_ms = t_fe.elapsed().as_millis();
+            let pcf_txt = fs::read_to_string(&pcf_path)?;
+            let pcf = Ice40Pcf::parse(&pcf_txt)?;
+            let sdc = SdcConstraints::parse_subset(&fs::read_to_string(&sdc_path)?)?;
 
-        rows.push(RealBenchRow {
-            target: "ice40",
-            design: "inv_and".into(),
-            part: device.meta.part.clone(),
-            cells: outcome.packed.netlist.cells.len(),
-            luts: count_cells_by(&outcome.packed.netlist, |k| {
-                k == "SB_LUT4" || k == "ICESTORM_LC"
-            }),
-            dffs: count_cells_by(&outcome.packed.netlist, |k| k.starts_with("SB_DFF")),
-            nets: outcome.packed.netlist.nets.len(),
-            hpwl: outcome.hpwl,
-            total_pips: total_pips(&outcome.pr),
-            wns_ps: outcome.report.wns_ps,
-            fmax_mhz: outcome.report.fmax_mhz,
-            archcheck_ok,
-            verify_ok: Some(verify_ok),
-            db_ms,
-            frontend_opt_ms,
-            pack_ms,
-            place_ms: outcome.timings.place_ms,
-            route_ms: outcome.timings.route_ms,
-            sta_ms: outcome.timings.sta_ms,
-            refine_ms: outcome.timings.refine_ms,
-            emit_ms,
-            total_ms,
-            nextpnr_ms,
-        });
+            let t_pack = Instant::now();
+            let packed = Ice40Packer {
+                device: &device,
+                pcf: &pcf,
+            }
+            .pack(&nl, &device)?;
+            let pack_ms = t_pack.elapsed().as_millis();
+
+            let outcome = place_route_and_refine(
+                &device,
+                &arch,
+                packed,
+                lib.clone(),
+                &sdc,
+                Effort::Default,
+                4,
+            )?;
+            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let t_emit = Instant::now();
+            let asc = Ice40Emitter { device: &device }.emit_config(
+                &device,
+                &outcome.packed,
+                &outcome.pr,
+            )?;
+            let emit_ms = t_emit.elapsed().as_millis();
+            let pnr_ms = pack_ms
+                + outcome.timings.place_ms
+                + outcome.timings.route_ms
+                + outcome.timings.sta_ms
+                + outcome.timings.refine_ms
+                + emit_ms;
+            let verify_ok =
+                verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "sg48", None).is_fully_verified();
+            let asc_path = tmp_dir.join("counter12_sv.asc");
+            fs::write(&asc_path, &asc)?;
+            let siloom_icetime_mhz = run_icetime_mhz("up5k", &asc_path);
+            let total_ms = db_ms + t_all.elapsed().as_millis();
+
+            // Optional nextpnr comparison via Yosys synth_ice40.
+            let npnr = if compare_nextpnr && tool_in_path("yosys") {
+                let c12_json = tmp_dir.join("counter12_cmp.json");
+                let ok = Command::new("yosys")
+                    .args([
+                        "-q",
+                        "-p",
+                        &format!("synth_ice40 -json {}", c12_json.display()),
+                        &sv_path.to_string_lossy(),
+                    ])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if ok {
+                    run_nextpnr_ice40_cmp("--up5k", "up5k", "sg48", &c12_json, &pcf_path)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            rows.push(RealBenchRow {
+                target: "ice40",
+                design: "counter12_sv".into(),
+                part: device.meta.part.clone(),
+                cells: outcome.packed.netlist.cells.len(),
+                luts: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                dffs: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                nets: outcome.packed.netlist.nets.len(),
+                hpwl: outcome.hpwl,
+                total_pips: total_pips(&outcome.pr),
+                wns_ps: outcome.report.wns_ps,
+                fmax_mhz: outcome.report.fmax_mhz,
+                archcheck_ok,
+                verify_ok: Some(verify_ok),
+                db_ms,
+                frontend_opt_ms,
+                pack_ms,
+                place_ms: outcome.timings.place_ms,
+                route_ms: outcome.timings.route_ms,
+                sta_ms: outcome.timings.sta_ms,
+                refine_ms: outcome.timings.refine_ms,
+                emit_ms,
+                pnr_ms,
+                total_ms,
+                siloom_icetime_mhz,
+                nextpnr_ms: npnr.as_ref().map(|c| c.wall_ms),
+                nextpnr_fmax_mhz: npnr.as_ref().and_then(|c| c.fmax_mhz),
+                nextpnr_icetime_mhz: npnr.as_ref().and_then(|c| c.icetime_mhz),
+            });
+        }
     } else {
-        eprintln!("xtask bench --real: skipping iCE40 (chipdb-5k.txt not found)");
+        eprintln!("xtask bench --real: skipping iCE40 UP5K (chipdb-5k.txt not found)");
+    }
+
+    // 1c. iCE40 HX8K PicoRV32 attosoc (~1726 cells, 4 BRAMs) when chipdb-8k + attosoc + yosys exist.
+    if let (Some(chipdb_8k), Some(att_dir)) = (
+        find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K"),
+        find_attosoc_dir(root),
+    ) && tool_in_path("yosys")
+    {
+        let att_tmp = tmp_dir.join("attosoc");
+        let _ = fs::create_dir_all(&att_tmp);
+        fs::copy(att_dir.join("firmware.hex"), att_tmp.join("firmware.hex"))?;
+        let yosys_ok = Command::new("yosys")
+            .current_dir(&att_tmp)
+            .args([
+                "-q",
+                "-p",
+                "synth_ice40 -json attosoc.json -top attosoc",
+                &att_dir.join("attosoc.v").to_string_lossy(),
+                &att_dir.join("picorv32.v").to_string_lossy(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if yosys_ok {
+            let t_db = Instant::now();
+            let chipdb_txt = fs::read_to_string(&chipdb_8k)?;
+            let device = Ice40Device::from_icestorm_chipdb_with_speed(
+                &chipdb_txt,
+                "ct256",
+                Ice40SpeedGrade::Hx,
+            )?;
+            let db_ms = t_db.elapsed().as_millis();
+            let arch = Ice40Arch::for_device(&device);
+            let lib = ice40_tech_library();
+
+            let json_path = att_tmp.join("attosoc.json");
+            let pcf_path = att_dir.join("attosoc.pcf");
+            let t_all = Instant::now();
+            let t_fe = Instant::now();
+            let nl = Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?;
+            let pcf = Ice40Pcf::parse(&fs::read_to_string(&pcf_path)?)?;
+            let frontend_opt_ms = t_fe.elapsed().as_millis();
+
+            let t_pack = Instant::now();
+            let packed = Ice40Packer {
+                device: &device,
+                pcf: &pcf,
+            }
+            .pack(&nl, &device)?;
+            let pack_ms = t_pack.elapsed().as_millis();
+
+            let outcome = place_route_and_refine(
+                &device,
+                &arch,
+                packed,
+                lib,
+                &SdcConstraints::default(),
+                Effort::Default,
+                4,
+            )?;
+            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let t_emit = Instant::now();
+            let asc = Ice40Emitter { device: &device }.emit_config(
+                &device,
+                &outcome.packed,
+                &outcome.pr,
+            )?;
+            let emit_ms = t_emit.elapsed().as_millis();
+            let pnr_ms = pack_ms
+                + outcome.timings.place_ms
+                + outcome.timings.route_ms
+                + outcome.timings.sta_ms
+                + outcome.timings.refine_ms
+                + emit_ms;
+            let asc_path = att_tmp.join("attosoc.asc");
+            fs::write(&asc_path, &asc)?;
+            let siloom_icetime_mhz = run_icetime_mhz("hx8k", &asc_path);
+            let total_ms = db_ms + t_all.elapsed().as_millis();
+            let npnr = if compare_nextpnr {
+                run_nextpnr_ice40_cmp("--hx8k", "hx8k", "ct256", &json_path, &pcf_path)
+            } else {
+                None
+            };
+
+            rows.push(RealBenchRow {
+                target: "ice40",
+                design: "picorv32_attosoc".into(),
+                part: device.meta.part.clone(),
+                cells: outcome.packed.netlist.cells.len(),
+                luts: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                dffs: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                nets: outcome.packed.netlist.nets.len(),
+                hpwl: outcome.hpwl,
+                total_pips: total_pips(&outcome.pr),
+                wns_ps: outcome.report.wns_ps,
+                fmax_mhz: outcome.report.fmax_mhz,
+                archcheck_ok,
+                verify_ok: None,
+                db_ms,
+                frontend_opt_ms,
+                pack_ms,
+                place_ms: outcome.timings.place_ms,
+                route_ms: outcome.timings.route_ms,
+                sta_ms: outcome.timings.sta_ms,
+                refine_ms: outcome.timings.refine_ms,
+                emit_ms,
+                pnr_ms,
+                total_ms,
+                siloom_icetime_mhz,
+                nextpnr_ms: npnr.as_ref().map(|c| c.wall_ms),
+                nextpnr_fmax_mhz: npnr.as_ref().and_then(|c| c.fmax_mhz),
+                nextpnr_icetime_mhz: npnr.as_ref().and_then(|c| c.icetime_mhz),
+            });
+        }
     }
 
     // 2. Gowin GW1N-9C real-DB benchmarks
@@ -638,7 +1115,7 @@ pub fn run_real_bench(
             let frontend_opt_ms = t_fe.elapsed().as_millis();
 
             let cst = GowinCst::parse(&fs::read_to_string(&cst_path)?)?;
-            let sdc = match sdc_path {
+            let sdc = match &sdc_path {
                 Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
                 None => SdcConstraints::default(),
             };
@@ -668,7 +1145,18 @@ pub fn run_real_bench(
                 &outcome.pr,
             )?;
             let emit_ms = t_emit.elapsed().as_millis();
+            let pnr_ms = pack_ms
+                + outcome.timings.place_ms
+                + outcome.timings.route_ms
+                + outcome.timings.sta_ms
+                + outcome.timings.refine_ms
+                + emit_ms;
             let total_ms = db_ms + t_all.elapsed().as_millis();
+            let npnr = if compare_nextpnr && name == "tangnano9k_selftest" {
+                run_nextpnr_himbaechel_gowin_cmp(&sv_path, &cst_path, sdc_path.as_deref())
+            } else {
+                None
+            };
 
             rows.push(RealBenchRow {
                 target: "gowin",
@@ -692,18 +1180,27 @@ pub fn run_real_bench(
                 sta_ms: outcome.timings.sta_ms,
                 refine_ms: outcome.timings.refine_ms,
                 emit_ms,
+                pnr_ms,
                 total_ms,
-                nextpnr_ms: None,
+                siloom_icetime_mhz: None,
+                nextpnr_ms: npnr.as_ref().map(|c| c.wall_ms),
+                nextpnr_fmax_mhz: npnr.as_ref().and_then(|c| c.fmax_mhz),
+                nextpnr_icetime_mhz: None,
             });
         }
     } else {
         eprintln!("xtask bench --real: skipping Gowin (GW1N-9C.msgpack.xz not found)");
     }
 
+    let _ = fs::remove_dir_all(&tmp_dir);
+
     if rows.is_empty() {
         return Err("no real device databases found for `cargo xtask bench --real`".into());
     }
     println!("{}", serde_json::to_string_pretty(&rows)?);
+    if compare_nextpnr {
+        print_scorecard(&rows);
+    }
     for r in &rows {
         assert!(
             r.archcheck_ok,

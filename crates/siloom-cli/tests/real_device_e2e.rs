@@ -60,7 +60,53 @@ fn find_ice40_chipdb_5k() -> Option<PathBuf> {
             return Some(pb);
         }
     }
+    let sys = PathBuf::from("/usr/share/icebox/chipdb-5k.txt");
+    if sys.is_file() {
+        return Some(sys);
+    }
     None
+}
+
+fn find_ice40_chipdb_8k() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SILOOM_ICE40_CHIPDB_8K") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(prefix) = std::env::var("ICESTORM_INSTALL_PREFIX") {
+        let pb = PathBuf::from(prefix).join("share/icebox/chipdb-8k.txt");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let sys = PathBuf::from("/usr/share/icebox/chipdb-8k.txt");
+    if sys.is_file() {
+        return Some(sys);
+    }
+    None
+}
+
+fn find_attosoc_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SILOOM_ATTOSOC_DIR") {
+        let pb = PathBuf::from(p);
+        if pb.join("attosoc.v").is_file() {
+            return Some(pb);
+        }
+    }
+    let sibling = repo_root()
+        .parent()
+        .map(|p| p.join("nextpnr/ice40/smoketest/attosoc"))?;
+    if sibling.join("attosoc.v").is_file() {
+        return Some(sibling);
+    }
+    // Also handle running from inside `.jj-worktrees/<name>/`.
+    let jj_sibling = repo_root()
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(|p| p.join("nextpnr/ice40/smoketest/attosoc"))?;
+    jj_sibling.join("attosoc.v").is_file().then_some(jj_sibling)
 }
 
 fn find_gowin_db_9c() -> Option<PathBuf> {
@@ -381,10 +427,9 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     .netlist;
     let c12_pcf_txt = fs::read_to_string(smoke_dir.join("counter12.pcf")).unwrap();
     let c12_pcf = Ice40Pcf::parse(&c12_pcf_txt).unwrap();
-    let c12_sdc = SdcConstraints::parse_subset(
-        &fs::read_to_string(smoke_dir.join("counter12.sdc")).unwrap(),
-    )
-    .unwrap();
+    let c12_sdc =
+        SdcConstraints::parse_subset(&fs::read_to_string(smoke_dir.join("counter12.sdc")).unwrap())
+            .unwrap();
     let c12_sv_packed = Ice40Packer {
         device: &device,
         pcf: &c12_pcf,
@@ -405,7 +450,8 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let c12_sv_asc = emitter
         .emit_config(&device, &c12_sv_out.packed, &c12_sv_out.pr)
         .expect("emit SV counter12.asc");
-    let c12_sv_verdict = verify_ice40_asc(&c12_sv_nl, &c12_sv_asc, &bit_db, &c12_pcf_txt, "sg48", None);
+    let c12_sv_verdict =
+        verify_ice40_asc(&c12_sv_nl, &c12_sv_asc, &bit_db, &c12_pcf_txt, "sg48", None);
     assert!(
         c12_sv_verdict.is_fully_verified(),
         "SV counter12 failed independent ASC verification: {c12_sv_verdict:?}"
@@ -677,4 +723,149 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     } else if require_real_db() {
         panic!("SILOOM_REQUIRE_REAL_DB=1 but gowin_pack not in PATH");
     }
+}
+
+#[test]
+fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
+    let (Some(chipdb_8k), Some(attosoc_dir)) = (find_ice40_chipdb_8k(), find_attosoc_dir()) else {
+        return;
+    };
+    if !tool_in_path("yosys")
+        || !tool_in_path("icebox_vlog")
+        || !tool_in_path("iverilog")
+        || !tool_in_path("vvp")
+    {
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_attosoc_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    fs::copy(
+        attosoc_dir.join("firmware.hex"),
+        tmp_dir.join("firmware.hex"),
+    )
+    .unwrap();
+
+    // 1. Synthesize PicoRV32 attosoc with Yosys in tmp_dir (so $readmemh finds firmware.hex).
+    let yosys_out = Command::new("yosys")
+        .current_dir(&tmp_dir)
+        .args([
+            "-q",
+            "-p",
+            "synth_ice40 -json attosoc.json -top attosoc",
+            &attosoc_dir.join("attosoc.v").to_string_lossy(),
+            &attosoc_dir.join("picorv32.v").to_string_lossy(),
+        ])
+        .output()
+        .expect("run yosys on attosoc");
+    assert!(
+        yosys_out.status.success(),
+        "yosys synth_ice40 failed: {}",
+        String::from_utf8_lossy(&yosys_out.stderr)
+    );
+
+    // 2. Pack, place, route, archcheck, and emit HX8K `.asc` with Siloom.
+    let chipdb_txt = fs::read_to_string(&chipdb_8k).expect("read chipdb-8k.txt");
+    let device = Ice40Device::from_icestorm_chipdb_with_speed(
+        &chipdb_txt,
+        "ct256",
+        siloom_arch_ice40::Ice40SpeedGrade::Hx,
+    )
+    .expect("parse chipdb-8k.txt");
+    let arch = Ice40Arch::for_device(&device);
+    let nl = Netlist::from_yosys_json(
+        &fs::read_to_string(tmp_dir.join("attosoc.json")).unwrap(),
+        None,
+    )
+    .expect("parse attosoc.json");
+    let pcf_txt = fs::read_to_string(attosoc_dir.join("attosoc.pcf")).unwrap();
+    let pcf = Ice40Pcf::parse(&pcf_txt).unwrap();
+    let packed = Ice40Packer {
+        device: &device,
+        pcf: &pcf,
+    }
+    .pack(&nl, &device)
+    .expect("pack attosoc");
+    let outcome = place_route_and_refine(
+        &device,
+        &arch,
+        packed,
+        ice40_tech_library(),
+        &SdcConstraints::default(),
+        Effort::Default,
+        4,
+    )
+    .expect("PnR attosoc");
+    archcheck(&device, &arch, &outcome.packed, &outcome.pr).expect("archcheck attosoc");
+
+    let asc = Ice40Emitter { device: &device }
+        .emit_config(&device, &outcome.packed, &outcome.pr)
+        .expect("emit attosoc.asc");
+    let asc_path = tmp_dir.join("attosoc.asc");
+    fs::write(&asc_path, &asc).unwrap();
+
+    // 3. Decompile with icebox_vlog, simulate in iverilog/vvp, and diff against golden.txt.
+    let vlog = Command::new("icebox_vlog")
+        .args([
+            "-L",
+            "-l",
+            "-p",
+            &attosoc_dir.join("attosoc.pcf").to_string_lossy(),
+            "-c",
+            "-n",
+            "attosoc",
+            &asc_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("run icebox_vlog");
+    assert!(vlog.status.success(), "icebox_vlog failed on attosoc");
+    let pnr_v = tmp_dir.join("attosoc_pnr.v");
+    fs::write(&pnr_v, &vlog.stdout).unwrap();
+
+    let datdir_out = Command::new("yosys-config")
+        .arg("--datdir")
+        .output()
+        .expect("run yosys-config --datdir");
+    assert!(datdir_out.status.success());
+    let cells_sim =
+        PathBuf::from(String::from_utf8_lossy(&datdir_out.stdout).trim()).join("ice40/cells_sim.v");
+
+    let tb_bin = tmp_dir.join("attosoc_pnr_tb");
+    let iv = Command::new("iverilog")
+        .args([
+            "-DNO_ICE40_DEFAULT_ASSIGNMENTS",
+            "-o",
+            &tb_bin.to_string_lossy(),
+            &pnr_v.to_string_lossy(),
+            &attosoc_dir.join("attosoc_tb.v").to_string_lossy(),
+            &cells_sim.to_string_lossy(),
+        ])
+        .output()
+        .expect("run iverilog");
+    assert!(
+        iv.status.success(),
+        "iverilog failed: {}",
+        String::from_utf8_lossy(&iv.stderr)
+    );
+
+    let sim = Command::new("vvp")
+        .current_dir(&tmp_dir)
+        .arg(&tb_bin)
+        .output()
+        .expect("run vvp");
+    assert!(
+        sim.status.success(),
+        "vvp failed: {}",
+        String::from_utf8_lossy(&sim.stderr)
+    );
+
+    let got = fs::read_to_string(tmp_dir.join("output.txt")).expect("read output.txt");
+    let golden = fs::read_to_string(attosoc_dir.join("golden.txt")).expect("read golden.txt");
+    assert_eq!(
+        got, golden,
+        "PicoRV32 attosoc post-PnR simulation output diverged from golden.txt"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
