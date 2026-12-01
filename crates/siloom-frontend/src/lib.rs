@@ -1391,7 +1391,7 @@ fn flatten_next_state_mux_tree(
             .zip(q_bits)
             .any(|(&s, &q)| s == q)
     });
-    if !has_any_hold {
+    if shared_root && !has_any_hold {
         return Ok(None);
     }
 

@@ -1276,3 +1276,71 @@ endmodule
         "shared hold-free decoder should not duplicate LUTs (got {luts})"
     );
 }
+
+#[test]
+fn vector_inout_replicates_scalar_oe_across_all_iobuf_bits() {
+    let sv = r#"
+module top (
+    input  logic        oe,
+    input  logic [15:0] d_out,
+    inout  wire  [15:0] dq,
+    output logic [15:0] d_in
+);
+    assign dq = oe ? d_out : 16'bz;
+    assign d_in = dq;
+endmodule
+"#;
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        iobuf_kind: Some("IOBUF".into()),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("vec_inout.sv", sv, &opts).expect("elaborate vec_inout");
+    let mut mapped = nl.clone();
+    AigLutMapper::with_library(opts.lib.clone())
+        .run(&mut mapped)
+        .expect("map vec_inout");
+
+    let mut iobufs = 0usize;
+    let mut oen_nets = std::collections::BTreeSet::new();
+    for cell in &mapped.cells {
+        if mapped.interner.resolve(cell.kind) == "IOBUF" {
+            iobufs += 1;
+            let oen = cell
+                .ports
+                .iter()
+                .find(|p| mapped.interner.resolve(p.port) == "OEN")
+                .expect("IOBUF has OEN")
+                .signal;
+            match oen {
+                siloom_ir::Signal::Net(n) => {
+                    // Must not be driven by a constant LUT!
+                    let drv = mapped.nets[n.0 as usize]
+                        .driver
+                        .as_ref()
+                        .expect("OEN driven");
+                    let drv_cell = &mapped.cells[drv.cell.0 as usize];
+                    let init = drv_cell
+                        .params
+                        .get("INIT")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    assert!(
+                        !init.chars().all(|c| c == '0') && !init.chars().all(|c| c == '1'),
+                        "IOBUF OEN must not fold to constant (got INIT={init})"
+                    );
+                    oen_nets.insert(n);
+                }
+                other => panic!("expected non-constant net on IOBUF OEN, got {other:?}"),
+            }
+        }
+    }
+    assert_eq!(iobufs, 16, "expected 16 IOBUFs for 16-bit inout");
+    assert_eq!(
+        oen_nets.len(),
+        1,
+        "all 16 IOBUFs should share the same inverted scalar OE net"
+    );
+}
