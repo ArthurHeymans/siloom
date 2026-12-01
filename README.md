@@ -83,10 +83,12 @@ Common optimization flags on `ice40` and `gowin`: `--opt`, `--verify-opt`, `--ph
 ## Development & CI
 
 ```bash
-cargo xtask ci               # Full gate: fmt, clippy (-D warnings), test, doc, check-workspace, bench --fast
-cargo xtask check-workspace  # Verify manifest inheritance, core/arch layering, and unsafe_code quarantine
-cargo xtask bench            # Synthetic QoR, archcheck, 1T vs 4T determinism, and incremental-STA oracle
-cargo xtask bench --fast     # Fast single-case benchmark subset
+cargo xtask ci                       # Full gate: fmt, clippy (-D warnings), test, doc, check-workspace, bench --fast
+cargo xtask check-workspace          # Verify manifest inheritance, core/arch layering, and unsafe_code quarantine
+cargo xtask bench                    # Synthetic stress QoR, archcheck, 1T vs 4T determinism, and incremental-STA oracle
+cargo xtask bench --fast             # Fast synthetic subset (used by CI)
+cargo xtask bench --real             # Real iCE40 UP5K + Gowin GW1N-9C QoR & stage-timing suite (add --compare-nextpnr)
+cargo bench --workspace              # Hot-loop microbenchmarks (router A*, placer, incremental STA, AIG mapper)
 ```
 
 ### Workspace Invariants

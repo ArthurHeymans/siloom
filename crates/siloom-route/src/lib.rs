@@ -4060,4 +4060,90 @@ mod tests {
             true,
         ));
     }
+
+    #[test]
+    fn deterministic_fuzz_random_netlists_route_legal_and_1t_4t_bit_exact() {
+        let db = ChipDb::mock_grid(8, 8);
+        let arch = MockArch;
+        let lut_bels: Vec<BelId> = db
+            .bels
+            .iter()
+            .filter(|b| b.kind == "LUT4")
+            .map(|b| b.id)
+            .collect();
+        let mut rng: u64 = 0xfeed_face_cafe_beef;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+
+        for seed in 0..12u32 {
+            let mut nl = Netlist::new(format!("route_fuzz_{seed}"));
+            let n_cells = 10 + (next_u64(&mut rng) as usize % 12);
+            let mut bels = lut_bels.clone();
+            // Deterministic Fisher-Yates shuffle for BEL assignment.
+            for i in (1..bels.len()).rev() {
+                let j = (next_u64(&mut rng) as usize) % (i + 1);
+                bels.swap(i, j);
+            }
+
+            let mut pr_base = PlacedRouted::default();
+            let mut nets = Vec::new();
+            for (i, &bel) in bels.iter().enumerate().take(n_cells) {
+                let c = nl.add_cell(format!("c_{i}"), "LUT4");
+                pr_base.cell_to_bel.insert(c, bel);
+                let o = nl.add_net(format!("n_{i}"));
+                nl.connect(c, "F", PortDir::Output, o).unwrap();
+                if !nets.is_empty() {
+                    let arity = 1 + (next_u64(&mut rng) as usize % 3);
+                    let mut used = Vec::new();
+                    for p in 0..arity {
+                        let pick = nets[next_u64(&mut rng) as usize % nets.len()];
+                        if !used.contains(&pick) {
+                            used.push(pick);
+                            nl.connect(c, &format!("I{p}"), PortDir::Input, pick)
+                                .unwrap();
+                        }
+                    }
+                }
+                nets.push(o);
+            }
+
+            let packed = PackedDesign::from_netlist(nl);
+            let mut pr_1t = pr_base.clone();
+            let mut pr_4t = pr_base;
+            RouterCtx::new(&db, 1)
+                .route_with_sink_criticality(
+                    &db,
+                    &arch,
+                    &packed,
+                    &mut pr_1t,
+                    &Default::default(),
+                    &Default::default(),
+                    64,
+                    true,
+                )
+                .expect("1T route must succeed");
+            RouterCtx::new(&db, 4)
+                .route_with_sink_criticality(
+                    &db,
+                    &arch,
+                    &packed,
+                    &mut pr_4t,
+                    &Default::default(),
+                    &Default::default(),
+                    64,
+                    true,
+                )
+                .expect("4T route must succeed");
+
+            archcheck(&db, &arch, &packed, &pr_1t).expect("1T route must pass archcheck");
+            assert_eq!(
+                pr_1t.net_pips, pr_4t.net_pips,
+                "1T vs 4T routing diverged on fuzz seed {seed}"
+            );
+        }
+    }
 }

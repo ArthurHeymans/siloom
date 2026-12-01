@@ -13,3 +13,7 @@ siloom-physdb.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "sta_incremental"
+harness = false

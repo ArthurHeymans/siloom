@@ -12,3 +12,7 @@ siloom-physdb.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "router_astar"
+harness = false

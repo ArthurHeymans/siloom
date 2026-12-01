@@ -14,3 +14,7 @@ siloom-sta.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "aig_mapper"
+harness = false

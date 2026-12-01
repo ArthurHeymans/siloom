@@ -36,3 +36,23 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           arguments: --locked --all-features
+
+  real-device-e2e:
+    name: Real Device DB Integrity, E2E PnR & QoR Bench
+    runs-on: ubuntu-latest
+    env:
+      ICESTORM_INSTALL_PREFIX: /usr
+      SILOOM_REQUIRE_REAL_DB: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install IceStorm, Yosys & Apycula
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fpga-icestorm yosys python3-pip
+          pip install --break-system-packages apycula
+      - name: Run real-device DB integrity & E2E verification
+        run: cargo test --locked --release -p siloom-cli --test real_device_e2e
+      - name: Run real-device QoR benchmark suite
+        run: cargo run --locked --release --package xtask -- bench --real

@@ -12,3 +12,7 @@ siloom-physdb.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "placer_hotloop"
+harness = false

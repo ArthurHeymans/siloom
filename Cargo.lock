@@ -1130,12 +1130,18 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "siloom-arch-gowin",
+ "siloom-arch-ice40",
+ "siloom-flow",
+ "siloom-frontend",
  "siloom-ir",
  "siloom-pack",
  "siloom-physdb",
  "siloom-place",
  "siloom-route",
  "siloom-sta",
+ "siloom-synth",
+ "siloom-verify",
  "syn 2.0.119",
  "toml",
 ]

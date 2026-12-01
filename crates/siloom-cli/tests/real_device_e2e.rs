@@ -1,0 +1,629 @@
+//! Real-device database integrity and end-to-end PnR + verification tests.
+//!
+//! Modeled after nextpnr's `ice40/tests/hx1k.cc` graph integrity checks and
+//! `ice40/smoketest/attosoc/smoketest.sh` post-PnR tool verification.
+//!
+//! Device databases are auto-discovered from environment variables:
+//! - iCE40: `SILOOM_ICE40_CHIPDB` or `$ICESTORM_INSTALL_PREFIX/share/icebox/chipdb-5k.txt`
+//! - Gowin: `SILOOM_GOWIN_DB`, `$APYCULA_DIR/GW1N-9C.msgpack.xz`, or `python3 -c 'import apycula...'`
+//!
+//! When `SILOOM_REQUIRE_REAL_DB=1` is set (as in the CI `real-device-e2e` job),
+//! missing databases or external verification tools fail the test instead of skipping.
+
+use siloom_arch_gowin::{
+    GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
+    GowinNamesArchive, GowinPacker, LoadedGowinNames, gowin_primitive_stub_list,
+    gowin_tech_library, promote_global_clocks,
+};
+use siloom_arch_ice40::{
+    Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
+};
+use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
+use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst};
+use siloom_flow::{Effort, OptFlags, place_route_and_refine};
+use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_args};
+use siloom_ir::Netlist;
+use siloom_pack::{BitstreamEmitter, Packer};
+use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
+use siloom_route::RouterCtx;
+use siloom_sta::SdcConstraints;
+use siloom_verify::{GowinWireResolver, Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("siloom-cli lives under crates/siloom-cli")
+        .to_path_buf()
+}
+
+fn require_real_db() -> bool {
+    std::env::var("SILOOM_REQUIRE_REAL_DB")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn find_ice40_chipdb_5k() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SILOOM_ICE40_CHIPDB") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(prefix) = std::env::var("ICESTORM_INSTALL_PREFIX") {
+        let pb = PathBuf::from(prefix).join("share/icebox/chipdb-5k.txt");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+fn find_gowin_db_9c() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SILOOM_GOWIN_DB") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(dir) = std::env::var("APYCULA_DIR") {
+        let pb = PathBuf::from(dir).join("GW1N-9C.msgpack.xz");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(out) = Command::new("python3")
+        .args([
+            "-c",
+            "import apycula, os; print(os.path.dirname(apycula.__file__))",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let pb = PathBuf::from(dir).join("GW1N-9C.msgpack.xz");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+fn tool_in_path(name: &str) -> bool {
+    Command::new("which")
+        .arg(name)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Exhaustively verify graph integrity on any `DeviceView` (mirroring nextpnr's `hx1k.cc`).
+fn assert_device_graph_integrity(view: &dyn DeviceView) {
+    let nb = view.num_bels();
+    let nw = view.num_wires();
+    let np = view.num_pips();
+    assert!(nb > 0 && nw > 0 && np > 0);
+
+    // Every BEL has a valid kind, coordinate, and z-slot.
+    for i in 0..nb {
+        let b = BelId(i as u32);
+        assert!(view.bel_kind(b).is_some(), "BEL {i} missing kind");
+        assert!(view.bel_coord(b).is_some(), "BEL {i} missing coord");
+        assert!(view.bel_z(b).is_some(), "BEL {i} missing z");
+    }
+
+    // Every PIP's src/dst wire is in bounds, and wire_downhill_pips covers all PIPs cleanly.
+    let mut downhill_count = 0usize;
+    for p_idx in 0..np {
+        let p = PipId(p_idx as u32);
+        let src = view.pip_src(p).expect("PIP missing src");
+        let dst = view.pip_dst(p).expect("PIP missing dst");
+        assert!((src.0 as usize) < nw, "PIP {p_idx} src wire OOB");
+        assert!((dst.0 as usize) < nw, "PIP {p_idx} dst wire OOB");
+    }
+    for w_idx in 0..nw {
+        let w = WireId(w_idx as u32);
+        let dh = view
+            .wire_downhill_pips(w)
+            .expect("wire_downhill_pips missing");
+        downhill_count += dh.len();
+        for &p in dh {
+            let src = view.pip_src(p).expect("downhill PIP valid");
+            assert_eq!(src, w, "downhill PIP {p:?} src mismatch for {w:?}");
+        }
+    }
+    assert_eq!(
+        downhill_count, np,
+        "sum of wire_downhill_pips ({downhill_count}) != num_pips ({np})"
+    );
+}
+
+#[test]
+fn ice40_real_chipdb_graph_integrity_and_archive_roundtrip() {
+    let Some(chipdb_path) = find_ice40_chipdb_5k() else {
+        if require_real_db() {
+            panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
+        }
+        return;
+    };
+
+    let raw = fs::read(&chipdb_path).expect("read chipdb-5k.txt");
+    let txt = std::str::from_utf8(&raw).expect("valid utf-8 chipdb");
+    let device = Ice40Device::from_icestorm_chipdb(txt, "sg48").expect("parse chipdb-5k.txt");
+
+    assert!(
+        device.num_bels() > 5_000,
+        "unexpectedly small UP5K BEL count"
+    );
+    assert!(
+        device.num_wires() > 50_000,
+        "unexpectedly small UP5K wire count"
+    );
+    assert!(
+        device.num_pips() > 200_000,
+        "unexpectedly small UP5K PIP count"
+    );
+    assert_device_graph_integrity(&device);
+
+    // Full .slmar binary archive round-trip on the real UP5K database.
+    let digest = fnv1a_bytes(&raw);
+    let archive_bytes = ChipArchive::from_device_view(&device, digest)
+        .to_bytes()
+        .expect("serialize UP5K ChipArchive");
+    let loaded = LoadedArchive::from_bytes(&archive_bytes).expect("validate UP5K ChipArchive");
+    assert_eq!(loaded.upstream_digest(), digest);
+    assert_eq!(loaded.num_bels(), device.num_bels());
+    assert_eq!(loaded.num_wires(), device.num_wires());
+    assert_eq!(loaded.num_pips(), device.num_pips());
+    assert_eq!(loaded.meta().part, device.meta.part);
+    assert_eq!(loaded.meta().package, device.meta.package);
+    // Spot-check PIP endpoints across the archived view.
+    for step in (0..device.num_pips()).step_by(1024) {
+        let p = PipId(step as u32);
+        assert_eq!(loaded.pip_src(p), device.pip_src(p));
+        assert_eq!(loaded.pip_dst(p), device.pip_dst(p));
+    }
+}
+
+#[test]
+fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
+    let Some(db_path) = find_gowin_db_9c() else {
+        if require_real_db() {
+            panic!("SILOOM_REQUIRE_REAL_DB=1 but GW1N-9C.msgpack.xz not found");
+        }
+        return;
+    };
+
+    let raw = fs::read(&db_path).expect("read GW1N-9C.msgpack.xz");
+    let device = GowinDevice::from_apycula_msgpack_xz(&raw, "GW1N-9C", "GW1NR-LV9QN88PC6/I5", None)
+        .expect("load GW1N-9C.msgpack.xz");
+
+    assert!(
+        device.num_bels() > 10_000,
+        "unexpectedly small GW1N-9C BELs"
+    );
+    assert!(
+        device.num_wires() > 50_000,
+        "unexpectedly small GW1N-9C wires"
+    );
+    assert!(
+        device.num_pips() > 200_000,
+        "unexpectedly small GW1N-9C PIPs"
+    );
+    assert_device_graph_integrity(&device);
+
+    // Full ChipArchive + GowinNamesArchive round-trip on the real GW1N-9C database.
+    let digest = fnv1a_bytes(&raw);
+    let chip_bytes = ChipArchive::from_device_view(&device, digest)
+        .to_bytes()
+        .expect("serialize GW1N-9C ChipArchive");
+    let loaded_chip = LoadedArchive::from_bytes(&chip_bytes).expect("load GW1N-9C ChipArchive");
+    let names_bytes = GowinNamesArchive::from_device(&device, digest)
+        .expect("build GowinNamesArchive")
+        .to_bytes()
+        .expect("serialize GowinNamesArchive");
+    let loaded_names = LoadedGowinNames::from_bytes(&names_bytes).expect("load GowinNamesArchive");
+    let archived =
+        GowinArchivedDevice::new(loaded_chip, loaded_names).expect("build GowinArchivedDevice");
+
+    assert_eq!(archived.num_bels(), device.num_bels());
+    assert_eq!(archived.num_wires(), device.num_wires());
+    assert_eq!(archived.num_pips(), device.num_pips());
+    for step in (0..device.num_pips()).step_by(2048) {
+        let p = PipId(step as u32);
+        assert_eq!(archived.pip_src(p), device.pip_src(p));
+        assert_eq!(archived.pip_dst(p), device.pip_dst(p));
+    }
+}
+
+#[test]
+fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
+    let Some(chipdb_path) = find_ice40_chipdb_5k() else {
+        if require_real_db() {
+            panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
+        }
+        return;
+    };
+
+    let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48").expect("parse chipdb-5k");
+    let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
+    let arch = Ice40Arch::for_device(&device);
+    let lib = ice40_tech_library();
+
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_ice40_e2e_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    // 1. Checked-in inv_and.json -> PnR -> archcheck -> 1T vs 4T -> siloom-verify -> icebox_vlog + icetime.
+    let inv_json = fs::read_to_string(smoke_dir.join("inv_and.json")).unwrap();
+    let inv_pcf_txt = fs::read_to_string(smoke_dir.join("mch2022.pcf")).unwrap();
+    let inv_nl = Netlist::from_yosys_json(&inv_json, None).unwrap();
+    let inv_pcf = Ice40Pcf::parse(&inv_pcf_txt).unwrap();
+    let packer = Ice40Packer {
+        device: &device,
+        pcf: &inv_pcf,
+    };
+    let packed = packer.pack(&inv_nl, &device).expect("pack inv_and");
+    let outcome = place_route_and_refine(
+        &device,
+        &arch,
+        packed,
+        lib.clone(),
+        &SdcConstraints::default(),
+        Effort::Default,
+        4,
+    )
+    .expect("PnR inv_and");
+    archcheck(&device, &arch, &outcome.packed, &outcome.pr).expect("archcheck inv_and");
+
+    // Equal-budget 1T vs 4T determinism on real UP5K device.
+    let base_pr = PlacedRouted {
+        cell_to_bel: outcome.pr.cell_to_bel.clone(),
+        net_pips: Default::default(),
+    };
+    let mut pr_1t = base_pr.clone();
+    let mut pr_4t = base_pr;
+    RouterCtx::new(&device, 1)
+        .route_with_sink_criticality(
+            &device,
+            &arch,
+            &outcome.packed,
+            &mut pr_1t,
+            &Default::default(),
+            &Default::default(),
+            64,
+            true,
+        )
+        .expect("1T route inv_and");
+    RouterCtx::new(&device, 4)
+        .route_with_sink_criticality(
+            &device,
+            &arch,
+            &outcome.packed,
+            &mut pr_4t,
+            &Default::default(),
+            &Default::default(),
+            64,
+            true,
+        )
+        .expect("4T route inv_and");
+    assert_eq!(
+        pr_1t.net_pips, pr_4t.net_pips,
+        "1T vs 4T routing diverged on real UP5K inv_and"
+    );
+
+    let emitter = Ice40Emitter { device: &device };
+    let asc = emitter
+        .emit_config(&device, &outcome.packed, &outcome.pr)
+        .expect("emit inv_and.asc");
+    let verdict = verify_ice40_asc(&inv_nl, &asc, &bit_db, &inv_pcf_txt, "sg48", None);
+    assert!(
+        verdict.is_fully_verified(),
+        "inv_and failed independent ASC verification: {verdict:?}"
+    );
+
+    let asc_path = tmp_dir.join("inv_and.asc");
+    fs::write(&asc_path, &asc).unwrap();
+    if tool_in_path("icebox_vlog") {
+        let status = Command::new("icebox_vlog")
+            .args([
+                "-L",
+                "-l",
+                "-p",
+                &smoke_dir.join("mch2022.pcf").to_string_lossy(),
+                &asc_path.to_string_lossy(),
+            ])
+            .output()
+            .expect("run icebox_vlog");
+        assert!(
+            status.status.success(),
+            "icebox_vlog failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    } else if require_real_db() {
+        panic!("SILOOM_REQUIRE_REAL_DB=1 but icebox_vlog not in PATH");
+    }
+    if tool_in_path("icetime") {
+        let status = Command::new("icetime")
+            .args(["-tmd", "up5k", &asc_path.to_string_lossy()])
+            .output()
+            .expect("run icetime");
+        assert!(
+            status.status.success(),
+            "icetime failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+
+    // 2. If Yosys is available, also synthesize & verify counter12.v end-to-end on real UP5K!
+    if tool_in_path("yosys") {
+        let c12_json = tmp_dir.join("counter12.json");
+        let yosys_out = Command::new("yosys")
+            .args([
+                "-q",
+                "-p",
+                &format!("synth_ice40 -json {}", c12_json.display()),
+                &smoke_dir.join("counter12.v").to_string_lossy(),
+            ])
+            .output()
+            .expect("run yosys on counter12.v");
+        assert!(
+            yosys_out.status.success(),
+            "yosys synth_ice40 failed on counter12.v: {}",
+            String::from_utf8_lossy(&yosys_out.stderr)
+        );
+        let c12_nl =
+            Netlist::from_yosys_json(&fs::read_to_string(&c12_json).unwrap(), None).unwrap();
+        let c12_pcf_txt = fs::read_to_string(smoke_dir.join("counter12.pcf")).unwrap();
+        let c12_pcf = Ice40Pcf::parse(&c12_pcf_txt).unwrap();
+        let c12_sdc = SdcConstraints::parse_subset(
+            &fs::read_to_string(smoke_dir.join("counter12.sdc")).unwrap(),
+        )
+        .unwrap();
+        let c12_packed = Ice40Packer {
+            device: &device,
+            pcf: &c12_pcf,
+        }
+        .pack(&c12_nl, &device)
+        .expect("pack counter12");
+        let c12_out = place_route_and_refine(
+            &device,
+            &arch,
+            c12_packed,
+            lib,
+            &c12_sdc,
+            Effort::Default,
+            4,
+        )
+        .expect("PnR counter12");
+        archcheck(&device, &arch, &c12_out.packed, &c12_out.pr).expect("archcheck counter12");
+        let c12_asc = emitter
+            .emit_config(&device, &c12_out.packed, &c12_out.pr)
+            .expect("emit counter12.asc");
+        let c12_asc_path = tmp_dir.join("counter12.asc");
+        fs::write(&c12_asc_path, &c12_asc).unwrap();
+        if tool_in_path("icebox_vlog") {
+            let status = Command::new("icebox_vlog")
+                .args([
+                    "-L",
+                    "-l",
+                    "-p",
+                    &smoke_dir.join("counter12.pcf").to_string_lossy(),
+                    &c12_asc_path.to_string_lossy(),
+                ])
+                .output()
+                .expect("run icebox_vlog on counter12");
+            assert!(status.status.success(), "icebox_vlog failed on counter12");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+struct DeviceGowinResolver {
+    bel_pins: BTreeMap<(String, String), String>,
+    pips: BTreeMap<String, (String, String)>,
+}
+
+impl DeviceGowinResolver {
+    fn from_placed_routed(dev: &GowinDevice, pr: &PlacedRouted) -> Self {
+        let mut bel_pins = BTreeMap::new();
+        for &bel in pr.cell_to_bel.values() {
+            let Some(t) = dev.bel_coord(bel) else {
+                continue;
+            };
+            let bel_full = format!("X{}Y{}/{}", t.x, t.y, dev.bel_name(bel));
+            for (pin_name, wire) in dev.bel_pins(bel) {
+                bel_pins.insert((bel_full.clone(), pin_name.to_owned()), dev.wire_name(wire));
+            }
+        }
+        let mut pips = BTreeMap::new();
+        for pip_list in pr.net_pips.values() {
+            for &pip in pip_list {
+                if let (Some(src), Some(dst)) = (dev.pip_src(pip), dev.pip_dst(pip)) {
+                    pips.insert(dev.pip_name(pip), (dev.wire_name(src), dev.wire_name(dst)));
+                }
+            }
+        }
+        Self { bel_pins, pips }
+    }
+}
+
+impl GowinWireResolver for DeviceGowinResolver {
+    fn bel_pin_wire(&self, bel: &str, port: &str) -> Option<String> {
+        self.bel_pins
+            .get(&(bel.to_owned(), port.to_owned()))
+            .cloned()
+    }
+    fn pip_endpoints(&self, pip_name: &str) -> Option<(String, String)> {
+        self.pips.get(pip_name).cloned()
+    }
+    fn const_wire(&self, wire_name: &str) -> Option<bool> {
+        if wire_name.ends_with("/VSS") {
+            Some(false)
+        } else if wire_name.ends_with("/VCC") {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
+fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
+    let view: &dyn DeviceView = device;
+    let count_bel = |kind: &str| {
+        (0..view.num_bels())
+            .filter(|&i| view.bel_kind(BelId(i as u32)) == Some(kind))
+            .count()
+    };
+    let opts = FrontendOptions {
+        lib: gowin_tech_library(),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        iobuf_kind: Some("IOBUF".into()),
+        blast_memories_up_to: 256,
+        target: TargetCapabilities {
+            max_dsp_mult9x9: count_bel("MULT9X9"),
+            max_dsp_mult18x18: count_bel("MULT18X18"),
+            infer_ram16: count_bel("RAM16SDP4") > 0,
+            ..TargetCapabilities::all()
+        },
+        black_box_stubs: gowin_primitive_stub_list()
+            .iter()
+            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
+            .collect(),
+        single_unit: true,
+        ..FrontendOptions::default()
+    };
+    let raw = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
+        .expect("elaborate SV for Gowin");
+    OptFlags {
+        enabled: true,
+        verify: false,
+        phys_remap: false,
+    }
+    .optimize(raw, &gowin_tech_library())
+    .expect("optimize Gowin netlist")
+    .netlist
+}
+
+#[test]
+fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
+    let Some(db_path) = find_gowin_db_9c() else {
+        if require_real_db() {
+            panic!("SILOOM_REQUIRE_REAL_DB=1 but GW1N-9C.msgpack.xz not found");
+        }
+        return;
+    };
+
+    let raw = fs::read(&db_path).expect("read GW1N-9C.msgpack.xz");
+    let device = GowinDevice::from_apycula_msgpack_xz(&raw, "GW1N-9C", "GW1NR-LV9QN88PC6/I5", None)
+        .expect("load GW1N-9C.msgpack.xz");
+    let arch = GowinArch::from_device(&device);
+    let lib = gowin_tech_library();
+
+    // 1. inv_and.v -> SV frontend -> opt -> pack -> PnR -> archcheck -> emit -> full ROUTING verify!
+    let smoke_dir = repo_root().join("benchmarks/gowin_smoke");
+    let inv_nl = elaborate_for_gowin(&device, &smoke_dir.join("inv_and.v"));
+    let inv_cst = GowinCst::parse(&fs::read_to_string(smoke_dir.join("tangnano9k.cst")).unwrap())
+        .expect("parse tangnano9k.cst");
+    let inv_packed = GowinPacker {
+        device: &device,
+        cst: &inv_cst,
+    }
+    .pack(&inv_nl, &device)
+    .expect("pack gowin inv_and");
+    let inv_out = place_route_and_refine(
+        &device,
+        &arch,
+        inv_packed,
+        lib.clone(),
+        &SdcConstraints::default(),
+        Effort::Default,
+        4,
+    )
+    .expect("PnR gowin inv_and");
+    archcheck(&device, &arch, &inv_out.packed, &inv_out.pr).expect("archcheck gowin inv_and");
+    let inv_pnr_json = GowinEmitter { device: &device }
+        .emit_config(&device, &inv_out.packed, &inv_out.pr)
+        .expect("emit gowin inv_and PNR JSON");
+    let resolver = DeviceGowinResolver::from_placed_routed(&device, &inv_out.pr);
+    let verdict = verify_gowin_pnr_json(&inv_nl, &inv_pnr_json, None, Some(&resolver));
+    assert!(
+        verdict.is_fully_verified(),
+        "gowin inv_and failed full ROUTING verification: {verdict:?}"
+    );
+
+    // 2. Tang Nano 9K UART + BSRAM hardware self-test: preflight -> SV -> PnR -> archcheck -> gowin_pack!
+    let hw_dir = repo_root().join("benchmarks/hw_selftest");
+    let cst_txt = fs::read_to_string(hw_dir.join("tangnano9k_selftest.cst")).unwrap();
+    let profile = BoardProfile::builtin("tangnano9k").expect("builtin tangnano9k profile");
+    let preflight = preflight_gowin_cst(&profile, &cst_txt, &PreflightOptions::default());
+    assert!(
+        preflight.is_ok(),
+        "tangnano9k_selftest.cst preflight failed: {:?}",
+        preflight.errors
+    );
+
+    let mut st_nl = elaborate_for_gowin(&device, &hw_dir.join("tangnano9k_selftest.sv"));
+    promote_global_clocks(&device, &mut st_nl).expect("promote global clocks");
+    let st_cst = GowinCst::parse(&cst_txt).expect("parse tangnano9k_selftest.cst");
+    let st_sdc = SdcConstraints::parse_subset(
+        &fs::read_to_string(hw_dir.join("tangnano9k_selftest.sdc")).unwrap(),
+    )
+    .expect("parse tangnano9k_selftest.sdc");
+    let st_packed = GowinPacker {
+        device: &device,
+        cst: &st_cst,
+    }
+    .pack(&st_nl, &device)
+    .expect("pack tangnano9k_selftest");
+    let st_out =
+        place_route_and_refine(&device, &arch, st_packed, lib, &st_sdc, Effort::Default, 4)
+            .expect("PnR tangnano9k_selftest");
+    archcheck(&device, &arch, &st_out.packed, &st_out.pr).expect("archcheck tangnano9k_selftest");
+    assert!(
+        st_out.report.wns_ps >= 0,
+        "tangnano9k_selftest failed 27 MHz timing: wns={}ps",
+        st_out.report.wns_ps
+    );
+    let st_pnr_json = GowinEmitter { device: &device }
+        .emit_config(&device, &st_out.packed, &st_out.pr)
+        .expect("emit tangnano9k_selftest PNR JSON");
+
+    if tool_in_path("gowin_pack") {
+        let tmp_dir = std::env::temp_dir().join(format!("siloom_gowin_e2e_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let pnr_path = tmp_dir.join("selftest_pnr.json");
+        let fs_path = tmp_dir.join("selftest.fs");
+        fs::write(&pnr_path, &st_pnr_json).unwrap();
+        let pack_out = Command::new("gowin_pack")
+            .args([
+                "-d",
+                "GW1N-9C",
+                "-o",
+                &fs_path.to_string_lossy(),
+                &pnr_path.to_string_lossy(),
+            ])
+            .output()
+            .expect("run gowin_pack");
+        assert!(
+            pack_out.status.success(),
+            "gowin_pack failed: {}",
+            String::from_utf8_lossy(&pack_out.stderr)
+        );
+        assert!(
+            fs::metadata(&fs_path)
+                .map(|m| m.len() > 1024)
+                .unwrap_or(false),
+            "gowin_pack produced empty bitstream"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    } else if require_real_db() {
+        panic!("SILOOM_REQUIRE_REAL_DB=1 but gowin_pack not in PATH");
+    }
+}

@@ -4872,4 +4872,123 @@ mod tests {
         );
         assert_eq!(write_path.slack_ps, 9550);
     }
+
+    #[test]
+    fn deterministic_fuzz_incremental_sta_matches_full_analyze() {
+        let db = ChipDb::mock_grid(8, 8);
+        let arch = MockArch;
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+
+        let mut rng: u64 = 0x51a0_0f00_d123_4567;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+
+        for seed in 0..25u32 {
+            let mut nl = Netlist::new(format!("sta_fuzz_{seed}"));
+            let clk = nl.add_net("clk");
+            let n_launch = 2 + (next_u64(&mut rng) as usize % 3);
+            let layers = 2 + (next_u64(&mut rng) as usize % 4);
+            let width = 3 + (next_u64(&mut rng) as usize % 4);
+
+            let mut avail_nets = Vec::new();
+            for i in 0..n_launch {
+                let ff = nl.add_cell(format!("src_{i}"), "DFF");
+                let q = nl.add_net(format!("q_{i}"));
+                nl.connect(ff, "CLK", PortDir::Input, clk).unwrap();
+                nl.connect(ff, "Q", PortDir::Output, q).unwrap();
+                avail_nets.push(q);
+            }
+
+            let mut lut_idx = 0usize;
+            for _layer in 0..layers {
+                let mut next_layer = Vec::new();
+                for _w in 0..width {
+                    let lut = nl.add_cell(format!("l_{lut_idx}"), "LUT4");
+                    let out = nl.add_net(format!("n_{lut_idx}"));
+                    lut_idx += 1;
+                    let arity = 1 + (next_u64(&mut rng) as usize % 4);
+                    let mut used = Vec::new();
+                    for p in 0..arity {
+                        let pick = avail_nets[next_u64(&mut rng) as usize % avail_nets.len()];
+                        if !used.contains(&pick) {
+                            used.push(pick);
+                            nl.connect(lut, &format!("I{p}"), PortDir::Input, pick)
+                                .unwrap();
+                        }
+                    }
+                    nl.connect(lut, "F", PortDir::Output, out).unwrap();
+                    next_layer.push(out);
+                }
+                avail_nets.extend(next_layer);
+            }
+
+            for i in 0..n_launch {
+                let dst = nl.add_cell(format!("dst_{i}"), "DFF");
+                let pick = avail_nets[next_u64(&mut rng) as usize % avail_nets.len()];
+                nl.connect(dst, "CLK", PortDir::Input, clk).unwrap();
+                nl.connect(dst, "D", PortDir::Input, pick).unwrap();
+            }
+
+            let packed = PackedDesign::from_netlist(nl);
+            let mut pr = PlacedRouted::default();
+            let all_pips: Vec<siloom_physdb::PipId> = (0..db.pips.len().min(64))
+                .map(|i| siloom_physdb::PipId(i as u32))
+                .collect();
+            for net in &packed.netlist.nets {
+                if net.id == clk {
+                    continue;
+                }
+                let k = (next_u64(&mut rng) as usize) % 4;
+                if k > 0 {
+                    let mut pips = Vec::with_capacity(k);
+                    for _ in 0..k {
+                        pips.push(all_pips[next_u64(&mut rng) as usize % all_pips.len()]);
+                    }
+                    pr.net_pips.insert(net.id, pips);
+                }
+            }
+
+            let mut sta = StaEngine::default();
+            let _base = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+
+            // Apply 8 random single/multi-net route mutations and verify incremental == fresh full.
+            let data_nets: Vec<NetId> = packed
+                .netlist
+                .nets
+                .iter()
+                .map(|n| n.id)
+                .filter(|&id| id != clk)
+                .collect();
+            for m in 0..8usize {
+                let mut dirty = Vec::new();
+                let count = 1 + (next_u64(&mut rng) as usize % 3).min(data_nets.len());
+                for _ in 0..count {
+                    let nid = data_nets[next_u64(&mut rng) as usize % data_nets.len()];
+                    let k = (next_u64(&mut rng) as usize) % 5;
+                    if k == 0 {
+                        pr.net_pips.remove(&nid);
+                    } else {
+                        let pips: Vec<siloom_physdb::PipId> = (0..k)
+                            .map(|_| all_pips[next_u64(&mut rng) as usize % all_pips.len()])
+                            .collect();
+                        pr.net_pips.insert(nid, pips);
+                    }
+                    dirty.push(nid);
+                }
+                let inc = sta
+                    .incremental_update(&db, &arch, &packed, &pr, &sdc, &dirty)
+                    .unwrap();
+                let mut fresh = StaEngine::default();
+                let full = fresh.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+                assert_eq!(
+                    inc, full,
+                    "incremental STA diverged from fresh full_analyze on seed={seed} mut={m}"
+                );
+            }
+        }
+    }
 }
