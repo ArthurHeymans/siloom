@@ -20,18 +20,18 @@ pub(crate) struct ExtractedDffCtrl {
     pub data: ValueId,
     /// Optional synchronous reset/set `(signal, active_high, reset_value)`.
     pub sync_rst: Option<(ValueId, bool, CVal)>,
-    /// Optional clock-enable `(signal, active_high)`.
-    pub ce: Option<(ValueId, bool)>,
+    /// Nested outer clock-enable terms `(signal, active_high)` to AND together.
+    pub ce_terms: Vec<(ValueId, bool)>,
 }
 
-/// Peel standard Verilog `if (rst) q <= CONST; else if (ce) q <= d;` muxes
+/// Peel standard Verilog `if (rst) q <= CONST; else if (ce1) if (ce2) q <= d;` muxes
 /// from `st.next` so Gowin `DFFE`/`DFFR`/`DFFS`/`DFFRE`/`DFFSE` primitives can
 /// be emitted directly without feedback LUT3s.
 pub(crate) fn extract_dff_ctrl(sv: &SvNetlist, sid: StateId) -> ExtractedDffCtrl {
     let st = &sv.states[sid.0 as usize];
     let mut cur = st.next;
     let mut sync_rst: Option<(ValueId, bool, CVal)> = None;
-    let mut ce: Option<(ValueId, bool)> = None;
+    let mut ce_terms: Vec<(ValueId, bool)> = Vec::new();
 
     // 1. Optional outer synchronous reset/set mux (only when no async reset is present,
     //    because Gowin DFFs have a single LSR pin).
@@ -52,8 +52,8 @@ pub(crate) fn extract_dff_ctrl(sv: &SvNetlist, sid: StateId) -> ExtractedDffCtrl
         }
     }
 
-    // 2. Optional clock-enable hold mux: `Mux(en, d, StateOut(sid))` or `Mux(hold, StateOut(sid), d)`.
-    if let ValueKind::Op {
+    // 2. Nested clock-enable hold muxes: `Mux(en, next, StateOut(sid))` or `Mux(hold, StateOut(sid), next)`.
+    while let ValueKind::Op {
         op: NetOp::Mux,
         args,
     } = &sv.values[cur.0 as usize].kind
@@ -64,19 +64,21 @@ pub(crate) fn extract_dff_ctrl(sv: &SvNetlist, sid: StateId) -> ExtractedDffCtrl
             matches!(sv.values[t_val.0 as usize].kind, ValueKind::StateOut(s) if s == sid);
         let f_is_self =
             matches!(sv.values[f_val.0 as usize].kind, ValueKind::StateOut(s) if s == sid);
-        if f_is_self {
-            ce = Some((sel, true));
+        if f_is_self && !t_is_self {
+            ce_terms.push((sel, true));
             cur = t_val;
-        } else if t_is_self {
-            ce = Some((sel, false));
+        } else if t_is_self && !f_is_self {
+            ce_terms.push((sel, false));
             cur = f_val;
+        } else {
+            break;
         }
     }
 
     ExtractedDffCtrl {
         data: cur,
         sync_rst,
-        ce,
+        ce_terms,
     }
 }
 
@@ -176,8 +178,8 @@ pub(crate) fn compute_liveness(
                         if let Some((rst_s, _, _)) = &ctrl.sync_rst {
                             enqueue(*rst_s, &mut live_val, &mut q);
                         }
-                        if let Some((ce_s, _)) = &ctrl.ce {
-                            enqueue(*ce_s, &mut live_val, &mut q);
+                        for &(ce_s, _) in &ctrl.ce_terms {
+                            enqueue(ce_s, &mut live_val, &mut q);
                         }
                     } else {
                         enqueue(st.next, &mut live_val, &mut q);

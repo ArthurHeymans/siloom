@@ -603,7 +603,7 @@ fn lower_sv_netlist_with_elab(
         }
         if let Some(ctrl) = &dff_ctrls[si] {
             mark_root(ctrl.data);
-            if let Some((ce, _)) = ctrl.ce {
+            for &(ce, _) in &ctrl.ce_terms {
                 mark_root(ce);
             }
             if let Some((sr, _, _)) = ctrl.sync_rst {
@@ -783,16 +783,23 @@ fn lower_sv_netlist_with_elab(
         let next_bits = &val_bits[next_vid.0 as usize];
         let q_bits = &state_q[si];
 
-        let ce_sig_opt = match ctrl.and_then(|c| c.ce) {
-            Some((ce_vid, active_hi)) => {
+        let mut base_ce_sig: Option<Signal> = None;
+        if let Some(c) = ctrl {
+            for &(ce_vid, active_hi) in &c.ce_terms {
                 let raw_ce = val_bits[ce_vid.0 as usize][0];
                 let ce_hi = if active_hi { raw_ce } else { b.not1(raw_ce)? };
-                match ce_hi {
-                    Signal::Const(ConstBit::One) => None,
-                    other => Some(Signal::Net(b.ensure_net(other)?)),
-                }
+                base_ce_sig = match (base_ce_sig, ce_hi) {
+                    (cur, Signal::Const(ConstBit::One)) => cur,
+                    (_, Signal::Const(ConstBit::Zero)) => Some(Signal::Const(ConstBit::Zero)),
+                    (Some(Signal::Const(ConstBit::Zero)), _) => Some(Signal::Const(ConstBit::Zero)),
+                    (None, sig) => Some(sig),
+                    (Some(prev), sig) => Some(b.and2(prev, sig)?),
+                };
             }
-            None => None,
+        }
+        let ce_sig_opt = match base_ce_sig {
+            None | Some(Signal::Const(ConstBit::One)) => None,
+            Some(other) => Some(Signal::Net(b.ensure_net(other)?)),
         };
 
         let async_rst = match st.async_reset {
@@ -825,9 +832,74 @@ fn lower_sv_netlist_with_elab(
             None => None,
         };
 
+        // Pre-scan per-bit Q-feedback muxes (`sel ? d : q` or `sel ? q : d`) so
+        // nested or byte-lane enables can share a single composed CE LUT and work
+        // alongside `async_rst`, `sync_rst`, and word-level `ce_sig_opt`.
+        let mut peeled_bits: Vec<(Signal, Vec<(Signal, bool)>)> =
+            Vec::with_capacity(st.width as usize);
+        let mut chain_counts: FxHashMap<Vec<(Signal, bool)>, usize> = FxHashMap::default();
+        if opts.target.extended_dffs {
+            for i in 0..st.width as usize {
+                let mut cur_d = next_bits[i];
+                let q_sig = q_bits[i];
+                let mut terms: Vec<(Signal, bool)> = Vec::new();
+                for _ in 0..4 {
+                    if let Some((nd, sel, active_hi)) = b.try_peel_lut_ce_raw(cur_d, q_sig) {
+                        terms.push((sel, active_hi));
+                        cur_d = nd;
+                    } else {
+                        break;
+                    }
+                }
+                if !terms.is_empty() {
+                    *chain_counts.entry(terms.clone()).or_insert(0) += 1;
+                }
+                peeled_bits.push((cur_d, terms));
+            }
+        }
+        let mut ce_cache: FxHashMap<Vec<(Signal, bool)>, Option<Signal>> = FxHashMap::default();
+
         for i in 0..st.width as usize {
-            let d_sig = next_bits[i];
+            let mut d_sig = next_bits[i];
             let q_sig = q_bits[i];
+            let mut bit_ce_opt = ce_sig_opt;
+            if opts.target.extended_dffs
+                && let Some((peeled_d, terms)) = peeled_bits.get(i)
+                && !terms.is_empty()
+            {
+                let shared = chain_counts.get(terms).copied().unwrap_or(0);
+                // Without an existing CE, peeling always saves a feedback LUT.
+                // With an existing CE, composing saves `shared - 1` LUTs when
+                // >= 2 bits share the same lane enable chain.
+                if ce_sig_opt.is_none() || shared >= 2 {
+                    d_sig = *peeled_d;
+                    bit_ce_opt = if let Some(&cached) = ce_cache.get(terms) {
+                        cached
+                    } else {
+                        let mut acc = base_ce_sig;
+                        for &(sel, active_hi) in terms {
+                            let ce_hi = if active_hi { sel } else { b.not1(sel)? };
+                            acc = match (acc, ce_hi) {
+                                (cur, Signal::Const(ConstBit::One)) => cur,
+                                (_, Signal::Const(ConstBit::Zero)) => {
+                                    Some(Signal::Const(ConstBit::Zero))
+                                }
+                                (Some(Signal::Const(ConstBit::Zero)), _) => {
+                                    Some(Signal::Const(ConstBit::Zero))
+                                }
+                                (None, sig) => Some(sig),
+                                (Some(prev), sig) => Some(b.and2(prev, sig)?),
+                            };
+                        }
+                        let resolved = match acc {
+                            None | Some(Signal::Const(ConstBit::One)) => None,
+                            Some(other) => Some(Signal::Net(b.ensure_net(other)?)),
+                        };
+                        ce_cache.insert(terms.clone(), resolved);
+                        resolved
+                    };
+                }
+            }
             let cell_name = if st.width == 1 {
                 format!("{}$dff", st.name)
             } else {
@@ -845,7 +917,7 @@ fn lower_sv_netlist_with_elab(
                         )));
                     }
                 };
-                let (kind, rst_port) = match (negedge, is_one, ce_sig_opt.is_some()) {
+                let (kind, rst_port) = match (negedge, is_one, bit_ce_opt.is_some()) {
                     (false, false, false) => ("DFFC", "CLEAR"),
                     (false, false, true) => ("DFFCE", "CLEAR"),
                     (false, true, false) => ("DFFP", "PRESET"),
@@ -860,13 +932,13 @@ fn lower_sv_netlist_with_elab(
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
                 b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
-                if let Some(ce_sig) = ce_sig_opt {
+                if let Some(ce_sig) = bit_ce_opt {
                     b.connect(cid, "CE", PortDir::Input, ce_sig)?;
                 }
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
             } else if let Some((rst_sig, cv)) = sync_rst {
                 let is_one = cv.bit_state(i as u32) == BitState::One;
-                let (kind, rst_port) = match (negedge, is_one, ce_sig_opt.is_some()) {
+                let (kind, rst_port) = match (negedge, is_one, bit_ce_opt.is_some()) {
                     (false, false, false) => ("DFFR", "RESET"),
                     (false, false, true) => ("DFFRE", "RESET"),
                     (false, true, false) => ("DFFS", "SET"),
@@ -881,28 +953,17 @@ fn lower_sv_netlist_with_elab(
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
                 b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
-                if let Some(ce_sig) = ce_sig_opt {
+                if let Some(ce_sig) = bit_ce_opt {
                     b.connect(cid, "CE", PortDir::Input, ce_sig)?;
                 }
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
-            } else if let Some(ce_sig) = ce_sig_opt {
+            } else if let Some(ce_sig) = bit_ce_opt {
                 let kind = if negedge { "DFFNE" } else { "DFFE" };
                 let cid = b.nl.add_cell(&cell_name, kind);
                 let d_net = b.ensure_net(d_sig)?;
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
                 b.connect(cid, "CE", PortDir::Input, ce_sig)?;
-                b.connect(cid, "Q", PortDir::Output, q_sig)?;
-            } else if opts.target.extended_dffs
-                && let Some((peeled_d, peeled_ce)) = b.try_peel_lut_ce(d_sig, q_sig)?
-            {
-                let kind = if negedge { "DFFNE" } else { "DFFE" };
-                let cid = b.nl.add_cell(&cell_name, kind);
-                let d_net = b.ensure_net(peeled_d)?;
-                let ce_net = b.ensure_net(peeled_ce)?;
-                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
-                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
-                b.connect(cid, "CE", PortDir::Input, Signal::Net(ce_net))?;
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
             } else if negedge {
                 let cid = b.nl.add_cell(&cell_name, "DFFN");
@@ -1246,20 +1307,14 @@ impl<'a> Blaster<'a> {
         }
     }
 
-    /// If `d_sig` is driven by a 2:1 mux LUT (`sel ? t : f`, truth table `0xCA`)
-    /// feeding back `q_sig`, return `Some((data, ce_active_high))` so the flop
-    /// can use a native `DFFE`/`DFFNE` `CE` pin without the feedback LUT.
-    fn try_peel_lut_ce(
-        &mut self,
-        d_sig: Signal,
-        q_sig: Signal,
-    ) -> Result<Option<(Signal, Signal)>, FrontendError> {
+    /// Read-only inspection: if `d_sig` is driven by a 2:1 mux LUT (`sel ? t : f`,
+    /// truth table `0xCA`) feeding back `q_sig`, return `Some((data, sel, active_high))`
+    /// without mutating the netlist.
+    fn try_peel_lut_ce_raw(&self, d_sig: Signal, q_sig: Signal) -> Option<(Signal, Signal, bool)> {
         let Signal::Net(d_net) = d_sig else {
-            return Ok(None);
+            return None;
         };
-        let Some(drv) = self.nl.nets[d_net.0 as usize].driver.clone() else {
-            return Ok(None);
-        };
+        let drv = self.nl.nets[d_net.0 as usize].driver.as_ref()?;
         let cell = &self.nl.cells[drv.cell.0 as usize];
         let kind = self.nl.interner.resolve(cell.kind);
         let init = cell.params.get("INIT").map(String::as_str);
@@ -1268,7 +1323,7 @@ impl<'a> Blaster<'a> {
             ("LUT3", Some("11001010")) | ("LUT4", Some("1100101011001010"))
         );
         if !is_mux2 {
-            return Ok(None);
+            return None;
         }
         let port_of = |name: &str| -> Option<Signal> {
             cell.ports
@@ -1276,15 +1331,13 @@ impl<'a> Blaster<'a> {
                 .find(|p| p.dir == PortDir::Input && self.nl.interner.resolve(p.port) == name)
                 .map(|p| p.signal)
         };
-        let (Some(i0), Some(i1), Some(i2)) = (port_of("I0"), port_of("I1"), port_of("I2")) else {
-            return Ok(None);
-        };
-        if i0 == q_sig {
-            Ok(Some((i1, i2)))
-        } else if i1 == q_sig {
-            Ok(Some((i0, self.not1(i2)?)))
+        let (i0, i1, i2) = (port_of("I0")?, port_of("I1")?, port_of("I2")?);
+        if i0 == q_sig && i1 != q_sig {
+            Some((i1, i2, true))
+        } else if i1 == q_sig && i0 != q_sig {
+            Some((i0, i2, false))
         } else {
-            Ok(None)
+            None
         }
     }
 
@@ -1845,13 +1898,37 @@ impl<'a> Blaster<'a> {
             }
         }
 
-        // Fallback: lower linear chain preserving bit-level `d[b] == prev[b]` folding.
-        let mut acc = vals[default.0 as usize].clone();
-        for (c, d) in arms.into_iter().rev() {
-            let sel = vals[c.0 as usize][0];
-            acc = self.mux2_vec(sel, &vals[d.0 as usize], &acc)?;
+        // Fallback: balanced priority-mux tree for deep chains (>= 4 arms),
+        // keeping linear fold for tiny chains. Carries `(taken, value_when_taken)`
+        // and applies `default` once at the root so no extra muxes are emitted.
+        let def_bits = &vals[default.0 as usize];
+        if arms.len() < 4 {
+            let mut acc = def_bits.clone();
+            for (c, d) in arms.into_iter().rev() {
+                let sel = vals[c.0 as usize][0];
+                acc = self.mux2_vec(sel, &vals[d.0 as usize], &acc)?;
+            }
+            return Ok(acc);
         }
-        Ok(acc)
+        let (any_taken, taken_val) = self.lower_priority_mux_tree(&arms, vals)?;
+        self.mux2_vec(any_taken, &taken_val, def_bits)
+    }
+
+    fn lower_priority_mux_tree(
+        &mut self,
+        arms: &[(ValueId, ValueId)],
+        vals: &[Vec<Signal>],
+    ) -> Result<(Signal, Vec<Signal>), FrontendError> {
+        if arms.len() == 1 {
+            let (c, d) = arms[0];
+            return Ok((vals[c.0 as usize][0], vals[d.0 as usize].clone()));
+        }
+        let mid = arms.len() / 2;
+        let (left_taken, left_val) = self.lower_priority_mux_tree(&arms[..mid], vals)?;
+        let (right_taken, right_val) = self.lower_priority_mux_tree(&arms[mid..], vals)?;
+        let any_taken = self.or2(left_taken, right_taken)?;
+        let out = self.mux2_vec(left_taken, &left_val, &right_val)?;
+        Ok((any_taken, out))
     }
 
     fn lower_op(

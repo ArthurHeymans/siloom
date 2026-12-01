@@ -152,20 +152,26 @@ fn map(
         .filter_map(|&net| by_net[net.0 as usize].map(|i| (net, cells[i], formats[i])))
         .collect();
     aig.pos.extend(roots.iter().map(|&(net, _, _)| nets[&net]));
+    let default_family = formats.first().copied().unwrap_or(0);
+    let remap_families = |old_fam: &[usize], remap: Vec<Option<AigLit>>, new_len: usize| {
+        let mut next = vec![default_family; new_len];
+        for (old, new) in remap.into_iter().enumerate() {
+            if let Some(new) = new {
+                next[new.node_index()] = old_fam[old];
+            }
+        }
+        next
+    };
     let remap1 = aig.sweep();
-    let mut fam1 = vec![0usize; aig.nodes().len()];
-    for (old, new) in remap1.into_iter().enumerate() {
-        if let Some(new) = new {
-            fam1[new.node_index()] = origins[old];
-        }
-    }
-    let remap2 = aig.balance();
-    let mut families = vec![0usize; aig.nodes().len()];
-    for (old, new) in remap2.into_iter().enumerate() {
-        if let Some(new) = new {
-            families[new.node_index()] = fam1[old];
-        }
-    }
+    let fam = remap_families(&origins, remap1, aig.nodes().len());
+    let remap2 = aig.rewrite();
+    let fam = remap_families(&fam, remap2, aig.nodes().len());
+    let remap3 = aig.balance();
+    let fam = remap_families(&fam, remap3, aig.nodes().len());
+    let remap4 = aig.rewrite();
+    let fam = remap_families(&fam, remap4, aig.nodes().len());
+    let remap5 = aig.balance();
+    let families = remap_families(&fam, remap5, aig.nodes().len());
     let cover = best_cuts(&aig, arrivals_ps, lut_delay_ps);
     emit_cover(&mut out, &aig, &roots, &families, &cover)?;
     Ok(Some(out.nl))
@@ -612,6 +618,13 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), String> {
         let spec = self.lib.select_lut(spec_idx, leaves.len());
         let pin_count = spec.arity;
+        if pin_count < leaves.len() {
+            return Err(format!(
+                "LUT spec `{}` (arity {pin_count}) cannot implement {}-input cut",
+                spec.kind,
+                leaves.len()
+            ));
+        }
         let id = self.add_cell(source, spec.kind);
         let width = 1 << pin_count;
         let mut init = 0;
