@@ -718,8 +718,8 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
             "gowin_pack produced empty bitstream"
         );
         let _ = fs::remove_dir_all(&tmp_dir);
-    } else if require_real_db() {
-        panic!("SILOOM_REQUIRE_REAL_DB=1 but gowin_pack not in PATH");
+    } else if require_ddr3_db() || require_real_db() {
+        panic!("gowin_pack not in PATH for GW2A-18C DDR3 bitstream check");
     }
 }
 
@@ -865,5 +865,281 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
         "PicoRV32 attosoc post-PnR simulation output diverged from golden.txt"
     );
 
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+fn find_gowin_db_2a18c() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SILOOM_GOWIN_DB_2A18C") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(dir) = std::env::var("APYCULA_DIR") {
+        let pb = PathBuf::from(dir).join("GW2A-18C.msgpack.xz");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(out) = Command::new("python3")
+        .args([
+            "-c",
+            "import apycula, os; print(os.path.dirname(apycula.__file__))",
+        ])
+        .output()
+        && out.status.success()
+    {
+        let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let pb = PathBuf::from(dir).join("GW2A-18C.msgpack.xz");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+fn require_ddr3_db() -> bool {
+    std::env::var("SILOOM_REQUIRE_DDR3_DB")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+#[test]
+fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
+    let Some(db_path) = find_gowin_db_2a18c() else {
+        if require_ddr3_db() {
+            panic!("SILOOM_REQUIRE_DDR3_DB=1 but GW2A-18C.msgpack.xz not found");
+        }
+        return;
+    };
+    let raw = fs::read(&db_path).expect("read GW2A-18C.msgpack.xz");
+    let device =
+        GowinDevice::from_apycula_msgpack_xz(&raw, "GW2A-18C", "GW2A-LV18PG256C8/I7", None)
+            .expect("load GW2A-18C.msgpack.xz");
+    // Published PyPI Apycula <= 0.36 does not yet include DQS byte-lane metadata or DLL/DQS
+    // fuse handlers; skip unless a DQS-capable DB is present or `SILOOM_REQUIRE_DDR3_DB=1`.
+    if !device.has_dqs_metadata() {
+        if require_ddr3_db() {
+            panic!(
+                "SILOOM_REQUIRE_DDR3_DB=1 but {} lacks DQS byte-lane metadata",
+                db_path.display()
+            );
+        }
+        return;
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("siloom_gowin_ddr3_e2e_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let sv_path = tmp_dir.join("ddr3_phy_smoke.sv");
+    let sv = r#"
+        module ddr3_phy_smoke (
+            input  wire clk_in,
+            input  wire rst,
+            inout  wire ddr_dqs,
+            inout  wire ddr_dq,
+            output wire ddr_ck,
+            output wire lock_out
+        );
+            wire fclk, pclk, pll_lock;
+            rPLL #(
+                .FCLKIN("27"),
+                .IDIV_SEL(0),
+                .FBDIV_SEL(7),
+                .ODIV_SEL(4)
+            ) u_pll (
+                .CLKIN(clk_in),
+                .CLKFB(1'b0),
+                .RESET(rst),
+                .RESET_P(1'b0),
+                .FBDSEL(6'b0),
+                .IDSEL(6'b0),
+                .ODSEL(6'b0),
+                .PSDA(4'b0),
+                .DUTYDA(4'b0),
+                .FDLY(4'b0),
+                .CLKOUT(fclk),
+                .CLKOUTD(pclk),
+                .LOCK(pll_lock)
+            );
+
+            wire [7:0] dll_step;
+            wire dll_lock;
+            DLL u_dll (
+                .CLKIN(pclk),
+                .RESET(rst),
+                .STEP(dll_step),
+                .LOCK(dll_lock)
+            );
+
+            wire dqsr90, dqsw0, dqsw270;
+            wire [2:0] wpoint, rpoint;
+            DQS #(.DQS_MODE("X4")) u_dqs (
+                .FCLK(fclk),
+                .PCLK(pclk),
+                .DQSIN(ddr_dqs),
+                .RESET(rst),
+                .DLLSTEP(dll_step),
+                .DQSR90(dqsr90),
+                .DQSW0(dqsw0),
+                .DQSW270(dqsw270),
+                .WPOINT(wpoint),
+                .RPOINT(rpoint)
+            );
+
+            wire dqs_o, dqs_oe;
+            OSER8_MEM #(.TCLK_SOURCE("DQSW0")) u_oser_dqs (
+                .D0(1'b0), .D1(1'b1), .D2(1'b0), .D3(1'b1),
+                .D4(1'b0), .D5(1'b1), .D6(1'b0), .D7(1'b1),
+                .TX0(1'b0), .TX1(1'b0), .TX2(1'b0), .TX3(1'b0),
+                .FCLK(fclk), .PCLK(pclk), .TCLK(dqsw0), .RESET(rst),
+                .Q0(dqs_o), .Q1(dqs_oe)
+            );
+            assign ddr_dqs = dqs_oe ? 1'bz : dqs_o;
+
+            wire dq_o, dq_oe;
+            wire dq_r0, dq_r1, dq_r2, dq_r3, dq_r4, dq_r5, dq_r6, dq_r7;
+            OSER8_MEM #(.TCLK_SOURCE("DQSW270")) u_oser_dq (
+                .D0(dq_r0), .D1(dq_r1), .D2(dq_r2), .D3(dq_r3),
+                .D4(dq_r4), .D5(dq_r5), .D6(dq_r6), .D7(dq_r7),
+                .TX0(1'b0), .TX1(1'b0), .TX2(1'b0), .TX3(1'b0),
+                .FCLK(fclk), .PCLK(pclk), .TCLK(dqsw270), .RESET(rst),
+                .Q0(dq_o), .Q1(dq_oe)
+            );
+            assign ddr_dq = dq_oe ? 1'bz : dq_o;
+
+            IDES8_MEM u_ides_dq (
+                .D(ddr_dq),
+                .ICLK(dqsr90),
+                .FCLK(fclk),
+                .PCLK(pclk),
+                .WADDR(wpoint),
+                .RADDR(rpoint),
+                .RESET(rst),
+                .Q0(dq_r0), .Q1(dq_r1), .Q2(dq_r2), .Q3(dq_r3),
+                .Q4(dq_r4), .Q5(dq_r5), .Q6(dq_r6), .Q7(dq_r7)
+            );
+
+            wire ck_o;
+            OSER8 u_oser_ck (
+                .D0(1'b0), .D1(1'b1), .D2(1'b0), .D3(1'b1),
+                .D4(1'b0), .D5(1'b1), .D6(1'b0), .D7(1'b1),
+                .FCLK(fclk), .PCLK(pclk), .RESET(rst),
+                .Q0(ck_o)
+            );
+            assign ddr_ck = ck_o;
+            assign lock_out = pll_lock & dll_lock;
+        endmodule
+    "#;
+    fs::write(&sv_path, sv).unwrap();
+
+    let cst = GowinCst::parse(
+        r#"
+        IO_LOC "clk_in" B14;
+        IO_LOC "rst" A4;
+        IO_LOC "lock_out" A3;
+        IO_LOC "ddr_dqs" R3,T2;
+        IO_PORT "ddr_dqs" IO_TYPE=SSTL15D;
+        IO_LOC "ddr_dq" P5;
+        IO_PORT "ddr_dq" IO_TYPE=SSTL15;
+        IO_LOC "ddr_ck" R4,T3;
+        IO_PORT "ddr_ck" IO_TYPE=SSTL15D;
+        INS_LOC "u_pll" PLL_R[0];
+        "#,
+    )
+    .expect("parse GW2A-18C DDR3 CST");
+
+    let arch = GowinArch::default();
+    let lib = gowin_tech_library();
+    let opts = FrontendOptions {
+        top: Some("ddr3_phy_smoke".into()),
+        lib: gowin_tech_library(),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        iobuf_kind: Some("IOBUF".into()),
+        blast_memories_up_to: 256,
+        black_box_stubs: gowin_primitive_stub_list()
+            .iter()
+            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
+            .collect(),
+        single_unit: true,
+        ..FrontendOptions::default()
+    };
+    let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
+        .expect("elaborate ddr3_phy_smoke.sv");
+    let nl = OptFlags {
+        enabled: true,
+        verify: false,
+        phys_remap: false,
+    }
+    .optimize(raw_nl, &lib)
+    .expect("optimize ddr3_phy_smoke.sv")
+    .netlist;
+
+    let packed = GowinPacker {
+        device: &device,
+        cst: &cst,
+    }
+    .pack(&nl, &device)
+    .expect("pack ddr3_phy_smoke on GW2A-18C");
+
+    // Verify DLL was automatically locked to bottom-right corner (55, 54) matching lane 7 DQS (46, 54).
+    let dll_id = packed
+        .netlist
+        .cells
+        .iter()
+        .find(|c| packed.netlist.interner.resolve(c.kind) == "DLL")
+        .expect("DLL cell")
+        .id;
+    let dll_bel = packed
+        .fixed_bels
+        .get(&dll_id)
+        .copied()
+        .expect("u_dll must be locked to matching corner BEL");
+    assert_eq!(
+        device.bel_coord(dll_bel),
+        Some(siloom_physdb::TileCoord { x: 55, y: 54 }),
+        "u_dll must lock to bottom-right corner X55Y54 for lane 7"
+    );
+
+    let sdc =
+        SdcConstraints::parse_subset("create_clock -name clk_in -period 37.0 [get_ports clk_in]\n")
+            .expect("parse sdc");
+    let out = place_route_and_refine(&device, &arch, packed, lib, &sdc, Effort::Fast, 2)
+        .expect("PnR ddr3_phy_smoke on GW2A-18C");
+    archcheck(&device, &arch, &out.packed, &out.pr).expect("archcheck ddr3_phy_smoke");
+
+    let pnr_json = GowinEmitter { device: &device }
+        .emit_config(&device, &out.packed, &out.pr)
+        .expect("emit ddr3_phy_smoke PNR JSON");
+
+    if tool_in_path("gowin_pack") {
+        let pnr_path = tmp_dir.join("ddr3_pnr.json");
+        let fs_path = tmp_dir.join("ddr3.fs");
+        fs::write(&pnr_path, &pnr_json).unwrap();
+        let pack_out = Command::new("gowin_pack")
+            .args([
+                "-d",
+                "GW2A-18C",
+                "-o",
+                &fs_path.to_string_lossy(),
+                &pnr_path.to_string_lossy(),
+            ])
+            .output()
+            .expect("run gowin_pack");
+        assert!(
+            pack_out.status.success(),
+            "gowin_pack -d GW2A-18C failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&pack_out.stdout),
+            String::from_utf8_lossy(&pack_out.stderr)
+        );
+        assert!(
+            fs::metadata(&fs_path)
+                .map(|m| m.len() > 1024)
+                .unwrap_or(false),
+            "gowin_pack produced empty GW2A-18C bitstream"
+        );
+    } else if require_ddr3_db() || require_real_db() {
+        panic!("gowin_pack not in PATH for GW2A-18C DDR3 bitstream check");
+    }
     let _ = fs::remove_dir_all(&tmp_dir);
 }

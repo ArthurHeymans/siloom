@@ -5,7 +5,7 @@ use crate::timing::GowinTiming;
 use rustc_hash::FxHashMap;
 use siloom_archive::LoadedArchive;
 use siloom_physdb::{BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, PipId, TileCoord, WireId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -53,6 +53,14 @@ pub struct GowinDevice {
     pub wire_downhill: Vec<Vec<PipId>>,
     pub pips: Vec<GowinPip>,
     pub timing: GowinTiming,
+    /// DQS byte-lane group id -> `(x, y)` of the exact `DQS` BEL tile serving that lane.
+    pub dqs_groups: BTreeMap<u32, TileCoord>,
+    /// `IOB` `BelId` -> `(dqs_group_id, is_strobe_pad)`.
+    pub dqs_pads: FxHashMap<BelId, (u32, bool)>,
+    /// Bottom-edge tiles with GW1N `bottom_io` DDR strap metadata.
+    pub bottom_io_tiles: BTreeSet<TileCoord>,
+    /// Differential `IOB` `BelId` -> `is_true_lvds` (`true` = `TLVDS_*`, `false` = `ELVDS_*`).
+    pub diff_iob_true_lvds: FxHashMap<BelId, bool>,
 }
 
 impl GowinDevice {
@@ -354,6 +362,10 @@ impl GowinDevice {
             wire_downhill,
             pips,
             timing: GowinTiming::gw1n9c_c6i5(),
+            dqs_groups: BTreeMap::new(),
+            dqs_pads: FxHashMap::default(),
+            bottom_io_tiles: BTreeSet::new(),
+            diff_iob_true_lvds: FxHashMap::default(),
         })
     }
 
@@ -438,6 +450,23 @@ pub trait GowinDb: DeviceView {
     fn pip_name(&self, pip: PipId) -> String;
     /// Per-speed-grade silicon cell and setup/hold timing table.
     fn timing(&self) -> &GowinTiming;
+    /// Exact `(x, y)` tile of the `DQS` BEL serving `group`.
+    fn dqs_group_tile(&self, group: u32) -> Option<TileCoord>;
+    /// `(dqs_group_id, is_strobe_pad)` for an `IOB` BEL.
+    fn dqs_pad_info(&self, iob_bel: BelId) -> Option<(u32, bool)>;
+    /// True if the chipdb provides DQS byte-lane group & strobe metadata.
+    fn has_dqs_metadata(&self) -> bool;
+    /// True if this bottom-edge tile requires GW1N `bottom_io` DDR straps.
+    fn has_bottom_io_strap(&self, coord: TileCoord) -> bool;
+    /// `Some(true)` if `iob_bel` is a True LVDS (`TLVDS_*`) differential pad,
+    /// `Some(false)` if Emulated LVDS (`ELVDS_*`), or `None` if non-differential / no metadata.
+    fn iob_diff_is_true_lvds(&self, iob_bel: BelId) -> Option<bool>;
+    /// True if the chipdb provides per-IOB differential (`is_diff`/`is_true_lvds`) metadata.
+    fn has_diff_iob_metadata(&self) -> bool;
+    /// True for Arora V (`GW5A*`) devices.
+    fn is_gw5a(&self) -> bool {
+        self.family_code().starts_with("GW5A")
+    }
 }
 
 impl GowinDb for GowinDevice {
@@ -466,9 +495,27 @@ impl GowinDb for GowinDevice {
     fn timing(&self) -> &GowinTiming {
         &self.timing
     }
+    fn dqs_group_tile(&self, group: u32) -> Option<TileCoord> {
+        self.dqs_groups.get(&group).copied()
+    }
+    fn dqs_pad_info(&self, iob_bel: BelId) -> Option<(u32, bool)> {
+        self.dqs_pads.get(&iob_bel).copied()
+    }
+    fn has_dqs_metadata(&self) -> bool {
+        !self.dqs_groups.is_empty() && !self.dqs_pads.is_empty()
+    }
+    fn has_bottom_io_strap(&self, coord: TileCoord) -> bool {
+        self.bottom_io_tiles.contains(&coord)
+    }
+    fn iob_diff_is_true_lvds(&self, iob_bel: BelId) -> Option<bool> {
+        self.diff_iob_true_lvds.get(&iob_bel).copied()
+    }
+    fn has_diff_iob_metadata(&self) -> bool {
+        !self.diff_iob_true_lvds.is_empty()
+    }
 }
 
-pub const GOWIN_NAMES_SCHEMA_VERSION: u32 = 2;
+pub const GOWIN_NAMES_SCHEMA_VERSION: u32 = 3;
 
 /// Compact `rkyv` side-archive of Gowin vendor names (interned tile-local
 /// strings) and speed-grade timing, paired with a
@@ -489,6 +536,14 @@ pub struct GowinNamesArchive {
     pub pip_dst_sym: Vec<u32>,
     pub pip_src_sym: Vec<u32>,
     pub timing: GowinTiming,
+    /// `(group_id, x, y)` entries for `DQS` byte lanes.
+    pub dqs_groups: Vec<(u32, u16, u16)>,
+    /// `(iob_bel_id, group_id, is_strobe)` entries for `DQS`/`DQ` pads.
+    pub dqs_pads: Vec<(u32, u32, bool)>,
+    /// `(x, y)` coordinates of GW1N `bottom_io` strap tiles.
+    pub bottom_io_tiles: Vec<(u16, u16)>,
+    /// `(iob_bel_id, is_true_lvds)` entries for differential IOB pads.
+    pub diff_iob_true_lvds: Vec<(u32, bool)>,
 }
 
 impl GowinNamesArchive {
@@ -541,6 +596,18 @@ impl GowinNamesArchive {
             pip_dst_sym,
             pip_src_sym,
             timing: dev.timing.clone(),
+            dqs_groups: dev.dqs_groups.iter().map(|(&g, c)| (g, c.x, c.y)).collect(),
+            dqs_pads: dev
+                .dqs_pads
+                .iter()
+                .map(|(&b, &(g, s))| (b.0, g, s))
+                .collect(),
+            bottom_io_tiles: dev.bottom_io_tiles.iter().map(|c| (c.x, c.y)).collect(),
+            diff_iob_true_lvds: dev
+                .diff_iob_true_lvds
+                .iter()
+                .map(|(&b, &t)| (b.0, t))
+                .collect(),
         })
     }
 
@@ -620,6 +687,10 @@ pub struct GowinArchivedDevice {
     pub view: LoadedArchive,
     pub names: LoadedGowinNames,
     pin_to_bel: FxHashMap<String, BelId>,
+    dqs_groups: BTreeMap<u32, TileCoord>,
+    dqs_pads: FxHashMap<BelId, (u32, bool)>,
+    bottom_io_tiles: BTreeSet<TileCoord>,
+    diff_iob_true_lvds: FxHashMap<BelId, bool>,
 }
 
 impl GowinArchivedDevice {
@@ -657,10 +728,72 @@ impl GowinArchivedDevice {
                 return bad(format!("bad or duplicate package pin `{}`", p.as_str()));
             }
         }
+        let meta = view.meta();
+        let mut dqs_groups = BTreeMap::new();
+        for entry in root.dqs_groups.iter() {
+            let gid = entry.0.to_native();
+            let x = entry.1.to_native();
+            let y = entry.2.to_native();
+            if x >= meta.width || y >= meta.height {
+                return bad(format!(
+                    "dqs_group {gid} coord ({x},{y}) out of grid ({}x{})",
+                    meta.width, meta.height
+                ));
+            }
+            if dqs_groups.insert(gid, TileCoord { x, y }).is_some() {
+                return bad(format!("duplicate dqs_group id {gid}"));
+            }
+        }
+        let mut dqs_pads =
+            FxHashMap::with_capacity_and_hasher(root.dqs_pads.len(), Default::default());
+        for entry in root.dqs_pads.iter() {
+            let bid = entry.0.to_native();
+            let gid = entry.1.to_native();
+            if (bid as usize) >= view.num_bels() {
+                return bad(format!("dqs_pad BelId({bid}) out of range"));
+            }
+            if !dqs_groups.contains_key(&gid) {
+                return bad(format!(
+                    "dqs_pad BelId({bid}) references unknown dqs_group {gid}"
+                ));
+            }
+            if dqs_pads.insert(BelId(bid), (gid, entry.2)).is_some() {
+                return bad(format!("duplicate dqs_pad BelId({bid})"));
+            }
+        }
+        let mut bottom_io_tiles = BTreeSet::new();
+        for entry in root.bottom_io_tiles.iter() {
+            let x = entry.0.to_native();
+            let y = entry.1.to_native();
+            if x >= meta.width || y >= meta.height {
+                return bad(format!(
+                    "bottom_io_tile ({x},{y}) out of grid ({}x{})",
+                    meta.width, meta.height
+                ));
+            }
+            if !bottom_io_tiles.insert(TileCoord { x, y }) {
+                return bad(format!("duplicate bottom_io_tile ({x},{y})"));
+            }
+        }
+        let mut diff_iob_true_lvds =
+            FxHashMap::with_capacity_and_hasher(root.diff_iob_true_lvds.len(), Default::default());
+        for entry in root.diff_iob_true_lvds.iter() {
+            let bid = entry.0.to_native();
+            if (bid as usize) >= view.num_bels() {
+                return bad(format!("diff_iob_true_lvds BelId({bid}) out of range"));
+            }
+            if diff_iob_true_lvds.insert(BelId(bid), entry.1).is_some() {
+                return bad(format!("duplicate diff_iob_true_lvds BelId({bid})"));
+            }
+        }
         Ok(Self {
             view,
             names,
             pin_to_bel,
+            dqs_groups,
+            dqs_pads,
+            bottom_io_tiles,
+            diff_iob_true_lvds,
         })
     }
 }
@@ -771,5 +904,23 @@ impl GowinDb for GowinArchivedDevice {
     }
     fn timing(&self) -> &GowinTiming {
         &self.names.timing
+    }
+    fn dqs_group_tile(&self, group: u32) -> Option<TileCoord> {
+        self.dqs_groups.get(&group).copied()
+    }
+    fn dqs_pad_info(&self, iob_bel: BelId) -> Option<(u32, bool)> {
+        self.dqs_pads.get(&iob_bel).copied()
+    }
+    fn has_dqs_metadata(&self) -> bool {
+        !self.dqs_groups.is_empty() && !self.dqs_pads.is_empty()
+    }
+    fn has_bottom_io_strap(&self, coord: TileCoord) -> bool {
+        self.bottom_io_tiles.contains(&coord)
+    }
+    fn iob_diff_is_true_lvds(&self, iob_bel: BelId) -> Option<bool> {
+        self.diff_iob_true_lvds.get(&iob_bel).copied()
+    }
+    fn has_diff_iob_metadata(&self) -> bool {
+        !self.diff_iob_true_lvds.is_empty()
     }
 }

@@ -244,6 +244,200 @@ endmodule
             "OSCA",
             "module OSCA #(parameter FREQ_DIV = 100) (output wire OSCOUT, input wire OSCEN);\nendmodule\n",
         ),
+        (
+            "DLL",
+            r#"module DLL #(
+    parameter DLL_FORCE = 0,
+    parameter CODESCAL = "000",
+    parameter SCAL_EN = "true",
+    parameter DIV_SEL = 0,
+    parameter ID = ""
+) (
+    output wire [7:0] STEP,
+    output wire LOCK,
+    input wire UPDNCNTL = 1'b0,
+    input wire STOP = 1'b0,
+    input wire CLKIN = 1'b0,
+    input wire RESET = 1'b0
+);
+endmodule
+"#,
+        ),
+        (
+            "DQS",
+            r#"module DQS #(
+    parameter FIFO_MODE_SEL = 0,
+    parameter RD_PNTR = 3'b000,
+    parameter DQS_MODE = "X1",
+    parameter HWL = "false",
+    parameter GSREN = "false",
+    parameter ID = ""
+) (
+    output wire DQSR90,
+    output wire DQSW0,
+    output wire DQSW270,
+    output wire [2:0] RPOINT,
+    output wire [2:0] WPOINT,
+    output wire RVALID,
+    output wire RBURST,
+    output wire RFLAG,
+    output wire WFLAG,
+    input wire DQSIN = 1'b0,
+    input wire [7:0] DLLSTEP = 8'b0,
+    input wire [7:0] WSTEP = 8'b0,
+    input wire [3:0] READ = 4'b0,
+    input wire RLOADN = 1'b0,
+    input wire RMOVE = 1'b0,
+    input wire RDIR = 1'b0,
+    input wire WLOADN = 1'b0,
+    input wire WMOVE = 1'b0,
+    input wire WDIR = 1'b0,
+    input wire HOLD = 1'b0,
+    input wire [2:0] RCLKSEL = 3'b0,
+    input wire PCLK = 1'b0,
+    input wire FCLK = 1'b0,
+    input wire RESET = 1'b0
+);
+endmodule
+"#,
+        ),
+        (
+            "OSER8",
+            r#"module OSER8 #(
+    parameter GSREN = "false",
+    parameter LSREN = "true",
+    parameter HWL = "false",
+    parameter TXCLK_POL = 1'b0,
+    parameter ID = ""
+) (
+    output wire Q0,
+    output wire Q1,
+    input wire D0 = 1'b0,
+    input wire D1 = 1'b0,
+    input wire D2 = 1'b0,
+    input wire D3 = 1'b0,
+    input wire D4 = 1'b0,
+    input wire D5 = 1'b0,
+    input wire D6 = 1'b0,
+    input wire D7 = 1'b0,
+    input wire TX0 = 1'b0,
+    input wire TX1 = 1'b0,
+    input wire TX2 = 1'b0,
+    input wire TX3 = 1'b0,
+    input wire PCLK = 1'b0,
+    input wire FCLK = 1'b0,
+    input wire RESET = 1'b0
+);
+endmodule
+"#,
+        ),
+        (
+            "IDES8",
+            r#"module IDES8 #(
+    parameter GSREN = "false",
+    parameter LSREN = "true",
+    parameter ID = ""
+) (
+    output wire Q0,
+    output wire Q1,
+    output wire Q2,
+    output wire Q3,
+    output wire Q4,
+    output wire Q5,
+    output wire Q6,
+    output wire Q7,
+    input wire D = 1'b0,
+    input wire CALIB = 1'b0,
+    input wire PCLK = 1'b0,
+    input wire FCLK = 1'b0,
+    input wire RESET = 1'b0
+);
+endmodule
+"#,
+        ),
+        (
+            "OSER8_MEM",
+            r#"module OSER8_MEM #(
+    parameter GSREN = "false",
+    parameter LSREN = "true",
+    parameter HWL = "false",
+    parameter TCLK_SOURCE = "DQSW0",
+    parameter TXCLK_POL = 1'b0,
+    parameter ID = ""
+) (
+    output wire Q0,
+    output wire Q1,
+    input wire D0 = 1'b0,
+    input wire D1 = 1'b0,
+    input wire D2 = 1'b0,
+    input wire D3 = 1'b0,
+    input wire D4 = 1'b0,
+    input wire D5 = 1'b0,
+    input wire D6 = 1'b0,
+    input wire D7 = 1'b0,
+    input wire TX0 = 1'b0,
+    input wire TX1 = 1'b0,
+    input wire TX2 = 1'b0,
+    input wire TX3 = 1'b0,
+    input wire PCLK = 1'b0,
+    input wire FCLK = 1'b0,
+    input wire TCLK = 1'b0,
+    input wire RESET = 1'b0
+);
+endmodule
+"#,
+        ),
+        (
+            "IDES8_MEM",
+            r#"module IDES8_MEM #(
+    parameter GSREN = "false",
+    parameter LSREN = "true",
+    parameter ID = ""
+) (
+    output wire Q0,
+    output wire Q1,
+    output wire Q2,
+    output wire Q3,
+    output wire Q4,
+    output wire Q5,
+    output wire Q6,
+    output wire Q7,
+    input wire D = 1'b0,
+    input wire [2:0] WADDR = 3'b0,
+    input wire [2:0] RADDR = 3'b0,
+    input wire CALIB = 1'b0,
+    input wire PCLK = 1'b0,
+    input wire FCLK = 1'b0,
+    input wire ICLK = 1'b0,
+    input wire RESET = 1'b0
+);
+endmodule
+"#,
+        ),
+        (
+            "ELVDS_IBUF",
+            "module ELVDS_IBUF (output wire O, input wire I, input wire IB);\nendmodule\n",
+        ),
+        (
+            "ELVDS_OBUF",
+            "module ELVDS_OBUF (output wire O, output wire OB, input wire I);\nendmodule\n",
+        ),
+        (
+            "ELVDS_TBUF",
+            "module ELVDS_TBUF (output wire O, output wire OB, input wire I, input wire OEN);\nendmodule\n",
+        ),
+        (
+            "TLVDS_IBUF",
+            "module TLVDS_IBUF (output wire O, input wire I, input wire IB);\nendmodule\n",
+        ),
+        (
+            "TLVDS_OBUF",
+            "module TLVDS_OBUF (output wire O, output wire OB, input wire I);\nendmodule\n",
+        ),
+        (
+            "TLVDS_TBUF",
+            "module TLVDS_TBUF (output wire O, output wire OB, input wire I, input wire OEN);\nendmodule\n",
+        ),
     ]
 }
 
@@ -251,8 +445,30 @@ endmodule
 /// black-box cells during `svlang` netlist lowering.
 pub fn gowin_blackbox_module_names() -> Vec<String> {
     [
-        "rPLL", "PLLVR", "PLLA", "BUFG", "GSR", "OSC", "OSCH", "OSCZ", "OSCF", "OSCW", "OSCO",
+        "rPLL",
+        "PLLVR",
+        "PLLA",
+        "BUFG",
+        "GSR",
+        "OSC",
+        "OSCH",
+        "OSCZ",
+        "OSCF",
+        "OSCW",
+        "OSCO",
         "OSCA",
+        "DLL",
+        "DQS",
+        "OSER8",
+        "IDES8",
+        "OSER8_MEM",
+        "IDES8_MEM",
+        "ELVDS_IBUF",
+        "ELVDS_OBUF",
+        "ELVDS_TBUF",
+        "TLVDS_IBUF",
+        "TLVDS_OBUF",
+        "TLVDS_TBUF",
     ]
     .into_iter()
     .map(str::to_owned)

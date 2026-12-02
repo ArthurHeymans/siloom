@@ -50,6 +50,15 @@ pub const BSRAM_Z: u16 = 100;
 pub const OSC_Z: u16 = 274;
 /// `z` of `PLL` (`rPLL`/`PLLVR`/`PLLA`) BELs (matches nextpnr `gowin_arch_gen.py` `PLL_Z = 275`).
 pub const PLL_Z: u16 = 275;
+/// `z` of `IOLOGICA`/`IOLOGICB` output (`O`) and input (`I`) BELs (`OSER8*`, `IDES8*`).
+pub const IOLOGICA_O_Z: u16 = 288;
+pub const IOLOGICA_I_Z: u16 = 289;
+pub const IOLOGICB_O_Z: u16 = 290;
+pub const IOLOGICB_I_Z: u16 = 291;
+/// `z` of `DQS` BELs.
+pub const DQS_Z: u16 = 292;
+/// `z` of `DLL` BELs.
+pub const DLL_Z: u16 = 293;
 /// `z` of GW5A `PINCFG` BEL.
 pub const PINCFG_Z: u16 = 903;
 /// Base `z` of DSP multiplier BELs (`MULT18X18_0_0_Z = 520` in nextpnr `gowin_arch_gen.py`).
@@ -64,6 +73,10 @@ pub fn is_gowin_osc(kind: &str) -> bool {
 
 pub fn is_gowin_dsp(kind: &str) -> bool {
     matches!(kind, "MULT9X9" | "MULT18X18" | "MULTALU18X18")
+}
+
+pub fn is_gowin_iologic(kind: &str) -> bool {
+    matches!(kind, "OSER8" | "IDES8" | "OSER8_MEM" | "IDES8_MEM")
 }
 
 pub(crate) fn is_gowin_lut(kind: &str) -> bool {
@@ -125,7 +138,10 @@ impl Arch for GowinArch {
                 | "rPLL"
                 | "PLLVR"
                 | "PLLA"
+                | "DLL"
+                | "DQS"
         ) || is_gowin_dff(kind)
+            || is_gowin_iologic(kind)
             || is_gowin_osc(kind)
             || (is_gowin_dsp(kind) && is_registered_dsp(cell))
     }
@@ -138,7 +154,19 @@ impl Arch for GowinArch {
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
         matches!(
             port,
-            "CLK" | "CLKA" | "CLKB" | "CLKIN" | "CLKFB" | "CLK0" | "CLK1" | "CLK2" | "CLK3"
+            "CLK"
+                | "CLKA"
+                | "CLKB"
+                | "CLKIN"
+                | "CLKFB"
+                | "CLK0"
+                | "CLK1"
+                | "CLK2"
+                | "CLK3"
+                | "FCLK"
+                | "PCLK"
+                | "TCLK"
+                | "ICLK"
         )
     }
     fn is_comb_input_on_endpoint(&self, cell_kind: &str, port: &str) -> bool {
@@ -339,7 +367,13 @@ impl Arch for GowinArch {
                 min: DelayPs(1200),
                 max: DelayPs(1800),
             },
-            "rPLL" | "PLLVR" | "PLLA" | "PINCFG" | "GSR" | "BUFG" => DelayPair::uniform(0),
+            "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "PINCFG" | "GSR" | "BUFG" => {
+                DelayPair::uniform(0)
+            }
+            k if is_gowin_iologic(k) => DelayPair {
+                min: DelayPs(300),
+                max: DelayPs(500),
+            },
             k if is_gowin_osc(k) => DelayPair::uniform(0),
             _ => DelayPair::uniform(350),
         }
@@ -349,11 +383,16 @@ impl Arch for GowinArch {
             ("LUT4", "LUT1" | "LUT2" | "LUT3" | "LUT4") => true,
             ("DFF", k) if is_gowin_dff(k) => true,
             ("IOB", "IBUF" | "OBUF" | "IOBUF" | "TBUF") => true,
+            ("IOLOGICO", "OSER8" | "OSER8_MEM" | "IOLOGIC_DUMMY") => true,
+            ("IOLOGICI", "IDES8" | "IDES8_MEM" | "IOLOGIC_DUMMY") => true,
+            ("IOLOGIC", k) if is_gowin_iologic(k) => true,
             ("ALU", "ALU")
             | ("VCC", "VCC")
             | ("GND", "GND")
             | ("GSR", "GSR")
             | ("BUFG", "BUFG")
+            | ("DLL", "DLL")
+            | ("DQS", "DQS")
             | ("PINCFG", "PINCFG") => true,
             ("BSRAM", "SP" | "SDP" | "DP") => true,
             ("RAM16SDP4", "RAM16SDP4") => true,

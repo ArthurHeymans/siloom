@@ -212,6 +212,7 @@ pub(crate) const WIDE_LUT_BELS: [WideLutBel; 8] = [
 
 struct ParsedTile {
     bels: BTreeMap<String, BTreeMap<String, String>>,
+    iob_diff_true_lvds: BTreeMap<String, bool>,
     pips: BTreeMap<String, Vec<String>>,
     clock_pips: BTreeMap<String, Vec<String>>,
 }
@@ -673,9 +674,22 @@ impl GowinDevice {
         {
             let ttyp = as_i64(tk, "tile type id")?;
             let mut bels_map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+            let mut iob_diff_true_lvds: BTreeMap<String, bool> = BTreeMap::new();
             if let Some(bels_v) = map_get(tv, "bels").and_then(Value::as_map) {
                 for (bk, bv) in bels_v {
                     let bname = as_str(bk, "bel name")?.to_owned();
+                    let is_diff = map_get(bv, "is_diff")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let simplified_iob = map_get(bv, "simplified_iob")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let is_true_lvds = map_get(bv, "is_true_lvds")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if is_diff && !simplified_iob {
+                        iob_diff_true_lvds.insert(bname.clone(), is_true_lvds);
+                    }
                     let mut portmap = BTreeMap::new();
                     if let Some(pm) = map_get(bv, "portmap").and_then(Value::as_map) {
                         for (pk, pv) in pm {
@@ -726,6 +740,7 @@ impl GowinDevice {
                 ttyp,
                 ParsedTile {
                     bels: bels_map,
+                    iob_diff_true_lvds,
                     pips,
                     clock_pips,
                 },
@@ -864,6 +879,7 @@ impl GowinDevice {
         let mut bel_by_loc_name: FxHashMap<(u16, u16, String), BelId> = FxHashMap::default();
         let mut pips: Vec<GowinPip> = Vec::new();
         let mut io_loc_map: FxHashMap<String, BelId> = FxHashMap::default();
+        let mut diff_iob_true_lvds: FxHashMap<BelId, bool> = FxHashMap::default();
 
         let mut push_bel = |x: u16,
                             y: u16,
@@ -980,10 +996,57 @@ impl GowinDevice {
                             pins.insert(bel_pin.to_owned(), get_wire(r, c, wn));
                         }
                         let bid = push_bel(c as u16, r as u16, z, "IOB", bname, pins);
+                        if let Some(&is_true_lvds) = t.iob_diff_true_lvds.get(bname) {
+                            diff_iob_true_lvds.insert(bid, is_true_lvds);
+                        }
                         if let Some(ref base) = tbrl {
                             let suffix = bname.chars().last().unwrap();
                             io_loc_map.insert(format!("{base}{suffix}"), bid);
                         }
+                    } else if (bname == "IOLOGICA" || bname == "IOLOGICB") && !portmap.is_empty() {
+                        let is_a = bname == "IOLOGICA";
+                        let fclk_wire = if is_a { "FCLKA" } else { "FCLKB" };
+                        let has_hclk_fclk = hclk_pips
+                            .get(&(r, c))
+                            .is_some_and(|m| m.contains_key(fclk_wire));
+                        let mut pins = BTreeMap::new();
+                        for (pn, wn) in portmap {
+                            let wire_name = if pn == "FCLK" && has_hclk_fclk {
+                                fclk_wire
+                            } else {
+                                wn.as_str()
+                            };
+                            pins.insert(pn.clone(), get_wire(r, c, wire_name));
+                        }
+                        let (z_o, name_o, z_i, name_i) = if is_a {
+                            (
+                                crate::IOLOGICA_O_Z,
+                                "IOLOGICAO",
+                                crate::IOLOGICA_I_Z,
+                                "IOLOGICAI",
+                            )
+                        } else {
+                            (
+                                crate::IOLOGICB_O_Z,
+                                "IOLOGICBO",
+                                crate::IOLOGICB_I_Z,
+                                "IOLOGICBI",
+                            )
+                        };
+                        push_bel(c as u16, r as u16, z_o, "IOLOGICO", name_o, pins.clone());
+                        push_bel(c as u16, r as u16, z_i, "IOLOGICI", name_i, pins);
+                    } else if bname == "DLL" && !portmap.is_empty() {
+                        let mut pins = BTreeMap::new();
+                        for (pn, wn) in portmap {
+                            pins.insert(pn.clone(), get_wire(r, c, wn));
+                        }
+                        push_bel(c as u16, r as u16, crate::DLL_Z, "DLL", "DLL", pins);
+                    } else if bname == "DQS" && !portmap.is_empty() {
+                        let mut pins = BTreeMap::new();
+                        for (pn, wn) in portmap {
+                            pins.insert(pn.clone(), get_wire(r, c, wn));
+                        }
+                        push_bel(c as u16, r as u16, crate::DQS_Z, "DQS", "DQS", pins);
                     } else if bname == "BSRAM" && !portmap.is_empty() {
                         let mut pins = BTreeMap::new();
                         for (pn, wn) in portmap {
@@ -1184,6 +1247,53 @@ impl GowinDevice {
             wire_downhill[pip.src.0 as usize].push(PipId(idx as u32));
         }
 
+        let mut dqs_groups: BTreeMap<u32, TileCoord> = BTreeMap::new();
+        if let Some(dg_map) = map_get(&root, "dqs_groups").and_then(Value::as_map) {
+            for (k, v) in dg_map {
+                if let (Some(gid), Some(rc)) = (k.as_u64(), v.as_array())
+                    && rc.len() == 2
+                    && let (Some(r), Some(c)) = (rc[0].as_u64(), rc[1].as_u64())
+                {
+                    dqs_groups.insert(
+                        gid as u32,
+                        TileCoord {
+                            x: c as u16,
+                            y: r as u16,
+                        },
+                    );
+                }
+            }
+        }
+        let mut dqs_pads: FxHashMap<BelId, (u32, bool)> = FxHashMap::default();
+        if let Some(dp_map) = map_get(&root, "dqs_pads").and_then(Value::as_map) {
+            for (k, v) in dp_map {
+                if let (Some(loc), Some(arr)) = (k.as_str(), v.as_array())
+                    && arr.len() == 2
+                    && let (Some(gid), Some(is_strobe)) = (arr[0].as_u64(), arr[1].as_bool())
+                    && let Some(&bid) = io_loc_map.get(loc)
+                {
+                    dqs_pads.insert(bid, (gid as u32, is_strobe));
+                }
+            }
+        }
+        let mut bottom_io_tiles: std::collections::BTreeSet<TileCoord> =
+            std::collections::BTreeSet::new();
+        // Apycula stores `bottom_io` as a 3-tuple `(wire0, wire1, [(mode0_0, mode0_1), ...])`
+        // (e.g. `('D6', 'C6', [('VSS', 'VSS'), ('VCC', 'VSS')])` on GW1N-9C, or `('', '', [])` on GW2A).
+        if let Some(bio_arr) = map_get(&root, "bottom_io").and_then(Value::as_array)
+            && bio_arr.len() == 3
+            && bio_arr[0].as_str().is_some_and(|s| !s.is_empty())
+            && rows > 0
+        {
+            let bottom_y = (rows - 1) as u16;
+            for c in 0..cols {
+                bottom_io_tiles.insert(TileCoord {
+                    x: c as u16,
+                    y: bottom_y,
+                });
+            }
+        }
+
         let mut pin_to_bel: FxHashMap<String, BelId> = FxHashMap::default();
         for (pin_num, loc_name) in pin_table {
             if let Some(&bid) = io_loc_map.get(&loc_name) {
@@ -1215,6 +1325,10 @@ impl GowinDevice {
             wire_downhill,
             pips,
             timing: cell_timing,
+            dqs_groups,
+            dqs_pads,
+            bottom_io_tiles,
+            diff_iob_true_lvds,
         })
     }
 }
