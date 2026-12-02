@@ -19,8 +19,9 @@ mod tests;
 mod timing;
 
 pub use arch::{
-    ALU0_Z, ALUS_PER_TILE, BSRAM_Z, BUFG_Z, DSP_BASE_Z, GowinArch, OSC_Z, PINCFG_Z, PLL_Z,
-    gowin_mux_level, gowin_tech_library, is_gowin_dff, is_gowin_dsp, is_gowin_osc,
+    ALU0_Z, ALUS_PER_TILE, BSRAM_Z, BUFG_Z, DLL_Z, DQS_Z, DSP_BASE_Z, GowinArch, IOLOGICA_I_Z,
+    IOLOGICA_O_Z, IOLOGICB_I_Z, IOLOGICB_O_Z, OSC_Z, PINCFG_Z, PLL_Z, gowin_mux_level,
+    gowin_tech_library, is_gowin_dff, is_gowin_dsp, is_gowin_iologic, is_gowin_osc,
 };
 pub use cst::GowinCst;
 pub use device::{
@@ -33,5 +34,7 @@ pub use legality::{
     check_gowin_slice_legality,
 };
 pub use pack::{GowinPacker, promote_global_clocks};
-pub use stubs::{gowin_blackbox_module_names, gowin_primitive_stub_list};
+pub use stubs::{
+    gowin_blackbox_module_names, gowin_explicit_io_pad_ports, gowin_primitive_stub_list,
+};
 pub use timing::GowinTiming;

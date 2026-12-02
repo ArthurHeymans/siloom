@@ -4,14 +4,18 @@ use crate::GowinError;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 
-/// Strict Gowin `.cst` constraint parser (`IO_LOC`, `IO_PORT`, and `CLOCK_LOC`).
+/// Strict Gowin `.cst` constraint parser (`IO_LOC`, `IO_PORT`, `CLOCK_LOC`, and `INS_LOC`).
 #[derive(Debug, Default, Clone)]
 pub struct GowinCst {
     pub port_to_pin: BTreeMap<String, String>,
+    /// Optional negative-side pin for differential `IO_LOC "<port>" P,N;` constraints.
+    pub port_to_pin_n: BTreeMap<String, String>,
     /// Per-port `IO_PORT` electrical attributes (uppercased `KEY -> VALUE`, e.g. `IO_TYPE -> LVCMOS33`).
     pub port_attrs: BTreeMap<String, BTreeMap<String, String>>,
     /// Per-net/port `CLOCK_LOC` target (e.g. `BUFG`, `LOCAL_CLOCK`).
     pub clock_locs: BTreeMap<String, String>,
+    /// Instance location constraints (`INS_LOC "<hier_name>" <site>;`, e.g. `PLL_L[0]`).
+    pub ins_locs: BTreeMap<String, String>,
     /// Release GW5A dual-purpose I2C pins as GPIO (`PINCFG.I2C`).
     pub i2c_as_gpio: bool,
     /// Release GW5A dual-purpose SSPI pins as GPIO (`PINCFG.SSPI`).
@@ -47,8 +51,8 @@ impl GowinCst {
                         });
                     }
                     let port = toks[1].trim_matches('"').to_owned();
-                    let pin = toks[2].trim_matches('"').to_owned();
-                    if port.is_empty() || pin.is_empty() {
+                    let raw_pin = toks[2].trim_matches('"');
+                    if port.is_empty() || raw_pin.is_empty() {
                         return Err(GowinError::CstParse {
                             line: line_no,
                             msg: format!("empty port or pin in `{line}`"),
@@ -60,14 +64,40 @@ impl GowinCst {
                             msg: format!("duplicate IO_LOC for port `{port}`"),
                         });
                     }
-                    if let Some(prev) = used_pins.get(&pin) {
+                    let (pin_p, pin_n) = match raw_pin.split_once(',') {
+                        Some((p, n)) => {
+                            let p = p.trim().to_owned();
+                            let n = n.trim().to_owned();
+                            if p.is_empty() || n.is_empty() {
+                                return Err(GowinError::CstParse {
+                                    line: line_no,
+                                    msg: format!("malformed differential pin pair in `{line}`"),
+                                });
+                            }
+                            (p, Some(n))
+                        }
+                        None => (raw_pin.to_owned(), None),
+                    };
+                    if let Some(prev) = used_pins.get(&pin_p) {
                         return Err(GowinError::CstParse {
                             line: line_no,
-                            msg: format!("duplicate IO_LOC for pin `{pin}` (already `{prev}`)"),
+                            msg: format!("duplicate IO_LOC for pin `{pin_p}` (already `{prev}`)"),
                         });
                     }
-                    used_pins.insert(pin.clone(), port.clone());
-                    out.port_to_pin.insert(port, pin);
+                    used_pins.insert(pin_p.clone(), port.clone());
+                    out.port_to_pin.insert(port.clone(), pin_p);
+                    if let Some(pin_n) = pin_n {
+                        if let Some(prev) = used_pins.get(&pin_n) {
+                            return Err(GowinError::CstParse {
+                                line: line_no,
+                                msg: format!(
+                                    "duplicate IO_LOC for pin `{pin_n}` (already `{prev}`)"
+                                ),
+                            });
+                        }
+                        used_pins.insert(pin_n.clone(), port.clone());
+                        out.port_to_pin_n.insert(port, pin_n);
+                    }
                 }
                 "IO_PORT" => {
                     if toks.len() < 3 {
@@ -128,11 +158,34 @@ impl GowinCst {
                     }
                     out.clock_locs.insert(net, target);
                 }
+                "INS_LOC" => {
+                    if toks.len() != 3 {
+                        return Err(GowinError::CstParse {
+                            line: line_no,
+                            msg: format!("expected `INS_LOC \"<instance>\" <site>;`, got `{line}`"),
+                        });
+                    }
+                    let inst = toks[1].trim_matches('"').to_owned();
+                    let site = toks[2].trim_matches('"').to_owned();
+                    if inst.is_empty() || site.is_empty() {
+                        return Err(GowinError::CstParse {
+                            line: line_no,
+                            msg: format!("empty instance or site in `{line}`"),
+                        });
+                    }
+                    if out.ins_locs.contains_key(&inst) {
+                        return Err(GowinError::CstParse {
+                            line: line_no,
+                            msg: format!("duplicate INS_LOC constraint for instance `{inst}`"),
+                        });
+                    }
+                    out.ins_locs.insert(inst, site);
+                }
                 _ => {
                     return Err(GowinError::CstParse {
                         line: line_no,
                         msg: format!(
-                            "expected `IO_LOC`, `IO_PORT`, or `CLOCK_LOC` constraint, got `{line}`"
+                            "expected `IO_LOC`, `IO_PORT`, `CLOCK_LOC`, or `INS_LOC` constraint, got `{line}`"
                         ),
                     });
                 }

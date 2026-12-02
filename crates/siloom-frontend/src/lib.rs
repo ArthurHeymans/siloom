@@ -93,6 +93,11 @@ pub struct FrontendOptions {
     /// Optional `(module_name, verilog_stub)` vendor primitive stubs; only stubs
     /// referenced by the design are injected and preserved as black-box cells.
     pub black_box_stubs: Vec<(String, String)>,
+    /// Optional `(cell_kind, pad_port_name, is_input)` entries for explicit vendor IO
+    /// primitives (e.g., `TLVDS_OBUF`/`ELVDS_OBUF`). When `io_buffers` is enabled and a
+    /// top-level pad port is exclusively connected to one of these primitives through a
+    /// frontend-inserted `IBUF`/`OBUF`, the redundant wrapper buffer is bypassed and removed.
+    pub explicit_io_pad_ports: Vec<(String, String, bool)>,
 }
 
 impl Default for FrontendOptions {
@@ -108,6 +113,7 @@ impl Default for FrontendOptions {
             blast_memories_up_to: 64,
             target: TargetCapabilities::default(),
             black_box_stubs: Vec::new(),
+            explicit_io_pad_ports: Vec::new(),
         }
     }
 }
@@ -1458,7 +1464,194 @@ fn lower_sv_netlist_with_elab(
         });
     }
 
+    if let Some((ref ibuf_kind, ref obuf_kind)) = opts.io_buffers
+        && !opts.explicit_io_pad_ports.is_empty()
+    {
+        unwrap_explicit_io_wrappers(&mut b.nl, ibuf_kind, obuf_kind, &opts.explicit_io_pad_ports);
+    }
+
     Ok(dff_opt::sweep_dead_cells(&b.nl))
+}
+
+/// Bypass and disconnect redundant frontend-inserted `IBUF`/`OBUF` wrappers on top-level
+/// pad ports that connect exclusively to an explicit vendor IO primitive (e.g. `TLVDS_OBUF`).
+/// `sweep_dead_cells` subsequently removes the disconnected wrapper cells.
+fn unwrap_explicit_io_wrappers(
+    nl: &mut Netlist,
+    ibuf_kind: &str,
+    obuf_kind: &str,
+    explicit_io_pad_ports: &[(String, String, bool)],
+) {
+    let mut top_port_nets: FxHashSet<NetId> = FxHashSet::default();
+    for tp in &nl.top_ports {
+        for sig in &tp.bits {
+            if let Signal::Net(nid) = *sig {
+                top_port_nets.insert(nid);
+            }
+        }
+    }
+    let mut by_kind: FxHashMap<&str, Vec<(&str, bool)>> = FxHashMap::default();
+    for (kind, port, is_input) in explicit_io_pad_ports {
+        by_kind
+            .entry(kind.as_str())
+            .or_default()
+            .push((port.as_str(), *is_input));
+    }
+
+    let mut rewires: Vec<(siloom_ir::CellId, String, siloom_ir::CellId, NetId, bool)> = Vec::new();
+    for ci in 0..nl.cells.len() {
+        let cid = siloom_ir::CellId(ci as u32);
+        let kind = nl.interner.resolve(nl.cells[ci].kind);
+        let Some(pad_specs) = by_kind.get(kind) else {
+            continue;
+        };
+        for &(port_name, is_input) in pad_specs {
+            let cur_net = nl.cells[ci]
+                .ports
+                .iter()
+                .find(|p| nl.interner.resolve(p.port) == port_name)
+                .and_then(|p| match p.signal {
+                    Signal::Net(n) => Some(n),
+                    _ => None,
+                });
+            let Some(cur_net) = cur_net else {
+                continue;
+            };
+            if top_port_nets.contains(&cur_net) {
+                continue;
+            }
+            if is_input {
+                let Some(drv) = nl.nets[cur_net.0 as usize].driver.as_ref() else {
+                    continue;
+                };
+                if nl.nets[cur_net.0 as usize].users.len() != 1 {
+                    continue;
+                }
+                let w_cid = drv.cell;
+                if nl.interner.resolve(nl.cells[w_cid.0 as usize].kind) != ibuf_kind
+                    || nl.interner.resolve(drv.port) != "O"
+                {
+                    continue;
+                }
+                let pad_net = nl.cells[w_cid.0 as usize]
+                    .ports
+                    .iter()
+                    .find(|p| nl.interner.resolve(p.port) == "I")
+                    .and_then(|p| match p.signal {
+                        Signal::Net(n) => Some(n),
+                        _ => None,
+                    });
+                if let Some(pad_net) = pad_net
+                    && top_port_nets.contains(&pad_net)
+                    && nl.nets[pad_net.0 as usize].driver.is_none()
+                    && nl.nets[pad_net.0 as usize].users.len() == 1
+                {
+                    rewires.push((cid, port_name.to_owned(), w_cid, pad_net, true));
+                }
+            } else {
+                let users = &nl.nets[cur_net.0 as usize].users;
+                if users.len() != 1 {
+                    continue;
+                }
+                let w_cid = users[0].cell;
+                if nl.interner.resolve(nl.cells[w_cid.0 as usize].kind) != obuf_kind
+                    || nl.interner.resolve(users[0].port) != "I"
+                {
+                    continue;
+                }
+                let pad_net = nl.cells[w_cid.0 as usize]
+                    .ports
+                    .iter()
+                    .find(|p| nl.interner.resolve(p.port) == "O")
+                    .and_then(|p| match p.signal {
+                        Signal::Net(n) => Some(n),
+                        _ => None,
+                    });
+                if let Some(pad_net) = pad_net
+                    && top_port_nets.contains(&pad_net)
+                    && nl.nets[pad_net.0 as usize].users.is_empty()
+                    && nl.nets[pad_net.0 as usize]
+                        .driver
+                        .as_ref()
+                        .is_some_and(|d| d.cell == w_cid)
+                {
+                    rewires.push((cid, port_name.to_owned(), w_cid, pad_net, false));
+                }
+            }
+        }
+    }
+
+    if rewires.is_empty() {
+        return;
+    }
+    let mut removed_wrappers: FxHashSet<siloom_ir::CellId> = FxHashSet::default();
+    for (cid, port_name, w_cid, pad_net, is_input) in rewires {
+        removed_wrappers.insert(w_cid);
+        let p_sym = nl.interner.intern(&port_name);
+        let old_net = nl.cells[cid.0 as usize]
+            .ports
+            .iter()
+            .find(|p| p.port == p_sym)
+            .and_then(|p| match p.signal {
+                Signal::Net(n) => Some(n),
+                _ => None,
+            });
+        if let Some(old_net) = old_net {
+            let net = &mut nl.nets[old_net.0 as usize];
+            if net
+                .driver
+                .as_ref()
+                .is_some_and(|d| d.cell == cid || d.cell == w_cid)
+            {
+                net.driver = None;
+            }
+            net.users.retain(|u| u.cell != cid && u.cell != w_cid);
+        }
+        nl.cells[w_cid.0 as usize].ports.clear();
+        for p in &mut nl.cells[cid.0 as usize].ports {
+            if p.port == p_sym {
+                p.signal = Signal::Net(pad_net);
+            }
+        }
+        if is_input {
+            nl.nets[pad_net.0 as usize].users.clear();
+            nl.nets[pad_net.0 as usize].users.push(siloom_ir::PinRef {
+                cell: cid,
+                port: p_sym,
+            });
+        } else {
+            nl.nets[pad_net.0 as usize].driver = Some(siloom_ir::PinRef {
+                cell: cid,
+                port: p_sym,
+            });
+        }
+    }
+
+    // Compact out the bypassed wrapper cells and renumber remaining cell references.
+    let old_cells = std::mem::take(&mut nl.cells);
+    let mut remap: Vec<Option<siloom_ir::CellId>> = vec![None; old_cells.len()];
+    for mut c in old_cells {
+        if removed_wrappers.contains(&c.id) {
+            continue;
+        }
+        let new_id = siloom_ir::CellId(nl.cells.len() as u32);
+        remap[c.id.0 as usize] = Some(new_id);
+        c.id = new_id;
+        nl.cells.push(c);
+    }
+    for net in &mut nl.nets {
+        net.driver = net.driver.take().and_then(|mut d| {
+            d.cell = remap[d.cell.0 as usize]?;
+            Some(d)
+        });
+        net.users.retain_mut(|u| match remap[u.cell.0 as usize] {
+            Some(nc) => {
+                u.cell = nc;
+                true
+            }
+            None => false,
+        });
+    }
 }
 
 type FlattenedBitDff = (Signal, Option<Signal>);

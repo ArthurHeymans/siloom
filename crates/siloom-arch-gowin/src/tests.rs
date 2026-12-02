@@ -607,7 +607,13 @@ fn slice_legality_rejects_alu_lut_mixing() {
 #[test]
 fn names_archive_round_trips_and_archived_device_emits_identical_json() {
     let txt = logic_gwdb(2);
-    let db = GowinDevice::from_gwdb(&txt).unwrap();
+    let mut db = GowinDevice::from_gwdb(&txt).unwrap();
+    db.dqs_groups
+        .insert(0, siloom_physdb::TileCoord { x: 0, y: 0 });
+    db.dqs_pads.insert(BelId(0), (0, true));
+    db.bottom_io_tiles
+        .insert(siloom_physdb::TileCoord { x: 1, y: 0 });
+    db.diff_iob_true_lvds.insert(BelId(0), true);
     let digest = siloom_archive::fnv1a_bytes(txt.as_bytes());
     let chip = siloom_archive::ChipArchive::from_device_view(&db, digest)
         .to_bytes()
@@ -621,6 +627,39 @@ fn names_archive_round_trips_and_archived_device_emits_identical_json() {
         LoadedGowinNames::from_bytes(&names).unwrap(),
     )
     .unwrap();
+    assert!(arch_dev.has_dqs_metadata());
+    assert_eq!(
+        arch_dev.dqs_group_tile(0),
+        Some(siloom_physdb::TileCoord { x: 0, y: 0 })
+    );
+    assert_eq!(arch_dev.dqs_pad_info(BelId(0)), Some((0, true)));
+    assert!(arch_dev.has_bottom_io_strap(siloom_physdb::TileCoord { x: 1, y: 0 }));
+    assert!(arch_dev.has_diff_iob_metadata());
+    assert_eq!(arch_dev.iob_diff_is_true_lvds(BelId(0)), Some(true));
+
+    // Malformed DDR/diff metadata in archive must be rejected.
+    let mut bad_names = GowinNamesArchive::from_device(&db, digest).unwrap();
+    bad_names.dqs_pads.push((0, 99, false));
+    let bad_bytes = bad_names.to_bytes().unwrap();
+    assert!(
+        GowinArchivedDevice::new(
+            LoadedArchive::from_bytes(&chip).unwrap(),
+            LoadedGowinNames::from_bytes(&bad_bytes).unwrap(),
+        )
+        .is_err(),
+        "dqs_pad referencing unknown dqs_group must be rejected"
+    );
+    let mut dup_diff = GowinNamesArchive::from_device(&db, digest).unwrap();
+    dup_diff.diff_iob_true_lvds.push((0, false));
+    let dup_diff_bytes = dup_diff.to_bytes().unwrap();
+    assert!(
+        GowinArchivedDevice::new(
+            LoadedArchive::from_bytes(&chip).unwrap(),
+            LoadedGowinNames::from_bytes(&dup_diff_bytes).unwrap(),
+        )
+        .is_err(),
+        "duplicate diff_iob_true_lvds BelId must be rejected"
+    );
     for w in 0..db.num_wires() {
         let w = WireId(w as u32);
         assert_eq!(GowinDb::wire_name(&db, w), arch_dev.wire_name(w));
@@ -1071,8 +1110,17 @@ fn cst_parser_parses_io_port_and_rejects_bad_or_duplicate_keys() {
     assert_eq!(clk_cst.clock_locs["clk"], "BUFG");
     assert_eq!(clk_cst.clock_locs["spi_clk"], "LOCAL_CLOCK");
 
+    // INS_LOC and differential pin-pair IO_LOC are accepted.
+    let ddr_cst = GowinCst::parse(
+        "INS_LOC \"pll/rpll_inst\" PLL_L[0];\nIO_LOC \"DDR3_CK\" J1,J3;\nIO_PORT \"DDR3_CK\" IO_TYPE=SSTL15D;",
+    )
+    .unwrap();
+    assert_eq!(ddr_cst.ins_locs["pll/rpll_inst"], "PLL_L[0]");
+    assert_eq!(ddr_cst.port_to_pin["DDR3_CK"], "J1");
+    assert_eq!(ddr_cst.port_to_pin_n["DDR3_CK"], "J3");
+
     // Unknown statement or malformed KV fails closed.
-    assert!(GowinCst::parse("INS_LOC \"u0\" R1C1;").is_err());
+    assert!(GowinCst::parse("UNKNOWN_CMD \"u0\" R1C1;").is_err());
     assert!(GowinCst::parse("IO_PORT \"a\" BADTOKEN;").is_err());
     assert!(GowinCst::parse("IO_PORT \"a\" KEY=;").is_err());
 }
@@ -2238,7 +2286,6 @@ fn gowin_production_stubs_elaborate_with_frontend() {
             .any(|c| nl.interner.resolve(c.kind) == "rPLL")
     );
 }
-
 #[test]
 fn ram16sdp4_pack_place_legality_and_emit() {
     let db = GowinDevice::from_gwdb(
@@ -2348,4 +2395,1409 @@ fn ram16sdp4_pack_place_legality_and_emit() {
     let u_ram = &v["modules"]["ram16_test"]["cells"]["u_ram"];
     assert_eq!(u_ram["type"], "RAM16SDP4");
     assert_eq!(u_ram["attributes"]["NEXTPNR_BEL"], "X1Y1/RAM16SDP4");
+}
+
+#[test]
+fn ddr3_phy_sv_stubs_elaborate_with_optional_ports_omitted() {
+    let sv = r#"
+        module top(
+            input wire pclk,
+            input wire fclk,
+            input wire rst,
+            inout wire dq,
+            inout wire dqs,
+            output wire cmd,
+            output wire [7:0] dq_in,
+            output wire rburst
+        );
+            wire [7:0] dllstep;
+            wire dlllock, clk_dqsr, clk_dqsw, clk_dqsw270;
+            wire [2:0] waddr, raddr;
+            DLL #(.SCAL_EN("true"), .CODESCAL("101")) u_dll (
+                .CLKIN(fclk), .RESET(rst), .STOP(1'b0), .UPDNCNTL(1'b0),
+                .STEP(dllstep), .LOCK(dlllock)
+            );
+            DQS #(.DQS_MODE("X4"), .HWL("false")) u_dqs (
+                .FCLK(fclk), .PCLK(pclk), .DQSIN(dqs), .RESET(rst), .HOLD(1'b0),
+                .RLOADN(1'b0), .WLOADN(1'b0), .RMOVE(1'b0), .WMOVE(1'b0),
+                .DLLSTEP(dllstep), .WSTEP(8'd0), .RCLKSEL(3'd0), .READ(4'd0),
+                .DQSR90(clk_dqsr), .WPOINT(waddr), .RPOINT(raddr),
+                .DQSW0(clk_dqsw), .DQSW270(clk_dqsw270), .RBURST(rburst)
+            );
+            wire dq_o, dq_oe;
+            OSER8_MEM #(.TCLK_SOURCE("DQSW270")) u_oser_dq (
+                .D0(1'b0), .D1(1'b1), .D2(1'b0), .D3(1'b1),
+                .D4(1'b0), .D5(1'b1), .D6(1'b0), .D7(1'b1),
+                .TX0(1'b0), .TX1(1'b0), .TX2(1'b0), .TX3(1'b0),
+                .FCLK(fclk), .PCLK(pclk), .TCLK(clk_dqsw270), .RESET(rst),
+                .Q0(dq_o), .Q1(dq_oe)
+            );
+            assign dq = dq_oe ? 1'bz : dq_o;
+            IDES8_MEM u_ides_dq (
+                .D(dq), .ICLK(clk_dqsr), .FCLK(fclk), .PCLK(pclk),
+                .CALIB(1'b0), .RESET(rst),
+                .Q0(dq_in[0]), .Q1(dq_in[1]), .Q2(dq_in[2]), .Q3(dq_in[3]),
+                .Q4(dq_in[4]), .Q5(dq_in[5]), .Q6(dq_in[6]), .Q7(dq_in[7]),
+                .WADDR(waddr), .RADDR(raddr)
+            );
+            wire dqs_o, dqs_oe;
+            OSER8_MEM u_oser_dqs (
+                .D0(1'b0), .D1(1'b1), .D2(1'b0), .D3(1'b1),
+                .D4(1'b0), .D5(1'b1), .D6(1'b0), .D7(1'b1),
+                .TX0(1'b0), .TX1(1'b0), .TX2(1'b0), .TX3(1'b0),
+                .FCLK(fclk), .PCLK(pclk), .TCLK(clk_dqsw), .RESET(rst),
+                .Q0(dqs_o), .Q1(dqs_oe)
+            );
+            assign dqs = dqs_oe ? 1'bz : dqs_o;
+            OSER8 u_oser_cmd (
+                .D0(1'b0), .D1(1'b1), .D2(1'b0), .D3(1'b1),
+                .D4(1'b0), .D5(1'b1), .D6(1'b0), .D7(1'b1),
+                .FCLK(fclk), .PCLK(pclk), .RESET(rst), .Q0(cmd)
+            );
+        endmodule
+    "#;
+    let opts = siloom_frontend::FrontendOptions {
+        top: Some("top".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        iobuf_kind: Some("IOBUF".into()),
+        target: siloom_frontend::TargetCapabilities::all(),
+        black_box_stubs: gowin_primitive_stub_list()
+            .iter()
+            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
+            .collect(),
+        ..Default::default()
+    };
+    let nl = siloom_frontend::elaborate_sv_source("ddr3_mini.v", sv, &opts)
+        .expect("DDR3 PHY primitives must elaborate cleanly with omitted optional ports");
+    for expected in ["DLL", "DQS", "OSER8_MEM", "IDES8_MEM", "OSER8"] {
+        assert!(
+            nl.cells
+                .iter()
+                .any(|c| nl.interner.resolve(c.kind) == expected),
+            "missing elaborated primitive `{expected}`"
+        );
+    }
+}
+
+#[test]
+fn ddr3_phy_dll_dqs_iologic_diff_io_and_ins_loc_pack_place_and_emit() {
+    // 4x2 Gowin device with:
+    // - (0,0): VCC/GND/GSR + rPLL (left) + IOB(clk)
+    // - (1,0): IOB(dq=G5, lane 5 data) + IOLOGICAO + IOLOGICAI + companion IOLOGICBO/IOLOGICBI
+    // - (2,0): IOB(dqs=G2/G3, lane 5 strobe) + IOBB(G3) + IOLOGICAO/BO + DQS (lane 5)
+    // - (3,0): DLL + rPLL (right) + IOB(cmd=R4)
+    // - (3,1): DQS (lane 6) + IOB(J5, lane 6 strobe)
+    let mut db = GowinDevice::from_gwdb(
+        "DEVICE GW2A-18C GW2A-LV18PG256C8/I7 PBGA256 C8/I7 4 2 25 19 25\n\
+         W 0 0 X0Y0/VCC\n\
+         W 0 0 X0Y0/VSS\n\
+         W 0 0 X0Y0/GSRI\n\
+         W 0 0 X0Y0/CLK_O\n\
+         W 0 0 X0Y0/PLL_CLKOUT\n\
+         W 0 0 X0Y0/PLL_CLKOUTD\n\
+         W 1 0 X1Y0/DQ_I\n\
+         W 1 0 X1Y0/DQ_O\n\
+         W 1 0 X1Y0/DQ_OEN\n\
+         W 1 0 X1Y0/DQ_PCLK\n\
+         W 1 0 X1Y0/DQ_Q2\n\
+         W 2 0 X2Y0/DQS_I\n\
+         W 2 0 X2Y0/DQS_O\n\
+         W 2 0 X2Y0/DQS_OEN\n\
+         W 2 0 X2Y0/DQS_PCLK\n\
+         W 2 0 X2Y0/DQS_RBURST\n\
+         W 3 0 X3Y0/DLL_CLKIN\n\
+         W 3 0 X3Y0/DLL_LOCK\n\
+         W 3 0 X3Y0/CMD_I\n\
+         W 3 0 X3Y0/CMD_PCLK\n\
+         W 1 0 X1Y0/HCLK_OUT0\n\
+         W 1 0 X1Y0/FCLKA\n\
+         W 2 0 X2Y0/HCLK_OUT0\n\
+         W 2 0 X2Y0/FCLKA\n\
+         W 3 1 X3Y1/DQS6_O\n\
+         B 0 0 900 VCC VCC V=0\n\
+         B 0 0 901 GND GND G=1\n\
+         B 0 0 902 GSR GSR GSRI=2\n\
+         B 0 0 0 IOB IOBA O=3\n\
+         B 0 0 275 rPLL PLL CLKIN=3 CLKOUT=4 CLKOUTD=5\n\
+         B 1 0 0 IOB IOBA I=6 O=7 OEN=8\n\
+         B 1 0 288 IOLOGICO IOLOGICAO PCLK=9 FCLK=21 D0=1 RESET=1 Q0=6 Q1=8\n\
+         B 1 0 289 IOLOGICI IOLOGICAI PCLK=9 FCLK=21 D=7 RESET=1 Q2=10\n\
+         B 1 0 290 IOLOGICO IOLOGICBO PCLK=9 RESET=1\n\
+         B 1 0 291 IOLOGICI IOLOGICBI PCLK=9 RESET=1\n\
+         B 2 0 0 IOB IOBA I=11 O=12 OEN=13\n\
+         B 2 0 1 IOB IOBB\n\
+         B 2 0 288 IOLOGICO IOLOGICAO PCLK=14 FCLK=23 D0=1 RESET=1 Q0=11 Q1=13\n\
+         B 2 0 290 IOLOGICO IOLOGICBO PCLK=14 RESET=1\n\
+         B 2 0 292 DQS DQS PCLK=14 RESET=1 HOLD=1 RBURST=15\n\
+         B 3 0 293 DLL DLL CLKIN=16 RESET=1 STOP=1 UPDNCNTL=1 LOCK=17 STEP0=17 STEP1=17 STEP2=17 STEP3=17 STEP4=17 STEP5=17 STEP6=17 STEP7=17\n\
+         B 3 0 275 rPLL PLL CLKIN=16 CLKOUT=4 CLKOUTD=5\n\
+         B 3 0 0 IOB IOBA I=18\n\
+         B 3 1 0 IOB IOBA O=24\n\
+         P 0 2 0 0 GSRI VCC\n\
+         P 4 16 0 0 DLL_CLKIN PLL_CLKOUT\n\
+         P 4 20 1 0 HCLK_OUT0 PLL_CLKOUT\n\
+         P 20 21 1 0 FCLKA HCLK_OUT0\n\
+         P 4 22 2 0 HCLK_OUT0 PLL_CLKOUT\n\
+         P 22 23 2 0 FCLKA HCLK_OUT0\n\
+         P 5 9 0 0 DQ_PCLK PLL_CLKOUTD\n\
+         P 5 14 0 0 DQS_PCLK PLL_CLKOUTD\n\
+         P 5 19 0 0 CMD_PCLK PLL_CLKOUTD\n\
+         P 1 16 0 0 DLL_CLKIN VSS\n\
+         P 1 9 0 0 DQ_PCLK VSS\n\
+         P 1 14 0 0 DQS_PCLK VSS\n\
+         P 1 19 0 0 CMD_PCLK VSS\n\
+         P 1 6 0 0 DQ_I VSS\n\
+         P 1 8 0 0 DQ_OEN VSS\n\
+         P 1 11 0 0 DQS_I VSS\n\
+         P 1 13 0 0 DQS_OEN VSS\n\
+         P 1 18 0 0 CMD_I VSS\n\
+         P 0 9 0 0 DQ_PCLK VCC\n\
+         P 0 14 0 0 DQS_PCLK VCC\n\
+         P 0 19 0 0 CMD_PCLK VCC\n\
+         P 0 16 0 0 DLL_CLKIN VCC\n\
+         P 15 18 0 0 CMD_I DQS_RBURST\n\
+         P 17 18 0 0 CMD_I DLL_LOCK\n\
+         P 10 18 1 0 CMD_I DQ_Q2\n\
+         PIN H11 0 0 IOBA\n\
+         PIN G5 1 0 IOBA\n\
+         PIN G2 2 0 IOBA\n\
+         PIN G3 2 0 IOBB\n\
+         PIN R4 3 0 IOBA\n\
+         PIN J5 3 1 IOBA\n",
+    )
+    .unwrap();
+    let g5_bel = db.pin_bel("G5").unwrap();
+    let g2_bel = db.pin_bel("G2").unwrap();
+    let j5_bel = db.pin_bel("J5").unwrap();
+    db.dqs_groups
+        .insert(5, siloom_physdb::TileCoord { x: 2, y: 0 });
+    db.dqs_pads.insert(g5_bel, (5, false));
+    db.dqs_pads.insert(g2_bel, (5, true));
+    db.dqs_pads.insert(j5_bel, (6, true));
+
+    let mut nl = Netlist::new("top");
+    let n_clk_pad = nl.add_net("sys_clk");
+    let n_dq_pad = nl.add_net("DDR3_DQ");
+    let n_dqs_pad = nl.add_net("DDR3_DQS");
+    let n_cmd_pad = nl.add_net("DDR3_nRAS");
+    nl.top_ports.push(siloom_ir::TopPort {
+        name: "sys_clk".into(),
+        dir: PortDir::Input,
+        bits: vec![Signal::Net(n_clk_pad)],
+    });
+    nl.top_ports.push(siloom_ir::TopPort {
+        name: "DDR3_DQ".into(),
+        dir: PortDir::Inout,
+        bits: vec![Signal::Net(n_dq_pad)],
+    });
+    nl.top_ports.push(siloom_ir::TopPort {
+        name: "DDR3_DQS".into(),
+        dir: PortDir::Inout,
+        bits: vec![Signal::Net(n_dqs_pad)],
+    });
+    nl.top_ports.push(siloom_ir::TopPort {
+        name: "DDR3_nRAS".into(),
+        dir: PortDir::Output,
+        bits: vec![Signal::Net(n_cmd_pad)],
+    });
+
+    let n_clk_in = nl.add_net("clk_in");
+    let n_fclk = nl.add_net("fclk");
+    let n_pclk = nl.add_net("pclk");
+    let n_dllstep0 = nl.add_net("dllstep0");
+    let n_dqsr = nl.add_net("clk_dqsr");
+    let n_dqsw = nl.add_net("clk_dqsw");
+    let n_dqsw270 = nl.add_net("clk_dqsw270");
+    let n_wpt0 = nl.add_net("wpt0");
+    let n_rpt0 = nl.add_net("rpt0");
+    let n_dq_o = nl.add_net("dq_o");
+    let n_dq_oe = nl.add_net("dq_oe");
+    let n_dq_i = nl.add_net("dq_i");
+    let n_dqs_o = nl.add_net("dqs_o");
+    let n_dqs_oe = nl.add_net("dqs_oe");
+    let n_rburst = nl.add_net("rburst");
+
+    let ib_clk = nl.add_cell("ib_clk", "IBUF");
+    nl.connect(ib_clk, "I", PortDir::Input, n_clk_pad).unwrap();
+    nl.connect(ib_clk, "O", PortDir::Output, n_clk_in).unwrap();
+
+    let pll = nl.add_cell("pll/rpll_inst", "rPLL");
+    nl.connect(pll, "CLKIN", PortDir::Input, n_clk_in).unwrap();
+    nl.connect(pll, "CLKOUT", PortDir::Output, n_fclk).unwrap();
+    nl.connect(pll, "CLKOUTD", PortDir::Output, n_pclk).unwrap();
+
+    let dll = nl.add_cell("u_dll", "DLL");
+    nl.cells[dll.0 as usize]
+        .params
+        .insert("SCAL_EN".into(), "true".into());
+    nl.cells[dll.0 as usize]
+        .params
+        .insert("CODESCAL".into(), "101".into());
+    nl.connect(dll, "CLKIN", PortDir::Input, n_fclk).unwrap();
+    nl.connect_signal(
+        dll,
+        "RESET",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+    nl.connect_signal(
+        dll,
+        "STOP",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+    nl.connect_signal(
+        dll,
+        "UPDNCNTL",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+    nl.connect(dll, "STEP[0]", PortDir::Output, n_dllstep0)
+        .unwrap();
+    for bit in 1..8usize {
+        let s = nl.add_net(format!("dllstep{bit}"));
+        nl.connect(dll, &format!("STEP[{bit}]"), PortDir::Output, s)
+            .unwrap();
+    }
+
+    let dqs = nl.add_cell("u_dqs", "DQS");
+    nl.cells[dqs.0 as usize]
+        .params
+        .insert("DQS_MODE".into(), "X4".into());
+    nl.cells[dqs.0 as usize]
+        .params
+        .insert("HWL".into(), "false".into());
+    nl.connect(dqs, "FCLK", PortDir::Input, n_fclk).unwrap();
+    nl.connect(dqs, "PCLK", PortDir::Input, n_pclk).unwrap();
+    nl.connect(dqs, "DQSIN", PortDir::Input, n_dqs_pad).unwrap();
+    nl.connect_signal(
+        dqs,
+        "RESET",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+    nl.connect_signal(
+        dqs,
+        "HOLD",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+    nl.connect(dqs, "DLLSTEP[0]", PortDir::Input, n_dllstep0)
+        .unwrap();
+    for bit in 1..8usize {
+        let s = nl
+            .nets
+            .iter()
+            .find(|n| n.hier_name == format!("dllstep{bit}"))
+            .unwrap()
+            .id;
+        nl.connect(dqs, &format!("DLLSTEP[{bit}]"), PortDir::Input, s)
+            .unwrap();
+    }
+    nl.connect(dqs, "DQSR90", PortDir::Output, n_dqsr).unwrap();
+    nl.connect(dqs, "DQSW0", PortDir::Output, n_dqsw).unwrap();
+    nl.connect(dqs, "DQSW270", PortDir::Output, n_dqsw270)
+        .unwrap();
+    nl.connect(dqs, "WPOINT[0]", PortDir::Output, n_wpt0)
+        .unwrap();
+    nl.connect(dqs, "RPOINT[0]", PortDir::Output, n_rpt0)
+        .unwrap();
+    let n_wpt1 = nl.add_net("wpt1");
+    let n_wpt2 = nl.add_net("wpt2");
+    let n_rpt1 = nl.add_net("rpt1");
+    let n_rpt2 = nl.add_net("rpt2");
+    nl.connect(dqs, "WPOINT[1]", PortDir::Output, n_wpt1)
+        .unwrap();
+    nl.connect(dqs, "WPOINT[2]", PortDir::Output, n_wpt2)
+        .unwrap();
+    nl.connect(dqs, "RPOINT[1]", PortDir::Output, n_rpt1)
+        .unwrap();
+    nl.connect(dqs, "RPOINT[2]", PortDir::Output, n_rpt2)
+        .unwrap();
+    nl.connect(dqs, "RBURST", PortDir::Output, n_rburst)
+        .unwrap();
+
+    let iob_dq = nl.add_cell("iob_dq", "IOBUF");
+    nl.connect(iob_dq, "IO", PortDir::Inout, n_dq_pad).unwrap();
+    nl.connect(iob_dq, "I", PortDir::Input, n_dq_o).unwrap();
+    nl.connect(iob_dq, "OEN", PortDir::Input, n_dq_oe).unwrap();
+    nl.connect(iob_dq, "O", PortDir::Output, n_dq_i).unwrap();
+
+    let oser_dq = nl.add_cell("u_oser_dq", "OSER8_MEM");
+    nl.cells[oser_dq.0 as usize]
+        .params
+        .insert("TCLK_SOURCE".into(), "DQSW270".into());
+    nl.connect(oser_dq, "PCLK", PortDir::Input, n_pclk).unwrap();
+    nl.connect(oser_dq, "FCLK", PortDir::Input, n_fclk).unwrap();
+    nl.connect(oser_dq, "TCLK", PortDir::Input, n_dqsw270)
+        .unwrap();
+    nl.connect_signal(
+        oser_dq,
+        "D0",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+    nl.connect_signal(
+        oser_dq,
+        "RESET",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+    nl.connect(oser_dq, "Q0", PortDir::Output, n_dq_o).unwrap();
+    nl.connect(oser_dq, "Q1", PortDir::Output, n_dq_oe).unwrap();
+
+    let ides_dq = nl.add_cell("u_ides_dq", "IDES8_MEM");
+    nl.connect(ides_dq, "D", PortDir::Input, n_dq_i).unwrap();
+    nl.connect(ides_dq, "PCLK", PortDir::Input, n_pclk).unwrap();
+    nl.connect(ides_dq, "FCLK", PortDir::Input, n_fclk).unwrap();
+    nl.connect(ides_dq, "ICLK", PortDir::Input, n_dqsr).unwrap();
+    nl.connect(ides_dq, "WADDR[0]", PortDir::Input, n_wpt0)
+        .unwrap();
+    nl.connect(ides_dq, "WADDR[1]", PortDir::Input, n_wpt1)
+        .unwrap();
+    nl.connect(ides_dq, "WADDR[2]", PortDir::Input, n_wpt2)
+        .unwrap();
+    nl.connect(ides_dq, "RADDR[0]", PortDir::Input, n_rpt0)
+        .unwrap();
+    nl.connect(ides_dq, "RADDR[1]", PortDir::Input, n_rpt1)
+        .unwrap();
+    nl.connect(ides_dq, "RADDR[2]", PortDir::Input, n_rpt2)
+        .unwrap();
+    nl.connect_signal(
+        ides_dq,
+        "RESET",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+
+    let iob_dqs = nl.add_cell("iob_dqs", "IOBUF");
+    nl.connect(iob_dqs, "IO", PortDir::Inout, n_dqs_pad)
+        .unwrap();
+    nl.connect(iob_dqs, "I", PortDir::Input, n_dqs_o).unwrap();
+    nl.connect(iob_dqs, "OEN", PortDir::Input, n_dqs_oe)
+        .unwrap();
+
+    let oser_dqs = nl.add_cell("u_oser_dqs", "OSER8_MEM");
+    nl.connect(oser_dqs, "PCLK", PortDir::Input, n_pclk)
+        .unwrap();
+    nl.connect(oser_dqs, "FCLK", PortDir::Input, n_fclk)
+        .unwrap();
+    nl.connect(oser_dqs, "TCLK", PortDir::Input, n_dqsw)
+        .unwrap();
+    nl.connect_signal(
+        oser_dqs,
+        "D0",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+    nl.connect_signal(
+        oser_dqs,
+        "RESET",
+        PortDir::Input,
+        Signal::Const(siloom_ir::ConstBit::Zero),
+    )
+    .unwrap();
+    nl.connect(oser_dqs, "Q0", PortDir::Output, n_dqs_o)
+        .unwrap();
+    nl.connect(oser_dqs, "Q1", PortDir::Output, n_dqs_oe)
+        .unwrap();
+
+    let ob_cmd = nl.add_cell("ob_cmd", "OBUF");
+    nl.connect(ob_cmd, "I", PortDir::Input, n_rburst).unwrap();
+    nl.connect(ob_cmd, "O", PortDir::Output, n_cmd_pad).unwrap();
+
+    let cst = GowinCst::parse(
+        "IO_LOC \"sys_clk\" H11;\n\
+         IO_LOC \"DDR3_DQ\" G5;\n\
+         IO_PORT \"DDR3_DQ\" IO_TYPE=SSTL15 PULL_MODE=NONE DRIVE=8 VREF=INTERNAL BANK_VCCIO=1.5;\n\
+         IO_LOC \"DDR3_DQS\" G2,G3;\n\
+         IO_PORT \"DDR3_DQS\" IO_TYPE=SSTL15D PULL_MODE=NONE DRIVE=8 BANK_VCCIO=1.5;\n\
+         IO_LOC \"DDR3_nRAS\" R4;\n\
+         IO_PORT \"DDR3_nRAS\" IO_TYPE=SSTL15 PULL_MODE=NONE DRIVE=8 BANK_VCCIO=1.5;\n\
+         INS_LOC \"pll/rpll_inst\" PLL_L[0];\n",
+    )
+    .unwrap();
+
+    let packer = GowinPacker {
+        device: &db,
+        cst: &cst,
+    };
+    let packed = packer.pack(&nl, &db).unwrap();
+    let arch = GowinArch::default();
+    let res = siloom_flow::place_route_and_refine(
+        &db,
+        &arch,
+        packed,
+        gowin_tech_library(),
+        &siloom_sta::SdcConstraints::default(),
+        siloom_flow::Effort::Fast,
+        1,
+    )
+    .unwrap();
+    let json_str = GowinEmitter { device: &db }
+        .emit_config(&db, &res.packed, &res.pr)
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    let cells = &doc["modules"]["top"]["cells"];
+
+    assert_eq!(
+        cells["pll/rpll_inst"]["attributes"]["NEXTPNR_BEL"],
+        "X0Y0/PLL"
+    );
+    assert_eq!(cells["u_dll"]["attributes"]["NEXTPNR_BEL"], "X3Y0/DLL");
+    assert_eq!(cells["u_dqs"]["attributes"]["NEXTPNR_BEL"], "X2Y0/DQS");
+    assert_eq!(
+        cells["u_oser_dq"]["attributes"]["NEXTPNR_BEL"],
+        "X1Y0/IOLOGICAO"
+    );
+    assert_eq!(
+        cells["u_ides_dq"]["attributes"]["NEXTPNR_BEL"],
+        "X1Y0/IOLOGICAI"
+    );
+    assert_eq!(cells["u_oser_dq"]["parameters"]["OUTMODE"], "MODDRX4");
+    assert_eq!(cells["u_ides_dq"]["parameters"]["INMODE"], "MIDDRX4");
+    assert_eq!(
+        cells["u_oser_dq"]["attributes"]["IOLOGIC_FCLK"],
+        "HCLK_OUT0"
+    );
+    assert_eq!(
+        cells["u_ides_dq"]["attributes"]["IOLOGIC_FCLK"],
+        "HCLK_OUT0"
+    );
+    // Companion B-slot IOLOGIC_DUMMY cells must be materialized and locked.
+    assert_eq!(
+        cells["u_oser_dq$aux"]["attributes"]["NEXTPNR_BEL"],
+        "X1Y0/IOLOGICBO"
+    );
+    assert_eq!(cells["u_oser_dq$aux"]["parameters"]["OUTMODE"], "DDRENABLE");
+    assert_eq!(
+        cells["u_oser_dq$aux"]["attributes"]["MAIN_CELL"],
+        "u_oser_dq"
+    );
+    assert_eq!(
+        cells["u_ides_dq$aux"]["attributes"]["NEXTPNR_BEL"],
+        "X1Y0/IOLOGICBI"
+    );
+    assert_eq!(cells["u_ides_dq$aux"]["parameters"]["INMODE"], "DDRENABLE");
+    // Differential IO_LOC must emit both P (IOBA) and N (IOBB) with parameters.DIFF/DIFF_TYPE.
+    assert_eq!(cells["iob_dqs"]["parameters"]["DIFF"], "P");
+    assert_eq!(cells["iob_dqs"]["parameters"]["DIFF_TYPE"], "ELVDS_IOBUF");
+    assert_eq!(cells["iob_dqs$diff_n"]["parameters"]["DIFF"], "N");
+    assert_eq!(
+        cells["iob_dqs$diff_n"]["parameters"]["DIFF_TYPE"],
+        "ELVDS_IOBUF"
+    );
+    assert_eq!(
+        cells["iob_dqs$diff_n"]["attributes"]["NEXTPNR_BEL"],
+        "X2Y0/IOBB"
+    );
+    assert_eq!(cells["iob_dq"]["attributes"]["VREF"], "INTERNAL");
+}
+
+#[test]
+fn ddr3_phy_negative_fail_closed_checks() {
+    // 1. Duplicate INS_LOC in CST must be rejected.
+    assert!(
+        GowinCst::parse("INS_LOC \"u_pll\" PLL_L[0];\nINS_LOC \"u_pll\" PLL_R[0];\n").is_err(),
+        "duplicate INS_LOC must fail CST parsing"
+    );
+
+    // Minimal device with two DQS lanes (lane 5 at (2,0) with G2=DQS5, G5=DQ5;
+    // lane 6 at (3,1) with J5=DQS6) + bottom_io strap tile at (1,1).
+    let mut db = GowinDevice::from_gwdb(
+        "DEVICE GW2A-18C GW2A-LV18PG256C8/I7 PBGA256 C8/I7 4 2 18 16 8\n\
+         W 0 0 X0Y0/VCC\n\
+         W 0 0 X0Y0/VSS\n\
+         W 0 0 X0Y0/GSRI\n\
+         W 1 0 X1Y0/DQ_I\n\
+         W 1 0 X1Y0/DQ_O\n\
+         W 1 0 X1Y0/DQ_OEN\n\
+         W 1 0 X1Y0/DQ_PCLK\n\
+         W 1 0 X1Y0/DQ_FCLK\n\
+         W 2 0 X2Y0/DQS5_I\n\
+         W 2 0 X2Y0/DQS5_O\n\
+         W 2 0 X2Y0/DQS5_OEN\n\
+         W 2 0 X2Y0/DQS5_PCLK\n\
+         W 3 1 X3Y1/DQS6_O\n\
+         W 3 1 X3Y1/DQS6_PCLK\n\
+         W 0 1 X0Y1/LUT_I0\n\
+         W 0 1 X0Y1/LUT_F\n\
+         W 1 1 X1Y1/BOT_I\n\
+         W 1 1 X1Y1/BOT_PCLK\n\
+         B 0 0 900 VCC VCC V=0\n\
+         B 0 0 901 GND GND G=1\n\
+         B 0 0 902 GSR GSR GSRI=2\n\
+         B 1 0 0 IOB IOBA I=3 O=4 OEN=5\n\
+         B 1 0 288 IOLOGICO IOLOGICAO PCLK=6 FCLK=7 D0=1 RESET=1 Q0=3 Q1=5\n\
+         B 1 0 289 IOLOGICI IOLOGICAI PCLK=6 FCLK=7 D=4 RESET=1 Q2=1\n\
+         B 1 0 290 IOLOGICO IOLOGICBO PCLK=6 RESET=1\n\
+         B 1 0 291 IOLOGICI IOLOGICBI PCLK=6 RESET=1\n\
+         B 2 0 0 IOB IOBA I=8 O=9 OEN=10\n\
+         B 2 0 1 IOB IOBB\n\
+         B 2 0 292 DQS DQS PCLK=11 RESET=1 HOLD=1\n\
+         B 3 1 0 IOB IOBA O=12\n\
+         B 3 1 292 DQS DQS PCLK=13 RESET=1 HOLD=1\n\
+         B 0 1 0 LUT4 LUT0 I0=14 F=15\n\
+         B 1 1 0 IOB IOBA I=16\n\
+         B 1 1 288 IOLOGICO IOLOGICAO PCLK=17 D0=1 RESET=1 Q0=16\n\
+         P 0 2 0 0 GSRI VCC\n\
+         P 1 6 0 0 DQ_PCLK VSS\n\
+         P 1 11 0 0 DQS5_PCLK VSS\n\
+         P 1 13 0 0 DQS6_PCLK VSS\n\
+         P 1 14 0 0 LUT_I0 VSS\n\
+         P 1 17 0 0 BOT_PCLK VSS\n\
+         P 1 3 0 0 DQ_I VSS\n\
+         P 1 5 0 0 DQ_OEN VSS\n\
+         PIN G5 1 0 IOBA\n\
+         PIN G2 2 0 IOBA\n\
+         PIN G3 2 0 IOBB\n\
+         PIN J5 3 1 IOBA\n\
+         PIN B1 1 1 IOBA\n",
+    )
+    .unwrap();
+    let g5 = db.pin_bel("G5").unwrap();
+    let g2 = db.pin_bel("G2").unwrap();
+    let j5 = db.pin_bel("J5").unwrap();
+    db.dqs_groups
+        .insert(5, siloom_physdb::TileCoord { x: 2, y: 0 });
+    db.dqs_groups
+        .insert(6, siloom_physdb::TileCoord { x: 3, y: 1 });
+    db.dqs_pads.insert(g5, (5, false));
+    db.dqs_pads.insert(g2, (5, true));
+    db.dqs_pads.insert(j5, (6, true));
+    db.bottom_io_tiles
+        .insert(siloom_physdb::TileCoord { x: 1, y: 1 });
+
+    // 2. Nonexistent differential N pin must fail closed.
+    {
+        let mut nl = Netlist::new("top");
+        let n_o = nl.add_net("o");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "o".into(),
+            dir: PortDir::Output,
+            bits: vec![Signal::Net(n_o)],
+        });
+        let ob = nl.add_cell("ob", "OBUF");
+        nl.connect_signal(
+            ob,
+            "I",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        nl.connect(ob, "O", PortDir::Output, n_o).unwrap();
+        let cst = GowinCst::parse("IO_LOC \"o\" G2,NOT_A_PIN;\n").unwrap();
+        let err = GowinPacker {
+            device: &db,
+            cst: &cst,
+        }
+        .pack(&nl, &db)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("NOT_A_PIN"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // 3. Mismatched differential mate (G2,G5) must fail closed.
+    {
+        let mut nl = Netlist::new("top");
+        let n_o = nl.add_net("o");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "o".into(),
+            dir: PortDir::Output,
+            bits: vec![Signal::Net(n_o)],
+        });
+        let ob = nl.add_cell("ob", "OBUF");
+        nl.connect_signal(
+            ob,
+            "I",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        nl.connect(ob, "O", PortDir::Output, n_o).unwrap();
+        let cst = GowinCst::parse("IO_LOC \"o\" G2,G5;\n").unwrap();
+        let err = GowinPacker {
+            device: &db,
+            cst: &cst,
+        }
+        .pack(&nl, &db)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("IOBA/IOBB"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // 4. Non-strobe DQ5 pad (G5) driving DQS.DQSIN must fail closed.
+    {
+        let mut nl = Netlist::new("top");
+        let n_pad = nl.add_net("dqs_pad");
+        let n_in = nl.add_net("dqs_in");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "dqs_pad".into(),
+            dir: PortDir::Input,
+            bits: vec![Signal::Net(n_pad)],
+        });
+        let ib = nl.add_cell("ib", "IBUF");
+        nl.connect(ib, "I", PortDir::Input, n_pad).unwrap();
+        nl.connect(ib, "O", PortDir::Output, n_in).unwrap();
+        let n_fclk = nl.add_net("fclk");
+        let dqs = nl.add_cell("u_dqs", "DQS");
+        nl.cells[dqs.0 as usize]
+            .params
+            .insert("DQS_MODE".into(), "X4".into());
+        nl.connect(dqs, "FCLK", PortDir::Input, n_fclk).unwrap();
+        nl.connect(dqs, "DQSIN", PortDir::Input, n_in).unwrap();
+        nl.connect_signal(
+            dqs,
+            "PCLK",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        nl.connect_signal(
+            dqs,
+            "RESET",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        let cst = GowinCst::parse("IO_LOC \"dqs_pad\" G5;\n").unwrap();
+        let err = GowinPacker {
+            device: &db,
+            cst: &cst,
+        }
+        .pack(&nl, &db)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not a DQS5 strobe pad"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // 5. Cross-lane DQS (J5 = DQS6 feeding lane-5 IDES8_MEM on G5 = DQ5) must fail closed.
+    {
+        let mut nl = Netlist::new("top");
+        let n_dqs_pad = nl.add_net("dqs6");
+        let n_dqs_in = nl.add_net("dqs6_in");
+        let n_dq_pad = nl.add_net("dq5");
+        let n_dq_in = nl.add_net("dq5_in");
+        let n_dqsr = nl.add_net("dqsr6");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "dqs6".into(),
+            dir: PortDir::Input,
+            bits: vec![Signal::Net(n_dqs_pad)],
+        });
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "dq5".into(),
+            dir: PortDir::Input,
+            bits: vec![Signal::Net(n_dq_pad)],
+        });
+        let ib_dqs = nl.add_cell("ib_dqs", "IBUF");
+        nl.connect(ib_dqs, "I", PortDir::Input, n_dqs_pad).unwrap();
+        nl.connect(ib_dqs, "O", PortDir::Output, n_dqs_in).unwrap();
+        let n_fclk = nl.add_net("fclk");
+        let dll = nl.add_cell("u_dll", "DLL");
+        let mut steps = Vec::new();
+        for bit in 0..8usize {
+            let s = nl.add_net(format!("step{bit}"));
+            nl.connect(dll, &format!("STEP{bit}"), PortDir::Output, s)
+                .unwrap();
+            steps.push(s);
+        }
+        let dqs = nl.add_cell("u_dqs6", "DQS");
+        nl.cells[dqs.0 as usize]
+            .params
+            .insert("DQS_MODE".into(), "X4".into());
+        nl.connect(dqs, "FCLK", PortDir::Input, n_fclk).unwrap();
+        nl.connect(dqs, "DQSIN", PortDir::Input, n_dqs_in).unwrap();
+        nl.connect(dqs, "DQSR90", PortDir::Output, n_dqsr).unwrap();
+        for (bit, &s) in steps.iter().enumerate() {
+            nl.connect(dqs, &format!("DLLSTEP{bit}"), PortDir::Input, s)
+                .unwrap();
+        }
+        nl.connect_signal(
+            dqs,
+            "PCLK",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        nl.connect_signal(
+            dqs,
+            "RESET",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        let ib_dq = nl.add_cell("ib_dq", "IBUF");
+        nl.connect(ib_dq, "I", PortDir::Input, n_dq_pad).unwrap();
+        nl.connect(ib_dq, "O", PortDir::Output, n_dq_in).unwrap();
+        let ides = nl.add_cell("u_ides5", "IDES8_MEM");
+        nl.connect(ides, "D", PortDir::Input, n_dq_in).unwrap();
+        nl.connect(ides, "FCLK", PortDir::Input, n_fclk).unwrap();
+        nl.connect(ides, "ICLK", PortDir::Input, n_dqsr).unwrap();
+        nl.connect_signal(
+            ides,
+            "PCLK",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        nl.connect_signal(
+            ides,
+            "RESET",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        let cst = GowinCst::parse("IO_LOC \"dqs6\" J5;\nIO_LOC \"dq5\" G5;\n").unwrap();
+        let err = GowinPacker {
+            device: &db,
+            cst: &cst,
+        }
+        .pack(&nl, &db)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cross-lane DQS"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // 6. Inverting OSER8.Q1 -> LUT1(INIT="01") -> IOBUF.OEN must fail closed.
+    {
+        let mut nl = Netlist::new("top");
+        let n_dq = nl.add_net("dq");
+        let n_q0 = nl.add_net("q0");
+        let n_q1 = nl.add_net("q1");
+        let n_oen = nl.add_net("oen");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "dq".into(),
+            dir: PortDir::Inout,
+            bits: vec![Signal::Net(n_dq)],
+        });
+        let iob = nl.add_cell("iob", "IOBUF");
+        nl.connect(iob, "IO", PortDir::Inout, n_dq).unwrap();
+        nl.connect(iob, "I", PortDir::Input, n_q0).unwrap();
+        nl.connect(iob, "OEN", PortDir::Input, n_oen).unwrap();
+        let inv = nl.add_cell("inv_oen", "LUT1");
+        nl.cells[inv.0 as usize]
+            .params
+            .insert("INIT".into(), "01".into());
+        nl.connect(inv, "I0", PortDir::Input, n_q1).unwrap();
+        nl.connect(inv, "F", PortDir::Output, n_oen).unwrap();
+        let n_fclk = nl.add_net("fclk");
+        let oser = nl.add_cell("u_oser", "OSER8");
+        nl.connect(oser, "FCLK", PortDir::Input, n_fclk).unwrap();
+        nl.connect(oser, "Q0", PortDir::Output, n_q0).unwrap();
+        nl.connect(oser, "Q1", PortDir::Output, n_q1).unwrap();
+        nl.connect_signal(
+            oser,
+            "PCLK",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        let cst = GowinCst::parse("IO_LOC \"dq\" G5;\n").unwrap();
+        let err = GowinPacker {
+            device: &db,
+            cst: &cst,
+        }
+        .pack(&nl, &db)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("polarity-inverting"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // 7. Unresolved INS_LOC (nonexistent cell) must fail closed.
+    {
+        let nl = Netlist::new("top");
+        let cst = GowinCst::parse("INS_LOC \"no.such.cell\" R999C999;\n").unwrap();
+        let err = GowinPacker {
+            device: &db,
+            cst: &cst,
+        }
+        .pack(&nl, &db)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("matched no cell"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // 8. INS_LOC PLL_L[0] applied to a LUT4 must fail closed.
+    {
+        let mut nl = Netlist::new("top");
+        let lut = nl.add_cell("my_lut", "LUT1");
+        nl.cells[lut.0 as usize]
+            .params
+            .insert("INIT".into(), "10".into());
+        nl.connect_signal(
+            lut,
+            "I0",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        let cst = GowinCst::parse("INS_LOC \"my_lut\" PLL_L[0];\n").unwrap();
+        let err = GowinPacker {
+            device: &db,
+            cst: &cst,
+        }
+        .pack(&nl, &db)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be placed at `PLL_L[0]`"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // 9. GW1N bottom-edge OSER8 on a bottom_io strap tile must fail closed.
+    {
+        let mut nl = Netlist::new("top");
+        let n_o = nl.add_net("o");
+        let n_q0 = nl.add_net("q0");
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: "o".into(),
+            dir: PortDir::Output,
+            bits: vec![Signal::Net(n_o)],
+        });
+        let ob = nl.add_cell("ob", "OBUF");
+        nl.connect(ob, "I", PortDir::Input, n_q0).unwrap();
+        nl.connect(ob, "O", PortDir::Output, n_o).unwrap();
+        let n_fclk = nl.add_net("fclk");
+        let oser = nl.add_cell("u_oser_bot", "OSER8");
+        nl.connect(oser, "FCLK", PortDir::Input, n_fclk).unwrap();
+        nl.connect(oser, "Q0", PortDir::Output, n_q0).unwrap();
+        nl.connect_signal(
+            oser,
+            "PCLK",
+            PortDir::Input,
+            Signal::Const(siloom_ir::ConstBit::Zero),
+        )
+        .unwrap();
+        let cst = GowinCst::parse("IO_LOC \"o\" B1;\n").unwrap();
+        let err = GowinPacker {
+            device: &db,
+            cst: &cst,
+        }
+        .pack(&nl, &db)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("BOTTOM_IO_PORT"),
+            "unexpected err: {err}"
+        );
+    }
+}
+
+#[test]
+fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
+    use siloom_physdb::Arch;
+    let arch = GowinArch::default();
+    let push_top_port = |nl: &mut Netlist, name: &str, dir: PortDir, net: siloom_ir::NetId| {
+        nl.top_ports.push(siloom_ir::TopPort {
+            name: name.into(),
+            dir,
+            bits: vec![siloom_ir::Signal::Net(net)],
+        });
+    };
+
+    // 1. STA timing endpoints include IOLOGIC, DLL, and DQS.
+    let mut ep_nl = Netlist::new("ep_check");
+    for kind in ["OSER8", "IDES8", "OSER8_MEM", "IDES8_MEM", "DLL", "DQS"] {
+        let cid = ep_nl.add_cell(format!("u_{kind}"), kind);
+        assert!(
+            arch.is_timing_endpoint(&ep_nl, &ep_nl.cells[cid.0 as usize]),
+            "{kind} must be a timing endpoint"
+        );
+    }
+
+    // 2. DLL corner locking, DLL_CLKSEL emission, invalid CODESCAL, and cross-corner rejection.
+    let mut db_2corner = GowinDevice::from_gwdb(
+        "DEVICE GW2A-18C GW2A-LV18PG256C8/I7 PBGA256 C8/I7 6 6 20 14 2\n\
+         W 0 0 X0Y0/CLK0\nW 0 0 X0Y0/F0\nW 0 0 X0Y0/LSR0\n\
+         W 5 5 X5Y5/CLK0\nW 5 5 X5Y5/F0\nW 5 5 X5Y5/LSR0\n\
+         W 0 1 X0Y1/PCLK\nW 0 1 X0Y1/PAD_S0\nW 0 1 X0Y1/O_S0\n\
+         W 5 4 X5Y4/PCLK\nW 5 4 X5Y4/PAD_S1\nW 5 4 X5Y4/O_S1\n\
+         W 2 2 X2Y2/A0\nW 2 2 X2Y2/F0\nW 2 2 X2Y2/A1\nW 2 2 X2Y2/F1\n\
+         W 1 1 X1Y1/I0\nW 1 1 X1Y1/F0\nW 1 1 X1Y1/I1\nW 1 1 X1Y1/F1\n\
+         B 0 0 293 DLL DLL CLKIN=0 STEP0=1 RESET=2\n\
+         B 5 5 293 DLL DLL CLKIN=3 STEP0=4 RESET=5\n\
+         B 0 1 292 DQS DQS PCLK=6\n\
+         B 0 1 0 IOB IOBA O=8\n\
+         B 0 1 1 IOB IOBB O=8\n\
+         B 5 4 292 DQS DQS PCLK=9\n\
+         B 5 4 0 IOB IOBA O=11\n\
+         B 5 4 1 IOB IOBB O=11\n\
+         B 2 2 0 LUT4 LUT0 I0=12 F=13\n\
+         B 2 2 1 LUT4 LUT1 I0=14 F=15\n\
+         B 1 1 0 LUT4 LUT0 I0=16 F=17\n\
+         B 1 1 1 LUT4 LUT1 I0=18 F=19\n\
+         B 0 0 900 VCC VCC V=0\n\
+         B 0 0 901 GND GND G=2\n\
+         P 0 1 0 0 F0 CLK0\n\
+         P 3 4 5 5 F0 CLK0\n\
+         PIN A1 0 1 IOBA\nPIN A2 0 1 IOBB\nPIN B1 5 4 IOBA\nPIN B2 5 4 IOBB\n",
+    )
+    .unwrap();
+    db_2corner
+        .dqs_groups
+        .insert(0, siloom_physdb::TileCoord { x: 0, y: 1 });
+    db_2corner
+        .dqs_groups
+        .insert(1, siloom_physdb::TileCoord { x: 5, y: 4 });
+    db_2corner.dqs_pads.insert(BelId(3), (0, true));
+    db_2corner.dqs_pads.insert(BelId(6), (1, true));
+
+    // Cross-corner DLL -> 2 DQS lanes belonging to opposite corners must fail closed.
+    {
+        let mut nl = Netlist::new("cross_corner_dll");
+        let n_clk = nl.add_net("clk");
+        let n_fclk = nl.add_net("fclk");
+        let n_p0 = nl.add_net("p0");
+        let n_p1 = nl.add_net("p1");
+        let n_o0 = nl.add_net("o0");
+        let n_o1 = nl.add_net("o1");
+        push_top_port(&mut nl, "p0", PortDir::Input, n_p0);
+        push_top_port(&mut nl, "p1", PortDir::Input, n_p1);
+        let ib0 = nl.add_cell("ib0", "IBUF");
+        nl.connect(ib0, "I", PortDir::Input, n_p0).unwrap();
+        nl.connect(ib0, "O", PortDir::Output, n_o0).unwrap();
+        let ib1 = nl.add_cell("ib1", "IBUF");
+        nl.connect(ib1, "I", PortDir::Input, n_p1).unwrap();
+        nl.connect(ib1, "O", PortDir::Output, n_o1).unwrap();
+        let dll = nl.add_cell("u_dll", "DLL");
+        nl.connect(dll, "CLKIN", PortDir::Input, n_clk).unwrap();
+        let mut steps = Vec::new();
+        for bit in 0..8usize {
+            let s = nl.add_net(format!("step{bit}"));
+            nl.connect(dll, &format!("STEP{bit}"), PortDir::Output, s)
+                .unwrap();
+            steps.push(s);
+        }
+        for (name, o) in [("dqs0", n_o0), ("dqs1", n_o1)] {
+            let dqs = nl.add_cell(name, "DQS");
+            nl.cells[dqs.0 as usize]
+                .params
+                .insert("DQS_MODE".into(), "X4".into());
+            nl.connect(dqs, "FCLK", PortDir::Input, n_fclk).unwrap();
+            nl.connect(dqs, "DQSIN", PortDir::Input, o).unwrap();
+            for (bit, &s) in steps.iter().enumerate() {
+                nl.connect(dqs, &format!("DLLSTEP{bit}"), PortDir::Input, s)
+                    .unwrap();
+            }
+            nl.connect(dqs, "PCLK", PortDir::Input, n_clk).unwrap();
+        }
+        let cst = GowinCst::parse("IO_LOC \"p0\" A1;\nIO_LOC \"p1\" B1;\n").unwrap();
+        let err = GowinPacker {
+            device: &db_2corner,
+            cst: &cst,
+        }
+        .pack(&nl, &db_2corner)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("different DLL corners"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // Non-SYSCLK DLL_CLKSEL must fail closed.
+    {
+        let mut nl = Netlist::new("bad_dll_clksel");
+        let dll = nl.add_cell("u_dll", "DLL");
+        nl.cells[dll.0 as usize]
+            .attrs
+            .insert("DLL_CLKSEL".into(), "HECLK0".into());
+        let cst = GowinCst::default();
+        let err = GowinPacker {
+            device: &db_2corner,
+            cst: &cst,
+        }
+        .pack(&nl, &db_2corner)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("DLL_CLKSEL"),
+            "unexpected err: {err}"
+        );
+    }
+
+    // Invalid DLL CODESCAL and non-zero DQS RD_PNTR / FIFO_MODE_SEL must fail closed.
+    {
+        let mut nl = Netlist::new("bad_dll_codescal");
+        let dll = nl.add_cell("u_dll", "DLL");
+        nl.cells[dll.0 as usize]
+            .params
+            .insert("CODESCAL".into(), "999".into());
+        let cst = GowinCst::default();
+        let err = GowinPacker {
+            device: &db_2corner,
+            cst: &cst,
+        }
+        .pack(&nl, &db_2corner)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("CODESCAL"),
+            "unexpected err: {err}"
+        );
+    }
+    {
+        let mut nl = Netlist::new("bad_dqs_rd_pntr");
+        let n_p0 = nl.add_net("p0");
+        let n_o0 = nl.add_net("o0");
+        push_top_port(&mut nl, "p0", PortDir::Input, n_p0);
+        let ib0 = nl.add_cell("ib0", "IBUF");
+        nl.connect(ib0, "I", PortDir::Input, n_p0).unwrap();
+        nl.connect(ib0, "O", PortDir::Output, n_o0).unwrap();
+        let dqs = nl.add_cell("u_dqs", "DQS");
+        nl.cells[dqs.0 as usize]
+            .params
+            .insert("DQS_MODE".into(), "X4".into());
+        nl.cells[dqs.0 as usize]
+            .params
+            .insert("RD_PNTR".into(), "001".into());
+        nl.connect(dqs, "DQSIN", PortDir::Input, n_o0).unwrap();
+        let cst = GowinCst::parse("IO_LOC \"p0\" A1;\n").unwrap();
+        let err = GowinPacker {
+            device: &db_2corner,
+            cst: &cst,
+        }
+        .pack(&nl, &db_2corner)
+        .unwrap_err();
+        assert!(err.to_string().contains("RD_PNTR"), "unexpected err: {err}");
+    }
+
+    // 3. INS_LOC R<r>C<c>[slice][AB] targets exact LUT BEL; bare R<r>C<c> on multi-LUT tile fails closed.
+    {
+        let mut nl = Netlist::new("ins_loc_slice");
+        let n_a = nl.add_net("a");
+        let n_b = nl.add_net("b");
+        let lut = nl.add_cell("u_lut", "LUT1");
+        nl.cells[lut.0 as usize]
+            .params
+            .insert("INIT".into(), "10".into());
+        nl.connect(lut, "I0", PortDir::Input, n_a).unwrap();
+        nl.connect(lut, "F", PortDir::Output, n_b).unwrap();
+
+        let cst_exact = GowinCst::parse("INS_LOC \"u_lut\" R3C3[0][B];\n").unwrap();
+        let packed = GowinPacker {
+            device: &db_2corner,
+            cst: &cst_exact,
+        }
+        .pack(&nl, &db_2corner)
+        .expect("exact slice INS_LOC should succeed");
+        let lut_id = packed
+            .netlist
+            .cells
+            .iter()
+            .find(|c| c.hier_name == "u_lut")
+            .unwrap()
+            .id;
+        assert_eq!(db_2corner.bel_name(packed.fixed_bels[&lut_id]), "LUT1");
+
+        let cst_ambig = GowinCst::parse("INS_LOC \"u_lut\" R3C3;\n").unwrap();
+        assert!(
+            GowinPacker {
+                device: &db_2corner,
+                cst: &cst_ambig,
+            }
+            .pack(&nl, &db_2corner)
+            .is_err(),
+            "ambiguous bare R3C3 on 2-LUT tile must fail closed"
+        );
+    }
+
+    // 4. LVDS25 IO_PORT selects TLVDS_OBUF (not ELVDS_OBUF), and explicit TLVDS_OBUF packs cleanly.
+    {
+        let mut nl = Netlist::new("lvds_diff");
+        let n_i = nl.add_net("i");
+        let n_o = nl.add_net("lvds_o");
+        push_top_port(&mut nl, "lvds_o", PortDir::Output, n_o);
+        let ob = nl.add_cell("u_ob", "OBUF");
+        nl.connect(ob, "I", PortDir::Input, n_i).unwrap();
+        nl.connect(ob, "O", PortDir::Output, n_o).unwrap();
+        let cst = GowinCst::parse(
+            "IO_LOC \"lvds_o\" A1,A2;\n\
+             IO_PORT \"lvds_o\" IO_TYPE=LVDS25;\n",
+        )
+        .unwrap();
+        let packed = GowinPacker {
+            device: &db_2corner,
+            cst: &cst,
+        }
+        .pack(&nl, &db_2corner)
+        .expect("LVDS25 diff OBUF");
+        let p_cell = packed
+            .netlist
+            .cells
+            .iter()
+            .find(|c| c.hier_name == "u_ob")
+            .unwrap();
+        assert_eq!(
+            p_cell.params.get("DIFF_TYPE").map(String::as_str),
+            Some("TLVDS_OBUF")
+        );
+    }
+    {
+        let mut nl = Netlist::new("explicit_tlvds_obuf");
+        let n_i = nl.add_net("i");
+        let n_p = nl.add_net("tx_p");
+        let n_n = nl.add_net("tx_n");
+        push_top_port(&mut nl, "tx_p", PortDir::Output, n_p);
+        push_top_port(&mut nl, "tx_n", PortDir::Output, n_n);
+        let ob = nl.add_cell("u_tlvds", "TLVDS_OBUF");
+        nl.connect(ob, "I", PortDir::Input, n_i).unwrap();
+        nl.connect(ob, "O", PortDir::Output, n_p).unwrap();
+        nl.connect(ob, "OB", PortDir::Output, n_n).unwrap();
+        let cst = GowinCst::parse("IO_LOC \"tx_p\" A1;\nIO_LOC \"tx_n\" A2;\n").unwrap();
+        let packed = GowinPacker {
+            device: &db_2corner,
+            cst: &cst,
+        }
+        .pack(&nl, &db_2corner)
+        .expect("explicit TLVDS_OBUF");
+        let p_cell = packed
+            .netlist
+            .cells
+            .iter()
+            .find(|c| c.hier_name == "u_tlvds")
+            .unwrap();
+        assert_eq!(packed.netlist.interner.resolve(p_cell.kind), "OBUF");
+        assert_eq!(
+            p_cell.params.get("DIFF_TYPE").map(String::as_str),
+            Some("TLVDS_OBUF")
+        );
+    }
+
+    // 5. Absorbed Q1 -> identity-LUT -> IOB.OEN removes the orphan LUT cell from packed netlist.
+    {
+        let mut db_iol = GowinDevice::from_gwdb(
+            "DEVICE GW2A-18C GW2A-LV18PG256C8/I7 PBGA256 C8/I7 2 2 10 8 1\n\
+             W 1 0 X1Y0/PCLK\nW 1 0 X1Y0/FCLK\nW 1 0 X1Y0/HCLK0\nW 1 0 X1Y0/D0\n\
+             W 1 0 X1Y0/Q0\nW 1 0 X1Y0/Q1\nW 1 0 X1Y0/RST\nW 1 1 X1Y1/I0\nW 1 1 X1Y1/F0\nW 0 0 X0Y0/VCC\n\
+             B 1 0 0 IOB IOBA I=4 OEN=5\n\
+             B 1 0 288 IOLOGICO IOLOGICAO PCLK=0 FCLK=1 D0=3 Q0=4 Q1=5 RESET=6\n\
+             B 1 0 290 IOLOGICO IOLOGICBO PCLK=0 FCLK=1 RESET=6\n\
+             B 1 1 0 LUT4 LUT0 I0=7 F=8\n\
+             B 0 0 900 VCC VCC V=9\n\
+             B 0 0 901 GND GND G=6\n\
+             B 0 0 902 GSR GSR GSRI=9\n\
+             B 0 0 274 OSC OSC OSCOUT=0\n\
+             P 2 1 1 0 FCLKA HCLK_OUT0\n\
+             PIN A1 1 0 IOBA\n",
+        )
+        .unwrap();
+        db_iol.dqs_groups.clear();
+        let mut nl = Netlist::new("orphan_oen_lut");
+        let n_pad = nl.add_net("pad");
+        let n_q0 = nl.add_net("q0");
+        let n_q1 = nl.add_net("q1");
+        let n_oen = nl.add_net("oen");
+        let n_pclk = nl.add_net("pclk");
+        let n_fclk = nl.add_net("fclk");
+        let n_d0 = nl.add_net("d0");
+        push_top_port(&mut nl, "pad", PortDir::Output, n_pad);
+        let tbuf = nl.add_cell("u_tb", "TBUF");
+        nl.connect(tbuf, "I", PortDir::Input, n_q0).unwrap();
+        nl.connect(tbuf, "OEN", PortDir::Input, n_oen).unwrap();
+        nl.connect(tbuf, "O", PortDir::Output, n_pad).unwrap();
+        let id_lut = nl.add_cell("u_oen_buf", "LUT1");
+        nl.cells[id_lut.0 as usize]
+            .params
+            .insert("INIT".into(), "10".into());
+        nl.connect(id_lut, "I0", PortDir::Input, n_q1).unwrap();
+        nl.connect(id_lut, "F", PortDir::Output, n_oen).unwrap();
+        let oser = nl.add_cell("u_oser", "OSER8");
+        nl.connect(oser, "D0", PortDir::Input, n_d0).unwrap();
+        nl.connect(oser, "PCLK", PortDir::Input, n_pclk).unwrap();
+        nl.connect(oser, "FCLK", PortDir::Input, n_fclk).unwrap();
+        nl.connect(oser, "Q0", PortDir::Output, n_q0).unwrap();
+        nl.connect(oser, "Q1", PortDir::Output, n_q1).unwrap();
+        let cst = GowinCst::parse("IO_LOC \"pad\" A1;\n").unwrap();
+        let packed = GowinPacker {
+            device: &db_iol,
+            cst: &cst,
+        }
+        .pack(&nl, &db_iol)
+        .expect("pack with identity OEN buffer");
+        assert!(
+            !packed
+                .netlist
+                .cells
+                .iter()
+                .any(|c| c.hier_name == "u_oen_buf"),
+            "absorbed identity-buffer LUT must be compacted out of packed netlist"
+        );
+
+        // Locking u_oen_buf with INS_LOC must prevent silent deletion (fail closed).
+        let cst_locked =
+            GowinCst::parse("IO_LOC \"pad\" A1;\nINS_LOC \"u_oen_buf\" R2C2[0][A];\n").unwrap();
+        let err = GowinPacker {
+            device: &db_iol,
+            cst: &cst_locked,
+        }
+        .pack(&nl, &db_iol)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("INS_LOC"),
+            "locked OEN LUT must not be silently absorbed: {err}"
+        );
+    }
+
+    // 6. Explicit TLVDS_OBUF with extra fabric fanout on OB must fail closed;
+    //    SV elaboration with frontend OBUF wrappers unwraps cleanly.
+    {
+        let mut nl = Netlist::new("bad_tlvds_n_fanout");
+        let n_i = nl.add_net("i");
+        let n_p = nl.add_net("tx_p");
+        let n_n = nl.add_net("tx_n");
+        let n_f = nl.add_net("f");
+        push_top_port(&mut nl, "tx_p", PortDir::Output, n_p);
+        push_top_port(&mut nl, "tx_n", PortDir::Output, n_n);
+        let ob = nl.add_cell("u_tlvds", "TLVDS_OBUF");
+        nl.connect(ob, "I", PortDir::Input, n_i).unwrap();
+        nl.connect(ob, "O", PortDir::Output, n_p).unwrap();
+        nl.connect(ob, "OB", PortDir::Output, n_n).unwrap();
+        let spy = nl.add_cell("spy", "LUT1");
+        nl.cells[spy.0 as usize]
+            .params
+            .insert("INIT".into(), "10".into());
+        nl.connect(spy, "I0", PortDir::Input, n_n).unwrap();
+        nl.connect(spy, "F", PortDir::Output, n_f).unwrap();
+        let cst = GowinCst::parse("IO_LOC \"tx_p\" A1,A2;\n").unwrap();
+        let err = GowinPacker {
+            device: &db_2corner,
+            cst: &cst,
+        }
+        .pack(&nl, &db_2corner)
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("negative pad net"),
+            "unexpected err: {err}"
+        );
+    }
+    // Positive SV-to-pack test for explicit TLVDS_OBUF (unwraps frontend OBUF wrappers).
+    {
+        let sv = r#"
+            module tlvds_top (input wire d_in, output wire tx_p, output wire tx_n);
+                TLVDS_OBUF u_tx (.I(d_in), .O(tx_p), .OB(tx_n));
+            endmodule
+        "#;
+        let opts = siloom_frontend::FrontendOptions {
+            top: Some("tlvds_top".into()),
+            lib: crate::gowin_tech_library(),
+            io_buffers: Some(("IBUF".into(), "OBUF".into())),
+            iobuf_kind: Some("IOBUF".into()),
+            black_box_stubs: crate::gowin_primitive_stub_list()
+                .iter()
+                .map(|&(n, s)| (n.to_owned(), s.to_owned()))
+                .collect(),
+            explicit_io_pad_ports: crate::gowin_explicit_io_pad_ports(),
+            single_unit: true,
+            ..Default::default()
+        };
+        let nl = siloom_frontend::elaborate_sv_source("tlvds_top.sv", sv, &opts)
+            .expect("elaborate explicit TLVDS_OBUF SV");
+        let cst =
+            GowinCst::parse("IO_LOC \"d_in\" B1;\nIO_LOC \"tx_p\" A1;\nIO_LOC \"tx_n\" A2;\n")
+                .unwrap();
+        let packed = GowinPacker {
+            device: &db_2corner,
+            cst: &cst,
+        }
+        .pack(&nl, &db_2corner)
+        .expect("pack explicit TLVDS_OBUF elaborated from SV");
+        let p_cell = packed
+            .netlist
+            .cells
+            .iter()
+            .find(|c| c.hier_name.ends_with("u_tx"))
+            .expect("u_tx cell");
+        assert_eq!(packed.netlist.interner.resolve(p_cell.kind), "OBUF");
+        assert_eq!(
+            p_cell.params.get("DIFF_TYPE").map(String::as_str),
+            Some("TLVDS_OBUF")
+        );
+        assert!(
+            packed
+                .netlist
+                .cells
+                .iter()
+                .any(|c| c.hier_name.ends_with("u_tx$diff_n")),
+            "expected companion N cell for explicit TLVDS_OBUF"
+        );
+    }
+
+    // 7. Non-GW2A IOLOGIC BEL exposing DAADJ0/DAADJ1 gets tied to $PACKER_GND / $PACKER_VCC.
+    {
+        let db_daadj = GowinDevice::from_gwdb(
+            "DEVICE GW1N-9C GW1NR-LV9QN88PC6/I5 QN88P C6/I5 2 2 10 7 1\n\
+             W 1 0 X1Y0/PCLK\nW 1 0 X1Y0/FCLK\nW 1 0 X1Y0/HCLK0\nW 1 0 X1Y0/D0\n\
+             W 1 0 X1Y0/Q0\nW 1 0 X1Y0/RST\nW 1 0 X1Y0/DA0\nW 1 0 X1Y0/DA1\nW 0 0 X0Y0/VCC\nW 0 0 X0Y0/GND\n\
+             B 1 0 0 IOB IOBA I=4\n\
+             B 1 0 288 IOLOGICO IOLOGICAO PCLK=0 FCLK=1 D0=3 Q0=4 RESET=5 DAADJ0=6 DAADJ1=7\n\
+             B 1 0 290 IOLOGICO IOLOGICBO PCLK=0 FCLK=1 RESET=5\n\
+             B 0 0 900 VCC VCC V=8\n\
+             B 0 0 901 GND GND G=9\n\
+             B 0 0 902 GSR GSR GSRI=8\n\
+             B 0 0 274 OSC OSC OSCOUT=0\n\
+             P 2 1 1 0 FCLKA HCLK_OUT0\n\
+             PIN A1 1 0 IOBA\n",
+        )
+        .unwrap();
+        let mut nl = Netlist::new("daadj_tie");
+        let n_pad = nl.add_net("pad");
+        let n_q0 = nl.add_net("q0");
+        let n_pclk = nl.add_net("pclk");
+        let n_fclk = nl.add_net("fclk");
+        let n_d0 = nl.add_net("d0");
+        push_top_port(&mut nl, "pad", PortDir::Output, n_pad);
+        let ob = nl.add_cell("u_ob", "OBUF");
+        nl.connect(ob, "I", PortDir::Input, n_q0).unwrap();
+        nl.connect(ob, "O", PortDir::Output, n_pad).unwrap();
+        let oser = nl.add_cell("u_oser", "OSER8");
+        nl.connect(oser, "D0", PortDir::Input, n_d0).unwrap();
+        nl.connect(oser, "PCLK", PortDir::Input, n_pclk).unwrap();
+        nl.connect(oser, "FCLK", PortDir::Input, n_fclk).unwrap();
+        nl.connect(oser, "Q0", PortDir::Output, n_q0).unwrap();
+        let cst = GowinCst::parse("IO_LOC \"pad\" A1;\n").unwrap();
+        let packed = GowinPacker {
+            device: &db_daadj,
+            cst: &cst,
+        }
+        .pack(&nl, &db_daadj)
+        .expect("pack OSER8 with DAADJ0/DAADJ1");
+        let oser_c = packed
+            .netlist
+            .cells
+            .iter()
+            .find(|c| c.hier_name == "u_oser")
+            .unwrap();
+        assert!(
+            oser_c
+                .ports
+                .iter()
+                .any(|p| packed.netlist.interner.resolve(p.port) == "DAADJ0"),
+            "DAADJ0 must be tied on non-GW2A IOLOGIC"
+        );
+        assert!(
+            oser_c
+                .ports
+                .iter()
+                .any(|p| packed.netlist.interner.resolve(p.port) == "DAADJ1"),
+            "DAADJ1 must be tied on non-GW2A IOLOGIC"
+        );
+    }
 }

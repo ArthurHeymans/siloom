@@ -76,6 +76,76 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                 "BEL_STRENGTH".into(),
                 json!("00000000000000000000000000000001"),
             );
+            if crate::is_gowin_iologic(kind) {
+                // Find the exact HCLK PIP feeding this BEL's FCLK pin wire.
+                let fclk_wire = self.device.bel_pin_wire(bel_id, "FCLK").ok_or_else(|| {
+                    EmitError::Failed(format!(
+                        "IOLOGIC cell `{}` at {bel_str} has no physical FCLK pin wire",
+                        cell.hier_name
+                    ))
+                })?;
+                let fclk_net = crate::pack::port_net(nl, cell.id, "FCLK").ok_or_else(|| {
+                    EmitError::Failed(format!(
+                        "IOLOGIC cell `{}` at {bel_str} has unconnected FCLK port",
+                        cell.hier_name
+                    ))
+                })?;
+                let pips = pr.net_pips.get(&fclk_net).ok_or_else(|| {
+                    EmitError::Failed(format!(
+                        "IOLOGIC cell `{}` at {bel_str} has unrouted FCLK net",
+                        cell.hier_name
+                    ))
+                })?;
+                let fclk_src = pips
+                    .iter()
+                    .find_map(|&pid| {
+                        if self.device.pip_dst(pid) == Some(fclk_wire) {
+                            let pname = self.device.pip_name(pid);
+                            pname.rsplit('/').next().map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        EmitError::Failed(format!(
+                            "IOLOGIC cell `{}` at {bel_str} has no routed PIP driving its FCLK pin",
+                            cell.hier_name
+                        ))
+                    })?;
+                let valid_fclk = matches!(
+                    fclk_src.as_str(),
+                    "HCLK_OUT0" | "HCLK_OUT1" | "HCLK_OUT2" | "HCLK_OUT3"
+                );
+                if !valid_fclk {
+                    return Err(EmitError::Failed(format!(
+                        "IOLOGIC cell `{}` at {bel_str} has unsupported FCLK source `{fclk_src}`",
+                        cell.hier_name
+                    )));
+                }
+                if let Some(existing) = attrs.get("IOLOGIC_FCLK").and_then(|v| v.as_str())
+                    && existing != fclk_src
+                {
+                    return Err(EmitError::Failed(format!(
+                        "IOLOGIC cell `{}` at {bel_str} attribute IOLOGIC_FCLK=`{existing}` contradicts routed source `{fclk_src}`",
+                        cell.hier_name
+                    )));
+                }
+                attrs.insert("IOLOGIC_FCLK".into(), json!(fclk_src));
+            }
+            if kind == "DLL" {
+                let clksel = attrs
+                    .get("DLL_CLKSEL")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("SYSCLK")
+                    .to_owned();
+                if clksel != "SYSCLK" {
+                    return Err(EmitError::Failed(format!(
+                        "DLL cell `{}` at {bel_str} has unsupported DLL_CLKSEL=`{clksel}` (only `SYSCLK` is modeled)",
+                        cell.hier_name
+                    )));
+                }
+                attrs.insert("DLL_CLKSEL".into(), json!(clksel));
+            }
             let mut params = Map::new();
             for (k, v) in &cell.params {
                 params.insert(k.clone(), json!(v));
