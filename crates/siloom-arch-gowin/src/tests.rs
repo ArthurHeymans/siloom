@@ -3704,6 +3704,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
                 .iter()
                 .map(|&(n, s)| (n.to_owned(), s.to_owned()))
                 .collect(),
+            explicit_io_pad_ports: crate::gowin_explicit_io_pad_ports(),
             single_unit: true,
             ..Default::default()
         };

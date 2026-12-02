@@ -764,6 +764,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
                 .iter()
                 .map(|&(n, s)| (n.to_owned(), s.to_owned()))
                 .collect(),
+            explicit_io_pad_ports: siloom_arch_gowin::gowin_explicit_io_pad_ports(),
             ..siloom_frontend::FrontendOptions::default()
         };
         fe_opts.single_unit = true;

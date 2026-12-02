@@ -474,3 +474,25 @@ pub fn gowin_blackbox_module_names() -> Vec<String> {
     .map(str::to_owned)
     .collect()
 }
+
+/// Explicit Gowin differential IO primitive pad ports `(cell_kind, pad_port, is_input)`
+/// for `siloom_frontend::FrontendOptions::explicit_io_pad_ports`.
+pub fn gowin_explicit_io_pad_ports() -> Vec<(String, String, bool)> {
+    [
+        ("ELVDS_IBUF", "I", true),
+        ("ELVDS_IBUF", "IB", true),
+        ("TLVDS_IBUF", "I", true),
+        ("TLVDS_IBUF", "IB", true),
+        ("ELVDS_OBUF", "O", false),
+        ("ELVDS_OBUF", "OB", false),
+        ("TLVDS_OBUF", "O", false),
+        ("TLVDS_OBUF", "OB", false),
+        ("ELVDS_TBUF", "O", false),
+        ("ELVDS_TBUF", "OB", false),
+        ("TLVDS_TBUF", "O", false),
+        ("TLVDS_TBUF", "OB", false),
+    ]
+    .into_iter()
+    .map(|(k, p, is_in)| (k.to_owned(), p.to_owned(), is_in))
+    .collect()
+}
