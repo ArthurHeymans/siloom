@@ -582,6 +582,13 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let st_pnr_json = GowinEmitter { device: &device }
         .emit_config(&device, &st_out.packed, &st_out.pr)
         .expect("emit tangnano9k_selftest PNR JSON");
+    // Full post-emit verification, with the block RAM checked as an opaque box.
+    let st_resolver = gowin_wire_resolver(&device, &st_out.pr);
+    let st_verdict = verify_gowin_pnr_json(&st_nl, &st_pnr_json, None, Some(&st_resolver));
+    assert!(
+        st_verdict.is_fully_verified(),
+        "tangnano9k_selftest failed full ROUTING verification: {st_verdict:?}"
+    );
 
     if tool_in_path("gowin_pack") {
         let tmp_dir = std::env::temp_dir().join(format!("siloom_gowin_e2e_{}", std::process::id()));
@@ -611,8 +618,8 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
             "gowin_pack produced empty bitstream"
         );
         let _ = fs::remove_dir_all(&tmp_dir);
-    } else if require_ddr3_db() || require_real_db() {
-        panic!("gowin_pack not in PATH for GW2A-18C DDR3 bitstream check");
+    } else if require_real_db() {
+        panic!("gowin_pack not in PATH for the Tang Nano 9K self-test bitstream check");
     }
 }
 

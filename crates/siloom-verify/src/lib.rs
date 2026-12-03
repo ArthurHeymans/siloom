@@ -3,7 +3,9 @@
 //! `siloom-verify` is a core crate with **no dependency on any `siloom-arch-*`
 //! crate**. It independently decodes emitted configuration artifacts—Lattice
 //! iCE40 `.asc` bitstreams and Gowin `gowin_pack`-compatible PNR JSON—into a
-//! canonical [`siloom_ir::Netlist`] (`LUT1..4` + `CANON_DFF`), aligns primary
+//! canonical [`siloom_ir::Netlist`] (`LUT1..4` + `CANON_DFF`, plus `CANON_BOX`
+//! for Gowin block RAM, whose configuration and pins are checked but whose
+//! memory array is not modeled), aligns primary
 //! I/O and sequential register boundaries under an explicit clock/reset/init
 //! contract, and proves functional equivalence using
 //! [`siloom_synth::ConeEquivOracle`].

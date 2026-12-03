@@ -11,6 +11,7 @@
 //!   syntax, global single-driver wire uniqueness, and slice endpoint
 //!   consistency, then lowers the validated cell network.
 
+use super::bsram::{PinConn, sdp_box_params, sdp_box_pins};
 use crate::RoutingCoverage;
 use crate::canon::{CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig};
 use crate::gowin::json::{GowinPnrCell, GowinPnrDoc, JsonBit};
@@ -577,6 +578,37 @@ pub fn decode_gowin_pnr_json(
                 sync_priority: SyncPriority::SrOverridesCe,
                 init_val,
             })?;
+            continue;
+        }
+        if kind == "SDP" {
+            if cell.attrs.contains_key("AUX") {
+                return Err(VerifyError::Unsupported(format!(
+                    "SDP `{}` is half of a split block RAM",
+                    cell.name
+                )));
+            }
+            let x9 = cell.attrs.get("BSRAM_SUBTYPE").is_some_and(|v| v == "X9");
+            let params = sdp_box_params(&cell.name, kind, x9, &cell.params)?;
+            let width: u32 = params["BIT_WIDTH_1"]
+                .parse()
+                .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;
+            let mut pins = Vec::with_capacity(cell.port_dirs.len());
+            for (port, &dir) in &cell.port_dirs {
+                let conn = if dir == PortDir::Output {
+                    match resolve_output(cell, port, &mut builder, &mut bit_to_net)? {
+                        Some(net) => PinConn::Out(net),
+                        None => continue,
+                    }
+                } else {
+                    match resolve_input(cell, port, &mut builder, &mut bit_to_net)? {
+                        Some(sig) => PinConn::In(sig),
+                        None => continue,
+                    }
+                };
+                pins.push((port.clone(), conn));
+            }
+            let (inputs, outputs) = sdp_box_pins(&cell.name, width, true, pins)?;
+            builder.add_box(cell.name.clone(), params, &inputs, &outputs)?;
             continue;
         }
         return Err(VerifyError::Unsupported(format!(

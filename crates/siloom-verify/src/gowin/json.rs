@@ -209,6 +209,7 @@ fn validate_bel_compatibility(
             .strip_prefix("MUX2")
             .is_some_and(|d| is_single_digit_range(d, 7)),
         "GSR" => bel_name == "GSR",
+        "SDP" => bel_name == "BSRAM",
         _ => false,
     };
     if !ok {

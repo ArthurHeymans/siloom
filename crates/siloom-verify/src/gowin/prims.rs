@@ -1,6 +1,8 @@
 //! Gowin primitive semantics and pre-PnR reference netlist lowering
-//! (`LUT1..4`, `DFF*`, `ALU`, `MUX2_LUT5..8`, `IBUF`, `OBUF`, `VCC`, `GND`, `GSR`).
+//! (`LUT1..4`, `DFF*`, `ALU`, `MUX2_LUT5..8`, `IBUF`, `OBUF`, `VCC`, `GND`, `GSR`,
+//! and `SDPB`/`SDPX9B` block RAM as an opaque `CANON_BOX`).
 
+use super::bsram::{PinConn, is_sdp_kind, sdp_box_params, sdp_box_pins};
 use crate::canon::{
     CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig, lut_depends_on,
 };
@@ -600,6 +602,23 @@ pub fn lower_gowin_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                 sync_priority: SyncPriority::SrOverridesCe,
                 init_val,
             })?;
+            continue;
+        }
+        if is_sdp_kind(kind) {
+            let params = sdp_box_params(&cell.hier_name, kind, kind == "SDPX9B", &cell.params)?;
+            let width: u32 = params["BIT_WIDTH_1"]
+                .parse()
+                .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;
+            let mut pins = Vec::with_capacity(cell.ports.len());
+            for p in &cell.ports {
+                let conn = match p.dir {
+                    PortDir::Output => PinConn::Out(map_out(p.signal, &cell.hier_name)?),
+                    PortDir::Input | PortDir::Inout => PinConn::In(map_sig(p.signal)?),
+                };
+                pins.push((reference.interner.resolve(p.port).to_owned(), conn));
+            }
+            let (inputs, outputs) = sdp_box_pins(&cell.hier_name, width, false, pins)?;
+            builder.add_box(cell.hier_name.clone(), params, &inputs, &outputs)?;
             continue;
         }
         return Err(VerifyError::Unsupported(format!(

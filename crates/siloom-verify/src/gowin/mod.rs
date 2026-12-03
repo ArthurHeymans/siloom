@@ -1,6 +1,7 @@
 //! Independent Gowin `gowin_pack`-compatible PNR JSON parser, validator,
 //! and canonical post-emit decoder.
 
+mod bsram;
 pub mod decode;
 pub mod json;
 pub mod prims;
