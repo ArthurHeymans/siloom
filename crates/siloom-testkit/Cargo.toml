@@ -1,0 +1,13 @@
+[package]
+name = "siloom-testkit"
+description = "Shared helpers for siloom tests, benches and xtask (not a runtime dependency)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+siloom-ir.workspace = true
+
+[lints]
+workspace = true

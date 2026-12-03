@@ -1,11 +1,10 @@
 //! Microbenchmark for `AnalyticalPlacer` on a 16x16 mock grid mesh.
-#![allow(clippy::print_stdout)]
 
 use siloom_ir::{Netlist, PortDir};
 use siloom_physdb::{ChipDb, MockArch, PackedDesign};
 use siloom_place::{AnalyticalPlacer, Placer};
+use siloom_testkit::bench::measure;
 use std::hint::black_box;
-use std::time::Instant;
 
 fn build_mesh(width: usize, depth: usize) -> PackedDesign {
     let mut nl = Netlist::new("place_bench");
@@ -36,20 +35,6 @@ fn build_mesh(width: usize, depth: usize) -> PackedDesign {
         nl.connect(ff, "D", PortDir::Input, n).unwrap();
     }
     PackedDesign::from_netlist(nl)
-}
-
-fn measure(label: &str, iters: usize, mut f: impl FnMut()) {
-    f();
-    let mut samples = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        f();
-        samples.push(t0.elapsed().as_micros());
-    }
-    samples.sort_unstable();
-    let median = samples[samples.len() / 2];
-    let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
-    println!("{label}: median={median}us p95={p95}us (n={iters})");
 }
 
 fn main() {

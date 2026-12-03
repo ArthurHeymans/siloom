@@ -3,12 +3,10 @@
 //! Modeled after nextpnr's `ice40/tests/hx1k.cc` graph integrity checks and
 //! `ice40/smoketest/attosoc/smoketest.sh` post-PnR tool verification.
 //!
-//! Device databases are auto-discovered from environment variables:
-//! - iCE40: `SILOOM_ICE40_CHIPDB` or `$ICESTORM_INSTALL_PREFIX/share/icebox/chipdb-5k.txt`
-//! - Gowin: `SILOOM_GOWIN_DB`, `$APYCULA_DIR/GW1N-9C.msgpack.xz`, or `python3 -c 'import apycula...'`
-//!
-//! When `SILOOM_REQUIRE_REAL_DB=1` is set (as in the CI `real-device-e2e` job),
-//! missing databases or external verification tools fail the test instead of skipping.
+//! Device databases are discovered by [`siloom_testkit::devices`] (see its docs
+//! for the `SILOOM_*` environment variables). Tests skip when a database or
+//! tool is missing, unless `SILOOM_REQUIRE_REAL_DB=1` (as in the CI
+//! `real-device-e2e` job).
 
 use siloom_arch_gowin::{
     GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
@@ -27,119 +25,14 @@ use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
 use siloom_route::RouterCtx;
 use siloom_sta::SdcConstraints;
+use siloom_testkit::devices::{
+    find_apycula_db, find_attosoc_dir, find_ice40_chipdb, repo_root, require_real_db, tool_in_path,
+};
 use siloom_verify::{GowinWireResolver, Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("siloom-cli lives under crates/siloom-cli")
-        .to_path_buf()
-}
-
-fn require_real_db() -> bool {
-    std::env::var("SILOOM_REQUIRE_REAL_DB")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-fn find_ice40_chipdb(code: &str, env_var: &str) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var(env_var) {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    let file = format!("chipdb-{code}.txt");
-    if let Ok(prefix) = std::env::var("ICESTORM_INSTALL_PREFIX") {
-        let base = PathBuf::from(prefix);
-        for rel in ["share/icebox", "share/fpga-icestorm/chipdb"] {
-            let pb = base.join(rel).join(&file);
-            if pb.is_file() {
-                return Some(pb);
-            }
-        }
-    }
-    for dir in ["/usr/share/icebox", "/usr/share/fpga-icestorm/chipdb"] {
-        let pb = PathBuf::from(dir).join(&file);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    None
-}
-
-fn find_ice40_chipdb_5k() -> Option<PathBuf> {
-    find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB")
-}
-
-fn find_ice40_chipdb_8k() -> Option<PathBuf> {
-    find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K")
-}
-
-fn find_attosoc_dir() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_ATTOSOC_DIR") {
-        let pb = PathBuf::from(p);
-        if pb.join("attosoc.v").is_file() {
-            return Some(pb);
-        }
-    }
-    let sibling = repo_root()
-        .parent()
-        .map(|p| p.join("nextpnr/ice40/smoketest/attosoc"))?;
-    if sibling.join("attosoc.v").is_file() {
-        return Some(sibling);
-    }
-    // Also handle running from inside `.jj-worktrees/<name>/`.
-    let jj_sibling = repo_root()
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .map(|p| p.join("nextpnr/ice40/smoketest/attosoc"))?;
-    jj_sibling.join("attosoc.v").is_file().then_some(jj_sibling)
-}
-
-fn find_gowin_db_9c() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_GOWIN_DB") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(dir) = std::env::var("APYCULA_DIR") {
-        let pb = PathBuf::from(dir).join("GW1N-9C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(out) = Command::new("python3")
-        .args([
-            "-c",
-            "import apycula, os; print(os.path.dirname(apycula.__file__))",
-        ])
-        .output()
-        && out.status.success()
-    {
-        let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let pb = PathBuf::from(dir).join("GW1N-9C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    None
-}
-
-fn tool_in_path(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
 
 /// Exhaustively verify graph integrity on any `DeviceView` (mirroring nextpnr's `hx1k.cc`).
 fn assert_device_graph_integrity(view: &dyn DeviceView) {
@@ -184,7 +77,7 @@ fn assert_device_graph_integrity(view: &dyn DeviceView) {
 
 #[test]
 fn ice40_real_chipdb_graph_integrity_and_archive_roundtrip() {
-    let Some(chipdb_path) = find_ice40_chipdb_5k() else {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
         if require_real_db() {
             panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
         }
@@ -231,7 +124,7 @@ fn ice40_real_chipdb_graph_integrity_and_archive_roundtrip() {
 
 #[test]
 fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
-    let Some(db_path) = find_gowin_db_9c() else {
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
         if require_real_db() {
             panic!("SILOOM_REQUIRE_REAL_DB=1 but GW1N-9C.msgpack.xz not found");
         }
@@ -282,7 +175,7 @@ fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
 
 #[test]
 fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
-    let Some(chipdb_path) = find_ice40_chipdb_5k() else {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
         if require_real_db() {
             panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
         }
@@ -608,7 +501,7 @@ fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
 
 #[test]
 fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
-    let Some(db_path) = find_gowin_db_9c() else {
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
         if require_real_db() {
             panic!("SILOOM_REQUIRE_REAL_DB=1 but GW1N-9C.msgpack.xz not found");
         }
@@ -725,7 +618,10 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
 
 #[test]
 fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
-    let (Some(chipdb_8k), Some(attosoc_dir)) = (find_ice40_chipdb_8k(), find_attosoc_dir()) else {
+    let (Some(chipdb_8k), Some(attosoc_dir)) = (
+        find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K"),
+        find_attosoc_dir(),
+    ) else {
         return;
     };
     if !tool_in_path("yosys")
@@ -868,36 +764,6 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
-fn find_gowin_db_2a18c() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_GOWIN_DB_2A18C") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(dir) = std::env::var("APYCULA_DIR") {
-        let pb = PathBuf::from(dir).join("GW2A-18C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(out) = Command::new("python3")
-        .args([
-            "-c",
-            "import apycula, os; print(os.path.dirname(apycula.__file__))",
-        ])
-        .output()
-        && out.status.success()
-    {
-        let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let pb = PathBuf::from(dir).join("GW2A-18C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    None
-}
-
 fn require_ddr3_db() -> bool {
     std::env::var("SILOOM_REQUIRE_DDR3_DB")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -906,7 +772,7 @@ fn require_ddr3_db() -> bool {
 
 #[test]
 fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
-    let Some(db_path) = find_gowin_db_2a18c() else {
+    let Some(db_path) = find_apycula_db("GW2A-18C", "SILOOM_GOWIN_DB_2A18C") else {
         if require_ddr3_db() {
             panic!("SILOOM_REQUIRE_DDR3_DB=1 but GW2A-18C.msgpack.xz not found");
         }

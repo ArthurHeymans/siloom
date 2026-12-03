@@ -29,3 +29,6 @@ siloom-flow.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+siloom-testkit.workspace = true

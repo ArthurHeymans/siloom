@@ -1,11 +1,10 @@
 //! Microbenchmark for `RouterCtx` A* negotiated-congestion routing (1T and 4T).
-#![allow(clippy::print_stdout)]
 
 use siloom_ir::{Netlist, PortDir};
 use siloom_physdb::{BelId, ChipDb, MockArch, PackedDesign, PlacedRouted};
 use siloom_route::RouterCtx;
+use siloom_testkit::bench::measure;
 use std::hint::black_box;
-use std::time::Instant;
 
 fn build_placed_mesh(db: &ChipDb, width: usize, depth: usize) -> (PackedDesign, PlacedRouted) {
     let mut nl = Netlist::new("route_bench");
@@ -54,21 +53,6 @@ fn build_placed_mesh(db: &ChipDb, width: usize, depth: usize) -> (PackedDesign, 
     }
 
     (PackedDesign::from_netlist(nl), pr)
-}
-
-fn measure(label: &str, iters: usize, mut f: impl FnMut()) {
-    // Warmup
-    f();
-    let mut samples = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        f();
-        samples.push(t0.elapsed().as_micros());
-    }
-    samples.sort_unstable();
-    let median = samples[samples.len() / 2];
-    let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
-    println!("{label}: median={median}us p95={p95}us (n={iters})");
 }
 
 fn main() {

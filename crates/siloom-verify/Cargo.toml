@@ -11,5 +11,8 @@ siloom-ir.workspace = true
 siloom-synth.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+siloom-testkit.workspace = true
+
 [lints]
 workspace = true

@@ -1,24 +1,16 @@
 use siloom_ir::{ConstBit, Netlist, PortDir, Signal, TopPort};
 use siloom_synth::EquivalenceResult;
+use siloom_testkit::devices::repo_root;
 use siloom_verify::ice40::decode::decode_lc_bits;
 use siloom_verify::{
     AscFile, BoundaryMap, Ice40BitDb, Ice40Pcf, RoutingCoverage, verify_ice40_asc,
 };
 use std::fmt::Write as _;
-use std::path::PathBuf;
 
 /// Independent IceStorm LC bit positions (from IceStorm documentation, NOT
 /// imported from `siloom-verify` internals) so test fixtures independently
 /// validate the decoder's permutation table.
 const ICESTORM_LC_LUT_BITS: [usize; 16] = [4, 14, 15, 5, 6, 16, 17, 7, 3, 13, 12, 2, 1, 11, 10, 0];
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("crate sits under crates/siloom-verify")
-        .to_path_buf()
-}
 
 /// Self-contained IceStorm-format mini chipdb with:
 /// - IO tiles `(0,0)`, `(1,0)`, `(2,0)` (6 pins `P1..P6`)

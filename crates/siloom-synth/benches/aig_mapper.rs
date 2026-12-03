@@ -1,10 +1,9 @@
 //! Microbenchmark for `AigLutMapper` rewriting and cut mapping on a 200-LUT network.
-#![allow(clippy::print_stdout)]
 
 use siloom_ir::{Netlist, PortDir, Signal, TopPort};
 use siloom_synth::{AigLutMapper, LogicPass};
+use siloom_testkit::bench::measure;
 use std::hint::black_box;
-use std::time::Instant;
 
 fn build_lut_network(layers: usize, width: usize) -> Netlist {
     let mut nl = Netlist::new("aig_bench");
@@ -52,20 +51,6 @@ fn build_lut_network(layers: usize, width: usize) -> Netlist {
         });
     }
     nl
-}
-
-fn measure(label: &str, iters: usize, mut f: impl FnMut()) {
-    f();
-    let mut samples = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t0 = Instant::now();
-        f();
-        samples.push(t0.elapsed().as_micros());
-    }
-    samples.sort_unstable();
-    let median = samples[samples.len() / 2];
-    let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
-    println!("{label}: median={median}us p95={p95}us (n={iters})");
 }
 
 fn main() {
