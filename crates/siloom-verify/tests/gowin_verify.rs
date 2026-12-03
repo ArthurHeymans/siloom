@@ -633,3 +633,239 @@ fn gowin_alu_add_and_fail_closed_checks() {
         "expected NotVerified on unsupported primitive, got: {v_bad:?}"
     );
 }
+
+/// Reference netlist with one `SDPB` of data width `width` (two address bits
+/// per port, two data bits in and out), and the matching placed `SDP` as PNR
+/// JSON. Top-level bits: clk=2, we=3, a=4..5, b=6..7, d=8..9, q=10..11.
+fn sdp_fixture(width: u32) -> (Netlist, serde_json::Value) {
+    use serde_json::json;
+    let mut nl = Netlist::new("top");
+    let port = |nl: &mut Netlist, name: &str, dir: PortDir, n: usize| {
+        let nets: Vec<_> = (0..n).map(|i| nl.add_net(format!("{name}{i}"))).collect();
+        nl.top_ports.push(TopPort {
+            name: name.into(),
+            dir,
+            bits: nets.iter().copied().map(Signal::Net).collect(),
+        });
+        nets
+    };
+    let clk = port(&mut nl, "clk", PortDir::Input, 1)[0];
+    let we = port(&mut nl, "we", PortDir::Input, 1)[0];
+    let a = port(&mut nl, "a", PortDir::Input, 2);
+    let b = port(&mut nl, "b", PortDir::Input, 2);
+    let d = port(&mut nl, "d", PortDir::Input, 2);
+    let q = port(&mut nl, "q", PortDir::Output, 2);
+    let zero = Signal::Const(ConstBit::Zero);
+    let one = Signal::Const(ConstBit::One);
+    let ram = nl.add_cell("ram", "SDPB");
+    for (k, v) in [
+        ("BIT_WIDTH_0", width.to_string()),
+        ("BIT_WIDTH_1", width.to_string()),
+        ("READ_MODE", "0".into()),
+        ("BLK_SEL_0", "000".into()),
+        ("BLK_SEL_1", "000".into()),
+        ("RESET_MODE", "SYNC".into()),
+    ] {
+        nl.cells[ram].params.insert(k.into(), v);
+    }
+    let mut inputs: Vec<(String, Signal)> = vec![
+        ("CLKA".into(), Signal::Net(clk)),
+        ("CEA".into(), Signal::Net(we)),
+        ("RESETA".into(), zero),
+        ("CLKB".into(), Signal::Net(clk)),
+        ("CEB".into(), one),
+        ("RESETB".into(), zero),
+        ("OCE".into(), one),
+    ];
+    for i in 0..14 {
+        let addr = |bits: &[siloom_ir::NetId]| match i {
+            5 | 6 => Signal::Net(bits[i - 5]),
+            _ => zero,
+        };
+        inputs.push((format!("ADA[{i}]"), addr(&a)));
+        inputs.push((format!("ADB[{i}]"), addr(&b)));
+    }
+    for i in 0..3 {
+        inputs.push((format!("BLKSELA[{i}]"), zero));
+        inputs.push((format!("BLKSELB[{i}]"), zero));
+    }
+    for i in 0..width as usize {
+        inputs.push((
+            format!("DI[{i}]"),
+            d.get(i).map_or(zero, |&n| Signal::Net(n)),
+        ));
+    }
+    for (pin, sig) in &inputs {
+        nl.connect_signal(ram, pin, PortDir::Input, *sig).unwrap();
+    }
+    for (i, &n) in q.iter().enumerate() {
+        nl.connect(ram, &format!("DO[{i}]"), PortDir::Output, n)
+            .unwrap();
+    }
+
+    // Placed block: physical pin names, data pins per the Gowin layout.
+    let wide = matches!(width, 32 | 36);
+    let parity = |i: u32| if matches!(width, 16 | 32) { i / 8 } else { 0 };
+    let bit = |sig: Signal| match sig {
+        Signal::Net(n) => json!(n.0 + 2),
+        Signal::Const(ConstBit::One) => json!("1"),
+        Signal::Const(_) => json!("0"),
+    };
+    let mut conns = serde_json::Map::new();
+    let mut dirs = serde_json::Map::new();
+    for (pin, sig) in &inputs {
+        let phys = match pin.strip_prefix("DI[") {
+            Some(rest) => {
+                let i: u32 = rest.trim_end_matches(']').parse().unwrap();
+                format!("DI{}", i + parity(i))
+            }
+            None => pin.replace(['[', ']'], ""),
+        };
+        conns.insert(phys.clone(), json!([bit(*sig)]));
+        dirs.insert(phys, json!("input"));
+    }
+    for (pin, v) in [
+        ("OCEB", "1"),
+        ("WREA", "1"),
+        ("WREB", if wide { "1" } else { "0" }),
+    ] {
+        conns.insert(pin.into(), json!([v]));
+        dirs.insert(pin.into(), json!("input"));
+    }
+    for (i, &n) in q.iter().enumerate() {
+        let i = i as u32;
+        let phys = format!("DO{}", ((if wide { 0 } else { 18 }) + i + parity(i)) % 36);
+        conns.insert(phys.clone(), json!([n.0 + 2]));
+        dirs.insert(phys, json!("output"));
+    }
+    let w = format!("{width:032b}");
+    let ports: serde_json::Map<String, serde_json::Value> = nl
+        .top_ports
+        .iter()
+        .map(|p| {
+            let dir = if p.dir == PortDir::Input {
+                "input"
+            } else {
+                "output"
+            };
+            let bits: Vec<_> = p.bits.iter().map(|&s| bit(s)).collect();
+            (p.name.clone(), json!({ "direction": dir, "bits": bits }))
+        })
+        .collect();
+    let doc = json!({ "modules": { "top": {
+        "ports": ports,
+        "cells": { "ram": {
+            "type": "SDP",
+            "parameters": {
+                "BIT_WIDTH_0": w, "BIT_WIDTH_1": w, "BLK_SEL_0": "000", "BLK_SEL_1": "000",
+                "READ_MODE": "0", "RESET_MODE": "SYNC"
+            },
+            "attributes": { "NEXTPNR_BEL": "X10Y9/BSRAM", "BSRAM_SUBTYPE": "" },
+            "port_directions": dirs,
+            "connections": conns
+        } },
+        "netnames": {}
+    } } });
+    (nl, doc)
+}
+
+type Mutation<'a> = dyn Fn(&mut serde_json::Value) + 'a;
+
+#[test]
+fn gowin_block_ram_is_checked_as_an_opaque_box() {
+    for width in [8, 32] {
+        let (reference, doc) = sdp_fixture(width);
+        let check = |mutate: &Mutation<'_>| {
+            let mut d = doc.clone();
+            mutate(&mut d["modules"]["top"]["cells"]["ram"]);
+            verify_gowin_pnr_json(&reference, &d.to_string(), None, None).result
+        };
+        assert_eq!(check(&|_| {}), EquivalenceResult::Verified, "width {width}");
+
+        let (do0, do1) = if width == 32 {
+            ("DO0", "DO1")
+        } else {
+            ("DO18", "DO19")
+        };
+        let swapped = check(&|c| {
+            let conns = &mut c["connections"];
+            let first = conns[do0].clone();
+            conns[do0] = conns[do1].clone();
+            conns[do1] = first;
+        });
+        assert!(
+            matches!(swapped, EquivalenceResult::Counterexample(_)),
+            "{swapped:?}"
+        );
+        let swapped_in = check(&|c| {
+            let conns = &mut c["connections"];
+            let first = conns["DI0"].clone();
+            conns["DI0"] = conns["DI1"].clone();
+            conns["DI1"] = first;
+        });
+        assert!(
+            matches!(swapped_in, EquivalenceResult::Counterexample(_)),
+            "{swapped_in:?}"
+        );
+
+        let rejected: [(&str, &Mutation<'_>); 14] = [
+            ("missing WREA", &|c| {
+                c["connections"].as_object_mut().unwrap().remove("WREA");
+            }),
+            ("missing OCEB", &|c| {
+                c["connections"].as_object_mut().unwrap().remove("OCEB");
+            }),
+            ("OCEB != OCE", &|c| {
+                c["connections"]["OCEB"] = serde_json::json!(["0"])
+            }),
+            ("wrong WREB", &|c| {
+                let v = if width == 32 { "0" } else { "1" };
+                c["connections"]["WREB"] = serde_json::json!([v]);
+            }),
+            ("unconnected CEA", &|c| {
+                c["connections"].as_object_mut().unwrap().remove("CEA");
+            }),
+            ("connection without direction", &|c| {
+                c["connections"]["RESETX"] = serde_json::json!(["1"]);
+            }),
+            ("READ_MODE changed", &|c| {
+                c["parameters"]["READ_MODE"] = "1".into()
+            }),
+            ("unknown subtype", &|c| {
+                c["attributes"]["BSRAM_SUBTYPE"] = "X7".into()
+            }),
+            ("init without INIT_RAM_00", &|c| {
+                c["parameters"]["INIT_RAM_01"] = "1".repeat(256).into();
+            }),
+            ("lower-case INIT_RAM key", &|c| {
+                c["parameters"]["INIT_RAM_00"] = "0".repeat(256).into();
+                c["parameters"]["INIT_RAM_0a"] = "1".repeat(256).into();
+            }),
+            ("RESET_MODE not literal", &|c| {
+                c["parameters"]["RESET_MODE"] = "sync".into()
+            }),
+            ("BLK_SEL not raw binary", &|c| {
+                c["parameters"]["BLK_SEL_0"] = "0x0".into()
+            }),
+            ("missing BSRAM_SUBTYPE", &|c| {
+                c["attributes"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("BSRAM_SUBTYPE");
+            }),
+            ("leading-zero pin name", &|c| {
+                let conns = c["connections"].as_object_mut().unwrap();
+                let v = conns.remove("DI0").unwrap();
+                conns.insert("DI00".into(), v);
+                c["port_directions"]["DI00"] = "input".into();
+            }),
+        ];
+        for (what, mutate) in rejected {
+            let result = check(mutate);
+            assert!(
+                matches!(result, EquivalenceResult::NotVerified(_)),
+                "width {width}: {what} was not rejected: {result:?}"
+            );
+        }
+    }
+}

@@ -605,7 +605,8 @@ pub fn lower_gowin_reference(reference: &Netlist) -> Result<Netlist, VerifyError
             continue;
         }
         if is_sdp_kind(kind) {
-            let params = sdp_box_params(&cell.hier_name, kind, kind == "SDPX9B", &cell.params)?;
+            let params =
+                sdp_box_params(&cell.hier_name, kind, kind == "SDPX9B", false, &cell.params)?;
             let width: u32 = params["BIT_WIDTH_1"]
                 .parse()
                 .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;
@@ -613,7 +614,14 @@ pub fn lower_gowin_reference(reference: &Netlist) -> Result<Netlist, VerifyError
             for p in &cell.ports {
                 let conn = match p.dir {
                     PortDir::Output => PinConn::Out(map_out(p.signal, &cell.hier_name)?),
-                    PortDir::Input | PortDir::Inout => PinConn::In(map_sig(p.signal)?),
+                    PortDir::Input => PinConn::In(map_sig(p.signal)?),
+                    PortDir::Inout => {
+                        return Err(VerifyError::Unsupported(format!(
+                            "{kind} `{}` has inout pin `{}`",
+                            cell.hier_name,
+                            reference.interner.resolve(p.port)
+                        )));
+                    }
                 };
                 pins.push((reference.interner.resolve(p.port).to_owned(), conn));
             }

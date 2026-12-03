@@ -6,9 +6,9 @@
 //! decision costs one step of the caller's budget, so results are
 //! deterministic for a given budget.
 
-/// Outcome of [`solve`]: `Ok(Some(model))` (indexed by variable, `1` true /
-/// `-1` false / `0` unconstrained), `Ok(None)` for UNSAT, or `Err(())` when the
-/// budget ran out.
+/// Outcome of [`solve`]: `Ok(Some(model))` (indexed by variable, `1` true or
+/// `-1` false for every variable `1..=num_vars`; index 0 is unused),
+/// `Ok(None)` for UNSAT, or `Err(())` when the budget ran out.
 pub(crate) type SatResult = Result<Option<Vec<i8>>, ()>;
 
 const NO_REASON: usize = usize::MAX;
@@ -30,6 +30,7 @@ struct Solver {
 
 /// Literal code: `2 * var + negated`.
 fn code(lit: i32) -> u32 {
+    debug_assert!(lit != 0, "0 is not a literal");
     (lit.unsigned_abs() << 1) | u32::from(lit < 0)
 }
 

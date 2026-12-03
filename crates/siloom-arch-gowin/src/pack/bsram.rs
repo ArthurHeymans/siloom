@@ -216,6 +216,30 @@ pub(super) fn pack_bsram_cell(
             }
             reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSELA", "BLKSELB", "BLKSEL"])?;
 
+            // Tie unconnected SDPB/SDPX9B inputs to GND explicitly instead of
+            // relying on unrouted BSRAM pins reading as 0 (and so post-emit
+            // verification sees every input).
+            if kind != "SDP" {
+                let gnd = consts.get_or_create(nl, false)?;
+                let fixed = ["CLKA", "CEA", "RESETA", "CLKB", "CEB", "RESETB", "OCE"];
+                let indexed = [("ADA", 14), ("ADB", 14), ("BLKSELA", 3), ("BLKSELB", 3)]
+                    .into_iter()
+                    .chain(std::iter::once(("DI", bw0)))
+                    .flat_map(|(base, n)| (0..n).map(move |i| format!("{base}[{i}]")));
+                let pins: Vec<String> = fixed
+                    .map(str::to_owned)
+                    .into_iter()
+                    .chain(indexed)
+                    .collect();
+                // A single `RESET` pin becomes `RESETB` below.
+                let has_reset = nl.port_signal(cell, "RESET").is_some();
+                for pin in pins {
+                    if nl.port_signal(cell, &pin).is_none() && !(pin == "RESETB" && has_reset) {
+                        rewire_port(nl, cell, &pin, PortDir::Input, gnd)?;
+                    }
+                }
+            }
+
             if nl.port_net(cell, "OCEB").is_none() {
                 copy_cell_port(nl, cell, "OCE", "OCEB")?;
             }

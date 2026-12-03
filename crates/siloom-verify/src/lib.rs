@@ -58,7 +58,7 @@ impl Default for VerificationContract {
     fn default() -> Self {
         Self {
             sat_step_budget: DEFAULT_SAT_BUDGET,
-            sequential_model: "exact combinational cone equivalence across bijective primary I/O and canonical DFF (Q, D, CLK, ARST, ARVAL, INITVAL) boundaries",
+            sequential_model: "exact combinational cone equivalence across bijective primary I/O, canonical DFF (Q, D, CLK, ARST, ARVAL, INITVAL) boundaries, and opaque CANON_BOX hard blocks (configuration and every pin; contents not modeled)",
         }
     }
 }

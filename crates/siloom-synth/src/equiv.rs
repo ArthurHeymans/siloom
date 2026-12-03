@@ -261,7 +261,12 @@ fn check(
     // Merge provably equivalent internal nodes first, so differently
     // structured but equivalent logic (adders, re-encoded LUTs) collapses
     // into shared nodes and the per-output checks below become trivial.
-    let (aig, map) = sat_sweep(&raw, &mut budget);
+    // The sweep may spend at most half of the budget, so the per-output
+    // checks below can still find counterexamples.
+    let mut sweep_budget = budget / 2;
+    let sweep_start = sweep_budget;
+    let (aig, map) = sat_sweep(&raw, &mut sweep_budget);
+    budget -= sweep_start - sweep_budget;
     let left: Vec<AigLit> = left.into_iter().map(|l| map_lit(&map, l)).collect();
     let right: Vec<AigLit> = right.into_iter().map(|l| map_lit(&map, l)).collect();
     let pin_names: Vec<_> = lhs.inputs.keys().collect();
@@ -330,23 +335,26 @@ fn map_lit(map: &[AigLit], lit: AigLit) -> AigLit {
 fn sat_sweep(aig: &Aig, budget: &mut u64) -> (Aig, Vec<AigLit>) {
     let nodes = aig.nodes();
     let mut patterns: Vec<BTreeMap<u32, bool>> = Vec::new();
+    let mut seen: BTreeSet<BTreeMap<u32, bool>> = BTreeSet::new();
     for round in 0.. {
         let sims = simulate(nodes, &patterns);
-        let (out, map, cex) = sweep_once(nodes, &sims, budget);
-        if cex.is_empty() || round + 1 == SWEEP_ROUNDS {
+        let (out, map, fresh) = sweep_once(nodes, &sims, budget, &mut seen);
+        if fresh.is_empty() || round + 1 == SWEEP_ROUNDS || *budget == 0 {
             return (out, map);
         }
-        patterns.extend(cex);
+        patterns.extend(fresh);
     }
     unreachable!("the loop returns on its last round")
 }
 
 /// One sweep pass over `nodes` with simulation signatures `sims`. Also returns
-/// input patterns that distinguished candidate pairs which turned out different.
+/// new input patterns (not yet in `seen`) that distinguished candidate pairs
+/// which turned out different.
 fn sweep_once(
     nodes: &[AigNode],
     sims: &[Vec<u64>],
     budget: &mut u64,
+    seen: &mut BTreeSet<BTreeMap<u32, bool>>,
 ) -> (Aig, Vec<AigLit>, Vec<BTreeMap<u32, bool>>) {
     let mut out = Aig::default();
     let mut map = vec![AigLit::FALSE; nodes.len()];
@@ -361,17 +369,27 @@ fn sweep_once(
             AigNode::And(a, b) => out.add_and(map_lit(&map, a), map_lit(&map, b)),
         };
         map[i] = lit;
-        if matches!(node, AigNode::Pi(_)) || lit.node_index() == 0 {
+        if lit.node_index() == 0 {
             continue;
         }
         let flip = sims[i][0] & 1 != 0;
         let key: Vec<u64> = sims[i].iter().map(|&w| if flip { !w } else { w }).collect();
         let normalized = AigLit(lit.0 ^ u32::from(flip));
+        // Inputs only seed classes, so logic equal to an input can merge into it.
+        if matches!(node, AigNode::Pi(_)) {
+            classes.entry(key).or_insert(normalized);
+            continue;
+        }
         match classes.get(&key) {
             Some(&rep) if rep.node_index() == normalized.node_index() => {}
+            Some(_) if *budget == 0 => {}
             Some(&rep) => match prove_equal(out.nodes(), normalized, rep, budget) {
                 Proof::Equal => map[i] = AigLit(rep.0 ^ u32::from(flip)),
-                Proof::Differs(pattern) if cex.len() < SWEEP_MAX_CEX => cex.push(pattern),
+                Proof::Differs(pattern)
+                    if cex.len() < SWEEP_MAX_CEX && seen.insert(pattern.clone()) =>
+                {
+                    cex.push(pattern);
+                }
                 Proof::Differs(_) | Proof::Unknown => {}
             },
             None => {
@@ -528,7 +546,25 @@ fn prove_equal_cut(
         seen
     };
     let (cx, cy) = (cone(x), cone(y));
-    let local: BTreeMap<usize, usize> = cx.union(&cy).enumerate().map(|(i, &id)| (id, i)).collect();
+    let is_shared = |id: usize| {
+        cut_shared
+            && cx.contains(&id)
+            && cy.contains(&id)
+            && id != x.node_index()
+            && id != y.node_index()
+    };
+    // With the cut, shared nodes are leaves: nothing below them is encoded.
+    let mut reach = BTreeSet::new();
+    let mut stack = vec![x.node_index(), y.node_index()];
+    while let Some(id) = stack.pop() {
+        if reach.insert(id)
+            && !is_shared(id)
+            && let AigNode::And(a, b) = nodes[id]
+        {
+            stack.extend([a.node_index(), b.node_index()]);
+        }
+    }
+    let local: BTreeMap<usize, usize> = reach.iter().enumerate().map(|(i, &id)| (id, i)).collect();
     let lit = |l: AigLit| {
         let var = (local[&l.node_index()] + 1) as i32;
         if l.is_inverted() { -var } else { var }
@@ -546,14 +582,9 @@ fn prove_equal_cut(
     let mut clauses = vec![[a, b, 0], [-a, -b, 0]];
     for (&id, &i) in &local {
         let out = (i + 1) as i32;
-        let shared = cut_shared
-            && cx.contains(&id)
-            && cy.contains(&id)
-            && id != x.node_index()
-            && id != y.node_index();
         match nodes[id] {
             AigNode::Const0 => clauses.push([-out, 0, 0]),
-            AigNode::And(l, r) if !shared => {
+            AigNode::And(l, r) if !is_shared(id) => {
                 let (l, r) = (lit(l), lit(r));
                 clauses.extend([[-out, l, 0], [-out, r, 0], [out, -l, -r]]);
             }

@@ -150,8 +150,9 @@ pub fn ice40_boundary_map(
         }
         if let Some(&bel) = pr.cell_to_bel.get(&lc.id)
             && let (Some(coord), Some(z)) = (view.bel_coord(bel), view.bel_z(bel))
+            && let Ok(z) = u8::try_from(z)
         {
-            map.insert(flop, (coord.x, coord.y, z as u8));
+            map.insert(flop, (coord.x, coord.y, z));
         }
     }
     map

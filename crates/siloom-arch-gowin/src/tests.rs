@@ -3676,3 +3676,46 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
         );
     }
 }
+
+#[test]
+fn sdpb_inputs_left_unconnected_are_tied_to_gnd() {
+    let db = GowinDevice::from_gwdb(
+        "DEVICE GW2A-18C P QFN88 C8/I7 2 2 4 3 0\n\
+         W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\nW 1 1 X1Y1/CLK0\nW 1 1 X1Y1/DO0\n\
+         B 0 0 900 VCC VCC V=0\n\
+         B 0 0 901 GND GND G=1\n\
+         B 1 1 100 BSRAM BSRAM CLK=2 DO0=3\n",
+    )
+    .unwrap();
+    let cst = GowinCst::default();
+    let mut nl = Netlist::new("sdpb_sparse");
+    let clk = nl.add_net("clk");
+    let q = nl.add_net("q");
+    let ram = nl.add_cell("u_ram", "SDPB");
+    for (k, v) in [("BIT_WIDTH_0", "8"), ("BIT_WIDTH_1", "8")] {
+        nl.cells[ram].params.insert(k.into(), v.into());
+    }
+    nl.connect(ram, "CLKA", PortDir::Input, clk).unwrap();
+    nl.connect(ram, "CLKB", PortDir::Input, clk).unwrap();
+    nl.connect(ram, "DO[0]", PortDir::Output, q).unwrap();
+    let packed = GowinPacker {
+        device: &db,
+        cst: &cst,
+    }
+    .pack(&nl, &db)
+    .unwrap();
+    let pnl = &packed.netlist;
+    let gnd = pnl
+        .nets
+        .iter()
+        .find(|n| n.hier_name == "$PACKER_GND")
+        .unwrap()
+        .id;
+    let cell = cell_named(pnl, "u_ram");
+    for pin in [
+        "CEA", "RESETB", "OCE", "OCEB", "ADA0", "ADB13", "BLKSELA2", "DI7",
+    ] {
+        assert_eq!(pnl.port_net(cell, pin), Some(gnd), "{pin}");
+    }
+    assert_eq!(pnl.port_net(cell, "CLKA"), Some(clk));
+}
