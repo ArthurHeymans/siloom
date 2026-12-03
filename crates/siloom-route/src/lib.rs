@@ -2961,18 +2961,37 @@ impl RouterCtx {
 /// Deterministic PathFinder router using fixed-point integer costs and a
 /// deterministic A* search (distance heuristic, `(f, WireId)` tie-breaking).
 /// Never mutates `pr.net_pips` until a 0-congestion route is found.
-#[derive(Debug)]
+///
+/// When `parallel_batches` is enabled (see [`Self::parallel`]), nets are routed
+/// in spatial quadrant batches via `rayon` with output **bit-exact identical**
+/// regardless of `num_threads`.
+#[derive(Debug, Clone)]
 pub struct PathFinderRouter {
     pub max_iters: usize,
+    pub num_threads: usize,
+    pub parallel_batches: bool,
 }
 
 impl Default for PathFinderRouter {
     fn default() -> Self {
-        Self { max_iters: 32 }
+        Self {
+            max_iters: 32,
+            num_threads: 1,
+            parallel_batches: false,
+        }
     }
 }
 
 impl PathFinderRouter {
+    /// Deterministic parallel PathFinder router with spatial quadrant batching.
+    pub fn parallel(num_threads: usize) -> Self {
+        Self {
+            max_iters: 32,
+            num_threads,
+            parallel_batches: true,
+        }
+    }
+
     /// Timing-driven routing: `net_criticality` maps nets to fixed-point
     /// criticality `0..=1000` (`CRITICALITY_SCALE`).
     pub fn route_with_criticality(
@@ -2996,7 +3015,7 @@ impl PathFinderRouter {
         net_criticality: &BTreeMap<NetId, u32>,
         sink_criticality: &BTreeMap<SinkCritKey, u32>,
     ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(db, arch, 1);
+        let mut ctx = RouterCtx::new(db, arch, self.num_threads);
         ctx.route_with_sink_criticality(
             db,
             arch,
@@ -3005,7 +3024,7 @@ impl PathFinderRouter {
             net_criticality,
             sink_criticality,
             self.max_iters,
-            false,
+            self.parallel_batches,
         )
     }
 
@@ -3037,95 +3056,6 @@ impl PathFinderRouter {
 }
 
 impl Router for PathFinderRouter {
-    fn route(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-    ) -> Result<(), RouteError> {
-        self.route_with_criticality(db, arch, packed, pr, &BTreeMap::new())
-    }
-}
-
-/// Deterministic parallel PathFinder router using `rayon` with fixed-bin
-/// spatial quadrant partitioning. Output is **bit-exact identical** regardless
-/// of `num_threads`.
-#[derive(Debug, Clone)]
-pub struct ParallelPathFinderRouter {
-    pub max_iters: usize,
-    pub num_threads: usize,
-}
-
-impl Default for ParallelPathFinderRouter {
-    fn default() -> Self {
-        Self {
-            max_iters: 32,
-            num_threads: 4,
-        }
-    }
-}
-
-impl ParallelPathFinderRouter {
-    pub fn route_with_criticality(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-        net_criticality: &BTreeMap<NetId, u32>,
-    ) -> Result<(), RouteError> {
-        self.route_with_sink_criticality(db, arch, packed, pr, net_criticality, &BTreeMap::new())
-    }
-
-    pub fn route_with_sink_criticality(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-        net_criticality: &BTreeMap<NetId, u32>,
-        sink_criticality: &BTreeMap<SinkCritKey, u32>,
-    ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(db, arch, self.num_threads);
-        ctx.route_with_sink_criticality(
-            db,
-            arch,
-            packed,
-            pr,
-            net_criticality,
-            sink_criticality,
-            self.max_iters,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn reroute_nets(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-        dirty_nets: &[NetId],
-        net_criticality: &BTreeMap<NetId, u32>,
-        sink_criticality: &BTreeMap<SinkCritKey, u32>,
-    ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(db, arch, 1);
-        ctx.reroute_nets(
-            db,
-            arch,
-            packed,
-            pr,
-            dirty_nets,
-            net_criticality,
-            sink_criticality,
-            self.max_iters,
-        )
-    }
-}
-
-impl Router for ParallelPathFinderRouter {
     fn route(
         &self,
         db: &dyn DeviceView,

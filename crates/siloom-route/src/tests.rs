@@ -43,18 +43,12 @@ fn parallel_router_is_bit_exact_across_1_and_4_threads() {
     }
     let mut pr4 = pr1.clone();
 
-    ParallelPathFinderRouter {
-        max_iters: 32,
-        num_threads: 1,
-    }
-    .route(&db, &arch, &packed, &mut pr1)
-    .unwrap();
-    ParallelPathFinderRouter {
-        max_iters: 32,
-        num_threads: 4,
-    }
-    .route(&db, &arch, &packed, &mut pr4)
-    .unwrap();
+    PathFinderRouter::parallel(1)
+        .route(&db, &arch, &packed, &mut pr1)
+        .unwrap();
+    PathFinderRouter::parallel(4)
+        .route(&db, &arch, &packed, &mut pr4)
+        .unwrap();
 
     archcheck(&db, &arch, &packed, &pr1).unwrap();
     assert_eq!(pr1.net_pips, pr4.net_pips);
@@ -159,15 +153,15 @@ fn parallel_router_breaks_cross_quadrant_equal_cost_symmetry() {
     pr1.cell_to_bel.insert(c3, b_s1);
     let mut pr4 = pr1.clone();
 
-    ParallelPathFinderRouter {
+    PathFinderRouter {
         max_iters: 8,
-        num_threads: 1,
+        ..PathFinderRouter::parallel(1)
     }
     .route(&db, &MockArch, &packed, &mut pr1)
     .unwrap();
-    ParallelPathFinderRouter {
+    PathFinderRouter {
         max_iters: 8,
-        num_threads: 4,
+        ..PathFinderRouter::parallel(4)
     }
     .route(&db, &MockArch, &packed, &mut pr4)
     .unwrap();
@@ -309,12 +303,9 @@ fn critical_net_wins_the_short_path_over_a_low_criticality_net() {
         assert_eq!(net_delay(&db, &serial, lo), 400);
         for threads in [1, 4] {
             let mut par = pr0.clone();
-            ParallelPathFinderRouter {
-                max_iters: 32,
-                num_threads: threads,
-            }
-            .route_with_criticality(&db, &MockArch, &packed, &mut par, &crit)
-            .unwrap();
+            PathFinderRouter::parallel(threads)
+                .route_with_criticality(&db, &MockArch, &packed, &mut par, &crit)
+                .unwrap();
             assert_eq!(par.net_pips, serial.net_pips, "threads={threads}");
         }
     }
@@ -382,12 +373,9 @@ fn criticality_routing_is_bit_exact_across_1_and_4_threads() {
     let mut results = Vec::new();
     for threads in [1, 4, 1, 4] {
         let mut pr = pr0.clone();
-        ParallelPathFinderRouter {
-            max_iters: 32,
-            num_threads: threads,
-        }
-        .route_with_criticality(&db, &arch, &packed, &mut pr, &crit)
-        .unwrap();
+        PathFinderRouter::parallel(threads)
+            .route_with_criticality(&db, &arch, &packed, &mut pr, &crit)
+            .unwrap();
         archcheck(&db, &arch, &packed, &pr).unwrap();
         results.push(pr.net_pips);
     }
@@ -410,12 +398,9 @@ fn criticality_routing_is_bit_exact_across_1_and_4_threads() {
     let mut results = Vec::new();
     for threads in [1, 4, 1, 4] {
         let mut pr = pr0.clone();
-        ParallelPathFinderRouter {
-            max_iters: 32,
-            num_threads: threads,
-        }
-        .route_with_sink_criticality(&db, &arch, &packed, &mut pr, &BTreeMap::new(), &sink_crit)
-        .unwrap();
+        PathFinderRouter::parallel(threads)
+            .route_with_sink_criticality(&db, &arch, &packed, &mut pr, &BTreeMap::new(), &sink_crit)
+            .unwrap();
         archcheck(&db, &arch, &packed, &pr).unwrap();
         results.push(pr.net_pips);
     }
@@ -545,19 +530,16 @@ fn critical_sink_branches_near_driver_instead_of_tapping_far_branch() {
             .unwrap();
         archcheck(&db, &MockArch, &packed, &serial).unwrap();
         let mut par = pr0.clone();
-        ParallelPathFinderRouter {
-            max_iters: 32,
-            num_threads: threads,
-        }
-        .route_with_sink_criticality(
-            &db,
-            &MockArch,
-            &packed,
-            &mut par,
-            &BTreeMap::new(),
-            sink_crit,
-        )
-        .unwrap();
+        PathFinderRouter::parallel(threads)
+            .route_with_sink_criticality(
+                &db,
+                &MockArch,
+                &packed,
+                &mut par,
+                &BTreeMap::new(),
+                sink_crit,
+            )
+            .unwrap();
         assert_eq!(par.net_pips, serial.net_pips, "threads={threads}");
         serial
     };
@@ -698,19 +680,13 @@ fn high_fanout_wave_is_legal_and_bit_exact_across_1_and_4_threads() {
     archcheck(&db, &arch, &packed, &serial).unwrap();
 
     let mut pr1 = pr0.clone();
-    ParallelPathFinderRouter {
-        max_iters: 32,
-        num_threads: 1,
-    }
-    .route(&db, &arch, &packed, &mut pr1)
-    .unwrap();
+    PathFinderRouter::parallel(1)
+        .route(&db, &arch, &packed, &mut pr1)
+        .unwrap();
     let mut pr4 = pr0.clone();
-    ParallelPathFinderRouter {
-        max_iters: 32,
-        num_threads: 4,
-    }
-    .route(&db, &arch, &packed, &mut pr4)
-    .unwrap();
+    PathFinderRouter::parallel(4)
+        .route(&db, &arch, &packed, &mut pr4)
+        .unwrap();
     archcheck(&db, &arch, &packed, &pr1).unwrap();
     assert_eq!(pr1.net_pips, pr4.net_pips);
     assert_eq!(pr1.net_pips, serial.net_pips);
