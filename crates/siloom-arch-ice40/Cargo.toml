@@ -8,6 +8,7 @@ license.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
 siloom-ir.workspace = true
+siloom-board.workspace = true
 siloom-physdb.workspace = true
 siloom-pack.workspace = true
 siloom-synth.workspace = true

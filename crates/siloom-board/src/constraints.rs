@@ -160,8 +160,78 @@ fn merge_kv_tokens(tokens: &[String]) -> Vec<String> {
     out
 }
 
+/// One parsed Gowin `.cst` directive (or syntax error / unrecognized statement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CstDirective {
+    pub line: usize,
+    pub kind: CstDirectiveKind,
+}
+
+/// Payload of a [`CstDirective`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CstDirectiveKind {
+    IoLoc {
+        port: String,
+        pins: Vec<String>,
+    },
+    IoPort {
+        port: String,
+        /// Each `KEY=VALUE` item is either `Ok((UPPER_KEY, UPPER_VAL))` or an error message.
+        attrs: Vec<Result<(String, String), String>>,
+    },
+    ClockLoc {
+        net: String,
+        target: String,
+    },
+    InsLoc {
+        instance: String,
+        site: String,
+    },
+    Unknown {
+        cmd: String,
+        raw: String,
+    },
+    SyntaxError {
+        port: Option<String>,
+        message: String,
+    },
+}
+
+/// One parsed iCE40 `.pcf` directive (or syntax error / unrecognized statement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcfDirective {
+    pub line: usize,
+    pub kind: PcfDirectiveKind,
+}
+
+/// Payload of a [`PcfDirective`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PcfDirectiveKind {
+    SetIo {
+        port: String,
+        pin: String,
+        attrs: BTreeMap<String, String>,
+    },
+    SetFrequency {
+        net: Option<String>,
+    },
+    Unknown {
+        cmd: String,
+        raw: String,
+    },
+    SyntaxError {
+        message: String,
+    },
+}
+
+fn starts_with_cst_keyword(trimmed: &str) -> bool {
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    matches!(first, "IO_LOC" | "IO_PORT" | "CLOCK_LOC" | "INS_LOC")
+}
+
 /// Split a Gowin `.cst` file into `(start_line, statement_text)` entries on `;` outside quotes,
-/// stripping `//` comments outside quotes.
+/// stripping `//` comments outside quotes. Also flushes an unterminated previous statement if a
+/// new line begins with a top-level CST keyword outside quotes.
 fn split_cst_statements(src: &str) -> Vec<(usize, String)> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut statements = Vec::new();
@@ -172,6 +242,12 @@ fn split_cst_statements(src: &str) -> Vec<(usize, String)> {
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
         let clean = strip_comment_outside_quotes(raw_line.trim_end_matches('\r'), "//");
+        if !in_quotes && !current.trim().is_empty() && starts_with_cst_keyword(clean.trim_start()) {
+            let trimmed = current.trim();
+            statements.push((start_line.unwrap_or(line_no), trimmed.to_owned()));
+            current.clear();
+            start_line = None;
+        }
         for ch in clean.chars() {
             if ch == '"' {
                 in_quotes = !in_quotes;
@@ -206,6 +282,131 @@ fn split_cst_statements(src: &str) -> Vec<(usize, String)> {
     statements
 }
 
+/// Parse a Gowin `.cst` source into structured [`CstDirective`]s.
+///
+/// Shared by both the lossless board-preflight reader ([`parse_gowin_cst`]) and
+/// the strict PnR constraint parser (`siloom_arch_gowin::GowinCst::parse`).
+pub fn parse_gowin_cst_directives(src: &str) -> Vec<CstDirective> {
+    let mut out = Vec::new();
+
+    for (line_no, stmt) in split_cst_statements(src) {
+        let toks = match tokenize_quoted(&stmt) {
+            Ok(t) => t,
+            Err(err) => {
+                out.push(CstDirective {
+                    line: line_no,
+                    kind: CstDirectiveKind::SyntaxError {
+                        port: None,
+                        message: format!("CST syntax error ({err}): `{stmt}`"),
+                    },
+                });
+                continue;
+            }
+        };
+        if toks.is_empty() {
+            continue;
+        }
+        let kind = match toks[0].as_str() {
+            "IO_LOC" => {
+                if toks.len() != 3 || toks[1].trim().is_empty() || toks[2].trim().is_empty() {
+                    CstDirectiveKind::SyntaxError {
+                        port: None,
+                        message: format!("expected `IO_LOC \"<port>\" <pin>;`, got `{stmt}`"),
+                    }
+                } else {
+                    let port = toks[1].trim().to_owned();
+                    let raw_legs: Vec<&str> = toks[2].split(',').map(str::trim).collect();
+                    if raw_legs.is_empty()
+                        || raw_legs.len() > 2
+                        || raw_legs.iter().any(|leg| leg.is_empty())
+                    {
+                        CstDirectiveKind::SyntaxError {
+                            port: Some(port),
+                            message: format!(
+                                "expected 1 or 2 non-empty comma-separated pins in `IO_LOC`, got `{}`",
+                                toks[2]
+                            ),
+                        }
+                    } else {
+                        CstDirectiveKind::IoLoc {
+                            port,
+                            pins: raw_legs.into_iter().map(str::to_owned).collect(),
+                        }
+                    }
+                }
+            }
+            "IO_PORT" => {
+                if toks.len() < 3 || toks[1].trim().is_empty() {
+                    CstDirectiveKind::SyntaxError {
+                        port: None,
+                        message: format!(
+                            "expected `IO_PORT \"<port>\" KEY=VALUE ...;`, got `{stmt}`"
+                        ),
+                    }
+                } else {
+                    let port = toks[1].trim().to_owned();
+                    let kv_pairs = merge_kv_tokens(&toks[2..]);
+                    let attrs = kv_pairs
+                        .into_iter()
+                        .map(|kv| {
+                            let Some((raw_k, raw_v)) = kv.split_once('=') else {
+                                return Err(format!(
+                                    "expected `KEY=VALUE` in `IO_PORT` for `{port}`, got `{kv}`"
+                                ));
+                            };
+                            let key = raw_k.trim().trim_matches('"').to_ascii_uppercase();
+                            let val = raw_v.trim().trim_matches('"').to_ascii_uppercase();
+                            if key.is_empty() || val.is_empty() {
+                                return Err(format!(
+                                    "empty key or value in `IO_PORT` `{kv}` for `{port}`"
+                                ));
+                            }
+                            Ok((key, val))
+                        })
+                        .collect();
+                    CstDirectiveKind::IoPort { port, attrs }
+                }
+            }
+            "CLOCK_LOC" => {
+                if toks.len() < 3 || toks[1].trim().is_empty() || toks[2].trim().is_empty() {
+                    CstDirectiveKind::SyntaxError {
+                        port: toks.get(1).cloned(),
+                        message: format!("expected `CLOCK_LOC \"<net>\" <target>;`, got `{stmt}`"),
+                    }
+                } else {
+                    CstDirectiveKind::ClockLoc {
+                        net: toks[1].trim().to_owned(),
+                        target: toks[2].trim().to_ascii_uppercase(),
+                    }
+                }
+            }
+            "INS_LOC" => {
+                if toks.len() != 3 || toks[1].trim().is_empty() || toks[2].trim().is_empty() {
+                    CstDirectiveKind::SyntaxError {
+                        port: toks.get(1).cloned(),
+                        message: format!("expected `INS_LOC \"<instance>\" <site>;`, got `{stmt}`"),
+                    }
+                } else {
+                    CstDirectiveKind::InsLoc {
+                        instance: toks[1].trim().to_owned(),
+                        site: toks[2].trim().to_owned(),
+                    }
+                }
+            }
+            other => CstDirectiveKind::Unknown {
+                cmd: other.to_owned(),
+                raw: stmt,
+            },
+        };
+        out.push(CstDirective {
+            line: line_no,
+            kind,
+        });
+    }
+
+    out
+}
+
 /// Parse a Gowin `.cst` constraint file into [`ParsedConstraints`].
 ///
 /// Supports `IO_LOC`, `IO_PORT` (joining `IO_TYPE` and other attributes onto matching
@@ -215,51 +416,10 @@ pub fn parse_gowin_cst(src: &str) -> ParsedConstraints {
     let mut out = ParsedConstraints::default();
     let mut port_attrs: BTreeMap<String, (usize, BTreeMap<String, String>)> = BTreeMap::new();
 
-    for (line_no, stmt) in split_cst_statements(src) {
-        let toks = match tokenize_quoted(&stmt) {
-            Ok(t) => t,
-            Err(err) => {
-                out.diagnostics.push(ReaderDiagnostic {
-                    kind: ReaderDiagnosticKind::SyntaxError,
-                    line: line_no,
-                    port: None,
-                    message: format!("CST syntax error ({err}): `{stmt}`"),
-                });
-                continue;
-            }
-        };
-        if toks.is_empty() {
-            continue;
-        }
-        match toks[0].as_str() {
-            "IO_LOC" => {
-                if toks.len() != 3 || toks[1].trim().is_empty() || toks[2].trim().is_empty() {
-                    out.diagnostics.push(ReaderDiagnostic {
-                        kind: ReaderDiagnosticKind::SyntaxError,
-                        line: line_no,
-                        port: None,
-                        message: format!("expected `IO_LOC \"<port>\" <pin>;`, got `{stmt}`"),
-                    });
-                    continue;
-                }
-                let port = toks[1].trim().to_owned();
-                let raw_legs: Vec<&str> = toks[2].split(',').map(str::trim).collect();
-                if raw_legs.is_empty()
-                    || raw_legs.len() > 2
-                    || raw_legs.iter().any(|leg| leg.is_empty())
-                {
-                    out.diagnostics.push(ReaderDiagnostic {
-                        kind: ReaderDiagnosticKind::SyntaxError,
-                        line: line_no,
-                        port: Some(port),
-                        message: format!(
-                            "expected 1 or 2 non-empty comma-separated pins in `IO_LOC`, got `{}`",
-                            toks[2]
-                        ),
-                    });
-                    continue;
-                }
-                let pins: Vec<String> = raw_legs.into_iter().map(str::to_owned).collect();
+    for dir in parse_gowin_cst_directives(src) {
+        let line_no = dir.line;
+        match dir.kind {
+            CstDirectiveKind::IoLoc { port, pins } => {
                 out.requests.push(PinRequest {
                     port,
                     pins,
@@ -269,46 +429,23 @@ pub fn parse_gowin_cst(src: &str) -> ParsedConstraints {
                     attrs: BTreeMap::new(),
                 });
             }
-            "IO_PORT" => {
-                if toks.len() < 3 || toks[1].trim().is_empty() {
-                    out.diagnostics.push(ReaderDiagnostic {
-                        kind: ReaderDiagnosticKind::SyntaxError,
-                        line: line_no,
-                        port: None,
-                        message: format!(
-                            "expected `IO_PORT \"<port>\" KEY=VALUE ...;`, got `{stmt}`"
-                        ),
-                    });
-                    continue;
-                }
-                let port = toks[1].trim().to_owned();
-                let kv_pairs = merge_kv_tokens(&toks[2..]);
+            CstDirectiveKind::IoPort { port, attrs } => {
                 let entry = port_attrs
                     .entry(port.clone())
                     .or_insert_with(|| (line_no, BTreeMap::new()));
-                for kv in kv_pairs {
-                    let Some((raw_k, raw_v)) = kv.split_once('=') else {
-                        out.diagnostics.push(ReaderDiagnostic {
-                            kind: ReaderDiagnosticKind::SyntaxError,
-                            line: line_no,
-                            port: Some(port.clone()),
-                            message: format!(
-                                "expected `KEY=VALUE` in `IO_PORT` for `{port}`, got `{kv}`"
-                            ),
-                        });
-                        continue;
+                for item in attrs {
+                    let (key, val) = match item {
+                        Ok(kv) => kv,
+                        Err(message) => {
+                            out.diagnostics.push(ReaderDiagnostic {
+                                kind: ReaderDiagnosticKind::SyntaxError,
+                                line: line_no,
+                                port: Some(port.clone()),
+                                message,
+                            });
+                            continue;
+                        }
                     };
-                    let key = raw_k.trim().trim_matches('"').to_ascii_uppercase();
-                    let val = raw_v.trim().trim_matches('"').to_ascii_uppercase();
-                    if key.is_empty() || val.is_empty() {
-                        out.diagnostics.push(ReaderDiagnostic {
-                            kind: ReaderDiagnosticKind::SyntaxError,
-                            line: line_no,
-                            port: Some(port.clone()),
-                            message: format!("empty key or value in `IO_PORT` `{kv}` for `{port}`"),
-                        });
-                        continue;
-                    }
                     if let Some(prev) = entry.1.insert(key.clone(), val.clone()) {
                         if prev == val {
                             out.diagnostics.push(ReaderDiagnostic {
@@ -332,23 +469,38 @@ pub fn parse_gowin_cst(src: &str) -> ParsedConstraints {
                     }
                 }
             }
-            "CLOCK_LOC" | "INS_LOC" => {
+            CstDirectiveKind::ClockLoc { net, .. } => {
                 out.diagnostics.push(ReaderDiagnostic {
                     kind: ReaderDiagnosticKind::IgnoredDirective,
                     line: line_no,
-                    port: toks.get(1).cloned(),
-                    message: format!(
-                        "directive `{}` is not validated by board electrical preflight",
-                        toks[0]
-                    ),
+                    port: Some(net),
+                    message: "directive `CLOCK_LOC` is not validated by board electrical preflight"
+                        .into(),
                 });
             }
-            other => {
+            CstDirectiveKind::InsLoc { instance, .. } => {
+                out.diagnostics.push(ReaderDiagnostic {
+                    kind: ReaderDiagnosticKind::IgnoredDirective,
+                    line: line_no,
+                    port: Some(instance),
+                    message: "directive `INS_LOC` is not validated by board electrical preflight"
+                        .into(),
+                });
+            }
+            CstDirectiveKind::Unknown { cmd, raw } => {
                 out.diagnostics.push(ReaderDiagnostic {
                     kind: ReaderDiagnosticKind::SyntaxError,
                     line: line_no,
                     port: None,
-                    message: format!("unrecognized CST directive `{other}` in `{stmt}`"),
+                    message: format!("unrecognized CST directive `{cmd}` in `{raw}`"),
+                });
+            }
+            CstDirectiveKind::SyntaxError { port, message } => {
+                out.diagnostics.push(ReaderDiagnostic {
+                    kind: ReaderDiagnosticKind::SyntaxError,
+                    line: line_no,
+                    port,
+                    message,
                 });
             }
         }
@@ -381,13 +533,13 @@ pub fn parse_gowin_cst(src: &str) -> ParsedConstraints {
     out
 }
 
-/// Parse an iCE40 `.pcf` constraint file into [`ParsedConstraints`].
+/// Parse an iCE40 `.pcf` source into structured [`PcfDirective`]s.
 ///
-/// Supports `set_io` with `--warn-no-port`, `-nowarn`, `-pullup <yes|no>`, and
-/// `-pullup_resistor <val>`, and recognizes `set_frequency` as an unchecked directive.
-pub fn parse_ice40_pcf(src: &str) -> ParsedConstraints {
+/// Shared by both the lossless board-preflight reader ([`parse_ice40_pcf`]) and
+/// the strict PnR constraint parser (`siloom_arch_ice40::Ice40Pcf::parse`).
+pub fn parse_ice40_pcf_directives(src: &str) -> Vec<PcfDirective> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let mut out = ParsedConstraints::default();
+    let mut out = Vec::new();
 
     for (idx, raw_line) in src.lines().enumerate() {
         let line_no = idx + 1;
@@ -398,11 +550,11 @@ pub fn parse_ice40_pcf(src: &str) -> ParsedConstraints {
         let toks = match tokenize_quoted(clean) {
             Ok(t) => t,
             Err(err) => {
-                out.diagnostics.push(ReaderDiagnostic {
-                    kind: ReaderDiagnosticKind::SyntaxError,
+                out.push(PcfDirective {
                     line: line_no,
-                    port: None,
-                    message: format!("PCF syntax error ({err}): `{clean}`"),
+                    kind: PcfDirectiveKind::SyntaxError {
+                        message: format!("PCF syntax error ({err}): `{clean}`"),
+                    },
                 });
                 continue;
             }
@@ -410,12 +562,12 @@ pub fn parse_ice40_pcf(src: &str) -> ParsedConstraints {
         if toks.is_empty() {
             continue;
         }
-        match toks[0].as_str() {
+        let kind = match toks[0].as_str() {
             "set_io" => {
                 let mut positional = Vec::new();
                 let mut attrs = BTreeMap::new();
                 let mut i = 1;
-                let mut flag_err = false;
+                let mut flag_err: Option<String> = None;
                 while i < toks.len() {
                     let t = &toks[i];
                     if t.starts_with('-') {
@@ -426,39 +578,21 @@ pub fn parse_ice40_pcf(src: &str) -> ParsedConstraints {
                             }
                             "-pullup" | "-pullup_resistor" => {
                                 let Some(val) = toks.get(i + 1) else {
-                                    out.diagnostics.push(ReaderDiagnostic {
-                                        kind: ReaderDiagnosticKind::SyntaxError,
-                                        line: line_no,
-                                        port: None,
-                                        message: format!("missing value for PCF flag `{t}`"),
-                                    });
-                                    flag_err = true;
+                                    flag_err = Some(format!("missing value for PCF flag `{t}`"));
                                     break;
                                 };
                                 let val_trimmed = val.trim();
                                 if val_trimmed.starts_with('-') || val_trimmed.is_empty() {
-                                    out.diagnostics.push(ReaderDiagnostic {
-                                        kind: ReaderDiagnosticKind::SyntaxError,
-                                        line: line_no,
-                                        port: None,
-                                        message: format!(
-                                            "missing or invalid value `{val}` for PCF flag `{t}`"
-                                        ),
-                                    });
-                                    flag_err = true;
+                                    flag_err = Some(format!(
+                                        "missing or invalid value `{val}` for PCF flag `{t}`"
+                                    ));
                                     break;
                                 }
                                 let val_upper = val_trimmed.to_ascii_uppercase();
                                 if t == "-pullup" && !matches!(val_upper.as_str(), "YES" | "NO") {
-                                    out.diagnostics.push(ReaderDiagnostic {
-                                        kind: ReaderDiagnosticKind::SyntaxError,
-                                        line: line_no,
-                                        port: None,
-                                        message: format!(
-                                            "invalid value `{val}` for PCF flag `-pullup` (expected `yes` or `no`)"
-                                        ),
-                                    });
-                                    flag_err = true;
+                                    flag_err = Some(format!(
+                                        "invalid value `{val}` for PCF flag `-pullup` (expected `yes` or `no`)"
+                                    ));
                                     break;
                                 }
                                 if t == "-pullup_resistor"
@@ -467,15 +601,9 @@ pub fn parse_ice40_pcf(src: &str) -> ParsedConstraints {
                                         "3P3K" | "6P8K" | "10K" | "100K"
                                     )
                                 {
-                                    out.diagnostics.push(ReaderDiagnostic {
-                                        kind: ReaderDiagnosticKind::SyntaxError,
-                                        line: line_no,
-                                        port: None,
-                                        message: format!(
-                                            "invalid value `{val}` for PCF flag `-pullup_resistor` (expected `3P3K`, `6P8K`, `10K`, or `100K`)"
-                                        ),
-                                    });
-                                    flag_err = true;
+                                    flag_err = Some(format!(
+                                        "invalid value `{val}` for PCF flag `-pullup_resistor` (expected `3P3K`, `6P8K`, `10K`, or `100K`)"
+                                    ));
                                     break;
                                 }
                                 let key = t.trim_start_matches('-').to_ascii_uppercase();
@@ -483,13 +611,8 @@ pub fn parse_ice40_pcf(src: &str) -> ParsedConstraints {
                                 i += 2;
                             }
                             other => {
-                                out.diagnostics.push(ReaderDiagnostic {
-                                    kind: ReaderDiagnosticKind::SyntaxError,
-                                    line: line_no,
-                                    port: None,
-                                    message: format!("unsupported PCF flag `{other}` in `{clean}`"),
-                                });
-                                flag_err = true;
+                                flag_err =
+                                    Some(format!("unsupported PCF flag `{other}` in `{clean}`"));
                                 break;
                             }
                         }
@@ -498,43 +621,81 @@ pub fn parse_ice40_pcf(src: &str) -> ParsedConstraints {
                         i += 1;
                     }
                 }
-                if flag_err {
-                    continue;
-                }
-                if positional.len() != 2 {
-                    out.diagnostics.push(ReaderDiagnostic {
-                        kind: ReaderDiagnosticKind::SyntaxError,
-                        line: line_no,
-                        port: None,
+                if let Some(message) = flag_err {
+                    PcfDirectiveKind::SyntaxError { message }
+                } else if positional.len() != 2 {
+                    PcfDirectiveKind::SyntaxError {
                         message: format!("expected `set_io [flags] <signal> <pin>`, got `{clean}`"),
-                    });
-                    continue;
+                    }
+                } else {
+                    PcfDirectiveKind::SetIo {
+                        port: positional[0].clone(),
+                        pin: positional[1].clone(),
+                        attrs,
+                    }
                 }
+            }
+            "set_frequency" => PcfDirectiveKind::SetFrequency {
+                net: toks.get(1).cloned(),
+            },
+            other => PcfDirectiveKind::Unknown {
+                cmd: other.to_owned(),
+                raw: clean.to_owned(),
+            },
+        };
+        out.push(PcfDirective {
+            line: line_no,
+            kind,
+        });
+    }
+
+    out
+}
+
+/// Parse an iCE40 `.pcf` constraint file into [`ParsedConstraints`].
+///
+/// Supports `set_io` with `--warn-no-port`, `-nowarn`, `-pullup <yes|no>`, and
+/// `-pullup_resistor <val>`, and recognizes `set_frequency` as an unchecked directive.
+pub fn parse_ice40_pcf(src: &str) -> ParsedConstraints {
+    let mut out = ParsedConstraints::default();
+
+    for dir in parse_ice40_pcf_directives(src) {
+        let line_no = dir.line;
+        match dir.kind {
+            PcfDirectiveKind::SetIo { port, pin, attrs } => {
                 out.requests.push(PinRequest {
-                    port: positional[0].clone(),
-                    pins: vec![positional[1].clone()],
+                    port,
+                    pins: vec![pin],
                     io_standard: None,
                     direction: None,
                     line: Some(line_no),
                     attrs,
                 });
             }
-            "set_frequency" => {
+            PcfDirectiveKind::SetFrequency { net } => {
                 out.diagnostics.push(ReaderDiagnostic {
                     kind: ReaderDiagnosticKind::IgnoredDirective,
                     line: line_no,
-                    port: toks.get(1).cloned(),
+                    port: net,
                     message:
                         "directive `set_frequency` is not validated by board electrical preflight"
                             .into(),
                 });
             }
-            other => {
+            PcfDirectiveKind::Unknown { cmd, raw } => {
                 out.diagnostics.push(ReaderDiagnostic {
                     kind: ReaderDiagnosticKind::SyntaxError,
                     line: line_no,
                     port: None,
-                    message: format!("unsupported PCF command `{other}` in `{clean}`"),
+                    message: format!("unsupported PCF command `{cmd}` in `{raw}`"),
+                });
+            }
+            PcfDirectiveKind::SyntaxError { message } => {
+                out.diagnostics.push(ReaderDiagnostic {
+                    kind: ReaderDiagnosticKind::SyntaxError,
+                    line: line_no,
+                    port: None,
+                    message,
                 });
             }
         }

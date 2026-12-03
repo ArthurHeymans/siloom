@@ -300,30 +300,13 @@ fn clock_propagates_through_ibuf_to_dff_endpoints() {
 
 #[test]
 fn generated_clock_propagates_through_buffers_to_dff_endpoints() {
-    struct MockPllArch;
-
-    impl Arch for MockPllArch {
-        fn name(&self) -> &str {
-            "mock-pll"
-        }
-        fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = siloom_testkit::arch::TestArch::new("mock-pll")
+        .with_timing_endpoint(|netlist, cell| {
             MockArch.is_timing_endpoint(netlist, cell)
                 || netlist.interner.resolve(cell.kind) == "CYCLE_PLL"
-        }
-        fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-            MockArch.is_io_endpoint(netlist, cell)
-        }
-        fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
-            MockArch.is_clock_port(cell_kind, port)
-        }
-        fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
-            MockArch.clock_buffer_ports(cell_kind)
-        }
-        fn generated_clocks(
-            &self,
-            cell_kind: &str,
-            params: &BTreeMap<String, String>,
-        ) -> Vec<(&'static str, &'static str, u64, u64)> {
+        })
+        .with_generated_clocks(|cell_kind, params| {
             if cell_kind == "PLL" {
                 let mul = params
                     .get("MUL")
@@ -337,17 +320,7 @@ fn generated_clock_propagates_through_buffers_to_dff_endpoints() {
             } else {
                 Vec::new()
             }
-        }
-        fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-            MockArch.cell_delay(cell_kind, in_port, out_port)
-        }
-        fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
-            MockArch.bel_accepts_cell(bel_kind, cell_kind)
-        }
-    }
-
-    let db = ChipDb::mock_grid(2, 2);
-    let arch = MockPllArch;
+        });
     let mut nl = Netlist::new("pll_clk");
     let n_pad = nl.add_net("clk_in");
     let n_ibuf = nl.add_net("clk_ibuf");
@@ -403,40 +376,17 @@ fn generated_clock_propagates_through_buffers_to_dff_endpoints() {
 
 #[test]
 fn generated_clock_guards_against_cycles_and_zero_ratios() {
-    struct BadPllArch;
-
-    impl Arch for BadPllArch {
-        fn name(&self) -> &str {
-            "bad-pll"
-        }
-        fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = siloom_testkit::arch::TestArch::new("bad-pll")
+        .with_timing_endpoint(|netlist, cell| {
             MockArch.is_timing_endpoint(netlist, cell)
                 || netlist.interner.resolve(cell.kind) == "CYCLE_PLL"
-        }
-        fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
-            MockArch.is_clock_port(cell_kind, port)
-        }
-        fn generated_clocks(
-            &self,
-            cell_kind: &str,
-            _params: &BTreeMap<String, String>,
-        ) -> Vec<(&'static str, &'static str, u64, u64)> {
-            match cell_kind {
-                "ZERO_PLL" => vec![("IN", "OUT0", 0, 1), ("IN", "OUT1", 1, 0)],
-                "CYCLE_PLL" => vec![("IN", "OUT", 2, 1)],
-                _ => Vec::new(),
-            }
-        }
-        fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-            MockArch.cell_delay(cell_kind, in_port, out_port)
-        }
-        fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
-            MockArch.bel_accepts_cell(bel_kind, cell_kind)
-        }
-    }
-
-    let db = ChipDb::mock_grid(2, 2);
-    let arch = BadPllArch;
+        })
+        .with_generated_clocks(|cell_kind, _| match cell_kind {
+            "ZERO_PLL" => vec![("IN", "OUT0", 0, 1), ("IN", "OUT1", 1, 0)],
+            "CYCLE_PLL" => vec![("IN", "OUT", 2, 1)],
+            _ => Vec::new(),
+        });
     let mut nl = Netlist::new("guard_clk");
     let clk = nl.add_net("clk");
     let z0 = nl.add_net("z0");
@@ -715,36 +665,21 @@ fn input_and_output_delays_include_iob_delay_for_setup_and_hold() {
 
 #[test]
 fn packed_sb_io_output_includes_output_buffer_delay() {
-    struct SbIoArch;
-    impl Arch for SbIoArch {
-        fn name(&self) -> &str {
-            "sb-io-test"
-        }
-        fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-            matches!(netlist.interner.resolve(cell.kind), "DFF" | "SB_IO")
-        }
-        fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-            netlist.interner.resolve(cell.kind) == "SB_IO"
-        }
-        fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
-            cell_kind == "DFF" && port == "CLK"
-        }
-        fn cell_delay(&self, cell_kind: &str, _in_port: &str, _out_port: &str) -> DelayPair {
-            match cell_kind {
-                "SB_IO" => DelayPair {
-                    min: DelayPs(800),
-                    max: DelayPs(1100),
-                },
-                _ => MockArch.cell_delay(cell_kind, _in_port, _out_port),
-            }
-        }
-        fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
-            bel_kind == cell_kind
-        }
-    }
-
     let db = ChipDb::mock_grid(2, 2);
-    let arch = SbIoArch;
+    let arch = siloom_testkit::arch::TestArch::new("sb-io-test")
+        .with_timing_endpoint(|netlist, cell| {
+            matches!(netlist.interner.resolve(cell.kind), "DFF" | "SB_IO")
+        })
+        .with_io_endpoint(|netlist, cell| netlist.interner.resolve(cell.kind) == "SB_IO")
+        .with_clock_port(|cell_kind, port| cell_kind == "DFF" && port == "CLK")
+        .with_cell_delay(|cell_kind, in_port, out_port| match cell_kind {
+            "SB_IO" => DelayPair {
+                min: DelayPs(800),
+                max: DelayPs(1100),
+            },
+            _ => MockArch.cell_delay(cell_kind, in_port, out_port),
+        })
+        .with_bel_accepts_cell(|bel_kind, cell_kind| bel_kind == cell_kind);
     let mut nl = Netlist::new("sb_io_out");
     let clk = nl.add_net("clk");
     let out_net = nl.add_net("led");
@@ -789,41 +724,16 @@ fn packed_sb_io_output_includes_output_buffer_delay() {
 
 #[test]
 fn create_generated_clock_overrides_arch_pll_chains_and_preserves_exact_ratio() {
-    struct OverridePllArch;
-    impl Arch for OverridePllArch {
-        fn name(&self) -> &str {
-            "override-pll"
-        }
-        fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-            MockArch.is_timing_endpoint(netlist, cell)
-        }
-        fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-            MockArch.is_io_endpoint(netlist, cell)
-        }
-        fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
-            MockArch.is_clock_port(cell_kind, port)
-        }
-        fn generated_clocks(
-            &self,
-            cell_kind: &str,
-            _params: &BTreeMap<String, String>,
-        ) -> Vec<(&'static str, &'static str, u64, u64)> {
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = siloom_testkit::arch::TestArch::new("override-pll").with_generated_clocks(
+        |cell_kind, _| {
             if cell_kind == "PLL" {
                 vec![("CLKIN", "CLKOUT", 4, 1)]
             } else {
                 Vec::new()
             }
-        }
-        fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-            MockArch.cell_delay(cell_kind, in_port, out_port)
-        }
-        fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
-            MockArch.bel_accepts_cell(bel_kind, cell_kind)
-        }
-    }
-
-    let db = ChipDb::mock_grid(2, 2);
-    let arch = OverridePllArch;
+        },
+    );
     let mut nl = Netlist::new("gen_clk");
     let clk_in = nl.add_net("clk_in");
     let clk_3x = nl.add_net("clk_3x");
@@ -1621,31 +1531,16 @@ fn same_name_port_and_net_on_distinct_nets_keep_independent_io_delays() {
 
 #[test]
 fn i64_max_required_time_propagates_backward_criticality() {
-    struct ZeroCombArch;
-    impl Arch for ZeroCombArch {
-        fn name(&self) -> &str {
-            "zero-comb"
-        }
-        fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-            MockArch.is_timing_endpoint(netlist, cell)
-        }
-        fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
-            MockArch.is_clock_port(cell_kind, port)
-        }
-        fn cell_delay(&self, cell_kind: &str, _in_port: &str, _out_port: &str) -> DelayPair {
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = siloom_testkit::arch::TestArch::new("zero-comb").with_cell_delay(
+        |cell_kind, in_port, out_port| {
             if cell_kind == "LUT4" {
                 DelayPair::default()
             } else {
-                MockArch.cell_delay(cell_kind, _in_port, _out_port)
+                MockArch.cell_delay(cell_kind, in_port, out_port)
             }
-        }
-        fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
-            MockArch.bel_accepts_cell(bel_kind, cell_kind)
-        }
-    }
-
-    let db = ChipDb::mock_grid(2, 2);
-    let arch = ZeroCombArch;
+        },
+    );
     let mut nl = Netlist::new("i64_max_req");
     let _clk_in = nl.add_net("clk_in");
     let clk_gen = nl.add_net("clk_gen");
@@ -1688,21 +1583,16 @@ fn i64_max_required_time_propagates_backward_criticality() {
 
 #[test]
 fn async_read_ram_times_rad_to_do_and_write_captures_without_rad_capture() {
-    struct AsyncRamArch;
-    impl Arch for AsyncRamArch {
-        fn name(&self) -> &str {
-            "async_ram"
-        }
-        fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = siloom_testkit::arch::TestArch::new("async_ram")
+        .with_timing_endpoint(|netlist, cell| {
             matches!(netlist.interner.resolve(cell.kind), "DFF" | "RAM16SDP4")
-        }
-        fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
-            port == "CLK"
-        }
-        fn is_comb_input_on_endpoint(&self, cell_kind: &str, port: &str) -> bool {
+        })
+        .with_clock_port(|_, port| port == "CLK")
+        .with_comb_input_on_endpoint(|cell_kind, port| {
             cell_kind == "RAM16SDP4" && port.starts_with("RAD")
-        }
-        fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
+        })
+        .with_setup_time(|cell_kind, port| {
             if cell_kind == "DFF" && port == "D"
                 || cell_kind == "RAM16SDP4" && matches!(port, "DI0" | "WAD0" | "WRE")
             {
@@ -1710,22 +1600,13 @@ fn async_read_ram_times_rad_to_do_and_write_captures_without_rad_capture() {
             } else {
                 DelayPs(0)
             }
-        }
-        fn cell_delay(&self, cell_kind: &str, in_port: &str, _out_port: &str) -> DelayPair {
-            match (cell_kind, in_port) {
-                ("DFF", _) => DelayPair::uniform(300),
-                ("RAM16SDP4", "CLK") => DelayPair::uniform(500),
-                ("RAM16SDP4", p) if p.starts_with("RAD") => DelayPair::uniform(400),
-                _ => DelayPair::uniform(100),
-            }
-        }
-        fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
-            MockArch.bel_accepts_cell(bel_kind, cell_kind)
-        }
-    }
-
-    let db = ChipDb::mock_grid(2, 2);
-    let arch = AsyncRamArch;
+        })
+        .with_cell_delay(|cell_kind, in_port, _| match (cell_kind, in_port) {
+            ("DFF", _) => DelayPair::uniform(300),
+            ("RAM16SDP4", "CLK") => DelayPair::uniform(500),
+            ("RAM16SDP4", p) if p.starts_with("RAD") => DelayPair::uniform(400),
+            _ => DelayPair::uniform(100),
+        });
     let mut nl = Netlist::new("ram16_sta");
     let clk = nl.add_net("clk");
     let addr_q = nl.add_net("addr_q");

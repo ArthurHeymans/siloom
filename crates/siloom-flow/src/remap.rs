@@ -1,0 +1,269 @@
+//! Post-placement physical remapping (`--phys-remap`).
+
+use crate::physopt::PhysicalLutRemapper;
+use crate::{
+    Effort, FlowResult, OptFlags, PnrOutcome, place_route_and_refine, td_candidate_better,
+};
+use siloom_ir::Netlist;
+use siloom_pack::Packer;
+use siloom_physdb::{Arch, DeviceView, archcheck};
+use siloom_sta::SdcConstraints;
+use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult, TechLibrary};
+
+/// Estimate a device-calibrated LUT + local interconnect stage delay (ps) for
+/// `--phys-remap` cut mapping from `arch` cell arcs and `DelayTable`.
+fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &TechLibrary) -> i32 {
+    const LUT_INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
+    let Some(spec) = lib.luts.iter().max_by_key(|s| s.arity) else {
+        return 800;
+    };
+    let n = spec.arity.min(LUT_INPUTS.len());
+    if n == 0 {
+        return 800;
+    }
+    let avg_lut_ps: i64 = LUT_INPUTS[..n]
+        .iter()
+        .map(|p| i64::from(arch.cell_delay(spec.kind, p, spec.output_port).max.0))
+        .sum::<i64>()
+        / (n as i64);
+    let dt = siloom_physdb::DelayTable::build(view, arch);
+    let hop_ps = i64::from(dt.est_delay_ps(
+        siloom_physdb::TileCoord { x: 0, y: 0 },
+        siloom_physdb::TileCoord { x: 1, y: 1 },
+    ));
+    let total = avg_lut_ps + hop_ps;
+    if total > 0 { total as i32 } else { 800 }
+}
+
+/// Optional post-PnR critical-cone physical LUT remapping (`--phys-remap`).
+#[allow(clippy::too_many_arguments)]
+pub fn maybe_phys_remap(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packer: &dyn Packer,
+    orig_nl: &Netlist,
+    lib: &TechLibrary,
+    sdc: &SdcConstraints,
+    opt: &OptFlags,
+    effort: Effort,
+    threads: usize,
+    outcome: &mut PnrOutcome,
+) -> FlowResult<bool> {
+    if !opt.phys_remap {
+        return Ok(false);
+    }
+    let stage_delay_ps = estimate_lut_stage_delay_ps(view, arch, lib);
+    let mut remapped_nl = orig_nl.clone();
+    let changed = PhysicalLutRemapper::default()
+        .with_library(lib.clone())
+        .with_threshold(850)
+        .with_lut_delay_ps(stage_delay_ps)
+        .remap_critical_cones(&mut remapped_nl, &outcome.report)?;
+    if !changed {
+        return Ok(false);
+    }
+    if opt.verify {
+        match ConeEquivOracle::default()
+            .with_library(lib.clone())
+            .check_combinational(orig_nl, &remapped_nl)
+        {
+            EquivalenceResult::Verified => {
+                outcome
+                    .diagnostics
+                    .push("physical LUT remapping equivalence verified".to_owned());
+            }
+            EquivalenceResult::NotVerified(reason) => {
+                outcome.diagnostics.push(format!(
+                    "physical LUT remapping not verified ({reason}); keeping baseline"
+                ));
+                return Ok(false);
+            }
+            EquivalenceResult::Counterexample(details) => {
+                return Err(format!("physical LUT remapping changed behavior: {details}").into());
+            }
+        }
+    }
+    let cand_packed = match packer.pack(&remapped_nl, view) {
+        Ok(p) => p,
+        Err(err) => {
+            outcome
+                .diagnostics
+                .push(format!("phys-remap pack failed ({err}); keeping baseline"));
+            return Ok(false);
+        }
+    };
+    let mut cand_outcome =
+        match place_route_and_refine(view, arch, cand_packed, lib.clone(), sdc, effort, threads) {
+            Ok(o) => o,
+            Err(err) => {
+                outcome
+                    .diagnostics
+                    .push(format!("phys-remap PnR failed ({err}); keeping baseline"));
+                return Ok(false);
+            }
+        };
+    if let Err(err) = archcheck(view, arch, &cand_outcome.packed, &cand_outcome.pr) {
+        outcome.diagnostics.push(format!(
+            "phys-remap archcheck failed ({err}); keeping baseline"
+        ));
+        return Ok(false);
+    }
+    if td_candidate_better(
+        &cand_outcome.report,
+        cand_outcome.pr.total_pips(),
+        cand_outcome.hpwl,
+        &outcome.report,
+        outcome.pr.total_pips(),
+        outcome.hpwl,
+    ) {
+        let mut prior_diag = std::mem::take(&mut outcome.diagnostics);
+        prior_diag.extend(cand_outcome.diagnostics);
+        cand_outcome.diagnostics = prior_diag;
+        cand_outcome.initial_reg_fmax = outcome.initial_reg_fmax;
+        cand_outcome.initial_wns = outcome.initial_wns;
+        *outcome = cand_outcome;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siloom_ir::PortDir;
+    use siloom_pack::MockPacker;
+    use siloom_physdb::{ChipDb, MockArch};
+    use siloom_sta::TimingReport;
+
+    fn dummy_report(wns_ps: i32, worst_reg_period_ps: i32) -> TimingReport {
+        TimingReport {
+            wns_ps,
+            fixable_wns_ps: wns_ps,
+            same_clock_wns_ps: wns_ps,
+            same_clock_tns_ps: i64::from(wns_ps.min(0)),
+            whs_ps: 0,
+            fmax_mhz: 0,
+            reg_to_reg_fmax_mhz: 0,
+            worst_reg_period_ps,
+            clock_domains: Default::default(),
+            unconstrained_endpoints: 0,
+            unmatched_clocks: Vec::new(),
+            derived_clocks: Default::default(),
+            driver_arrival_max: Default::default(),
+            sink_arrival_max: Default::default(),
+            sink_arrival_min: Default::default(),
+            sink_slack_ps: Default::default(),
+            sink_criticality: Default::default(),
+            net_criticality: Default::default(),
+        }
+    }
+
+    #[test]
+    fn td_candidate_better_ranks_wns_then_period_then_pips_then_hpwl() {
+        let base = dummy_report(-100, 5000);
+        assert!(td_candidate_better(
+            &dummy_report(-50, 5200),
+            120,
+            200,
+            &base,
+            100,
+            100
+        ));
+        assert!(!td_candidate_better(
+            &dummy_report(-150, 4800),
+            80,
+            80,
+            &base,
+            100,
+            100
+        ));
+        assert!(td_candidate_better(
+            &dummy_report(-100, 4900),
+            120,
+            200,
+            &base,
+            100,
+            100
+        ));
+        assert!(td_candidate_better(&base, 99, 200, &base, 100, 100));
+        assert!(td_candidate_better(&base, 100, 99, &base, 100, 100));
+        assert!(!td_candidate_better(&base, 100, 100, &base, 100, 100));
+    }
+
+    #[test]
+    fn td_candidate_better_uses_same_clock_wns_and_tns_when_domains_present() {
+        let mut base = dummy_report(-10_000, 9000);
+        base.fixable_wns_ps = -500;
+        base.same_clock_wns_ps = -500;
+        base.same_clock_tns_ps = -2000;
+        base.clock_domains.insert(
+            "clk".into(),
+            siloom_sta::ClockDomainTiming {
+                target_period_ps: 8333,
+                worst_period_ps: 8833,
+                fmax_mhz: 113,
+                wns_ps: -500,
+                tns_ps: -2000,
+                endpoints: 10,
+            },
+        );
+        let mut better_wns = base.clone();
+        better_wns.fixable_wns_ps = -300;
+        better_wns.same_clock_wns_ps = -300;
+        better_wns.same_clock_tns_ps = -1500;
+        assert!(td_candidate_better(&better_wns, 120, 200, &base, 100, 100));
+
+        let mut better_tns = base.clone();
+        better_tns.same_clock_tns_ps = -1200;
+        assert!(td_candidate_better(&better_tns, 120, 200, &base, 100, 100));
+
+        let mut worse_same = base.clone();
+        worse_same.wns_ps = -5000;
+        worse_same.fixable_wns_ps = -600;
+        worse_same.same_clock_wns_ps = -600;
+        assert!(!td_candidate_better(&worse_same, 80, 80, &base, 100, 100));
+    }
+
+    #[test]
+    fn place_route_and_refine_runs_cleanly_on_mock_arch_and_is_deterministic() {
+        let db = ChipDb::mock_grid(8, 8);
+        let arch = MockArch;
+        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+        let mut nl = Netlist::new("flow_smoke");
+        let src = nl.add_cell("u_src", "DFF");
+        let lut = nl.add_cell("u_lut", "LUT4");
+        let dst = nl.add_cell("u_dst", "DFF");
+        let n0 = nl.add_net("n0");
+        let n1 = nl.add_net("n1");
+        nl.connect(src, "Q", PortDir::Output, n0).unwrap();
+        nl.connect(lut, "I0", PortDir::Input, n0).unwrap();
+        nl.connect(lut, "F", PortDir::Output, n1).unwrap();
+        nl.connect(dst, "D", PortDir::Input, n1).unwrap();
+
+        let packed = MockPacker.pack(&nl, &db).unwrap();
+        let a = place_route_and_refine(
+            &db,
+            &arch,
+            packed.clone(),
+            TechLibrary::default(),
+            &sdc,
+            Effort::Fast,
+            1,
+        )
+        .unwrap();
+        let b = place_route_and_refine(
+            &db,
+            &arch,
+            packed,
+            TechLibrary::default(),
+            &sdc,
+            Effort::Fast,
+            4,
+        )
+        .unwrap();
+        assert_eq!(a.pr.cell_to_bel, b.pr.cell_to_bel);
+        assert_eq!(a.pr.net_pips, b.pr.net_pips);
+        archcheck(&db, &arch, &a.packed, &a.pr).unwrap();
+    }
+}

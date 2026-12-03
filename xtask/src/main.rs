@@ -217,10 +217,19 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         // Leaf-adjacent crates: the device model and the logic-synthesis core
         // (AIG, LUT mapping, equivalence) only build on the IR, so the
         // frontend, verifier and arch crates do not pull in PnR machinery.
-        if matches!(name, "siloom-physdb" | "siloom-synth" | "siloom-testkit") {
+        if matches!(name, "siloom-physdb" | "siloom-synth") {
             for dep in &normal_internal_deps {
                 if *dep != "siloom-ir" {
                     violations.push(format!("{name} may only depend on siloom-ir, not `{dep}`"));
+                }
+            }
+        }
+        if name == "siloom-testkit" {
+            for dep in &normal_internal_deps {
+                if !matches!(*dep, "siloom-ir" | "siloom-physdb") {
+                    violations.push(format!(
+                        "{name} may only depend on siloom-ir/siloom-physdb, not `{dep}`"
+                    ));
                 }
             }
         }

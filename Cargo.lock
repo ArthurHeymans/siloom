@@ -543,6 +543,7 @@ dependencies = [
  "serde",
  "serde_json",
  "siloom-archive",
+ "siloom-board",
  "siloom-flow",
  "siloom-frontend",
  "siloom-ir",
@@ -560,6 +561,7 @@ name = "siloom-arch-ice40"
 version = "0.1.0"
 dependencies = [
  "rustc-hash",
+ "siloom-board",
  "siloom-flow",
  "siloom-ir",
  "siloom-pack",
@@ -750,6 +752,7 @@ name = "siloom-testkit"
 version = "0.1.0"
 dependencies = [
  "siloom-ir",
+ "siloom-physdb",
 ]
 
 [[package]]

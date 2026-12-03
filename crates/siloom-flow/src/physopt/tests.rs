@@ -34,33 +34,24 @@ fn custom_fixed4_library() -> TechLibrary {
     lib
 }
 
-use siloom_physdb::{Arch, BelId, ChipDb, DelayPair, MockArch, PackedDesign, PipId, PlacedRouted};
+use siloom_physdb::{BelId, ChipDb, DelayPair, PackedDesign, PipId, PlacedRouted};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_testkit::arch::TestArch;
 
-struct AsymmetricArch;
-
-impl Arch for AsymmetricArch {
-    fn name(&self) -> &str {
-        "asymmetric-test"
-    }
-    fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        MockArch.is_timing_endpoint(nl, cell)
-    }
-    fn is_clock_port(&self, kind: &str, port: &str) -> bool {
-        MockArch.is_clock_port(kind, port)
-    }
-    fn cell_delay(&self, kind: &str, input: &str, _output: &str) -> DelayPair {
-        DelayPair::uniform(match (kind, input) {
-            ("DFF", "CLK") => 400,
-            (_, "I0") => 250,
-            (_, "I1") => 50,
-            _ => 100,
+fn asymmetric_arch() -> TestArch {
+    TestArch::new("asymmetric-test")
+        .with_cell_delay(|kind, input, _| {
+            DelayPair::uniform(match (kind, input) {
+                ("DFF", "CLK") => 400,
+                (_, "I0") => 250,
+                (_, "I1") => 50,
+                _ => 100,
+            })
         })
-    }
-    fn bel_accepts_cell(&self, bel_kind: &str, kind: &str) -> bool {
-        (bel_kind == "LUT4" && matches!(kind, "LUT2" | "LUT3" | "LUT4" | "CUSTOM_LUT4"))
-            || bel_kind == kind
-    }
+        .with_bel_accepts_cell(|bel_kind, kind| {
+            (bel_kind == "LUT4" && matches!(kind, "LUT2" | "LUT3" | "LUT4" | "CUSTOM_LUT4"))
+                || bel_kind == kind
+        })
 }
 
 struct Fixture {
@@ -171,20 +162,20 @@ fn swaps_asymmetric_pins_and_preserves_truth_tables() {
         let pin_map = packed.pin_map.clone();
         let mut sta = StaEngine::default();
         let before = sta
-            .full_analyze(&db, &AsymmetricArch, &packed, &pr, &sdc)
+            .full_analyze(&db, &asymmetric_arch(), &packed, &pr, &sdc)
             .unwrap();
         assert_eq!(
             PhysicalPinSwapper::with_library(lib.clone())
-                .run(&db, &AsymmetricArch, &mut packed, &pr, &sdc, &mut sta)
+                .run(&db, &asymmetric_arch(), &mut packed, &pr, &sdc, &mut sta)
                 .unwrap(),
             1,
             "{kind}"
         );
         let after = sta
-            .incremental_update(&db, &AsymmetricArch, &packed, &pr, &sdc, &[])
+            .incremental_update(&db, &asymmetric_arch(), &packed, &pr, &sdc, &[])
             .unwrap();
         let independently_checked = StaEngine::default()
-            .full_analyze(&db, &AsymmetricArch, &packed, &pr, &sdc)
+            .full_analyze(&db, &asymmetric_arch(), &packed, &pr, &sdc)
             .unwrap();
         assert_eq!(after, independently_checked);
         assert_eq!((before.wns_ps, after.wns_ps), (-50, 150));
@@ -229,16 +220,16 @@ fn non_improving_swap_restores_design_and_sta_cache() {
     let original = packed.clone();
     let mut sta = StaEngine::default();
     let before = sta
-        .full_analyze(&db, &AsymmetricArch, &packed, &pr, &sdc)
+        .full_analyze(&db, &asymmetric_arch(), &packed, &pr, &sdc)
         .unwrap();
     assert_eq!(
         PhysicalPinSwapper::default()
-            .run(&db, &AsymmetricArch, &mut packed, &pr, &sdc, &mut sta)
+            .run(&db, &asymmetric_arch(), &mut packed, &pr, &sdc, &mut sta)
             .unwrap(),
         0
     );
     let after = sta
-        .incremental_update(&db, &AsymmetricArch, &packed, &pr, &sdc, &[])
+        .incremental_update(&db, &asymmetric_arch(), &packed, &pr, &sdc, &[])
         .unwrap();
     assert_eq!(before, after);
     assert_eq!(original.netlist.cells, packed.netlist.cells);
@@ -261,7 +252,7 @@ fn rejects_routed_design_without_mutation() {
     let err = PhysicalPinSwapper::default()
         .run(
             &db,
-            &AsymmetricArch,
+            &asymmetric_arch(),
             &mut packed,
             &pr,
             &sdc,
@@ -273,28 +264,18 @@ fn rejects_routed_design_without_mutation() {
     assert_eq!(original.netlist.nets, packed.netlist.nets);
 }
 
-struct UniformLutArch;
-
-impl Arch for UniformLutArch {
-    fn name(&self) -> &str {
-        "uniform-lut-test"
-    }
-    fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        MockArch.is_timing_endpoint(nl, cell)
-    }
-    fn is_clock_port(&self, kind: &str, port: &str) -> bool {
-        MockArch.is_clock_port(kind, port)
-    }
-    fn cell_delay(&self, kind: &str, input: &str, _output: &str) -> DelayPair {
-        DelayPair::uniform(match (kind, input) {
-            ("DFF", "CLK") => 1600,
-            _ => 800,
+fn uniform_lut_arch() -> TestArch {
+    TestArch::new("uniform-lut-test")
+        .with_cell_delay(|kind, input, _| {
+            DelayPair::uniform(match (kind, input) {
+                ("DFF", "CLK") => 1600,
+                _ => 800,
+            })
         })
-    }
-    fn bel_accepts_cell(&self, bel_kind: &str, kind: &str) -> bool {
-        (bel_kind == "LUT4" && matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4"))
-            || bel_kind == kind
-    }
+        .with_bel_accepts_cell(|bel_kind, kind| {
+            (bel_kind == "LUT4" && matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4"))
+                || bel_kind == kind
+        })
 }
 
 fn place_all(db: &ChipDb, nl: &Netlist) -> PlacedRouted {
@@ -353,7 +334,7 @@ fn physical_lut_remapper_remaps_only_critical_cone_and_reduces_arrival() {
     let before_packed = PackedDesign::from_netlist(nl.clone());
     let before_pr = place_all(&db, &before_packed.netlist);
     let before_report = StaEngine::default()
-        .full_analyze(&db, &UniformLutArch, &before_packed, &before_pr, &sdc)
+        .full_analyze(&db, &uniform_lut_arch(), &before_packed, &before_pr, &sdc)
         .unwrap();
 
     assert_eq!(before_report.driver_arrival_max[&c_out].0, 3200);
@@ -393,7 +374,7 @@ fn physical_lut_remapper_remaps_only_critical_cone_and_reduces_arrival() {
     let after_packed = PackedDesign::from_netlist(nl.clone());
     let after_pr = place_all(&db, &after_packed.netlist);
     let after_report = StaEngine::default()
-        .full_analyze(&db, &UniformLutArch, &after_packed, &after_pr, &sdc)
+        .full_analyze(&db, &uniform_lut_arch(), &after_packed, &after_pr, &sdc)
         .unwrap();
 
     assert_eq!(after_report.driver_arrival_max[&c_out].0, 2400);
@@ -414,7 +395,7 @@ fn physical_lut_remapper_returns_false_when_no_net_meets_threshold() {
     let packed = PackedDesign::from_netlist(nl.clone());
     let pr = place_all(&db, &packed.netlist);
     let mut report = StaEngine::default()
-        .full_analyze(&db, &UniformLutArch, &packed, &pr, &sdc)
+        .full_analyze(&db, &uniform_lut_arch(), &packed, &pr, &sdc)
         .unwrap();
     report.net_criticality.insert(ab, 300);
     report.net_criticality.insert(y, 500);
@@ -436,31 +417,21 @@ fn physical_lut_remapper_returns_false_when_no_net_meets_threshold() {
     assert!(err.to_string().contains("nonnegative"));
 }
 
-struct FastI3Arch;
-
-impl Arch for FastI3Arch {
-    fn name(&self) -> &str {
-        "fast-i3-test"
-    }
-    fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        MockArch.is_timing_endpoint(nl, cell)
-    }
-    fn is_clock_port(&self, kind: &str, port: &str) -> bool {
-        MockArch.is_clock_port(kind, port)
-    }
-    fn cell_delay(&self, kind: &str, input: &str, _output: &str) -> DelayPair {
-        DelayPair::uniform(match (kind, input) {
-            ("DFF", "CLK") => 400,
-            (_, "I0") => 600,
-            (_, "I1") => 450,
-            (_, "I2") => 300,
-            (_, "I3") => 100,
-            _ => 100,
+fn fast_i3_arch() -> TestArch {
+    TestArch::new("fast-i3-test")
+        .with_cell_delay(|kind, input, _| {
+            DelayPair::uniform(match (kind, input) {
+                ("DFF", "CLK") => 400,
+                (_, "I0") => 600,
+                (_, "I1") => 450,
+                (_, "I2") => 300,
+                (_, "I3") => 100,
+                _ => 100,
+            })
         })
-    }
-    fn bel_accepts_cell(&self, bel_kind: &str, kind: &str) -> bool {
-        (bel_kind == "LUT4" && matches!(kind, "LUT2" | "LUT3" | "LUT4")) || bel_kind == kind
-    }
+        .with_bel_accepts_cell(|bel_kind, kind| {
+            (bel_kind == "LUT4" && matches!(kind, "LUT2" | "LUT3" | "LUT4")) || bel_kind == kind
+        })
 }
 
 #[test]
@@ -531,34 +502,34 @@ fn routed_aware_pin_swap_moves_late_routed_net_to_fastest_pin_and_improves_wns()
     // Pre-route pin swapping sees identical DFF Q arrivals (400ps) and does 0 swaps.
     assert_eq!(
         PhysicalPinSwapper::default()
-            .run(&db, &FastI3Arch, &mut packed, &pr, &sdc, &mut sta)
+            .run(&db, &fast_i3_arch(), &mut packed, &pr, &sdc, &mut sta)
             .unwrap(),
         0
     );
 
     // Route the design so real wire delays create a large arrival skew.
     PathFinderRouter::default()
-        .route(&db, &FastI3Arch, &packed, &mut pr)
+        .route(&db, &fast_i3_arch(), &packed, &mut pr)
         .unwrap();
-    archcheck(&db, &FastI3Arch, &packed, &pr).unwrap();
+    archcheck(&db, &fast_i3_arch(), &packed, &pr).unwrap();
     let before = sta
-        .full_analyze(&db, &FastI3Arch, &packed, &pr, &sdc)
+        .full_analyze(&db, &fast_i3_arch(), &packed, &pr, &sdc)
         .unwrap();
 
     let swaps = PhysicalPinSwapper::default()
-        .run_routed_aware(&db, &FastI3Arch, &mut packed, &mut pr, &sdc, &mut sta)
+        .run_routed_aware(&db, &fast_i3_arch(), &mut packed, &mut pr, &sdc, &mut sta)
         .unwrap();
     assert!(
         swaps >= 1,
         "expected routed-aware pin swap to accept >= 1 swap"
     );
-    archcheck(&db, &FastI3Arch, &packed, &pr).unwrap();
+    archcheck(&db, &fast_i3_arch(), &packed, &pr).unwrap();
 
     let after = StaEngine::default()
-        .full_analyze(&db, &FastI3Arch, &packed, &pr, &sdc)
+        .full_analyze(&db, &fast_i3_arch(), &packed, &pr, &sdc)
         .unwrap();
     assert_eq!(
-        sta.incremental_update(&db, &FastI3Arch, &packed, &pr, &sdc, &[])
+        sta.incremental_update(&db, &fast_i3_arch(), &packed, &pr, &sdc, &[])
             .unwrap(),
         after
     );
@@ -649,7 +620,7 @@ fn parse_lut_partial_rejects_ambiguous_short_binary_and_preroute_preserves_promo
 
     let swaps = PhysicalPinSwapper::with_library(lib.clone()).assign_pins_preroute(
         &db,
-        &FastI3Arch,
+        &fast_i3_arch(),
         &mut packed,
         &pr,
     );
