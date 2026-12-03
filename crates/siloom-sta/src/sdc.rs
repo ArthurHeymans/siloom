@@ -169,6 +169,7 @@ fn strip_comment(line: &str) -> &str {
     let mut in_quotes = false;
     let mut brace_depth = 0usize;
     let mut bracket_depth = 0usize;
+    let bytes = line.as_bytes();
     for (idx, ch) in line.char_indices() {
         match ch {
             '"' if brace_depth == 0 => in_quotes = !in_quotes,
@@ -177,6 +178,14 @@ fn strip_comment(line: &str) -> &str {
             '[' if !in_quotes && brace_depth == 0 => bracket_depth += 1,
             ']' if !in_quotes && brace_depth == 0 && bracket_depth > 0 => bracket_depth -= 1,
             '#' if !in_quotes && brace_depth == 0 && bracket_depth == 0 => return &line[..idx],
+            '/' if !in_quotes
+                && brace_depth == 0
+                && bracket_depth == 0
+                && (idx == 0 || bytes[idx - 1].is_ascii_whitespace())
+                && bytes.get(idx + 1) == Some(&b'/') =>
+            {
+                return &line[..idx];
+            }
             _ => {}
         }
     }
@@ -476,6 +485,71 @@ fn parse_period_ps(raw: &str, line: &str) -> Result<i32, SdcError> {
     Ok(ps as i32)
 }
 
+/// Validate a non-constraint Gowin `report_timing` directive before ignoring it:
+/// reject multi-command lines (`;`), unknown options, missing values, and arbitrary
+/// `[cmd]` substitutions so a chained constraint like `report_timing -setup; create_clock ...`
+/// can never be silently discarded.
+fn validate_report_timing(toks: &[String], line: &str) -> Result<(), SdcError> {
+    if toks.iter().any(|t| t.contains(';')) {
+        return Err(SdcError::Malformed(line.to_owned()));
+    }
+    let mut i = 1;
+    while i < toks.len() {
+        match toks[i].as_str() {
+            "-setup" | "-hold" | "-summary" | "-detail" | "-append" => {
+                i += 1;
+            }
+            "-from_clock" | "-to_clock" | "-from" | "-to" => {
+                i += 1;
+                let v = toks
+                    .get(i)
+                    .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                if let Some(inner) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    let qtoks = tokenize_line(inner)?;
+                    let Some(qcmd) = qtoks.first().map(String::as_str) else {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    };
+                    if !matches!(qcmd, "get_clocks" | "get_ports" | "get_nets" | "get_pins")
+                        || qtoks.len() < 2
+                        || qtoks.iter().any(|t| t.contains(';') || t.starts_with('['))
+                    {
+                        return Err(SdcError::UnsupportedCommand(qcmd.to_owned()));
+                    }
+                } else if v.starts_with('-') || v.contains('[') || v.contains(']') {
+                    return Err(SdcError::Malformed(line.to_owned()));
+                }
+                i += 1;
+            }
+            "-max_paths" | "-max_common_paths" | "-nworst" => {
+                i += 1;
+                let v = toks
+                    .get(i)
+                    .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                if v.parse::<u32>().is_err() {
+                    return Err(SdcError::Malformed(line.to_owned()));
+                }
+                i += 1;
+            }
+            "-file" => {
+                i += 1;
+                let v = toks
+                    .get(i)
+                    .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+                if v.starts_with('-') || v.contains('[') || v.contains(']') {
+                    return Err(SdcError::Malformed(line.to_owned()));
+                }
+                i += 1;
+            }
+            other => {
+                return Err(SdcError::UnsupportedCommand(format!(
+                    "report_timing {other}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl SdcConstraints {
     /// Parse the supported SDC subset:
     /// - `create_clock -period <ns> [-name <n>] <target>`
@@ -503,6 +577,8 @@ impl SdcConstraints {
                 "set_false_path" => out.parse_false_path(&toks, &line)?,
                 "set_multicycle_path" => out.parse_multicycle_path(&toks, &line)?,
                 "set_clock_latency" => out.parse_clock_latency(&toks, &line)?,
+                // Non-constraint reporting directive emitted by Gowin EDA `.sdc` files.
+                "report_timing" => validate_report_timing(&toks, &line)?,
                 other => return Err(SdcError::UnsupportedCommand(other.to_owned())),
             }
         }

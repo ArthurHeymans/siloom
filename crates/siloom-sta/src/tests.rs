@@ -478,6 +478,24 @@ fn sdc_parses_tcl_get_nets_and_get_ports_targets() {
     assert_eq!(sdc.clocks["spi_clk"].target, "spi_clk_pin");
     assert_eq!(sdc.clocks["spi_clk"].period_ps, 14286);
     assert_eq!(sdc.clock_target_kinds["spi_clk"], TargetKind::Port);
+
+    // Gowin IDE SDCs use `//` comments and `report_timing` reporting directives.
+    let gowin_sdc = SdcConstraints::parse_subset(
+        "//Copyright (C)2014-2022 GOWIN Semiconductor Corporation.\n\
+         create_clock -name clk -period 10 -waveform {0 5} [get_nets {clk}] // inline comment\n\
+         create_clock -name child -period 20 a//child\n\
+         report_timing -setup -from_clock [get_clocks {clk*}] -max_paths 25 -max_common_paths 1\n",
+    )
+    .unwrap();
+    assert_eq!(gowin_sdc.clocks["clk"].period_ps, 10_000);
+    // `//` without preceding whitespace must NOT be stripped from bare selectors.
+    assert_eq!(gowin_sdc.clocks["child"].target, "a//child");
+    // Chained commands or unsupported options on `report_timing` must fail closed.
+    assert!(
+        SdcConstraints::parse_subset("report_timing -setup; create_clock -period 10 a").is_err()
+    );
+    assert!(SdcConstraints::parse_subset("report_timing -bogus_flag").is_err());
+    assert!(SdcConstraints::parse_subset("report_timing -from_clock [exec bad]").is_err());
 }
 
 #[test]
