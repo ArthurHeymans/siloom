@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 mod id_vec;
+pub mod param;
 
 pub use id_vec::{DenseId, IdVec};
 

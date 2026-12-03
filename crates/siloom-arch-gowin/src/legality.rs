@@ -5,7 +5,7 @@
 //! [`check_gowin_dsp_legality`] and incremental [`check_gowin_move_legality`] share
 //! the same per-tile validation core so they can never drift apart.
 
-use crate::pack::{net_driven_by, parse_int_param};
+use crate::pack::net_driven_by;
 use crate::{ALU0_Z, DSP_BASE_Z};
 use siloom_ir::{Cell, CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, TileBelIndex};
@@ -85,7 +85,7 @@ pub(crate) fn is_registered_dsp(cell: &Cell) -> bool {
     .any(|k| {
         cell.params
             .get(*k)
-            .and_then(|v| parse_int_param(v))
+            .and_then(|v| siloom_ir::param::parse_int(v))
             .unwrap_or(0)
             != 0
     })

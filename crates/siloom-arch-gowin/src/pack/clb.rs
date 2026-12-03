@@ -1,6 +1,6 @@
 //! Gowin CLB packing: wide-LUT (`MUX2_LUT5..8`) trees, fast-pin promotion, and ALU carry chains.
 
-use super::{ConstNets, net_driven_by, parse_int_param, rewire_port};
+use super::{ConstNets, net_driven_by, rewire_port};
 use crate::arch::{ALU0_Z, ALUS_PER_TILE, gowin_mux_level, is_gowin_lut};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
@@ -52,11 +52,9 @@ struct Mux2Match {
 /// over `I0..I2`, return its pin mapping and input polarities.
 fn match_mux2_lut(kind: &str, init: &str) -> Option<Mux2Match> {
     let tt: u16 = match kind {
-        "LUT3" if init.len() == 8 && init.bytes().all(|b| b == b'0' || b == b'1') => {
-            u16::from_str_radix(init, 2).ok()?
-        }
-        "LUT4" if init.len() == 16 && init.bytes().all(|b| b == b'0' || b == b'1') => {
-            let full = u16::from_str_radix(init, 2).ok()?;
+        "LUT3" => siloom_ir::param::parse_exact_lut_init(init, 3)?,
+        "LUT4" => {
+            let full = siloom_ir::param::parse_exact_lut_init(init, 4)?;
             // Must be independent of I3 (upper and lower 8 bits identical).
             if (full >> 8) != (full & 0xff) {
                 return None;
@@ -132,7 +130,7 @@ fn can_invert_mux_subtree(nl: &Netlist, cid: CellId) -> bool {
 /// Invert the output of a single-fanout `LUT1..4` or `MUX2_LUT*` subtree by
 /// flipping all leaf LUT `INIT` bits.
 fn invert_mux_subtree(nl: &mut Netlist, cid: CellId) {
-    let kind = nl.interner.resolve(nl.cells[cid].kind).to_owned();
+    let kind = nl.cell_kind(cid).to_owned();
     if is_gowin_lut(&kind) {
         if let Some(init) = nl.cells[cid].params.get_mut("INIT") {
             let flipped: String = init
@@ -576,7 +574,7 @@ pub(super) fn pack_alu_chains(
             if !params.contains_key("ALU_MODE") {
                 nl.cells[cur].params.insert("ALU_MODE".into(), "0".into());
             }
-            if !has_raw && parse_int_param(&mode) == Some(2) {
+            if !has_raw && siloom_ir::param::parse_int(&mode) == Some(2) {
                 optimize_alu_mode2(nl, consts, cur);
             }
             // I2 (pin C) must be 1 for all non-MUL ALU modes.

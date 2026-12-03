@@ -4,7 +4,6 @@ use crate::device::GowinDb;
 use crate::legality::{
     check_gowin_move_legality, check_gowin_placement_legality, is_registered_dsp,
 };
-use crate::pack::parse_int_param;
 use crate::timing::GowinTiming;
 use siloom_ir::{CellId, Netlist};
 use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileBelIndex};
@@ -185,7 +184,7 @@ impl Arch for GowinArch {
             }
             let parse_or_default = |k: &str, def: u64| -> Option<u64> {
                 match params.get(k) {
-                    Some(v) => parse_int_param(v),
+                    Some(v) => siloom_ir::param::parse_int(v),
                     None => Some(def),
                 }
             };
@@ -247,7 +246,7 @@ impl Arch for GowinArch {
         }
         let parse_or_default = |k: &str, def: u64| -> Option<u64> {
             match params.get(k) {
-                Some(v) => parse_int_param(v),
+                Some(v) => siloom_ir::param::parse_int(v),
                 None => Some(def),
             }
         };

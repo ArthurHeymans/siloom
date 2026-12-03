@@ -1,6 +1,6 @@
 //! Gowin DSP (`MULT9X9`, `MULT18X18`, `MULTALU18X18`) packing.
 
-use super::{ConstNets, copy_cell_port, parse_int_param, rewire_port, strip_port_brackets};
+use super::{ConstNets, copy_cell_port, rewire_port, strip_port_brackets};
 use siloom_ir::{CellId, Netlist, PortDir, Signal};
 use siloom_pack::PackError;
 
@@ -87,7 +87,7 @@ pub(super) fn pack_dsp_cell(
     consts: &mut ConstNets,
     cell: CellId,
 ) -> Result<(), PackError> {
-    let kind = nl.interner.resolve(nl.cells[cell].kind).to_owned();
+    let kind = nl.cell_kind(cell).to_owned();
     let cell_name = nl.cells[cell].hier_name.clone();
     match kind.as_str() {
         "MULT9X9" | "MULT18X18" => {
@@ -103,7 +103,7 @@ pub(super) fn pack_dsp_cell(
             let mode = {
                 let params = &mut nl.cells[cell].params;
                 let val = if let Some(raw) = params.get("MULTALU18X18_MODE") {
-                    parse_int_param(raw).ok_or_else(|| {
+                    siloom_ir::param::parse_int(raw).ok_or_else(|| {
                         PackError::Failed(format!(
                             "MULTALU18X18 `{cell_name}` has malformed MULTALU18X18_MODE `{raw}`"
                         ))

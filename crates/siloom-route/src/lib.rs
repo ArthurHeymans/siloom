@@ -793,7 +793,7 @@ fn collect_nets(
             let u_bel = pr.cell_to_bel[&u.cell];
             let logical = netlist.interner.resolve(u.port);
             if !is_clock {
-                let ukind = netlist.interner.resolve(netlist.cells[u.cell].kind);
+                let ukind = netlist.cell_kind(u.cell);
                 if arch.is_clock_port(ukind, logical) {
                     is_clock = true;
                 }

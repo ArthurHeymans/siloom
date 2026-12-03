@@ -263,15 +263,6 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
     Ok(consts)
 }
 
-/// Parse a Yosys/nextpnr integer parameter (`"0000...010"` binary or decimal).
-pub(crate) fn parse_int_param(v: &str) -> Option<u64> {
-    if !v.is_empty() && v.chars().all(|c| c == '0' || c == '1') {
-        u64::from_str_radix(v, 2).ok()
-    } else {
-        v.parse().ok()
-    }
-}
-
 /// Detach a cell's port from fabric net routing (driver or user list) while
 /// preserving the port entry on the cell for downstream `gowin_pack` emission.
 fn detach_port_from_routing(nl: &mut Netlist, cell: CellId, port_name: &str) {
@@ -490,8 +481,7 @@ impl Packer for GowinPacker<'_> {
                         for u in &ninfo.users {
                             if u.cell == cell_id {
                                 saw_self = true;
-                            } else if packed_nl.interner.resolve(packed_nl.cells[u.cell].kind)
-                                == "DQS"
+                            } else if packed_nl.cell_kind(u.cell) == "DQS"
                                 && packed_nl.interner.resolve(u.port) == "DQSIN"
                             {
                                 dqs_taps.push(u.cell);

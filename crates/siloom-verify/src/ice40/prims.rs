@@ -1,9 +1,7 @@
 //! Lowering of pre-PnR Lattice iCE40 reference netlists (`SB_LUT4`,
 //! `SB_CARRY`, `SB_DFF*`, `SB_GB`, `SB_IO`, `VCC`, `GND`) into canonical form.
 
-use crate::canon::{
-    CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig, parse_flex_init,
-};
+use crate::canon::{CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig};
 use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 
@@ -218,7 +216,7 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     )));
                 }
                 let raw_init = &cell.params["INIT"];
-                let table = parse_flex_init(raw_init, arity).ok_or_else(|| {
+                let table = siloom_ir::param::parse_lut_init(raw_init, arity).ok_or_else(|| {
                     VerifyError::Decode(format!(
                         "{kind} `{}` has invalid INIT `{raw_init}`",
                         cell.hier_name
@@ -245,7 +243,7 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     )));
                 }
                 let raw_init = &cell.params["LUT_INIT"];
-                let table = parse_flex_init(raw_init, 4).ok_or_else(|| {
+                let table = siloom_ir::param::parse_lut_init(raw_init, 4).ok_or_else(|| {
                     VerifyError::Decode(format!(
                         "SB_LUT4 `{}` has invalid LUT_INIT `{raw_init}`",
                         cell.hier_name

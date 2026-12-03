@@ -22,7 +22,7 @@
 //! clock-edge inversions, reset-value flips, sync-vs-async changes, and
 //! enable/reset priority bugs all surface as concrete counterexamples.
 
-use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
+use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort, param};
 use siloom_synth::{FlopSchema, LutSpec, TechLibrary};
 use thiserror::Error;
 
@@ -173,13 +173,7 @@ impl CanonicalBuilder {
                 )));
             }
         };
-        let width = 1usize << arity;
-        let mask = if width == 16 {
-            u16::MAX
-        } else {
-            (1u16 << width) - 1
-        };
-        let init_bits = format_bin_init(table & mask, arity);
+        let init_bits = param::format_lut_init(table & param::lut_mask(arity), arity);
         let cid = self.nl.add_cell(name, kind);
         self.nl.cells[cid]
             .params
@@ -334,65 +328,6 @@ pub const fn const_sig(val: bool) -> Signal {
     } else {
         Signal::Const(ConstBit::Zero)
     }
-}
-
-/// Format an LSB-first truth table `table` for an `arity`-input LUT as an
-/// exact-width MSB-first binary string (rightmost character is `INIT[0]`).
-pub fn format_bin_init(table: u16, arity: usize) -> String {
-    let width = 1usize << arity;
-    let mut s = String::with_capacity(width);
-    for bit in (0..width).rev() {
-        s.push(if ((table >> bit) & 1) != 0 { '1' } else { '0' });
-    }
-    s
-}
-
-/// Parse an exact-width binary `INIT` / `LUT_INIT` string (rightmost character
-/// is bit 0).
-pub fn parse_exact_bin_init(raw: &str, arity: usize) -> Option<u16> {
-    let width = 1usize << arity;
-    let s = raw.trim();
-    if s.len() != width || !s.bytes().all(|b| matches!(b, b'0' | b'1')) {
-        return None;
-    }
-    u16::from_str_radix(s, 2).ok()
-}
-
-/// Parse a flexible `INIT` / `LUT_INIT` string as emitted by Yosys/reference
-/// netlists: exact-width binary, `0x...`, or Verilog `W'h...` / `W'b...`.
-pub fn parse_flex_init(raw: &str, arity: usize) -> Option<u16> {
-    let width = 1usize << arity;
-    let s = raw.trim();
-    let (digits, radix) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        (hex, 16)
-    } else if let Some((w, rest)) = s.split_once('\'') {
-        if w.parse::<usize>().ok()? != width {
-            return None;
-        }
-        let (r, d) = rest.split_at_checked(1)?;
-        match r {
-            "h" | "H" => (d, 16),
-            "b" | "B" => (d, 2),
-            _ => return None,
-        }
-    } else if s.bytes().all(|b| matches!(b, b'0' | b'1')) {
-        if s.len() != width {
-            return None;
-        }
-        (s, 2)
-    } else {
-        (s, 16)
-    };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
-        return None;
-    }
-    let val = u16::from_str_radix(digits, radix).ok()?;
-    let mask = if width == 16 {
-        u16::MAX
-    } else {
-        (1u16 << width) - 1
-    };
-    (val & !mask == 0).then_some(val)
 }
 
 /// Return `true` iff the `arity`-input truth table `table` functionally

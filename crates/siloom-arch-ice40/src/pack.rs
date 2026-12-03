@@ -5,105 +5,40 @@
 use crate::device::Ice40Device;
 use crate::pcf::Ice40Pcf;
 use rustc_hash::{FxHashMap, FxHashSet};
-use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
+use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal, param};
 use siloom_pack::{PackError, Packer};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, RelativeCluster};
 use std::collections::BTreeMap;
 
+/// Parse an exact binary parameter of `1..=max_bits` digits.
 pub(crate) fn parse_exact_bin_param(
     s: &str,
     max_bits: usize,
     name: &str,
 ) -> Result<u32, PackError> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed.len() > max_bits {
-        return Err(PackError::Failed(format!(
-            "parameter `{name}` value `{trimmed}` has invalid width (expected 1..={max_bits} bits)"
-        )));
-    }
-    let mut val = 0u32;
-    for ch in trimmed.chars() {
-        val <<= 1;
-        match ch {
-            '0' => {}
-            '1' => val |= 1,
-            other => {
-                return Err(PackError::Failed(format!(
-                    "parameter `{name}` contains non-binary char `{other}` in `{trimmed}`"
-                )));
-            }
-        }
-    }
-    Ok(val)
+    param::parse_bin(s, max_bits)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| {
+            PackError::Failed(format!(
+                "parameter `{name}` = `{}` is not a 1..={max_bits}-bit binary value",
+                s.trim()
+            ))
+        })
 }
 
-/// Parse a canonical packed integer parameter (plain decimal, or explicit `0b`
-/// prefix such as `CLKHF_DIV="0b10"`). Never guesses binary on unprefixed digits.
+/// Parse a parameter siloom writes itself (decimal or explicit `0b`); see
+/// [`param::parse_packed_int`].
 pub(crate) fn parse_packed_u32(s: &str, name: &str) -> Result<u32, PackError> {
-    let t = s.trim().trim_matches('"');
-    if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        u32::from_str_radix(bin, 2)
-            .map_err(|_| PackError::Failed(format!("invalid binary parameter `{name}` = `{t}`")))
-    } else {
-        t.parse::<u32>()
-            .map_err(|_| PackError::Failed(format!("invalid integer parameter `{name}` = `{t}`")))
-    }
+    param::parse_packed_int(s)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| PackError::Failed(format!("invalid integer parameter `{name}` = `{s}`")))
 }
 
-/// Parse an integer or binary/hex parameter from Yosys JSON or Verilog syntax
-/// (`"000101"`, `"0b10"`, `"0x1f"`, `"4'b0101"`, `"15"`).
+/// Parse a Yosys/Verilog integer parameter; see [`param::parse_int`].
 pub(crate) fn parse_u32_param(s: &str, name: &str) -> Result<u32, PackError> {
-    let t = s.trim().trim_matches('"');
-    if t.is_empty() {
-        return Err(PackError::Failed(format!("empty parameter `{name}`")));
-    }
-    if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        return u32::from_str_radix(bin, 2)
-            .map_err(|_| PackError::Failed(format!("invalid binary parameter `{name}` = `{t}`")));
-    }
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return u32::from_str_radix(hex, 16)
-            .map_err(|_| PackError::Failed(format!("invalid hex parameter `{name}` = `{t}`")));
-    }
-    if let Some((_, lit)) = t.split_once('\'') {
-        if let Some(bin) = lit.strip_prefix('b').or_else(|| lit.strip_prefix('B')) {
-            let clean: String = bin.chars().filter(|&c| c != '_').collect();
-            return u32::from_str_radix(&clean, 2).map_err(|_| {
-                PackError::Failed(format!("invalid Verilog binary `{name}` = `{t}`"))
-            });
-        }
-        if let Some(hex) = lit.strip_prefix('h').or_else(|| lit.strip_prefix('H')) {
-            let clean: String = hex.chars().filter(|&c| c != '_').collect();
-            return u32::from_str_radix(&clean, 16)
-                .map_err(|_| PackError::Failed(format!("invalid Verilog hex `{name}` = `{t}`")));
-        }
-        if let Some(dec) = lit.strip_prefix('d').or_else(|| lit.strip_prefix('D')) {
-            let clean: String = dec.chars().filter(|&c| c != '_').collect();
-            return clean.parse::<u32>().map_err(|_| {
-                PackError::Failed(format!("invalid Verilog decimal `{name}` = `{t}`"))
-            });
-        }
-    }
-    // Yosys JSON encodes bitvectors as strings of `'0'` and `'1'`.
-    if t.len() > 1 && t.chars().all(|c| c == '0' || c == '1') {
-        if t.len() <= 32 {
-            return u32::from_str_radix(t, 2).map_err(|_| {
-                PackError::Failed(format!("invalid binary parameter `{name}` = `{t}`"))
-            });
-        }
-        // Longer binary strings (e.g. 64-bit) with leading zeros: take low 32 bits if high bits are 0.
-        let (hi, lo) = t.split_at(t.len() - 32);
-        if hi.chars().all(|c| c == '0') {
-            return u32::from_str_radix(lo, 2).map_err(|_| {
-                PackError::Failed(format!("invalid binary parameter `{name}` = `{t}`"))
-            });
-        }
-        return Err(PackError::Failed(format!(
-            "parameter `{name}` overflows u32: `{t}`"
-        )));
-    }
-    t.parse::<u32>()
-        .map_err(|_| PackError::Failed(format!("invalid integer parameter `{name}` = `{t}`")))
+    param::parse_int(s)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| PackError::Failed(format!("invalid integer parameter `{name}` = `{s}`")))
 }
 
 /// Normalize a 256-bit BRAM `INIT_0`..`INIT_F` parameter into an exact

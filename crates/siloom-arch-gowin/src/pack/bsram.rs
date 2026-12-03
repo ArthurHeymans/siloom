@@ -1,6 +1,6 @@
 //! Gowin BSRAM (`SP`/`SDP`/`DP`) and distributed RAM (`RAM16SDP4`) packing.
 
-use super::{ConstNets, copy_cell_port, parse_int_param, rewire_port, strip_port_brackets};
+use super::{ConstNets, copy_cell_port, rewire_port, strip_port_brackets};
 use siloom_ir::{CellId, Netlist, PortDir};
 use siloom_pack::PackError;
 
@@ -34,7 +34,7 @@ fn ensure_bsram_bin_param(
     let cell_name = nl.cells[cell].hier_name.clone();
     let params = &mut nl.cells[cell].params;
     let val = if let Some(cur) = params.get(key) {
-        parse_int_param(cur).ok_or_else(|| {
+        siloom_ir::param::parse_int(cur).ok_or_else(|| {
             PackError::Failed(format!(
                 "BSRAM `{cell_name}` has malformed parameter `{key}={cur}`"
             ))
@@ -84,7 +84,7 @@ pub(super) fn pack_bsram_cell(
     cell: CellId,
     family_code: &str,
 ) -> Result<(), PackError> {
-    let kind = nl.interner.resolve(nl.cells[cell].kind).to_owned();
+    let kind = nl.cell_kind(cell).to_owned();
     let cell_name = nl.cells[cell].hier_name.clone();
     // Fail closed on families requiring chip-specific BSRAM logic workarounds not yet implemented.
     if matches!(family_code, "GW1N-1" | "GW1N-4" | "GW1N-9" | "GW2A-18") {

@@ -417,9 +417,7 @@ fn translate(remap: &[Option<AigLit>], lit: AigLit) -> AigLit {
     AigLit(remap[lit.node_index()].unwrap().0 ^ (lit.0 & 1))
 }
 
-fn truth_mask(n: usize) -> u16 {
-    ((1_u32 << (1 << n)) - 1) as u16
-}
+use siloom_ir::param::lut_mask as truth_mask;
 
 #[derive(Debug, Error)]
 pub enum SynthError {

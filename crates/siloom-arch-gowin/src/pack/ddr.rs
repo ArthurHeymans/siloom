@@ -428,7 +428,7 @@ pub(super) fn pack_iologic_cell(
 ) -> Result<(), PackError> {
     strip_port_brackets(nl, cell);
     let cell_name = nl.cells[cell].hier_name.clone();
-    let kind = nl.interner.resolve(nl.cells[cell].kind).to_owned();
+    let kind = nl.cell_kind(cell).to_owned();
     let is_out = matches!(kind.as_str(), "OSER8" | "OSER8_MEM");
     let is_mem = matches!(kind.as_str(), "OSER8_MEM" | "IDES8_MEM");
     if device.is_gw5a() {
@@ -744,7 +744,7 @@ pub(super) fn pack_iologic_cell(
             } else {
                 // Only allow an exact identity buffer LUT (`F == <pin>`), rejecting inverters
                 // or non-identity logic so polarity inversions are never silently discarded.
-                let uk = nl.interner.resolve(nl.cells[u.cell].kind).to_owned();
+                let uk = nl.cell_kind(u.cell).to_owned();
                 let is_id_buf = lut_pin_index(&uk, &up).is_some_and(|pin_idx| {
                     nl.cells[u.cell]
                         .params
@@ -956,15 +956,9 @@ pub(super) fn is_true_lvds_io_type(io_type: &str) -> bool {
 /// normalize `FREQ_DIV` to a binary string and reject odd divisors (required by `gowin_pack`).
 pub(super) fn pack_osc_cell(nl: &mut Netlist, cell: CellId) -> Result<(), PackError> {
     let cell_name = nl.cells[cell].hier_name.clone();
-    let kind = nl.interner.resolve(nl.cells[cell].kind).to_owned();
+    let kind = nl.cell_kind(cell).to_owned();
     if let Some(raw) = nl.cells[cell].params.get("FREQ_DIV").cloned() {
-        let is_bin = !raw.is_empty() && raw.bytes().all(|b| b == b'0' || b == b'1');
-        let val = if is_bin {
-            u64::from_str_radix(&raw, 2).ok()
-        } else {
-            raw.parse::<u64>().ok()
-        }
-        .ok_or_else(|| {
+        let val = siloom_ir::param::parse_int(&raw).ok_or_else(|| {
             PackError::Failed(format!(
                 "{kind} `{cell_name}` has malformed FREQ_DIV `{raw}`"
             ))
@@ -974,7 +968,7 @@ pub(super) fn pack_osc_cell(nl: &mut Netlist, cell: CellId) -> Result<(), PackEr
                 "{kind} `{cell_name}` FREQ_DIV={val} must be a positive even integer"
             )));
         }
-        if !is_bin {
+        if siloom_ir::param::parse_bin(&raw, 64).is_none() {
             nl.cells[cell]
                 .params
                 .insert("FREQ_DIV".into(), format!("{val:032b}"));

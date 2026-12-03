@@ -3,9 +3,9 @@
 
 use crate::canon::{
     CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig, lut_depends_on,
-    parse_exact_bin_init, parse_flex_init,
 };
 use rustc_hash::FxHashMap;
+use siloom_ir::param::{parse_exact_lut_init, parse_lut_init};
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 use std::collections::BTreeMap;
 
@@ -153,13 +153,8 @@ pub fn lower_gowin_alu(
         .unwrap_or("0")
         .trim();
 
-    let parse_mode_num = |s: &str| -> Option<u32> {
-        if s.len() > 1 && s.bytes().all(|b| matches!(b, b'0' | b'1')) {
-            u32::from_str_radix(s, 2).ok()
-        } else {
-            s.parse::<u32>().ok()
-        }
-    };
+    let parse_mode_num =
+        |s: &str| siloom_ir::param::parse_int(s).and_then(|v| u32::try_from(v).ok());
 
     // `gowin_pack` gives `RAW_ALU_LUT` in attributes precedence over parameters.
     let raw_lut_opt = attrs
@@ -307,9 +302,9 @@ pub fn emit_gowin_lut(
     out_net: NetId,
 ) -> Result<(), VerifyError> {
     let table = if strict_binary_init {
-        parse_exact_bin_init(raw_init, arity)
+        parse_exact_lut_init(raw_init, arity)
     } else {
-        parse_flex_init(raw_init, arity)
+        parse_lut_init(raw_init, arity)
     }
     .ok_or_else(|| {
         VerifyError::Decode(format!(
