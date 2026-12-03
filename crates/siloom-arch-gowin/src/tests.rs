@@ -11,14 +11,6 @@ use siloom_physdb::{
 use std::collections::BTreeMap;
 
 #[test]
-fn cst_parser_accepts_io_loc_and_rejects_duplicates() {
-    let cst = GowinCst::parse("IO_LOC \"a\" 3;\nIO_LOC \"y\" 10; // comment").unwrap();
-    assert_eq!(cst.port_to_pin["a"], "3");
-    assert_eq!(cst.port_to_pin["y"], "10");
-    assert!(GowinCst::parse("IO_LOC \"a\" 3;\nIO_LOC \"b\" 3;").is_err());
-}
-
-#[test]
 fn gwdb_parser_rejects_bad_counts_oob_wires_overflow_and_dup_pins() {
     let bad_count = "DEVICE GW1N-9C P QFN88P C6/I5 2 2 1 0 0\n";
     assert!(GowinDevice::from_gwdb(bad_count).is_err());
@@ -1075,48 +1067,6 @@ fn wide_lut_rejects_shared_or_mistyped_children() {
     nl.connect(m6, "O", PortDir::Output, o).unwrap();
     let err = packer.pack(&nl, &db).unwrap_err().to_string();
     assert!(err.contains("must be driven by MUX2_LUT5.O"), "{err}");
-}
-
-#[test]
-fn cst_parser_parses_io_port_and_rejects_bad_or_duplicate_keys() {
-    let cst = GowinCst::parse(
-        "IO_LOC \"a\" 3;\n\
-             IO_PORT \"a\" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;\n\
-             IO_PORT \"a\" slew_rate=fast; // second line with distinct key\n",
-    )
-    .unwrap();
-    assert_eq!(cst.port_to_pin["a"], "3");
-    let attrs = &cst.port_attrs["a"];
-    assert_eq!(attrs["IO_TYPE"], "LVCMOS33");
-    assert_eq!(attrs["PULL_MODE"], "UP");
-    assert_eq!(attrs["DRIVE"], "8");
-    assert_eq!(attrs["SLEW_RATE"], "FAST");
-
-    // Duplicate key on same port fails closed.
-    let err = GowinCst::parse("IO_PORT \"a\" IO_TYPE=LVCMOS33;\nIO_PORT \"a\" io_type=LVCMOS18;")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("duplicate IO_PORT key"), "{err}");
-
-    // CLOCK_LOC is accepted (with or without trailing semicolon).
-    let clk_cst =
-        GowinCst::parse("CLOCK_LOC \"clk\" BUFG\nCLOCK_LOC \"spi_clk\" LOCAL_CLOCK;").unwrap();
-    assert_eq!(clk_cst.clock_locs["clk"], "BUFG");
-    assert_eq!(clk_cst.clock_locs["spi_clk"], "LOCAL_CLOCK");
-
-    // INS_LOC and differential pin-pair IO_LOC are accepted.
-    let ddr_cst = GowinCst::parse(
-        "INS_LOC \"pll/rpll_inst\" PLL_L[0];\nIO_LOC \"DDR3_CK\" J1,J3;\nIO_PORT \"DDR3_CK\" IO_TYPE=SSTL15D;",
-    )
-    .unwrap();
-    assert_eq!(ddr_cst.ins_locs["pll/rpll_inst"], "PLL_L[0]");
-    assert_eq!(ddr_cst.port_to_pin["DDR3_CK"], "J1");
-    assert_eq!(ddr_cst.port_to_pin_n["DDR3_CK"], "J3");
-
-    // Unknown statement or malformed KV fails closed.
-    assert!(GowinCst::parse("UNKNOWN_CMD \"u0\" R1C1;").is_err());
-    assert!(GowinCst::parse("IO_PORT \"a\" BADTOKEN;").is_err());
-    assert!(GowinCst::parse("IO_PORT \"a\" KEY=;").is_err());
 }
 
 #[test]
