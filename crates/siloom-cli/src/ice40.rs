@@ -8,10 +8,10 @@ use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, Ice40SpeedGrade,
 };
 use siloom_archive::{LoadedArchive, fnv1a_bytes};
-use siloom_cli::targets::ice40_frontend_options;
+use siloom_cli::targets::{ice40_boundary_map, ice40_frontend_options};
 use siloom_flow::FlowResult;
 use siloom_physdb::DeviceView;
-use siloom_verify::{BoundaryMap, Ice40BitDb, verify_ice40_asc};
+use siloom_verify::{Ice40BitDb, verify_ice40_asc};
 use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
@@ -172,16 +172,7 @@ pub(crate) fn run(args: Ice40Args) -> FlowResult<()> {
     }
     if args.run.verify {
         let bit_db = Ice40BitDb::parse(chipdb_txt)?;
-        // Map each registered logic cell to its physical LC site.
-        let mut bmap = BoundaryMap::new();
-        for cell in packed.netlist.cells_of_kind("ICESTORM_LC") {
-            if siloom_ir::param::get_flag(&cell.params, "DFF_ENABLE")
-                && let Some(&bel) = pr.cell_to_bel.get(&cell.id)
-                && let (Some(coord), Some(z)) = (view.bel_coord(bel), view.bel_z(bel))
-            {
-                bmap.insert(cell.hier_name.clone(), (coord.x, coord.y, z as u8));
-            }
-        }
+        let bmap = ice40_boundary_map(&netlist, packed, pr, view);
         let bmap = (!bmap.ref_flop_to_site.is_empty()).then_some(&bmap);
         let verdict = verify_ice40_asc(
             &netlist,

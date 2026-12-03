@@ -17,9 +17,11 @@ use siloom_arch_ice40::{
 };
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst};
-use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver, ice40_frontend_options};
+use siloom_cli::targets::{
+    gowin_frontend_options, gowin_wire_resolver, ice40_boundary_map, ice40_frontend_options,
+};
 use siloom_flow::{Effort, OptFlags, place_route_and_refine};
-use siloom_frontend::{FrontendOptions, elaborate_sv_args};
+use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
@@ -170,6 +172,68 @@ fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
         assert_eq!(archived.pip_src(p), device.pip_src(p));
         assert_eq!(archived.pip_dst(p), device.pip_dst(p));
     }
+}
+
+/// Registers that do not drive outputs directly cannot be matched by the
+/// verifier on its own; `siloom ice40 --verify` must supply a correct map.
+#[test]
+fn ice40_real_verify_internal_registers_with_boundary_map() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        if require_real_db() {
+            panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
+        }
+        return;
+    };
+    let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48").expect("parse chipdb-5k");
+    let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
+    let arch = Ice40Arch::for_device(&device);
+    let lib = ice40_tech_library();
+
+    let sv = "module top(input wire clk, input wire en, output wire y);\n\
+              reg [7:0] c;\n\
+              always @(posedge clk) if (en) c <= c + 8'd1;\n\
+              assign y = ^c;\n\
+              endmodule\n";
+    let raw = elaborate_sv_source("parity_counter.v", sv, &ice40_frontend_options())
+        .expect("elaborate parity counter");
+    let nl = OptFlags {
+        enabled: true,
+        verify: false,
+        phys_remap: false,
+    }
+    .optimize(raw, &lib)
+    .expect("optimize parity counter")
+    .netlist;
+    let pcf_txt = "set_io clk 35\nset_io en 6\nset_io y 9\n";
+    let pcf = Ice40Pcf::parse(pcf_txt).unwrap();
+    let packed = Ice40Packer {
+        device: &device,
+        pcf: &pcf,
+    }
+    .pack(&nl, &device)
+    .expect("pack parity counter");
+    let out = place_route_and_refine(
+        &device,
+        &arch,
+        packed,
+        lib,
+        &SdcConstraints::default(),
+        Effort::Fast,
+        1,
+    )
+    .expect("PnR parity counter");
+    let asc = Ice40Emitter { device: &device }
+        .emit_config(&device, &out.packed, &out.pr)
+        .expect("emit parity counter");
+
+    let bmap = ice40_boundary_map(&nl, &out.packed, &out.pr, &device);
+    assert_eq!(bmap.ref_flop_to_site.len(), 8, "{bmap:?}");
+    let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "sg48", Some(&bmap));
+    assert!(
+        verdict.is_fully_verified(),
+        "parity counter failed ASC verification: {verdict:?}"
+    );
 }
 
 #[test]
@@ -337,6 +401,22 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     assert!(
         c12_sv_verdict.is_fully_verified(),
         "SV counter12 failed independent ASC verification: {c12_sv_verdict:?}"
+    );
+    // Same check with the register map `siloom ice40 --verify` passes (the
+    // counter's flops share LCs with its carry chain).
+    let c12_bmap = ice40_boundary_map(&c12_sv_nl, &c12_sv_out.packed, &c12_sv_out.pr, &device);
+    assert_eq!(c12_bmap.ref_flop_to_site.len(), 12, "{c12_bmap:?}");
+    let c12_sv_verdict = verify_ice40_asc(
+        &c12_sv_nl,
+        &c12_sv_asc,
+        &bit_db,
+        &c12_pcf_txt,
+        "sg48",
+        Some(&c12_bmap),
+    );
+    assert!(
+        c12_sv_verdict.is_fully_verified(),
+        "SV counter12 failed ASC verification with boundary map: {c12_sv_verdict:?}"
     );
 
     // 3. If Yosys is available, also synthesize & verify counter12.v end-to-end on real UP5K!

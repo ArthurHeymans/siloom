@@ -6,8 +6,11 @@ use siloom_arch_gowin::{
 };
 use siloom_arch_ice40::{ice40_primitive_stub_list, ice40_tech_library};
 use siloom_frontend::{FrontendOptions, TargetCapabilities};
-use siloom_physdb::{BelId, DeviceView, PlacedRouted};
-use siloom_verify::MapWireResolver;
+use siloom_ir::{NetId, Netlist, PortDir, Signal};
+use siloom_physdb::{BelId, DeviceView, PackedDesign, PlacedRouted};
+use siloom_synth::generic::GenericDff;
+use siloom_verify::{BoundaryMap, MapWireResolver};
+use std::collections::BTreeMap;
 
 fn owned_stubs(stubs: &[(&str, &str)]) -> Vec<(String, String)> {
     stubs
@@ -94,4 +97,62 @@ pub fn gowin_wire_resolver(device: &dyn GowinDb, pr: &PlacedRouted) -> MapWireRe
         }
     }
     resolver
+}
+
+/// Register-correspondence hint for iCE40 `.asc` verification: maps each
+/// flip-flop of `reference` (the netlist handed to the packer) to the
+/// `(x, y, z)` logic cell that implements it.
+///
+/// Flip-flops are matched through their `Q` net, which the packer keeps:
+/// a registered `ICESTORM_LC` drives the absorbed flip-flop's `Q` net on
+/// `O`. (Its name cannot be used: an LC that also holds a carry is named
+/// after the carry cell.) The map is only a hint; a wrong entry makes
+/// verification fail, never pass.
+pub fn ice40_boundary_map(
+    reference: &Netlist,
+    packed: &PackedDesign,
+    pr: &PlacedRouted,
+    view: &dyn DeviceView,
+) -> BoundaryMap {
+    let output_net = |nl: &Netlist, cell: &siloom_ir::Cell, port: &str| {
+        cell.ports.iter().find_map(|p| match p.signal {
+            Signal::Net(n) if p.dir == PortDir::Output && nl.interner.resolve(p.port) == port => {
+                Some(n)
+            }
+            _ => None,
+        })
+    };
+    let flop_by_q: BTreeMap<NetId, &str> = reference
+        .cells
+        .iter()
+        .filter(|c| {
+            let kind = reference.interner.resolve(c.kind);
+            kind.starts_with("SB_DFF") || GenericDff::parse(kind).is_some()
+        })
+        .filter_map(|c| Some((output_net(reference, c, "Q")?, c.hier_name.as_str())))
+        .collect();
+
+    let nl = &packed.netlist;
+    let mut map = BoundaryMap::new();
+    for lc in nl.cells_of_kind("ICESTORM_LC") {
+        if !siloom_ir::param::get_flag(&lc.params, "DFF_ENABLE") {
+            continue;
+        }
+        let Some(q) = output_net(nl, lc, "O") else {
+            continue;
+        };
+        let Some(&flop) = flop_by_q.get(&q) else {
+            continue;
+        };
+        // The packer keeps net identities; double-check by name.
+        if reference.nets.get(q.0 as usize).map(|n| &n.hier_name) != Some(&nl.nets[q].hier_name) {
+            continue;
+        }
+        if let Some(&bel) = pr.cell_to_bel.get(&lc.id)
+            && let (Some(coord), Some(z)) = (view.bel_coord(bel), view.bel_z(bel))
+        {
+            map.insert(flop, (coord.x, coord.y, z as u8));
+        }
+    }
+    map
 }
