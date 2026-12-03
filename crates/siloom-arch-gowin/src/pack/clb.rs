@@ -1,8 +1,6 @@
 //! Gowin CLB packing: wide-LUT (`MUX2_LUT5..8`) trees, fast-pin promotion, and ALU carry chains.
 
-use super::{
-    ConstNets, disconnect_port, net_driven_by, parse_int_param, port_net, port_sig, rewire_port,
-};
+use super::{ConstNets, net_driven_by, parse_int_param, rewire_port};
 use crate::arch::{ALU0_Z, ALUS_PER_TILE, gowin_mux_level, is_gowin_lut};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
@@ -105,7 +103,7 @@ fn match_mux2_lut(kind: &str, init: &str) -> Option<Mux2Match> {
 /// Whether a single-fanout `LUT1..4` or `MUX2_LUT*` subtree can have its output
 /// polarity inverted by flipping its leaf LUT `INIT` bits.
 fn can_invert_mux_subtree(nl: &Netlist, cid: CellId) -> bool {
-    let cell = &nl.cells[cid.0 as usize];
+    let cell = &nl.cells[cid];
     let kind = nl.interner.resolve(cell.kind);
     if is_gowin_lut(kind) {
         return cell
@@ -114,15 +112,15 @@ fn can_invert_mux_subtree(nl: &Netlist, cid: CellId) -> bool {
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'1'));
     }
     if gowin_mux_level(kind).is_some() {
-        let (Some(n0), Some(n1)) = (port_net(nl, cid, "I0"), port_net(nl, cid, "I1")) else {
+        let (Some(n0), Some(n1)) = (nl.port_net(cid, "I0"), nl.port_net(cid, "I1")) else {
             return false;
         };
-        if nl.nets[n0.0 as usize].users.len() != 1 || nl.nets[n1.0 as usize].users.len() != 1 {
+        if nl.nets[n0].users.len() != 1 || nl.nets[n1].users.len() != 1 {
             return false;
         }
         let (Some(d0), Some(d1)) = (
-            nl.nets[n0.0 as usize].driver.as_ref().map(|d| d.cell),
-            nl.nets[n1.0 as usize].driver.as_ref().map(|d| d.cell),
+            nl.nets[n0].driver.as_ref().map(|d| d.cell),
+            nl.nets[n1].driver.as_ref().map(|d| d.cell),
         ) else {
             return false;
         };
@@ -134,12 +132,9 @@ fn can_invert_mux_subtree(nl: &Netlist, cid: CellId) -> bool {
 /// Invert the output of a single-fanout `LUT1..4` or `MUX2_LUT*` subtree by
 /// flipping all leaf LUT `INIT` bits.
 fn invert_mux_subtree(nl: &mut Netlist, cid: CellId) {
-    let kind = nl
-        .interner
-        .resolve(nl.cells[cid.0 as usize].kind)
-        .to_owned();
+    let kind = nl.interner.resolve(nl.cells[cid].kind).to_owned();
     if is_gowin_lut(&kind) {
-        if let Some(init) = nl.cells[cid.0 as usize].params.get_mut("INIT") {
+        if let Some(init) = nl.cells[cid].params.get_mut("INIT") {
             let flipped: String = init
                 .bytes()
                 .map(|b| if b == b'0' { '1' } else { '0' })
@@ -149,10 +144,12 @@ fn invert_mux_subtree(nl: &mut Netlist, cid: CellId) {
         return;
     }
     if gowin_mux_level(&kind).is_some() {
-        let d0 = port_net(nl, cid, "I0")
-            .and_then(|n| nl.nets[n.0 as usize].driver.as_ref().map(|d| d.cell));
-        let d1 = port_net(nl, cid, "I1")
-            .and_then(|n| nl.nets[n.0 as usize].driver.as_ref().map(|d| d.cell));
+        let d0 = nl
+            .port_net(cid, "I0")
+            .and_then(|n| nl.nets[n].driver.as_ref().map(|d| d.cell));
+        let d1 = nl
+            .port_net(cid, "I1")
+            .and_then(|n| nl.nets[n].driver.as_ref().map(|d| d.cell));
         if let Some(c0) = d0 {
             invert_mux_subtree(nl, c0);
         }
@@ -193,19 +190,19 @@ pub(super) fn infer_gowin_wide_muxes(
                 continue;
             };
             let (Some(n0), Some(n1), Some(_ns), Some(_nf)) = (
-                port_net(nl, cid, m.d0_port),
-                port_net(nl, cid, m.d1_port),
-                port_net(nl, cid, m.sel_port),
-                port_net(nl, cid, "F"),
+                nl.port_net(cid, m.d0_port),
+                nl.port_net(cid, m.d1_port),
+                nl.port_net(cid, m.sel_port),
+                nl.port_net(cid, "F"),
             ) else {
                 continue;
             };
-            if nl.nets[n0.0 as usize].users.len() != 1 || nl.nets[n1.0 as usize].users.len() != 1 {
+            if nl.nets[n0].users.len() != 1 || nl.nets[n1].users.len() != 1 {
                 continue;
             }
             let (Some(d0), Some(d1)) = (
-                nl.nets[n0.0 as usize].driver.as_ref().map(|d| d.cell),
-                nl.nets[n1.0 as usize].driver.as_ref().map(|d| d.cell),
+                nl.nets[n0].driver.as_ref().map(|d| d.cell),
+                nl.nets[n1].driver.as_ref().map(|d| d.cell),
             ) else {
                 continue;
             };
@@ -218,7 +215,7 @@ pub(super) fn infer_gowin_wide_muxes(
                 continue;
             }
             let child_ok = |c: CellId| {
-                let k = nl.interner.resolve(nl.cells[c.0 as usize].kind);
+                let k = nl.cell_kind(c);
                 match child_lvl {
                     None => is_gowin_lut(k),
                     Some(lvl) => gowin_mux_level(k) == Some(lvl),
@@ -242,15 +239,15 @@ pub(super) fn infer_gowin_wide_muxes(
             if m.inv_d1 {
                 invert_mux_subtree(nl, d1);
             }
-            let i0 = port_net(nl, cid, m.d0_port).unwrap();
-            let i1 = port_net(nl, cid, m.d1_port).unwrap();
-            let ns = port_net(nl, cid, m.sel_port).unwrap();
-            let nf = port_net(nl, cid, "F").unwrap();
+            let i0 = nl.port_net(cid, m.d0_port).unwrap();
+            let i1 = nl.port_net(cid, m.d1_port).unwrap();
+            let ns = nl.port_net(cid, m.sel_port).unwrap();
+            let nf = nl.port_net(cid, "F").unwrap();
             for p in ["I0", "I1", "I2", "I3", "F"] {
-                disconnect_port(nl, cid, p);
+                nl.disconnect_port(cid, p);
             }
-            nl.cells[cid.0 as usize].kind = nl.interner.intern(target_kind);
-            nl.cells[cid.0 as usize].params.remove("INIT");
+            nl.cells[cid].kind = nl.interner.intern(target_kind);
+            nl.cells[cid].params.remove("INIT");
             nl.connect(cid, "I0", PortDir::Input, i0)
                 .map_err(|e| PackError::Failed(e.to_string()))?;
             nl.connect(cid, "I1", PortDir::Input, i1)
@@ -317,7 +314,7 @@ pub(crate) fn promote_small_luts_to_fast_pins(nl: &mut Netlist) -> Result<(), Pa
             new_init.push(ch);
         }
         for &(old_p, _, _) in &remapped_nets {
-            disconnect_port(nl, cid, old_p);
+            nl.disconnect_port(cid, old_p);
         }
         nl.cells[ci].kind = lut4_sym;
         nl.cells[ci].params.insert("INIT".into(), new_init);
@@ -372,8 +369,8 @@ pub(super) fn pack_wide_luts(
         let mut stack = vec![(root, level, 0i16, 0i16)];
         while let Some((cur, lvl, dx, dz)) = stack.pop() {
             for (port, cdx, cdz) in mux_children(lvl) {
-                let cur_name = &nl.cells[cur.0 as usize].hier_name;
-                let net = port_net(nl, cur, port).ok_or_else(|| {
+                let cur_name = &nl.cells[cur].hier_name;
+                let net = nl.port_net(cur, port).ok_or_else(|| {
                     PackError::Failed(format!("MUX2_LUT{lvl} `{cur_name}` has no net on `{port}`"))
                 })?;
                 let (want_kind, want_port) = if lvl == 5 {
@@ -381,8 +378,8 @@ pub(super) fn pack_wide_luts(
                 } else {
                     (Some(format!("MUX2_LUT{}", lvl - 1)), "O")
                 };
-                let drv = nl.nets[net.0 as usize].driver.as_ref().filter(|d| {
-                    let dk = nl.interner.resolve(nl.cells[d.cell.0 as usize].kind);
+                let drv = nl.nets[net].driver.as_ref().filter(|d| {
+                    let dk = nl.cell_kind(d.cell);
                     nl.interner.resolve(d.port) == want_port
                         && want_kind.as_deref().map_or(is_gowin_lut(dk), |w| w == dk)
                 });
@@ -396,7 +393,7 @@ pub(super) fn pack_wide_luts(
                 if !clustered.insert(child) {
                     return Err(PackError::Failed(format!(
                         "wide-LUT child `{}` of `{cur_name}` is shared by another MUX2 tree",
-                        nl.cells[child.0 as usize].hier_name
+                        nl.cells[child].hier_name
                     )));
                 }
                 let (ndx, ndz) = (dx + cdx, dz + cdz);
@@ -437,14 +434,14 @@ pub(super) struct AluPos {
 
 /// `RAW_ALU_LUT` and disconnect those pins.
 fn optimize_alu_mode2(nl: &mut Netlist, consts: &ConstNets, alu: CellId) {
-    let i3 = port_net(nl, alu, "I3");
+    let i3 = nl.port_net(alu, "I3");
     if !consts.is_const(i3) {
         return;
     }
     let addition = consts.is_vcc(i3);
     for i in 0..2 {
         let pin = if i == 0 { "I0" } else { "I1" };
-        let n = port_net(nl, alu, pin);
+        let n = nl.port_net(alu, pin);
         if !consts.is_const(n) {
             continue;
         }
@@ -459,9 +456,9 @@ fn optimize_alu_mode2(nl: &mut Netlist, consts: &ConstNets, alu: CellId) {
             (_, false, true) => 0xa0aa,
             (_, false, false) => 0x505a,
         };
-        disconnect_port(nl, alu, pin);
-        disconnect_port(nl, alu, "I3");
-        nl.cells[alu.0 as usize]
+        nl.disconnect_port(alu, pin);
+        nl.disconnect_port(alu, "I3");
+        nl.cells[alu]
             .params
             .insert("RAW_ALU_LUT".into(), format!("{lut:032b}"));
         return;
@@ -484,7 +481,7 @@ pub(super) fn pack_alu_chains(
     // Validate pins and find chain heads up front (before any rewiring).
     let mut heads = Vec::new();
     for &a in alu_cells {
-        let cell = &nl.cells[a.0 as usize];
+        let cell = &nl.cells[a];
         for p in &cell.ports {
             let pn = nl.interner.resolve(p.port);
             let ok = match pn {
@@ -499,11 +496,11 @@ pub(super) fn pack_alu_chains(
                 )));
             }
         }
-        let cin = port_net(nl, a, "CIN").ok_or_else(|| {
+        let cin = nl.port_net(a, "CIN").ok_or_else(|| {
             PackError::Failed(format!("CIN disconnected at ALU `{}`", cell.hier_name))
         })?;
-        let chained = nl.nets[cin.0 as usize].users.len() == 1
-            && net_driven_by(nl, cin, "ALU", "COUT").is_some();
+        let chained =
+            nl.nets[cin].users.len() == 1 && net_driven_by(nl, cin, "ALU", "COUT").is_some();
         if !chained {
             heads.push(a);
         }
@@ -511,8 +508,8 @@ pub(super) fn pack_alu_chains(
 
     for head in heads {
         let cluster_idx = clusters.len();
-        let head_name = nl.cells[head.0 as usize].hier_name.clone();
-        let cin_net = port_net(nl, head, "CIN").expect("validated above");
+        let head_name = nl.cells[head].hier_name.clone();
+        let cin_net = nl.port_net(head, "CIN").expect("validated above");
         let vcc = consts.get_or_create(nl, true)?;
 
         // Carry-in block on ALU0: CIN == 0 (C2L), CIN == 1 (ONE2C), or CIN from logic.
@@ -526,7 +523,7 @@ pub(super) fn pack_alu_chains(
         };
         connect(nl, blk, "COUT", PortDir::Output, blk_net)?;
         connect(nl, blk, "I2", PortDir::Input, vcc)?;
-        let blk_params = &mut nl.cells[blk.0 as usize].params;
+        let blk_params = &mut nl.cells[blk].params;
         if consts.is_gnd(Some(cin_net)) {
             blk_params.insert("ALU_MODE".into(), "C2L".into());
         } else if consts.is_vcc(Some(cin_net)) {
@@ -545,7 +542,7 @@ pub(super) fn pack_alu_chains(
             if pos.contains_key(&cur) || chain.contains(&cur) {
                 return Err(PackError::Failed(format!(
                     "cyclic ALU carry chain at `{}`",
-                    nl.cells[cur.0 as usize].hier_name
+                    nl.cells[cur].hier_name
                 )));
             }
             pos.insert(
@@ -556,7 +553,7 @@ pub(super) fn pack_alu_chains(
                 },
             );
             chain.push(cur);
-            let params = &nl.cells[cur.0 as usize].params;
+            let params = &nl.cells[cur].params;
             let mode = params
                 .get("ALU_MODE")
                 .map(String::as_str)
@@ -564,64 +561,61 @@ pub(super) fn pack_alu_chains(
                 .to_owned();
             let raw_lut = params
                 .get("RAW_ALU_LUT")
-                .or_else(|| nl.cells[cur.0 as usize].attrs.get("RAW_ALU_LUT"));
+                .or_else(|| nl.cells[cur].attrs.get("RAW_ALU_LUT"));
             if let Some(raw_val) = raw_lut {
                 let valid = matches!(raw_val.len(), 16 | 32)
                     && raw_val.bytes().all(|b| b == b'0' || b == b'1');
                 if !valid {
                     return Err(PackError::Failed(format!(
                         "invalid RAW_ALU_LUT `{raw_val}` on ALU `{}` (expected 16- or 32-bit binary string)",
-                        nl.cells[cur.0 as usize].hier_name
+                        nl.cells[cur].hier_name
                     )));
                 }
             }
             let has_raw = raw_lut.is_some();
             if !params.contains_key("ALU_MODE") {
-                nl.cells[cur.0 as usize]
-                    .params
-                    .insert("ALU_MODE".into(), "0".into());
+                nl.cells[cur].params.insert("ALU_MODE".into(), "0".into());
             }
             if !has_raw && parse_int_param(&mode) == Some(2) {
                 optimize_alu_mode2(nl, consts, cur);
             }
             // I2 (pin C) must be 1 for all non-MUL ALU modes.
-            match port_sig(nl, cur, "I2") {
+            match nl.port_signal(cur, "I2") {
                 None => connect(nl, cur, "I2", PortDir::Input, vcc)?,
                 Some(Signal::Net(n)) if n == vcc => {}
                 Some(other) => {
                     return Err(PackError::Failed(format!(
                         "ALU `{}` I2 must be VCC, got {other:?}",
-                        nl.cells[cur.0 as usize].hier_name
+                        nl.cells[cur].hier_name
                     )));
                 }
             }
 
-            let Some(cout) = port_net(nl, cur, "COUT") else {
+            let Some(cout) = nl.port_net(cur, "COUT") else {
                 break;
             };
-            let users = &nl.nets[cout.0 as usize].users;
+            let users = &nl.nets[cout].users;
             if users.is_empty() {
                 break;
             }
-            let next = (users.len() == 1).then(|| users[0].clone()).filter(|u| {
-                nl.interner.resolve(nl.cells[u.cell.0 as usize].kind) == "ALU"
-                    && nl.interner.resolve(u.port) == "CIN"
-            });
+            let next = (users.len() == 1)
+                .then(|| users[0].clone())
+                .filter(|u| nl.cell_kind(u.cell) == "ALU" && nl.interner.resolve(u.port) == "CIN");
             if let Some(u) = next {
                 cur = u.cell;
                 continue;
             }
             // Carry leaves the chain into fabric: add a carry-out block (CIN -> SUM).
-            let cur_name = nl.cells[cur.0 as usize].hier_name.clone();
+            let cur_name = nl.cells[cur].hier_name.clone();
             let tail_name = format!("{cur_name}_TAIL_ALULC");
             let tail = nl.add_cell(tail_name.clone(), "ALU");
             let tail_net = nl.add_net(tail_name);
-            disconnect_port(nl, cur, "COUT");
+            nl.disconnect_port(cur, "COUT");
             connect(nl, cur, "COUT", PortDir::Output, tail_net)?;
             connect(nl, tail, "CIN", PortDir::Input, tail_net)?;
             connect(nl, tail, "SUM", PortDir::Output, cout)?;
             connect(nl, tail, "I2", PortDir::Input, vcc)?;
-            nl.cells[tail.0 as usize]
+            nl.cells[tail]
                 .params
                 .insert("ALU_MODE".into(), "C2L".into());
             chain.push(tail);
@@ -633,7 +627,7 @@ pub(super) fn pack_alu_chains(
                 .hier_name
                 .clone();
             let dummy = nl.add_cell(format!("{last_name}_DUMMY_ALULC"), "ALU");
-            nl.cells[dummy.0 as usize]
+            nl.cells[dummy]
                 .params
                 .insert("ALU_MODE".into(), "C2L".into());
             chain.push(dummy);
@@ -655,7 +649,7 @@ pub(super) fn pack_alu_chains(
         if !pos.contains_key(&a) {
             return Err(PackError::Failed(format!(
                 "pure cyclic ALU carry loop involving `{}`",
-                nl.cells[a.0 as usize].hier_name
+                nl.cells[a].hier_name
             )));
         }
     }

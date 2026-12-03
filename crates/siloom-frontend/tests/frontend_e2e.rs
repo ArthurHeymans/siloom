@@ -1317,11 +1317,8 @@ endmodule
             match oen {
                 siloom_ir::Signal::Net(n) => {
                     // Must not be driven by a constant LUT!
-                    let drv = mapped.nets[n.0 as usize]
-                        .driver
-                        .as_ref()
-                        .expect("OEN driven");
-                    let drv_cell = &mapped.cells[drv.cell.0 as usize];
+                    let drv = mapped.nets[n].driver.as_ref().expect("OEN driven");
+                    let drv_cell = &mapped.cells[drv.cell];
                     let init = drv_cell
                         .params
                         .get("INIT")
@@ -1409,7 +1406,7 @@ endmodule
         let siloom_ir::Signal::Net(nid) = sig else {
             panic!("expected net for p8[{i}]");
         };
-        let drv = nl.nets[nid.0 as usize].driver.as_ref().unwrap();
+        let drv = nl.nets[nid].driver.as_ref().unwrap();
         assert_eq!(drv.cell, mult9[0].id);
         assert_eq!(nl.interner.resolve(drv.port), format!("DOUT[{i}]"));
     }

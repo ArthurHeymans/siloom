@@ -82,9 +82,7 @@ fn make_gowin_inv_and_ref() -> Netlist {
     nl.connect(ib_b, "O", PortDir::Output, b_buf).unwrap();
 
     let lut = nl.add_cell("u_nand", "LUT2");
-    nl.cells[lut.0 as usize]
-        .params
-        .insert("INIT".into(), "0111".into());
+    nl.cells[lut].params.insert("INIT".into(), "0111".into());
     nl.connect(lut, "I0", PortDir::Input, a_buf).unwrap();
     nl.connect(lut, "I1", PortDir::Input, b_buf).unwrap();
     nl.connect(lut, "F", PortDir::Output, y_lut).unwrap();
@@ -191,7 +189,7 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
         bits: vec![Signal::Net(y)],
     });
     let lut = ref_nl.add_cell("u_andnot", "LUT2");
-    ref_nl.cells[lut.0 as usize]
+    ref_nl.cells[lut]
         .params
         .insert("INIT".into(), "0010".into());
     ref_nl.connect(lut, "I0", PortDir::Input, a).unwrap();
@@ -530,7 +528,7 @@ fn gowin_alu_add_and_fail_closed_checks() {
         });
     }
     let alu = ref_nl.add_cell("u_add", "ALU");
-    ref_nl.cells[alu.0 as usize]
+    ref_nl.cells[alu]
         .params
         .insert("ALU_MODE".into(), "0".into());
     ref_nl.connect(alu, "I0", PortDir::Input, a).unwrap();
@@ -608,7 +606,7 @@ fn gowin_alu_add_and_fail_closed_checks() {
         });
     }
     let alu2 = c2l_ref.add_cell("u_add", "ALU");
-    c2l_ref.cells[alu2.0 as usize]
+    c2l_ref.cells[alu2]
         .params
         .insert("ALU_MODE".into(), "0".into());
     c2l_ref.connect(alu2, "I0", PortDir::Input, a2).unwrap();

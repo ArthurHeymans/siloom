@@ -327,7 +327,7 @@ fn propagate_arrivals(
 ) -> Vec<Option<NetArrival>> {
     let mut arrs: Vec<Option<NetArrival>> = vec![None; nl.nets.len()];
     for &nid in topo_nets {
-        let net = &nl.nets[nid.0 as usize];
+        let net = &nl.nets[nid];
         let Some(drv) = &net.driver else {
             if !reg_only {
                 arrs[nid.0 as usize] = Some(NetArrival {
@@ -337,7 +337,7 @@ fn propagate_arrivals(
             }
             continue;
         };
-        let dcell = &nl.cells[drv.cell.0 as usize];
+        let dcell = &nl.cells[drv.cell];
         let dkind = nl.interner.resolve(dcell.kind);
         let out_port = nl.interner.resolve(drv.port);
         if arch.is_timing_endpoint(nl, dcell) {
@@ -442,7 +442,7 @@ fn analyze_constrained_endpoints(
     let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
     for net in &nl.nets {
         for u in &net.users {
-            let ucell = &nl.cells[u.cell.0 as usize];
+            let ucell = &nl.cells[u.cell];
             if arch.is_timing_endpoint(nl, ucell) {
                 continue;
             }
@@ -614,7 +614,7 @@ fn backtrace_path(
     let nl = &design.packed.netlist;
     let arrivals = &state.selected_arrivals;
 
-    let end_cell = &nl.cells[ep.cell_id.0 as usize];
+    let end_cell = &nl.cells[ep.cell_id];
     let endpoint = PinEndpoint {
         cell_id: ep.cell_id.0,
         cell: end_cell.hier_name.clone(),
@@ -639,7 +639,7 @@ fn backtrace_path(
     let max_hops = nl.cells.len().max(1);
 
     for _ in 0..max_hops {
-        let net = &nl.nets[cur_net_id.0 as usize];
+        let net = &nl.nets[cur_net_id];
         let Some(net_info) = &arrivals[cur_net_id.0 as usize] else {
             break;
         };
@@ -664,7 +664,7 @@ fn backtrace_path(
             break;
         };
         let drv_cell_id = drv.cell;
-        let drv_cell = &nl.cells[drv_cell_id.0 as usize];
+        let drv_cell = &nl.cells[drv_cell_id];
         let drv_kind = nl.interner.resolve(drv_cell.kind);
         let drv_out_port = nl.interner.resolve(drv.port).to_owned();
 

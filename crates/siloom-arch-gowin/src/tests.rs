@@ -1,5 +1,5 @@
 use super::*;
-use crate::pack::{port_net, promote_small_luts_to_fast_pins, rewire_port};
+use crate::pack::{promote_small_luts_to_fast_pins, rewire_port};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 use siloom_archive::LoadedArchive;
@@ -115,11 +115,11 @@ fn packer_pairs_lut_dff_and_inserts_passthrough_for_unpaired_dff() {
         packed
             .netlist
             .interner
-            .resolve(packed.netlist.cells[pass_root.0 as usize].kind),
+            .resolve(packed.netlist.cells[pass_root].kind),
         "LUT4"
     );
     assert_eq!(
-        packed.netlist.cells[pass_root.0 as usize]
+        packed.netlist.cells[pass_root]
             .params
             .get("INIT")
             .map(String::as_str),
@@ -257,10 +257,6 @@ fn cell_named(nl: &Netlist, name: &str) -> CellId {
         .id
 }
 
-fn net_of(nl: &Netlist, cell: CellId, port: &str) -> Option<NetId> {
-    port_net(nl, cell, port)
-}
-
 /// Yosys-style 3-bit `cnt + 1` ALU chain: CIN=GND, I0=GND, I1=q[i], I3=VCC,
 /// with DFFs on every SUM (one with a different CE to test CLS fallback).
 fn alu_counter_netlist(nbits: usize, odd_ce_bit: Option<usize>) -> Netlist {
@@ -279,7 +275,7 @@ fn alu_counter_netlist(nbits: usize, odd_ce_bit: Option<usize>) -> Netlist {
         let sum = nl.add_net(format!("sum{i}"));
         let cout = nl.add_net(format!("cout{i}"));
         let a = nl.add_cell(format!("u_alu{i}"), "ALU");
-        nl.cells[a.0 as usize]
+        nl.cells[a]
             .params
             .insert("ALU_MODE".into(), "00000000000000000000000000000010".into());
         nl.connect(a, "CIN", PortDir::Input, cin).unwrap();
@@ -339,21 +335,21 @@ fn alu_chain_packs_into_relative_cluster_with_alu_dff_pairing() {
         .find(|n| n.hier_name == "$PACKER_VCC")
         .unwrap()
         .id;
-    assert_eq!(nl.cells[head.0 as usize].params["ALU_MODE"], "C2L");
-    assert_eq!(net_of(nl, head, "COUT"), net_of(nl, a0, "CIN"));
-    assert_eq!(net_of(nl, head, "I2"), Some(vcc));
+    assert_eq!(nl.cells[head].params["ALU_MODE"], "C2L");
+    assert_eq!(nl.port_net(head, "COUT"), nl.port_net(a0, "CIN"));
+    assert_eq!(nl.port_net(head, "I2"), Some(vcc));
     // ADDSUB with I0 = GND, I3 = VCC folds into RAW_ALU_LUT 0xc0c0 (as nextpnr).
     for a in [a0, a1] {
-        let c = &nl.cells[a.0 as usize];
+        let c = &nl.cells[a];
         assert_eq!(c.params["RAW_ALU_LUT"], format!("{:032b}", 0xc0c0_u32));
-        assert_eq!(net_of(nl, a, "I0"), None);
-        assert_eq!(net_of(nl, a, "I3"), None);
-        assert_eq!(net_of(nl, a, "I2"), Some(vcc));
+        assert_eq!(nl.port_net(a, "I0"), None);
+        assert_eq!(nl.port_net(a, "I3"), None);
+        assert_eq!(nl.port_net(a, "I2"), Some(vcc));
     }
     // Constant drivers are locked to the device VCC/GND BELs.
     let v = cell_named(nl, "u_vcc");
     assert_eq!(db.bel_kind(packed.fixed_bels[&v]), Some("VCC"));
-    assert_eq!(packed.netlist.nets[vcc.0 as usize].hier_name, "$PACKER_VCC");
+    assert_eq!(packed.netlist.nets[vcc].hier_name, "$PACKER_VCC");
 }
 
 #[test]
@@ -438,9 +434,7 @@ fn alu_constant_and_fabric_carry_handling() {
         nl.add_net("y"),
     );
     let alu = nl.add_cell("u_alu", "ALU");
-    nl.cells[alu.0 as usize]
-        .params
-        .insert("ALU_MODE".into(), "2".into());
+    nl.cells[alu].params.insert("ALU_MODE".into(), "2".into());
     nl.connect(alu, "CIN", PortDir::Input, ci).unwrap();
     nl.connect(alu, "I0", PortDir::Input, a).unwrap();
     nl.connect(alu, "I1", PortDir::Input, b).unwrap();
@@ -467,22 +461,22 @@ fn alu_constant_and_fabric_carry_handling() {
         .id;
     let alu = cell_named(pnl, "u_alu");
     // Literal 1 lowered onto a synthesized $PACKER_VCC (driver locked to the VCC BEL).
-    assert_eq!(net_of(pnl, alu, "I3"), Some(vcc));
-    let drv = pnl.nets[vcc.0 as usize].driver.as_ref().unwrap().cell;
+    assert_eq!(pnl.port_net(alu, "I3"), Some(vcc));
+    let drv = pnl.nets[vcc].driver.as_ref().unwrap().cell;
     assert_eq!(db.bel_kind(packed.fixed_bels[&drv]), Some("VCC"));
     // Non-constant I0/I1 => no LUT folding.
-    assert!(!pnl.cells[alu.0 as usize].params.contains_key("RAW_ALU_LUT"));
+    assert!(!pnl.cells[alu].params.contains_key("RAW_ALU_LUT"));
     // CIN from logic -> carry-in block passes I0 through to COUT.
     let head = cell_named(pnl, "u_alu_HEAD_ALULC");
-    let hp = &pnl.cells[head.0 as usize].params;
+    let hp = &pnl.cells[head].params;
     assert_eq!(hp["RAW_ALU_LUT"], format!("{:032b}", 0x000a_u32));
     assert_eq!(hp["CIN_NETTYPE"], "LOGIC");
-    assert_eq!(net_of(pnl, head, "I0"), Some(ci));
+    assert_eq!(pnl.port_net(head, "I0"), Some(ci));
     // COUT into fabric -> carry-out block re-drives the original `co` net from SUM.
     let tail = cell_named(pnl, "u_alu_TAIL_ALULC");
-    assert_eq!(net_of(pnl, tail, "SUM"), Some(co));
-    assert_eq!(net_of(pnl, tail, "CIN"), net_of(pnl, alu, "COUT"));
-    assert_ne!(net_of(pnl, alu, "COUT"), Some(co));
+    assert_eq!(pnl.port_net(tail, "SUM"), Some(co));
+    assert_eq!(pnl.port_net(tail, "CIN"), pnl.port_net(alu, "COUT"));
+    assert_ne!(pnl.port_net(alu, "COUT"), Some(co));
     // HEAD + ALU + TAIL = 3 -> padded with a dummy to keep ALUs paired.
     assert_eq!(packed.clusters[0].members.len(), 3);
 
@@ -536,7 +530,7 @@ fn alu_constant_and_fabric_carry_handling() {
 
     let mut bad_raw = nl.clone();
     let alu_id = cell_named(&bad_raw, "u_alu");
-    bad_raw.cells[alu_id.0 as usize]
+    bad_raw.cells[alu_id]
         .params
         .insert("RAW_ALU_LUT".into(), "zzzz".into());
     let err = packer.pack(&bad_raw, &db).unwrap_err().to_string();
@@ -719,7 +713,7 @@ fn names_archive_round_trips_and_archived_device_emits_identical_json() {
         }
         // Route each DFF.D through its F -> XD PIP.
         for &(c, _, _, _) in &cl.members {
-            let Some(d) = port_net(&packed.netlist, c, "D") else {
+            let Some(d) = packed.netlist.port_net(c, "D") else {
                 continue;
             };
             let xd = dev.bel_pin_wire(pr.cell_to_bel[&c], "D").unwrap();
@@ -826,7 +820,7 @@ fn wide_tree(nl: &mut Netlist, level: u8, prefix: &str, ins: &[NetId; 4]) -> Net
     let out = nl.add_net(format!("{prefix}_o"));
     if level == 4 {
         let lut = nl.add_cell(format!("{prefix}_lut"), "LUT4");
-        nl.cells[lut.0 as usize]
+        nl.cells[lut]
             .params
             .insert("INIT".into(), "1000000000000110".into());
         for (i, &n) in ins.iter().enumerate() {
@@ -859,8 +853,8 @@ fn wide_netlist(level: u8) -> Netlist {
     let ins = [0, 1, 2, 3].map(|i| nl.add_net(format!("in{i}")));
     let out = wide_tree(&mut nl, level, "t", &ins);
     let clk = nl.add_net("clk");
-    let leaf_b = net_of(&nl, wide_leaf(&nl, level, "b"), "F").unwrap();
-    let leaf_a = net_of(&nl, wide_leaf(&nl, level, "a"), "F").unwrap();
+    let leaf_b = nl.port_net(wide_leaf(&nl, level, "b"), "F").unwrap();
+    let leaf_a = nl.port_net(wide_leaf(&nl, level, "a"), "F").unwrap();
     for (name, d) in [
         ("u_dff_leaf", leaf_b),
         ("u_dff_hi", leaf_a),
@@ -890,15 +884,15 @@ fn assert_wide_wiring(db: &GowinDevice, nl: &Netlist, map: &BTreeMap<CellId, Bel
         let kind = nl.interner.resolve(cell.kind);
         if gowin_mux_level(kind).is_some() {
             for port in ["I0", "I1"] {
-                let n = net_of(nl, cell.id, port).unwrap();
-                let drv = nl.nets[n.0 as usize].driver.as_ref().unwrap();
+                let n = nl.port_net(cell.id, port).unwrap();
+                let drv = nl.nets[n].driver.as_ref().unwrap();
                 let dport = nl.interner.resolve(drv.port);
                 assert_eq!(
                     db.bel_pin_wire(map[&cell.id], port),
                     db.bel_pin_wire(map[&drv.cell], dport),
                     "{}.{port} vs {}.{dport}",
                     cell.hier_name,
-                    nl.cells[drv.cell.0 as usize].hier_name
+                    nl.cells[drv.cell].hier_name
                 );
             }
         }
@@ -997,7 +991,7 @@ fn wide_lut_mux8_spans_two_tiles_through_of30_node() {
     }
     assert_wide_wiring(&db, nl, &map);
     // The I0 subtree lives in the next tile: X1/OF30 == X2/OF3.
-    let i0_child = nl.nets[net_of(nl, root, "I0").unwrap().0 as usize]
+    let i0_child = nl.nets[nl.port_net(root, "I0").unwrap()]
         .driver
         .as_ref()
         .unwrap()
@@ -1060,7 +1054,7 @@ fn wide_lut_rejects_shared_or_mistyped_children() {
     // Two MUX2_LUT5s reading the same LUT output cannot both own it.
     let mut nl = wide_netlist(5);
     let leaf = cell_named(&nl, "ta_lut");
-    let f = net_of(&nl, leaf, "F").unwrap();
+    let f = nl.port_net(leaf, "F").unwrap();
     let o = nl.add_net("o2");
     let m2 = nl.add_cell("m2", "MUX2_LUT5");
     nl.connect(m2, "I0", PortDir::Input, f).unwrap();
@@ -1072,8 +1066,8 @@ fn wide_lut_rejects_shared_or_mistyped_children() {
     // MUX2_LUT6 fed directly by a LUT (not a MUX2_LUT5) is not a legal tree.
     let mut nl = wide_netlist(5);
     let leaf = cell_named(&nl, "ta_lut");
-    let f = net_of(&nl, leaf, "F").unwrap();
-    let root_o = net_of(&nl, cell_named(&nl, "t_mux"), "O").unwrap();
+    let f = nl.port_net(leaf, "F").unwrap();
+    let root_o = nl.port_net(cell_named(&nl, "t_mux"), "O").unwrap();
     let o = nl.add_net("o6");
     let m6 = nl.add_cell("m6", "MUX2_LUT6");
     nl.connect(m6, "I0", PortDir::Input, root_o).unwrap();
@@ -1267,9 +1261,7 @@ fn sp_bram_and_rpll_pack_place_and_emit() {
 
     // rPLL with bracketed bus ports and literal 0 on RESET_P / IDSEL[0].
     let pll = nl.add_cell("u_pll", "rPLL");
-    nl.cells[pll.0 as usize]
-        .params
-        .insert("FCLKIN".into(), "27".into());
+    nl.cells[pll].params.insert("FCLKIN".into(), "27".into());
     nl.connect(pll, "CLKIN", PortDir::Input, n_clkin).unwrap();
     nl.connect(pll, "CLKOUT", PortDir::Output, n_clkout)
         .unwrap();
@@ -1305,9 +1297,7 @@ fn sp_bram_and_rpll_pack_place_and_emit() {
 
     // 16-bit SP BRAM: DI[8]/DO[8] must skip bit 8 and map to DI9/DO9.
     let sp = nl.add_cell("u_sp", "SP");
-    nl.cells[sp.0 as usize]
-        .params
-        .insert("BIT_WIDTH".into(), "16".into());
+    nl.cells[sp].params.insert("BIT_WIDTH".into(), "16".into());
     nl.connect(sp, "CLK", PortDir::Input, n_clkout).unwrap();
     nl.connect_signal(
         sp,
@@ -1372,18 +1362,15 @@ fn sp_bram_and_rpll_pack_place_and_emit() {
         .id;
 
     // Verify port renames and constant lowering.
-    assert_eq!(net_of(pnl, pll_id, "FBDSEL0"), Some(gnd));
-    assert_eq!(net_of(pnl, pll_id, "IDSEL0"), Some(vcc));
-    assert_eq!(net_of(pnl, sp_id, "AD0"), Some(n_ad0));
-    assert_eq!(net_of(pnl, sp_id, "DI0"), Some(n_di0));
-    assert_eq!(net_of(pnl, sp_id, "DI9"), Some(n_di8));
-    assert_eq!(net_of(pnl, sp_id, "DO9"), Some(n_do8));
-    assert_eq!(net_of(pnl, sp_id, "CE"), Some(vcc));
-    assert_eq!(pnl.cells[sp_id.0 as usize].attrs["BSRAM_SUBTYPE"], "");
-    assert_eq!(
-        pnl.cells[sp_id.0 as usize].params["BIT_WIDTH"],
-        format!("{:032b}", 16)
-    );
+    assert_eq!(pnl.port_net(pll_id, "FBDSEL0"), Some(gnd));
+    assert_eq!(pnl.port_net(pll_id, "IDSEL0"), Some(vcc));
+    assert_eq!(pnl.port_net(sp_id, "AD0"), Some(n_ad0));
+    assert_eq!(pnl.port_net(sp_id, "DI0"), Some(n_di0));
+    assert_eq!(pnl.port_net(sp_id, "DI9"), Some(n_di8));
+    assert_eq!(pnl.port_net(sp_id, "DO9"), Some(n_do8));
+    assert_eq!(pnl.port_net(sp_id, "CE"), Some(vcc));
+    assert_eq!(pnl.cells[sp_id].attrs["BSRAM_SUBTYPE"], "");
+    assert_eq!(pnl.cells[sp_id].params["BIT_WIDTH"], format!("{:032b}", 16));
 
     let mut pr = PlacedRouted::default();
     for (&c, &b) in &packed.fixed_bels {
@@ -1439,12 +1426,8 @@ fn bsram_fail_closed_checks_param_padding_and_explicit_gsr_literal() {
     )
     .unwrap();
     let sp = nl.add_cell("u_sp", "SP");
-    nl.cells[sp.0 as usize]
-        .params
-        .insert("BIT_WIDTH".into(), "8".into());
-    nl.cells[sp.0 as usize]
-        .params
-        .insert("BLK_SEL".into(), "0".into());
+    nl.cells[sp].params.insert("BIT_WIDTH".into(), "8".into());
+    nl.cells[sp].params.insert("BLK_SEL".into(), "0".into());
     nl.connect(sp, "CLK", PortDir::Input, clk).unwrap();
     let packed = packer_2a.pack(&nl, &db_2a).unwrap();
     let pnl = &packed.netlist;
@@ -1454,22 +1437,19 @@ fn bsram_fail_closed_checks_param_padding_and_explicit_gsr_literal() {
         .find(|n| n.hier_name == "$PACKER_VCC")
         .unwrap()
         .id;
-    assert_eq!(net_of(pnl, cell_named(pnl, "u_gsr"), "GSRI"), Some(vcc));
-    assert_eq!(
-        pnl.cells[cell_named(pnl, "u_sp").0 as usize].params["BLK_SEL"],
-        "000"
-    );
+    assert_eq!(pnl.port_net(cell_named(pnl, "u_gsr"), "GSRI"), Some(vcc));
+    assert_eq!(pnl.cells[cell_named(pnl, "u_sp")].params["BLK_SEL"], "000");
 
     // 2. Malformed BSRAM param fails closed.
     let mut bad_param = nl.clone();
-    bad_param.cells[sp.0 as usize]
+    bad_param.cells[sp]
         .params
         .insert("BLK_SEL".into(), "bogus".into());
     assert!(packer_2a.pack(&bad_param, &db_2a).is_err());
 
     // 3. GW2A-18C READ_MODE=1 with BIT_WIDTH=8 fails closed (NEED_BSRAM_OUTREG_FIX).
     let mut outreg = nl.clone();
-    outreg.cells[sp.0 as usize]
+    outreg.cells[sp]
         .params
         .insert("READ_MODE".into(), "1".into());
     assert!(
@@ -1487,7 +1467,7 @@ fn bsram_fail_closed_checks_param_padding_and_explicit_gsr_literal() {
         cst: &cst,
     };
     let mut sp32 = nl.clone();
-    sp32.cells[sp.0 as usize]
+    sp32.cells[sp]
         .params
         .insert("BIT_WIDTH".into(), "32".into());
     assert!(
@@ -1515,13 +1495,13 @@ fn bsram_fail_closed_checks_param_padding_and_explicit_gsr_literal() {
     // 6. Legacy SDP with BLK_SEL="011" fails closed (instead of silently zeroing) and asymmetric SDP fails closed.
     let mut sdp_nl = Netlist::new("sdp_checks");
     let sdp = sdp_nl.add_cell("u_sdp", "SDP");
-    sdp_nl.cells[sdp.0 as usize]
+    sdp_nl.cells[sdp]
         .params
         .insert("BIT_WIDTH_0".into(), "8".into());
-    sdp_nl.cells[sdp.0 as usize]
+    sdp_nl.cells[sdp]
         .params
         .insert("BIT_WIDTH_1".into(), "8".into());
-    sdp_nl.cells[sdp.0 as usize]
+    sdp_nl.cells[sdp]
         .params
         .insert("BLK_SEL".into(), "011".into());
     assert!(
@@ -1531,10 +1511,10 @@ fn bsram_fail_closed_checks_param_padding_and_explicit_gsr_literal() {
             .to_string()
             .contains("NEED_BLKSEL_FIX")
     );
-    sdp_nl.cells[sdp.0 as usize]
+    sdp_nl.cells[sdp]
         .params
         .insert("BLK_SEL".into(), "000".into());
-    sdp_nl.cells[sdp.0 as usize]
+    sdp_nl.cells[sdp]
         .params
         .insert("BIT_WIDTH_1".into(), "16".into());
     assert!(
@@ -1593,9 +1573,7 @@ fn bufg_and_osc_pack_place_and_emit() {
     let n_f = nl.add_net("f");
 
     let osc = nl.add_cell("u_osc", "OSCZ");
-    nl.cells[osc.0 as usize]
-        .params
-        .insert("FREQ_DIV".into(), "96".into());
+    nl.cells[osc].params.insert("FREQ_DIV".into(), "96".into());
     nl.connect(osc, "OSCOUT", PortDir::Output, n_osc).unwrap();
     nl.connect_signal(
         osc,
@@ -1610,9 +1588,7 @@ fn bufg_and_osc_pack_place_and_emit() {
     nl.connect(bufg, "O", PortDir::Output, n_clk).unwrap();
 
     let lut = nl.add_cell("u_lut", "LUT1");
-    nl.cells[lut.0 as usize]
-        .params
-        .insert("INIT".into(), "01".into());
+    nl.cells[lut].params.insert("INIT".into(), "01".into());
     nl.connect(lut, "I0", PortDir::Input, n_q).unwrap();
     nl.connect(lut, "F", PortDir::Output, n_f).unwrap();
 
@@ -1630,9 +1606,9 @@ fn bufg_and_osc_pack_place_and_emit() {
         .find(|n| n.hier_name == "$PACKER_VCC")
         .unwrap()
         .id;
-    assert_eq!(net_of(pnl, osc_id, "OSCEN"), Some(vcc));
+    assert_eq!(pnl.port_net(osc_id, "OSCEN"), Some(vcc));
     assert_eq!(
-        pnl.cells[osc_id.0 as usize].params["FREQ_DIV"],
+        pnl.cells[osc_id].params["FREQ_DIV"],
         format!("{:032b}", 96u32)
     );
 
@@ -1652,7 +1628,7 @@ fn bufg_and_osc_pack_place_and_emit() {
 
     // Odd FREQ_DIV fails closed.
     let mut bad_osc = nl.clone();
-    bad_osc.cells[osc.0 as usize]
+    bad_osc.cells[osc]
         .params
         .insert("FREQ_DIV".into(), "15".into());
     let err = packer.pack(&bad_osc, &db).unwrap_err().to_string();
@@ -1756,7 +1732,7 @@ fn dsp_mult18x18_and_multalu18x18_pack_place_legality_and_emit() {
     .unwrap();
 
     let malu = nl.add_cell("u_malu", "MULTALU18X18");
-    nl.cells[malu.0 as usize]
+    nl.cells[malu]
         .params
         .insert("MULTALU18X18_MODE".into(), "0".into());
     nl.connect(malu, "A[0]", PortDir::Input, a0).unwrap();
@@ -1810,25 +1786,22 @@ fn dsp_mult18x18_and_multalu18x18_pack_place_legality_and_emit() {
     let mult_id = cell_named(pnl, "u_mult");
     let malu_id = cell_named(pnl, "u_malu");
 
-    assert_eq!(net_of(pnl, mult_id, "A0"), Some(a0));
-    assert_eq!(net_of(pnl, mult_id, "CLK0"), Some(clk));
-    assert_eq!(net_of(pnl, mult_id, "CE0"), Some(vcc));
-    assert_eq!(net_of(pnl, mult_id, "SIA0"), None);
-    assert_eq!(pnl.cells[mult_id.0 as usize].attrs["NET_ASEL"], "GND");
-    assert_eq!(pnl.cells[mult_id.0 as usize].attrs["NET_BSEL"], "VCC");
-    assert_eq!(
-        pnl.cells[mult_id.0 as usize].attrs["CLK"],
-        format!("{:032b}", 0u32)
-    );
+    assert_eq!(pnl.port_net(mult_id, "A0"), Some(a0));
+    assert_eq!(pnl.port_net(mult_id, "CLK0"), Some(clk));
+    assert_eq!(pnl.port_net(mult_id, "CE0"), Some(vcc));
+    assert_eq!(pnl.port_net(mult_id, "SIA0"), None);
+    assert_eq!(pnl.cells[mult_id].attrs["NET_ASEL"], "GND");
+    assert_eq!(pnl.cells[mult_id].attrs["NET_BSEL"], "VCC");
+    assert_eq!(pnl.cells[mult_id].attrs["CLK"], format!("{:032b}", 0u32));
 
-    assert_eq!(net_of(pnl, malu_id, "A01"), Some(a0));
-    assert_eq!(net_of(pnl, malu_id, "B01"), Some(b0));
-    assert_eq!(net_of(pnl, malu_id, "C0"), Some(ma_c0));
-    assert_eq!(net_of(pnl, malu_id, "D0"), None);
-    assert_eq!(net_of(pnl, malu_id, "ASIGN0"), Some(gnd));
-    assert_eq!(net_of(pnl, malu_id, "ACCLOAD0"), Some(gnd));
-    assert_eq!(net_of(pnl, malu_id, "ACCLOAD1"), Some(gnd));
-    assert_eq!(pnl.cells[malu_id.0 as usize].attrs["NET_ACCLOAD"], "GND");
+    assert_eq!(pnl.port_net(malu_id, "A01"), Some(a0));
+    assert_eq!(pnl.port_net(malu_id, "B01"), Some(b0));
+    assert_eq!(pnl.port_net(malu_id, "C0"), Some(ma_c0));
+    assert_eq!(pnl.port_net(malu_id, "D0"), None);
+    assert_eq!(pnl.port_net(malu_id, "ASIGN0"), Some(gnd));
+    assert_eq!(pnl.port_net(malu_id, "ACCLOAD0"), Some(gnd));
+    assert_eq!(pnl.port_net(malu_id, "ACCLOAD1"), Some(gnd));
+    assert_eq!(pnl.cells[malu_id].attrs["NET_ACCLOAD"], "GND");
 
     // Overlapping DSP placement (MULT18X1800 + MULTALU18X180 in macro 0) is rejected.
     let mut bad_pr = PlacedRouted::default();
@@ -1902,16 +1875,16 @@ fn gw5a_plla_pincfg_dp_and_sdp36_split_pack_and_emit() {
     let clkout = nl.add_net("clkout");
     let lock = nl.add_net("lock");
     let pll = nl.add_cell("u_pll", "PLLA");
-    nl.cells[pll.0 as usize]
+    nl.cells[pll]
         .params
         .insert("IDIV_SEL".into(), format!("{:032b}", 1u32));
-    nl.cells[pll.0 as usize]
+    nl.cells[pll]
         .params
         .insert("MDIV_SEL".into(), format!("{:032b}", 24u32));
-    nl.cells[pll.0 as usize]
+    nl.cells[pll]
         .params
         .insert("ODIV0_SEL".into(), format!("{:032b}", 10u32));
-    nl.cells[pll.0 as usize]
+    nl.cells[pll]
         .params
         .insert("CLKOUT0_EN".into(), "TRUE".into());
     nl.connect(pll, "CLKIN", PortDir::Input, clkin).unwrap();
@@ -1926,17 +1899,13 @@ fn gw5a_plla_pincfg_dp_and_sdp36_split_pack_and_emit() {
     .unwrap();
 
     // Derived clock ratio for PLLA: 50 * 24 / (1 * 10) = 120 MHz -> (24, 10).
-    let derived = GowinArch::default().generated_clocks("PLLA", &nl.cells[pll.0 as usize].params);
+    let derived = GowinArch::default().generated_clocks("PLLA", &nl.cells[pll].params);
     assert_eq!(derived, vec![("CLKIN", "CLKOUT0", 24, 10)]);
 
     // DPX9B (9-bit dual-port BSRAM).
     let dp = nl.add_cell("u_dp", "DPX9B");
-    nl.cells[dp.0 as usize]
-        .params
-        .insert("BIT_WIDTH_0".into(), "9".into());
-    nl.cells[dp.0 as usize]
-        .params
-        .insert("BIT_WIDTH_1".into(), "9".into());
+    nl.cells[dp].params.insert("BIT_WIDTH_0".into(), "9".into());
+    nl.cells[dp].params.insert("BIT_WIDTH_1".into(), "9".into());
     nl.connect(dp, "CLKA", PortDir::Input, clkout).unwrap();
     nl.connect(dp, "CLKB", PortDir::Input, clkout).unwrap();
     let dia0 = nl.add_net("dia0");
@@ -1946,10 +1915,10 @@ fn gw5a_plla_pincfg_dp_and_sdp36_split_pack_and_emit() {
 
     // 36-bit SDPX9B on GW5A must split into two 18-bit SDPs (`u_sdp` + `u_sdp_AUX`).
     let sdp = nl.add_cell("u_sdp", "SDPX9B");
-    nl.cells[sdp.0 as usize]
+    nl.cells[sdp]
         .params
         .insert("BIT_WIDTH_0".into(), "36".into());
-    nl.cells[sdp.0 as usize]
+    nl.cells[sdp]
         .params
         .insert("BIT_WIDTH_1".into(), "36".into());
     let rst = nl.add_net("rst");
@@ -1981,52 +1950,46 @@ fn gw5a_plla_pincfg_dp_and_sdp36_split_pack_and_emit() {
         .id;
 
     let pincfg_id = cell_named(pnl, "PINCFG");
-    assert_eq!(net_of(pnl, pincfg_id, "UNK0_VCC"), Some(vcc));
-    assert_eq!(net_of(pnl, pincfg_id, "I2C"), Some(vcc));
-    assert_eq!(net_of(pnl, pincfg_id, "SSPI"), Some(vcc));
+    assert_eq!(pnl.port_net(pincfg_id, "UNK0_VCC"), Some(vcc));
+    assert_eq!(pnl.port_net(pincfg_id, "I2C"), Some(vcc));
+    assert_eq!(pnl.port_net(pincfg_id, "SSPI"), Some(vcc));
     assert_eq!(
-        pnl.cells[pincfg_id.0 as usize].params["I2C"],
+        pnl.cells[pincfg_id].params["I2C"],
         "00000000000000000000000000000001"
     );
     assert_eq!(
-        pnl.cells[pincfg_id.0 as usize].params["SSPI"],
+        pnl.cells[pincfg_id].params["SSPI"],
         "00000000000000000000000000000001"
     );
 
     let dp_id = cell_named(pnl, "u_dp");
-    assert_eq!(pnl.interner.resolve(pnl.cells[dp_id.0 as usize].kind), "DP");
-    assert_eq!(pnl.cells[dp_id.0 as usize].attrs["BSRAM_SUBTYPE"], "X9");
+    assert_eq!(pnl.cell_kind(dp_id), "DP");
+    assert_eq!(pnl.cells[dp_id].attrs["BSRAM_SUBTYPE"], "X9");
 
     let sdp_id = cell_named(pnl, "u_sdp");
     let aux_id = cell_named(pnl, "u_sdp_AUX");
+    assert_eq!(pnl.cell_kind(sdp_id), "SDP");
+    assert_eq!(pnl.cell_kind(aux_id), "SDP");
     assert_eq!(
-        pnl.interner.resolve(pnl.cells[sdp_id.0 as usize].kind),
-        "SDP"
-    );
-    assert_eq!(
-        pnl.interner.resolve(pnl.cells[aux_id.0 as usize].kind),
-        "SDP"
-    );
-    assert_eq!(
-        pnl.cells[sdp_id.0 as usize].params["BIT_WIDTH_0"],
+        pnl.cells[sdp_id].params["BIT_WIDTH_0"],
         format!("{:032b}", 18u32)
     );
     assert_eq!(
-        pnl.cells[aux_id.0 as usize].params["BIT_WIDTH_0"],
+        pnl.cells[aux_id].params["BIT_WIDTH_0"],
         format!("{:032b}", 18u32)
     );
     assert_eq!(
-        pnl.cells[aux_id.0 as usize].attrs["AUX"],
+        pnl.cells[aux_id].attrs["AUX"],
         "00000000000000000000000000000001"
     );
-    assert_eq!(net_of(pnl, sdp_id, "RESETB"), Some(rst));
-    assert_eq!(net_of(pnl, aux_id, "RESETB"), Some(rst));
-    assert_eq!(net_of(pnl, sdp_id, "ADA4"), Some(gnd));
-    assert_eq!(net_of(pnl, aux_id, "ADA4"), Some(vcc));
-    assert_eq!(net_of(pnl, sdp_id, "DI0"), Some(di0));
-    assert_eq!(net_of(pnl, aux_id, "DI0"), Some(di18));
-    assert_eq!(net_of(pnl, sdp_id, "DO18"), Some(do0));
-    assert_eq!(net_of(pnl, aux_id, "DO18"), Some(do18));
+    assert_eq!(pnl.port_net(sdp_id, "RESETB"), Some(rst));
+    assert_eq!(pnl.port_net(aux_id, "RESETB"), Some(rst));
+    assert_eq!(pnl.port_net(sdp_id, "ADA4"), Some(gnd));
+    assert_eq!(pnl.port_net(aux_id, "ADA4"), Some(vcc));
+    assert_eq!(pnl.port_net(sdp_id, "DI0"), Some(di0));
+    assert_eq!(pnl.port_net(aux_id, "DI0"), Some(di18));
+    assert_eq!(pnl.port_net(sdp_id, "DO18"), Some(do0));
+    assert_eq!(pnl.port_net(aux_id, "DO18"), Some(do18));
 
     let mut pr = PlacedRouted::default();
     for (&c, &b) in &packed.fixed_bels {
@@ -2121,24 +2084,18 @@ fn small_luts_promote_to_fast_upper_lut4_pins_preserving_truth_tables() {
     let y3 = nl.add_net("y3");
 
     let l1 = nl.add_cell("l1", "LUT1");
-    nl.cells[l1.0 as usize]
-        .params
-        .insert("INIT".into(), "01".into()); // !I0
+    nl.cells[l1].params.insert("INIT".into(), "01".into()); // !I0
     nl.connect(l1, "I0", PortDir::Input, a).unwrap();
     nl.connect(l1, "F", PortDir::Output, y1).unwrap();
 
     let l2 = nl.add_cell("l2", "LUT2");
-    nl.cells[l2.0 as usize]
-        .params
-        .insert("INIT".into(), "1000".into()); // I0 & I1
+    nl.cells[l2].params.insert("INIT".into(), "1000".into()); // I0 & I1
     nl.connect(l2, "I0", PortDir::Input, a).unwrap();
     nl.connect(l2, "I1", PortDir::Input, b).unwrap();
     nl.connect(l2, "F", PortDir::Output, y2).unwrap();
 
     let l3 = nl.add_cell("l3", "LUT3");
-    nl.cells[l3.0 as usize]
-        .params
-        .insert("INIT".into(), "10000000".into()); // I0 & I1 & I2
+    nl.cells[l3].params.insert("INIT".into(), "10000000".into()); // I0 & I1 & I2
     nl.connect(l3, "I0", PortDir::Input, a).unwrap();
     nl.connect(l3, "I1", PortDir::Input, b).unwrap();
     nl.connect(l3, "I2", PortDir::Input, c).unwrap();
@@ -2146,21 +2103,21 @@ fn small_luts_promote_to_fast_upper_lut4_pins_preserving_truth_tables() {
 
     promote_small_luts_to_fast_pins(&mut nl).unwrap();
 
-    assert_eq!(nl.interner.resolve(nl.cells[l1.0 as usize].kind), "LUT4");
-    assert_eq!(nl.cells[l1.0 as usize].params["INIT"], "0000000011111111");
-    assert_eq!(port_net(&nl, l1, "I3"), Some(a));
-    assert_eq!(port_net(&nl, l1, "I0"), None);
+    assert_eq!(nl.cell_kind(l1), "LUT4");
+    assert_eq!(nl.cells[l1].params["INIT"], "0000000011111111");
+    assert_eq!(nl.port_net(l1, "I3"), Some(a));
+    assert_eq!(nl.port_net(l1, "I0"), None);
 
-    assert_eq!(nl.interner.resolve(nl.cells[l2.0 as usize].kind), "LUT4");
-    assert_eq!(nl.cells[l2.0 as usize].params["INIT"], "1111000000000000");
-    assert_eq!(port_net(&nl, l2, "I2"), Some(a));
-    assert_eq!(port_net(&nl, l2, "I3"), Some(b));
+    assert_eq!(nl.cell_kind(l2), "LUT4");
+    assert_eq!(nl.cells[l2].params["INIT"], "1111000000000000");
+    assert_eq!(nl.port_net(l2, "I2"), Some(a));
+    assert_eq!(nl.port_net(l2, "I3"), Some(b));
 
-    assert_eq!(nl.interner.resolve(nl.cells[l3.0 as usize].kind), "LUT4");
-    assert_eq!(nl.cells[l3.0 as usize].params["INIT"], "1100000000000000");
-    assert_eq!(port_net(&nl, l3, "I1"), Some(a));
-    assert_eq!(port_net(&nl, l3, "I2"), Some(b));
-    assert_eq!(port_net(&nl, l3, "I3"), Some(c));
+    assert_eq!(nl.cell_kind(l3), "LUT4");
+    assert_eq!(nl.cells[l3].params["INIT"], "1100000000000000");
+    assert_eq!(nl.port_net(l3, "I1"), Some(a));
+    assert_eq!(nl.port_net(l3, "I2"), Some(b));
+    assert_eq!(nl.port_net(l3, "I3"), Some(c));
 }
 
 #[test]
@@ -2230,7 +2187,7 @@ PIN 4 0 1 IOBB
     nl.connect(ib_clk, "I", PortDir::Input, n_clk_pad).unwrap();
     nl.connect(ib_clk, "O", PortDir::Output, n_clk).unwrap();
     let lut = nl.add_cell("u_lut", "LUT4");
-    nl.cells[lut.0 as usize]
+    nl.cells[lut]
         .params
         .insert("INIT".into(), "0101010101010101".into());
     nl.connect(lut, "I0", PortDir::Input, n_a).unwrap();
@@ -2330,9 +2287,7 @@ fn ram16sdp4_pack_place_legality_and_emit() {
     nl.connect(r, "DO[0]", PortDir::Output, do0).unwrap();
 
     let l = nl.add_cell("u_lut", "LUT1");
-    nl.cells[l.0 as usize]
-        .params
-        .insert("INIT".into(), "01".into());
+    nl.cells[l].params.insert("INIT".into(), "01".into());
     nl.connect(l, "I0", PortDir::Input, do0).unwrap();
     nl.connect(l, "F", PortDir::Output, lut_o).unwrap();
 
@@ -2352,7 +2307,7 @@ fn ram16sdp4_pack_place_legality_and_emit() {
         .unwrap()
         .id;
     // Packed RAM16SDP4 must fan RAD[0] onto RAD0_0..RAD0_3 and default INIT_0..3.
-    let ram_cell = &packed.netlist.cells[ram_id.0 as usize];
+    let ram_cell = &packed.netlist.cells[ram_id];
     for i in 0..4 {
         assert!(
             ram_cell
@@ -2627,12 +2582,8 @@ fn ddr3_phy_dll_dqs_iologic_diff_io_and_ins_loc_pack_place_and_emit() {
     nl.connect(pll, "CLKOUTD", PortDir::Output, n_pclk).unwrap();
 
     let dll = nl.add_cell("u_dll", "DLL");
-    nl.cells[dll.0 as usize]
-        .params
-        .insert("SCAL_EN".into(), "true".into());
-    nl.cells[dll.0 as usize]
-        .params
-        .insert("CODESCAL".into(), "101".into());
+    nl.cells[dll].params.insert("SCAL_EN".into(), "true".into());
+    nl.cells[dll].params.insert("CODESCAL".into(), "101".into());
     nl.connect(dll, "CLKIN", PortDir::Input, n_fclk).unwrap();
     nl.connect_signal(
         dll,
@@ -2664,12 +2615,8 @@ fn ddr3_phy_dll_dqs_iologic_diff_io_and_ins_loc_pack_place_and_emit() {
     }
 
     let dqs = nl.add_cell("u_dqs", "DQS");
-    nl.cells[dqs.0 as usize]
-        .params
-        .insert("DQS_MODE".into(), "X4".into());
-    nl.cells[dqs.0 as usize]
-        .params
-        .insert("HWL".into(), "false".into());
+    nl.cells[dqs].params.insert("DQS_MODE".into(), "X4".into());
+    nl.cells[dqs].params.insert("HWL".into(), "false".into());
     nl.connect(dqs, "FCLK", PortDir::Input, n_fclk).unwrap();
     nl.connect(dqs, "PCLK", PortDir::Input, n_pclk).unwrap();
     nl.connect(dqs, "DQSIN", PortDir::Input, n_dqs_pad).unwrap();
@@ -2729,7 +2676,7 @@ fn ddr3_phy_dll_dqs_iologic_diff_io_and_ins_loc_pack_place_and_emit() {
     nl.connect(iob_dq, "O", PortDir::Output, n_dq_i).unwrap();
 
     let oser_dq = nl.add_cell("u_oser_dq", "OSER8_MEM");
-    nl.cells[oser_dq.0 as usize]
+    nl.cells[oser_dq]
         .params
         .insert("TCLK_SOURCE".into(), "DQSW270".into());
     nl.connect(oser_dq, "PCLK", PortDir::Input, n_pclk).unwrap();
@@ -3054,9 +3001,7 @@ fn ddr3_phy_negative_fail_closed_checks() {
         nl.connect(ib, "O", PortDir::Output, n_in).unwrap();
         let n_fclk = nl.add_net("fclk");
         let dqs = nl.add_cell("u_dqs", "DQS");
-        nl.cells[dqs.0 as usize]
-            .params
-            .insert("DQS_MODE".into(), "X4".into());
+        nl.cells[dqs].params.insert("DQS_MODE".into(), "X4".into());
         nl.connect(dqs, "FCLK", PortDir::Input, n_fclk).unwrap();
         nl.connect(dqs, "DQSIN", PortDir::Input, n_in).unwrap();
         nl.connect_signal(
@@ -3117,9 +3062,7 @@ fn ddr3_phy_negative_fail_closed_checks() {
             steps.push(s);
         }
         let dqs = nl.add_cell("u_dqs6", "DQS");
-        nl.cells[dqs.0 as usize]
-            .params
-            .insert("DQS_MODE".into(), "X4".into());
+        nl.cells[dqs].params.insert("DQS_MODE".into(), "X4".into());
         nl.connect(dqs, "FCLK", PortDir::Input, n_fclk).unwrap();
         nl.connect(dqs, "DQSIN", PortDir::Input, n_dqs_in).unwrap();
         nl.connect(dqs, "DQSR90", PortDir::Output, n_dqsr).unwrap();
@@ -3192,9 +3135,7 @@ fn ddr3_phy_negative_fail_closed_checks() {
         nl.connect(iob, "I", PortDir::Input, n_q0).unwrap();
         nl.connect(iob, "OEN", PortDir::Input, n_oen).unwrap();
         let inv = nl.add_cell("inv_oen", "LUT1");
-        nl.cells[inv.0 as usize]
-            .params
-            .insert("INIT".into(), "01".into());
+        nl.cells[inv].params.insert("INIT".into(), "01".into());
         nl.connect(inv, "I0", PortDir::Input, n_q1).unwrap();
         nl.connect(inv, "F", PortDir::Output, n_oen).unwrap();
         let n_fclk = nl.add_net("fclk");
@@ -3242,9 +3183,7 @@ fn ddr3_phy_negative_fail_closed_checks() {
     {
         let mut nl = Netlist::new("top");
         let lut = nl.add_cell("my_lut", "LUT1");
-        nl.cells[lut.0 as usize]
-            .params
-            .insert("INIT".into(), "10".into());
+        nl.cells[lut].params.insert("INIT".into(), "10".into());
         nl.connect_signal(
             lut,
             "I0",
@@ -3320,7 +3259,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
     for kind in ["OSER8", "IDES8", "OSER8_MEM", "IDES8_MEM", "DLL", "DQS"] {
         let cid = ep_nl.add_cell(format!("u_{kind}"), kind);
         assert!(
-            arch.is_timing_endpoint(&ep_nl, &ep_nl.cells[cid.0 as usize]),
+            arch.is_timing_endpoint(&ep_nl, &ep_nl.cells[cid]),
             "{kind} must be a timing endpoint"
         );
     }
@@ -3390,9 +3329,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
         }
         for (name, o) in [("dqs0", n_o0), ("dqs1", n_o1)] {
             let dqs = nl.add_cell(name, "DQS");
-            nl.cells[dqs.0 as usize]
-                .params
-                .insert("DQS_MODE".into(), "X4".into());
+            nl.cells[dqs].params.insert("DQS_MODE".into(), "X4".into());
             nl.connect(dqs, "FCLK", PortDir::Input, n_fclk).unwrap();
             nl.connect(dqs, "DQSIN", PortDir::Input, o).unwrap();
             for (bit, &s) in steps.iter().enumerate() {
@@ -3418,7 +3355,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
     {
         let mut nl = Netlist::new("bad_dll_clksel");
         let dll = nl.add_cell("u_dll", "DLL");
-        nl.cells[dll.0 as usize]
+        nl.cells[dll]
             .attrs
             .insert("DLL_CLKSEL".into(), "HECLK0".into());
         let cst = GowinCst::default();
@@ -3438,9 +3375,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
     {
         let mut nl = Netlist::new("bad_dll_codescal");
         let dll = nl.add_cell("u_dll", "DLL");
-        nl.cells[dll.0 as usize]
-            .params
-            .insert("CODESCAL".into(), "999".into());
+        nl.cells[dll].params.insert("CODESCAL".into(), "999".into());
         let cst = GowinCst::default();
         let err = GowinPacker {
             device: &db_2corner,
@@ -3462,12 +3397,8 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
         nl.connect(ib0, "I", PortDir::Input, n_p0).unwrap();
         nl.connect(ib0, "O", PortDir::Output, n_o0).unwrap();
         let dqs = nl.add_cell("u_dqs", "DQS");
-        nl.cells[dqs.0 as usize]
-            .params
-            .insert("DQS_MODE".into(), "X4".into());
-        nl.cells[dqs.0 as usize]
-            .params
-            .insert("RD_PNTR".into(), "001".into());
+        nl.cells[dqs].params.insert("DQS_MODE".into(), "X4".into());
+        nl.cells[dqs].params.insert("RD_PNTR".into(), "001".into());
         nl.connect(dqs, "DQSIN", PortDir::Input, n_o0).unwrap();
         let cst = GowinCst::parse("IO_LOC \"p0\" A1;\n").unwrap();
         let err = GowinPacker {
@@ -3485,9 +3416,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
         let n_a = nl.add_net("a");
         let n_b = nl.add_net("b");
         let lut = nl.add_cell("u_lut", "LUT1");
-        nl.cells[lut.0 as usize]
-            .params
-            .insert("INIT".into(), "10".into());
+        nl.cells[lut].params.insert("INIT".into(), "10".into());
         nl.connect(lut, "I0", PortDir::Input, n_a).unwrap();
         nl.connect(lut, "F", PortDir::Output, n_b).unwrap();
 
@@ -3614,9 +3543,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
         nl.connect(tbuf, "OEN", PortDir::Input, n_oen).unwrap();
         nl.connect(tbuf, "O", PortDir::Output, n_pad).unwrap();
         let id_lut = nl.add_cell("u_oen_buf", "LUT1");
-        nl.cells[id_lut.0 as usize]
-            .params
-            .insert("INIT".into(), "10".into());
+        nl.cells[id_lut].params.insert("INIT".into(), "10".into());
         nl.connect(id_lut, "I0", PortDir::Input, n_q1).unwrap();
         nl.connect(id_lut, "F", PortDir::Output, n_oen).unwrap();
         let oser = nl.add_cell("u_oser", "OSER8");
@@ -3671,9 +3598,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
         nl.connect(ob, "O", PortDir::Output, n_p).unwrap();
         nl.connect(ob, "OB", PortDir::Output, n_n).unwrap();
         let spy = nl.add_cell("spy", "LUT1");
-        nl.cells[spy.0 as usize]
-            .params
-            .insert("INIT".into(), "10".into());
+        nl.cells[spy].params.insert("INIT".into(), "10".into());
         nl.connect(spy, "I0", PortDir::Input, n_n).unwrap();
         nl.connect(spy, "F", PortDir::Output, n_f).unwrap();
         let cst = GowinCst::parse("IO_LOC \"tx_p\" A1,A2;\n").unwrap();

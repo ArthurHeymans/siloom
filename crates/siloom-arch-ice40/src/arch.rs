@@ -430,7 +430,7 @@ impl Arch for Ice40Arch {
         let mut pll_reserved_din_wires: Vec<(CellId, WireId, &'static str)> = Vec::new();
 
         for (&cid, &bid) in cell_to_bel {
-            let cell = &netlist.cells[cid.0 as usize];
+            let cell = &netlist.cells[cid];
             let kind = netlist.interner.resolve(cell.kind);
 
             match kind {
@@ -627,7 +627,7 @@ impl Arch for Ice40Arch {
             let Some(bid) = cell_to_bel.get(cid.0 as usize).copied().flatten() else {
                 continue;
             };
-            let cell = &netlist.cells[cid.0 as usize];
+            let cell = &netlist.cells[cid];
             if cell.params.get("CIN_CONST").is_some_and(|v| v == "1") {
                 let z = db
                     .bel_z(bid)
@@ -654,7 +654,7 @@ impl Arch for Ice40Arch {
                 let Some(occ) = bel_to_cell.get(tb.0 as usize).copied().flatten() else {
                     continue;
                 };
-                let occ_cell = &netlist.cells[occ.0 as usize];
+                let occ_cell = &netlist.cells[occ];
                 if netlist.interner.resolve(occ_cell.kind) != "ICESTORM_LC" {
                     continue;
                 }

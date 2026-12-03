@@ -451,7 +451,7 @@ fn ice40_inv_and_verifies_including_pintype_011001_and_symmetric_pin_swap() {
         bits: vec![Signal::Net(y)],
     });
     let lut = ref_nl.add_cell("u_nand", "SB_LUT4");
-    ref_nl.cells[lut.0 as usize]
+    ref_nl.cells[lut]
         .params
         .insert("LUT_INIT".into(), "0000111111111111".into());
     ref_nl
@@ -512,7 +512,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
         bits: vec![Signal::Net(y)],
     });
     let lut = ref_nl.add_cell("u_andnot", "SB_LUT4");
-    ref_nl.cells[lut.0 as usize]
+    ref_nl.cells[lut]
         .params
         .insert("LUT_INIT".into(), "0000000000000010".into());
     ref_nl.connect(lut, "I0", PortDir::Input, a).unwrap();
@@ -894,7 +894,7 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
                 tt |= 1 << a;
             }
         }
-        ref_nl.cells[lut.0 as usize]
+        ref_nl.cells[lut]
             .params
             .insert("LUT_INIT".into(), format!("{tt:016b}"));
         ref_nl

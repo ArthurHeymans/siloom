@@ -226,8 +226,8 @@ fn direct_po_flop_map(
             if let Some(&fname) = q_to_flop.get(&net) {
                 return Some(fname);
             }
-            let drv = nl.nets[net.0 as usize].driver.as_ref()?;
-            let cell = &nl.cells[drv.cell.0 as usize];
+            let drv = nl.nets[net].driver.as_ref()?;
+            let cell = &nl.cells[drv.cell];
             if nl.interner.resolve(cell.kind) != "LUT1" {
                 return None;
             }

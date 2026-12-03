@@ -793,9 +793,7 @@ fn collect_nets(
             let u_bel = pr.cell_to_bel[&u.cell];
             let logical = netlist.interner.resolve(u.port);
             if !is_clock {
-                let ukind = netlist
-                    .interner
-                    .resolve(netlist.cells[u.cell.0 as usize].kind);
+                let ukind = netlist.interner.resolve(netlist.cells[u.cell].kind);
                 if arch.is_clock_port(ukind, logical) {
                     is_clock = true;
                 }
@@ -3794,8 +3792,8 @@ mod tests {
 
         // Retarget `n2`'s sink on `l3` from `I0` to `I3`.
         let i3_sym = packed.netlist.interner.intern("I3");
-        packed.netlist.cells[l3.0 as usize].ports[0].port = i3_sym;
-        packed.netlist.nets[n2.0 as usize].users[0].port = i3_sym;
+        packed.netlist.cells[l3].ports[0].port = i3_sym;
+        packed.netlist.nets[n2].users[0].port = i3_sym;
 
         router
             .reroute_nets(
@@ -4057,8 +4055,8 @@ mod tests {
         let mut nl = Netlist::new("two_clks");
         let c0 = nl.add_net("clk0");
         let c1 = nl.add_net("clk1");
-        nl.nets[c0.0 as usize].is_clock = true;
-        nl.nets[c1.0 as usize].is_clock = true;
+        nl.nets[c0].is_clock = true;
+        nl.nets[c1].is_clock = true;
         let b0 = nl.add_cell("b0", "IOB");
         let b1 = nl.add_cell("b1", "IOB");
         let f0 = nl.add_cell("f0", "DFF");

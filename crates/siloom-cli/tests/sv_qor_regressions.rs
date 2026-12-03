@@ -53,7 +53,7 @@ fn max_structural_lut_depth(nl: &Netlist, lib: &siloom_synth::TechLibrary) -> us
             memo[idx] = Some(0);
             return 0;
         };
-        let cell = &nl.cells[drv.cell.0 as usize];
+        let cell = &nl.cells[drv.cell];
         if !lib.is_lut_kind(nl.interner.resolve(cell.kind)) {
             memo[idx] = Some(0);
             return 0;
@@ -227,7 +227,7 @@ endmodule
         let Signal::Net(pad_net) = sig else {
             panic!("fifo_dout[{bit}] is not a net");
         };
-        let obuf = &nl.cells[nl.nets[pad_net.0 as usize]
+        let obuf = &nl.cells[nl.nets[pad_net]
             .driver
             .as_ref()
             .expect("OBUF driver")
@@ -243,11 +243,8 @@ endmodule
         else {
             panic!("fifo_dout[{bit}] OBUF input is constant");
         };
-        let sdpb_drv = nl.nets[in_net.0 as usize]
-            .driver
-            .as_ref()
-            .expect("SDPB driver");
-        let sdpb = &nl.cells[sdpb_drv.cell.0 as usize];
+        let sdpb_drv = nl.nets[in_net].driver.as_ref().expect("SDPB driver");
+        let sdpb = &nl.cells[sdpb_drv.cell];
         assert_eq!(
             nl.interner.resolve(sdpb.kind),
             "SDPB",
@@ -280,8 +277,8 @@ endmodule
             .expect("ALU CIN")
             .signal;
         if let Signal::Net(cin_net) = cin
-            && let Some(drv) = &nl.nets[cin_net.0 as usize].driver
-            && nl.interner.resolve(nl.cells[drv.cell.0 as usize].kind) == "ALU"
+            && let Some(drv) = &nl.nets[cin_net].driver
+            && nl.cell_kind(drv.cell) == "ALU"
         {
             chained_links += 1;
         }
@@ -309,7 +306,7 @@ endmodule
     }
     assert_eq!(oen_nets.len(), 1, "all 16 IOBUFs must share 1 OEN net");
     let oen_net = *oen_nets.iter().next().unwrap();
-    let oen_drv = &nl.cells[nl.nets[oen_net.0 as usize]
+    let oen_drv = &nl.cells[nl.nets[oen_net]
         .driver
         .as_ref()
         .expect("OEN net driven")
@@ -333,7 +330,7 @@ endmodule
     else {
         panic!("OEN inverter input is constant");
     };
-    let dq_oe_cell = &nl.cells[nl.nets[dq_oe_net.0 as usize]
+    let dq_oe_cell = &nl.cells[nl.nets[dq_oe_net]
         .driver
         .as_ref()
         .expect("dq_oe driven")

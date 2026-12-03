@@ -229,7 +229,7 @@ impl StaEngine {
         net_id: NetId,
     ) -> Result<FxHashMap<WireId, DelayPair>, StaError> {
         let netlist = &packed.netlist;
-        let net = &netlist.nets[net_id.0 as usize];
+        let net = &netlist.nets[net_id];
         let Some(drv) = &net.driver else {
             return Ok(FxHashMap::default());
         };
@@ -298,11 +298,11 @@ impl StaEngine {
         netlist: &Netlist,
         net_id: NetId,
     ) -> DelayPair {
-        let net = &netlist.nets[net_id.0 as usize];
+        let net = &netlist.nets[net_id];
         let Some(drv) = &net.driver else {
             return DelayPair::default();
         };
-        let cell = &netlist.cells[drv.cell.0 as usize];
+        let cell = &netlist.cells[drv.cell];
         let kind = netlist.interner.resolve(cell.kind);
         let out_port = netlist.interner.resolve(drv.port);
 
@@ -366,8 +366,8 @@ impl StaEngine {
             }
         }
         while let Some(nid) = bfs.pop_front() {
-            for user in &netlist.nets[nid.0 as usize].users {
-                let cell = &netlist.cells[user.cell.0 as usize];
+            for user in &netlist.nets[nid].users {
+                let cell = &netlist.cells[user.cell];
                 let kind = netlist.interner.resolve(cell.kind);
                 let uport = netlist.interner.resolve(user.port);
                 let is_ep = arch.is_timing_endpoint(netlist, cell);
@@ -399,8 +399,8 @@ impl StaEngine {
         let mut edges: FxHashMap<NetId, Vec<NetId>> =
             FxHashMap::with_capacity_and_hasher(cone_list.len(), Default::default());
         for &nid in &cone_list {
-            for user in &netlist.nets[nid.0 as usize].users {
-                let cell = &netlist.cells[user.cell.0 as usize];
+            for user in &netlist.nets[nid].users {
+                let cell = &netlist.cells[user.cell];
                 let kind = netlist.interner.resolve(cell.kind);
                 let uport = netlist.interner.resolve(user.port);
                 let is_ep = arch.is_timing_endpoint(netlist, cell);
@@ -456,7 +456,7 @@ impl StaEngine {
             self.driver_arrival_min.insert(nid, drv_d.min);
 
             let wire_delays = Self::routed_wire_delays(db, packed, pr, nid)?;
-            for user in &netlist.nets[nid.0 as usize].users {
+            for user in &netlist.nets[nid].users {
                 let lport = netlist.interner.resolve(user.port);
                 let pport = packed.physical_pin(user.cell, lport);
                 let route_d = if let Some(&u_bel) = pr.cell_to_bel.get(&user.cell) {
@@ -540,7 +540,7 @@ impl<'a> NameIndex<'a> {
     fn resolve_pin_net(&self, netlist: &Netlist, target: &str) -> Option<NetId> {
         let (cell_name, pin_name) = target.rsplit_once('/')?;
         let &cid = self.cell_name_to_id.get(cell_name)?;
-        for p in &netlist.cells[cid.0 as usize].ports {
+        for p in &netlist.cells[cid].ports {
             if netlist.interner.resolve(p.port) == pin_name
                 && let Signal::Net(nid) = p.signal
             {
@@ -753,7 +753,7 @@ fn resolve_clocks_internal(
                 if first_error.is_none() {
                     first_error = Some(StaError::InvalidClock(format!(
                         "multiple primary clocks (`{}` and `{}`) target net `{}`",
-                        existing.name, clk.name, netlist.nets[nid.0 as usize].hier_name
+                        existing.name, clk.name, netlist.nets[nid].hier_name
                     )));
                 }
             } else {
@@ -818,7 +818,7 @@ fn resolve_clocks_internal(
             if first_error.is_none() {
                 first_error = Some(StaError::InvalidClock(format!(
                     "create_generated_clock `{}` targets net `{}` which already has a primary clock",
-                    gen_clk.name, netlist.nets[tgt_n.0 as usize].hier_name
+                    gen_clk.name, netlist.nets[tgt_n].hier_name
                 )));
             }
             continue;
@@ -826,7 +826,7 @@ fn resolve_clocks_internal(
         if !explicit_gen_targets.insert(tgt_n) && first_error.is_none() {
             first_error = Some(StaError::InvalidClock(format!(
                 "multiple generated clocks target net `{}`",
-                netlist.nets[tgt_n.0 as usize].hier_name
+                netlist.nets[tgt_n].hier_name
             )));
         }
         clk_edges.entry(src_n).or_default().push((
@@ -916,7 +916,7 @@ fn resolve_clocks_internal(
                 };
                 scaled
             } else if *is_arch_gen {
-                let out_net_name = &netlist.nets[out_n.0 as usize].hier_name;
+                let out_net_name = &netlist.nets[out_n].hier_name;
                 let derived_name = format!("{}->{out_net_name}", base_info.name);
                 let Some(scaled) =
                     base_info.scaled(*mul, *den, derived_name, base_info.group_name.clone())
@@ -1154,7 +1154,7 @@ fn validate_path_filter(
         }
         PathFilter::Pin { cell, pin } => {
             let ok = idx.cell_name_to_id.get(cell.as_str()).is_some_and(|&cid| {
-                netlist.cells[cid.0 as usize]
+                netlist.cells[cid]
                     .ports
                     .iter()
                     .any(|p| netlist.interner.resolve(p.port) == pin)
@@ -1237,13 +1237,13 @@ fn filter_matches_point(
         PathFilter::Net(n) => raw_net_matches(n),
         PathFilter::Cell(c) => pt
             .cell
-            .is_some_and(|cid| netlist.cells[cid.0 as usize].hier_name == *c),
+            .is_some_and(|cid| netlist.cells[cid].hier_name == *c),
         PathFilter::Pin {
             cell: cname,
             pin: pname,
         } => {
             pt.cell
-                .is_some_and(|cid| netlist.cells[cid.0 as usize].hier_name == *cname)
+                .is_some_and(|cid| netlist.cells[cid].hier_name == *cname)
                 && pt.port == Some(pname.as_str())
         }
         PathFilter::Any(name) => {
@@ -1252,10 +1252,10 @@ fn filter_matches_point(
                 || raw_net_matches(name)
                 || pt
                     .cell
-                    .is_some_and(|cid| netlist.cells[cid.0 as usize].hier_name == *name)
+                    .is_some_and(|cid| netlist.cells[cid].hier_name == *name)
                 || name.rsplit_once('/').is_some_and(|(cname, pname)| {
                     pt.cell
-                        .is_some_and(|cid| netlist.cells[cid.0 as usize].hier_name == cname)
+                        .is_some_and(|cid| netlist.cells[cid].hier_name == cname)
                         && pt.port == Some(pname)
                 })
         }
@@ -1516,7 +1516,7 @@ impl StaEngine {
         let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
         for net in &netlist.nets {
             for u in &net.users {
-                let ucell = &netlist.cells[u.cell.0 as usize];
+                let ucell = &netlist.cells[u.cell];
                 let ukind = netlist.interner.resolve(ucell.kind);
                 let uport = netlist.interner.resolve(u.port);
                 let is_ep = arch.is_timing_endpoint(netlist, ucell);
@@ -1677,11 +1677,11 @@ impl StaEngine {
         // 1. Seed constrained primary inputs (`set_input_delay`).
         for idelay in &input_delays {
             let pad_net = idelay.net;
-            let io_users: Vec<(CellId, String)> = netlist.nets[pad_net.0 as usize]
+            let io_users: Vec<(CellId, String)> = netlist.nets[pad_net]
                 .users
                 .iter()
                 .filter_map(|u| {
-                    let ucell = &netlist.cells[u.cell.0 as usize];
+                    let ucell = &netlist.cells[u.cell];
                     arch.is_io_endpoint(netlist, ucell)
                         .then(|| (u.cell, netlist.interner.resolve(u.port).to_owned()))
                 })
@@ -1689,7 +1689,7 @@ impl StaEngine {
 
             if !io_users.is_empty() {
                 for (iob_id, in_port) in io_users {
-                    let iob = &netlist.cells[iob_id.0 as usize];
+                    let iob = &netlist.cells[iob_id];
                     let iob_kind = netlist.interner.resolve(iob.kind);
                     for p in &iob.ports {
                         if p.dir == PortDir::Output
@@ -1738,10 +1738,10 @@ impl StaEngine {
                         }
                     }
                 }
-            } else if let Some(drv) = &netlist.nets[pad_net.0 as usize].driver
-                && arch.is_io_endpoint(netlist, &netlist.cells[drv.cell.0 as usize])
+            } else if let Some(drv) = &netlist.nets[pad_net].driver
+                && arch.is_io_endpoint(netlist, &netlist.cells[drv.cell])
             {
-                let iob = &netlist.cells[drv.cell.0 as usize];
+                let iob = &netlist.cells[drv.cell];
                 let iob_kind = netlist.interner.resolve(iob.kind);
                 let out_port = netlist.interner.resolve(drv.port);
                 let cd = arch.cell_delay(iob_kind, "CLK", out_port);
@@ -1826,9 +1826,9 @@ impl StaEngine {
         // and propagate forward along `topo_nets`.
         let mut updates: Vec<(usize, ClassNetArrival)> = Vec::new();
         for &nid in &topo_nets {
-            let net = &netlist.nets[nid.0 as usize];
+            let net = &netlist.nets[nid];
             if let Some(drv) = &net.driver {
-                let dcell = &netlist.cells[drv.cell.0 as usize];
+                let dcell = &netlist.cells[drv.cell];
                 let dkind = netlist.interner.resolve(dcell.kind);
                 let out_port = netlist.interner.resolve(drv.port);
                 let is_endpoint = arch.is_timing_endpoint(netlist, dcell);
@@ -2131,7 +2131,7 @@ impl StaEngine {
         // Bare top-level output ports with `set_output_delay` and no `IOB` cell.
         for od in &output_delays {
             if !matched_output_delay_nets.contains(&od.net) {
-                let port_name = netlist.nets[od.net.0 as usize].hier_name.clone();
+                let port_name = netlist.nets[od.net].hier_name.clone();
                 captures.push(CaptureEndpoint {
                     sink_key: (CellId(u32::MAX), port_name),
                     sym_key: None,
@@ -2649,7 +2649,7 @@ impl StaEngine {
 
         // Propagate backward per class.
         for &nid in topo_nets.iter().rev() {
-            let net = &netlist.nets[nid.0 as usize];
+            let net = &netlist.nets[nid];
             let arrivals = &net_arrivals[nid.0 as usize];
             if arrivals.is_empty() {
                 continue;
@@ -2689,7 +2689,7 @@ impl StaEngine {
                 if (best_req.is_some() || best_same_req.is_some())
                     && let Some(drv) = &net.driver
                 {
-                    let dcell = &netlist.cells[drv.cell.0 as usize];
+                    let dcell = &netlist.cells[drv.cell];
                     let d_is_endpoint = arch.is_timing_endpoint(netlist, dcell);
                     let dkind = netlist.interner.resolve(dcell.kind);
                     let out_port = netlist.interner.resolve(drv.port);
@@ -2933,12 +2933,12 @@ fn reconstruct_path(
 
     let (ep_name, ep_cell_name, ep_cell_kind) = match (cand.endpoint_cell, &cand.endpoint_port) {
         (Some(cid), Some(pin)) => {
-            let c = &netlist.cells[cid.0 as usize];
+            let c = &netlist.cells[cid];
             let kind = netlist.interner.resolve(c.kind).to_owned();
             (format!("{}/{pin}", c.hier_name), c.hier_name.clone(), kind)
         }
         _ => {
-            let nname = netlist.nets[cand.endpoint_net.0 as usize].hier_name.clone();
+            let nname = netlist.nets[cand.endpoint_net].hier_name.clone();
             (nname.clone(), nname, "PORT".to_owned())
         }
     };
@@ -2955,7 +2955,7 @@ fn reconstruct_path(
         in_port: cand.endpoint_port.clone(),
         out_port: cand.endpoint_out_port.clone(),
         net: Some(cand.endpoint_net),
-        net_name: Some(netlist.nets[cand.endpoint_net.0 as usize].hier_name.clone()),
+        net_name: Some(netlist.nets[cand.endpoint_net].hier_name.clone()),
         cell_delay_ps: clamp_i64_to_i32(cand.endpoint_cell_delay_ps),
         wire_delay_ps: clamp_i64_to_i32(cand.wire_delay_ps),
         arrival_ps: clamp_i64_to_i32(cand.arrival_ps),
@@ -2977,7 +2977,7 @@ fn reconstruct_path(
         let Some(pred) = pred_opt else {
             break;
         };
-        let cur_net_name = netlist.nets[cur_net.0 as usize].hier_name.clone();
+        let cur_net_name = netlist.nets[cur_net].hier_name.clone();
         match pred {
             PredArc::Startpoint {
                 cell,
@@ -2987,7 +2987,7 @@ fn reconstruct_path(
             } => {
                 let (cname, ckind) = match *cell {
                     Some(cid) => {
-                        let c = &netlist.cells[cid.0 as usize];
+                        let c = &netlist.cells[cid];
                         (
                             c.hier_name.clone(),
                             netlist.interner.resolve(c.kind).to_owned(),
@@ -3018,7 +3018,7 @@ fn reconstruct_path(
                 cell_delay_ps,
                 wire_delay_ps,
             } => {
-                let c = &netlist.cells[cell.0 as usize];
+                let c = &netlist.cells[*cell];
                 rev_stages.push(PathStage {
                     cell: Some(*cell),
                     cell_name: c.hier_name.clone(),
@@ -3453,12 +3453,8 @@ mod tests {
         nl.connect(ibuf, "O", PortDir::Output, n_ibuf).unwrap();
 
         let pll = nl.add_cell("u_pll", "PLL");
-        nl.cells[pll.0 as usize]
-            .params
-            .insert("MUL".into(), "2".into());
-        nl.cells[pll.0 as usize]
-            .params
-            .insert("DIV".into(), "1".into());
+        nl.cells[pll].params.insert("MUL".into(), "2".into());
+        nl.cells[pll].params.insert("DIV".into(), "1".into());
         nl.connect(pll, "CLKIN", PortDir::Input, n_ibuf).unwrap();
         nl.connect(pll, "CLKOUT", PortDir::Output, n_pll).unwrap();
 

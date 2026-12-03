@@ -297,13 +297,6 @@ fn encode_pllout_select(raw: &str, name: &str) -> Result<u32, PackError> {
     }
 }
 
-fn cell_port_signal(netlist: &Netlist, cell: &siloom_ir::Cell, port_name: &str) -> Option<Signal> {
-    cell.ports
-        .iter()
-        .find(|p| netlist.interner.resolve(p.port) == port_name)
-        .map(|p| p.signal)
-}
-
 /// Lattice iCE40 packer:
 /// - Packs `SB_CARRY` chains (+ fused `SB_LUT4`s) into vertical `RelativeCluster`s.
 /// - Folds constant inputs into `SB_LUT4` `LUT_INIT` and lowers to `ICESTORM_LC`.
@@ -389,14 +382,17 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
             }
             let is_sub = mode == "1";
             let hier = norm.cells[c_idx].hier_name.clone();
-            let i0_sig = cell_port_signal(&norm, &norm.cells[c_idx], "I0")
+            let i0_sig = norm
+                .port_signal(CellId(c_idx as u32), "I0")
                 .unwrap_or(Signal::Const(ConstBit::Zero));
-            let mut i1_sig = cell_port_signal(&norm, &norm.cells[c_idx], "I1")
+            let mut i1_sig = norm
+                .port_signal(CellId(c_idx as u32), "I1")
                 .unwrap_or(Signal::Const(ConstBit::Zero));
-            let cin_sig = cell_port_signal(&norm, &norm.cells[c_idx], "CIN")
+            let cin_sig = norm
+                .port_signal(CellId(c_idx as u32), "CIN")
                 .unwrap_or(Signal::Const(ConstBit::Zero));
-            let sum_sig = cell_port_signal(&norm, &norm.cells[c_idx], "SUM");
-            let cout_sig = cell_port_signal(&norm, &norm.cells[c_idx], "COUT");
+            let sum_sig = norm.port_signal(CellId(c_idx as u32), "SUM");
+            let cout_sig = norm.port_signal(CellId(c_idx as u32), "COUT");
 
             // For SUB (`a + ~b + cin`), invert `I1` so both SB_CARRY and SB_LUT4
             // share the exact same `(I0=a, I1=~b, CI=cin)` inputs and fuse into 1 LC.
@@ -407,7 +403,7 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
                     Signal::Net(b_net) => {
                         let inv_net = norm.add_net(format!("{hier}$inv_b"));
                         let inv_cid = norm.add_cell(format!("{hier}$inv"), "SB_LUT4");
-                        norm.cells[inv_cid.0 as usize]
+                        norm.cells[inv_cid]
                             .params
                             .insert("LUT_INIT".into(), "0101010101010101".into());
                         norm.connect(inv_cid, "I0", PortDir::Input, b_net)
@@ -424,7 +420,7 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
             let alu_cid = norm.cells[c_idx].id;
             for p in std::mem::take(&mut norm.cells[c_idx].ports) {
                 if let Signal::Net(nid) = p.signal {
-                    let net = &mut norm.nets[nid.0 as usize];
+                    let net = &mut norm.nets[nid];
                     if p.dir == PortDir::Output {
                         if net.driver.as_ref().is_some_and(|d| d.cell == alu_cid) {
                             net.driver = None;
@@ -452,7 +448,7 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
             if let Some(Signal::Net(s_net)) = sum_sig {
                 let lut_cid = norm.add_cell(format!("{hier}$sum"), "SB_LUT4");
                 // I1 ^ I2 ^ I3 = 0xC33C = 1100_0011_0011_1100
-                norm.cells[lut_cid.0 as usize]
+                norm.cells[lut_cid]
                     .params
                     .insert("LUT_INIT".into(), "1100001100111100".into());
                 norm.connect_signal(lut_cid, "I0", PortDir::Input, Signal::Const(ConstBit::Zero))
@@ -499,7 +495,7 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
                     let sig = norm.cells[c_idx].ports[p_idx].signal;
                     norm.cells[c_idx].ports[p_idx].port = sym_o;
                     if let Signal::Net(nid) = sig
-                        && let Some(drv) = &mut norm.nets[nid.0 as usize].driver
+                        && let Some(drv) = &mut norm.nets[nid].driver
                         && drv.cell == cell_id
                     {
                         drv.port = sym_o;
@@ -527,7 +523,7 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
                     let sig = norm.cells[c_idx].ports[p_idx].signal;
                     norm.cells[c_idx].ports[p_idx].port = ns;
                     if let Signal::Net(nid) = sig {
-                        for u in &mut norm.nets[nid.0 as usize].users {
+                        for u in &mut norm.nets[nid].users {
                             if u.cell == cell_id && u.port == old_sym {
                                 u.port = ns;
                             }
@@ -586,7 +582,7 @@ fn promote_ice40_globals(
         let Some(drv) = &net.driver else {
             continue;
         };
-        let drv_kind = out.interner.resolve(out.cells[drv.cell.0 as usize].kind);
+        let drv_kind = out.cell_kind(drv.cell);
         if drv_kind == "SB_GB" {
             continue;
         }
@@ -631,10 +627,10 @@ fn promote_ice40_globals(
         // If `orig_net` is driven by a bare `SB_IO` sitting on a dedicated
         // `.gbufpin` pad, prefer its hardwired global buffer (`FOR_PAD_IN=1`)
         // when no non-global fabric sinks remain on `orig_net`.
-        let drv_info = out.nets[orig_net.0 as usize].driver.as_ref().map(|d| {
+        let drv_info = out.nets[orig_net].driver.as_ref().map(|d| {
             (
                 d.cell,
-                out.interner.resolve(out.cells[d.cell.0 as usize].kind) == "SB_IO",
+                out.cell_kind(d.cell) == "SB_IO",
                 out.interner.resolve(d.port) == "D_IN_0",
             )
         });
@@ -659,8 +655,8 @@ fn promote_ice40_globals(
             PromoKind::Cen => pname == "CEN",
         };
 
-        let orig_name = out.nets[orig_net.0 as usize].hier_name.clone();
-        let all_users = std::mem::take(&mut out.nets[orig_net.0 as usize].users);
+        let orig_name = out.nets[orig_net].hier_name.clone();
+        let all_users = std::mem::take(&mut out.nets[orig_net].users);
         let mut kept_users = Vec::new();
         let mut moved_users = Vec::new();
         for u in all_users {
@@ -671,12 +667,12 @@ fn promote_ice40_globals(
             }
         }
         if moved_users.is_empty() {
-            out.nets[orig_net.0 as usize].users = kept_users;
+            out.nets[orig_net].users = kept_users;
             continue;
         }
-        out.nets[orig_net.0 as usize].users = kept_users;
+        out.nets[orig_net].users = kept_users;
 
-        let use_pad_in = out.nets[orig_net.0 as usize].users.is_empty() && pad_gbuf.is_some();
+        let use_pad_in = out.nets[orig_net].users.is_empty() && pad_gbuf.is_some();
         let (glb, gb_bel) = if use_pad_in {
             let (_, g, bel) = pad_gbuf.unwrap();
             (g, bel)
@@ -687,17 +683,17 @@ fn promote_ice40_globals(
                 }
                 device.gb_bel_by_net[g as usize].map(|bel| (g, bel))
             }) else {
-                out.nets[orig_net.0 as usize].users.extend(moved_users);
+                out.nets[orig_net].users.extend(moved_users);
                 continue;
             };
             found
         };
 
         let glb_net = out.add_net(format!("{orig_name}$glb"));
-        out.nets[glb_net.0 as usize].is_clock = true;
+        out.nets[glb_net].is_clock = true;
 
         for u in &moved_users {
-            let cell = &mut out.cells[u.cell.0 as usize];
+            let cell = &mut out.cells[u.cell];
             for p in &mut cell.ports {
                 if p.dir == PortDir::Input && p.port == u.port && p.signal == Signal::Net(orig_net)
                 {
@@ -705,19 +701,19 @@ fn promote_ice40_globals(
                 }
             }
         }
-        out.nets[glb_net.0 as usize].users = moved_users;
+        out.nets[glb_net].users = moved_users;
 
         let gb_cid = out.add_cell(format!("$auto_gb_{}", orig_net.0), "SB_GB");
         if use_pad_in {
             let (drv_cid, _, _) = pad_gbuf.unwrap();
-            out.cells[drv_cid.0 as usize]
+            out.cells[drv_cid]
                 .ports
                 .retain(|p| p.signal != Signal::Net(orig_net));
-            out.cells[drv_cid.0 as usize]
+            out.cells[drv_cid]
                 .params
                 .insert("FORCE_IE".into(), "1".into());
-            out.nets[orig_net.0 as usize].driver = None;
-            out.cells[gb_cid.0 as usize]
+            out.nets[orig_net].driver = None;
+            out.cells[gb_cid]
                 .params
                 .insert("FOR_PAD_IN".into(), "1".into());
             out.connect(gb_cid, "PACKAGE_PIN", PortDir::Output, orig_net)
@@ -756,7 +752,7 @@ impl Packer for Ice40Packer<'_> {
 
         for n in &netlist.nets {
             let nid = out.add_net(n.hier_name.clone());
-            out.nets[nid.0 as usize].is_clock = n.is_clock;
+            out.nets[nid].is_clock = n.is_clock;
         }
 
         let mut const0_net: Option<NetId> = None;
@@ -775,7 +771,7 @@ impl Packer for Ice40Packer<'_> {
                 if val { "$const_lc_1" } else { "$const_lc_0" },
                 "ICESTORM_LC",
             );
-            out.cells[cid.0 as usize].params.insert(
+            out.cells[cid].params.insert(
                 "LUT_INIT".into(),
                 if val {
                     "1111111111111111".into()
@@ -825,11 +821,11 @@ impl Packer for Ice40Packer<'_> {
             let mut co_driver: FxHashMap<NetId, CellId> = FxHashMap::default();
             let mut ci_consumers: FxHashMap<NetId, Vec<CellId>> = FxHashMap::default();
             for &cid in &carry_cells {
-                let c = &netlist.cells[cid.0 as usize];
-                if let Some(Signal::Net(co)) = cell_port_signal(netlist, c, "CO") {
+                let c = &netlist.cells[cid];
+                if let Some(Signal::Net(co)) = netlist.port_signal(c.id, "CO") {
                     co_driver.insert(co, cid);
                 }
-                if let Some(Signal::Net(ci)) = cell_port_signal(netlist, c, "CI") {
+                if let Some(Signal::Net(ci)) = netlist.port_signal(c.id, "CI") {
                     ci_consumers.entry(ci).or_default().push(cid);
                 }
             }
@@ -840,7 +836,7 @@ impl Packer for Ice40Packer<'_> {
             let mut lut_by_i3: FxHashMap<NetId, Vec<CellId>> = FxHashMap::default();
             for c in &netlist.cells {
                 if netlist.interner.resolve(c.kind) == "SB_LUT4"
-                    && let Some(Signal::Net(i3)) = cell_port_signal(netlist, c, "I3")
+                    && let Some(Signal::Net(i3)) = netlist.port_signal(c.id, "I3")
                 {
                     lut_by_i3.entry(i3).or_default().push(c.id);
                 }
@@ -848,8 +844,8 @@ impl Packer for Ice40Packer<'_> {
 
             let mut needs_passout: FxHashSet<CellId> = FxHashSet::default();
             for &cid in &carry_cells {
-                let c = &netlist.cells[cid.0 as usize];
-                let Some(Signal::Net(co_net)) = cell_port_signal(netlist, c, "CO") else {
+                let c = &netlist.cells[cid];
+                let Some(Signal::Net(co_net)) = netlist.port_signal(c.id, "CO") else {
                     continue;
                 };
                 let top_uses_co = netlist
@@ -863,8 +859,8 @@ impl Packer for Ice40Packer<'_> {
                 }
                 let next_carry = carry_users.first().copied();
                 let mut dedicated_lut_count = 0usize;
-                for u in &netlist.nets[co_net.0 as usize].users {
-                    let uc = &netlist.cells[u.cell.0 as usize];
+                for u in &netlist.nets[co_net].users {
+                    let uc = &netlist.cells[u.cell];
                     let ukind = netlist.interner.resolve(uc.kind);
                     let uport = netlist.interner.resolve(u.port);
                     if Some(u.cell) == next_carry && uport == "CI" {
@@ -872,13 +868,15 @@ impl Packer for Ice40Packer<'_> {
                     }
                     if ukind == "SB_LUT4" && uport == "I3" && dedicated_lut_count == 0 {
                         if let Some(nc) = next_carry {
-                            let ncell = &netlist.cells[nc.0 as usize];
-                            let ni0 = cell_port_signal(netlist, ncell, "I0")
+                            let ncell = &netlist.cells[nc];
+                            let ni0 = netlist
+                                .port_signal(ncell.id, "I0")
                                 .unwrap_or(Signal::Const(ConstBit::Zero));
-                            let ni1 = cell_port_signal(netlist, ncell, "I1")
+                            let ni1 = netlist
+                                .port_signal(ncell.id, "I1")
                                 .unwrap_or(Signal::Const(ConstBit::Zero));
-                            if cell_port_signal(netlist, uc, "I1") == Some(ni0)
-                                && cell_port_signal(netlist, uc, "I2") == Some(ni1)
+                            if netlist.port_signal(uc.id, "I1") == Some(ni0)
+                                && netlist.port_signal(uc.id, "I2") == Some(ni1)
                             {
                                 dedicated_lut_count += 1;
                                 continue;
@@ -914,8 +912,8 @@ impl Packer for Ice40Packer<'_> {
                     if split_heads.contains(&cid) {
                         return true;
                     }
-                    let c = &netlist.cells[cid.0 as usize];
-                    match cell_port_signal(netlist, c, "CI") {
+                    let c = &netlist.cells[cid];
+                    match netlist.port_signal(c.id, "CI") {
                         Some(Signal::Net(ci)) => !co_driver.contains_key(&ci),
                         _ => true,
                     }
@@ -935,7 +933,8 @@ impl Packer for Ice40Packer<'_> {
                 }
 
                 let mut chain_lcs: Vec<CellId> = Vec::new();
-                let head_ci = cell_port_signal(netlist, &netlist.cells[head.0 as usize], "CI")
+                let head_ci = netlist
+                    .port_signal(head, "CI")
                     .ok_or_else(|| PackError::Failed("SB_CARRY missing CI port".into()))?;
 
                 let mut initial_const_ci: Option<bool> = None;
@@ -950,16 +949,16 @@ impl Packer for Ice40Packer<'_> {
                     Signal::Net(ci_net) => {
                         let entry_lc =
                             out.add_cell(format!("$carry_entry_{}", head.0), "ICESTORM_LC");
-                        out.cells[entry_lc.0 as usize]
+                        out.cells[entry_lc]
                             .params
                             .insert("LUT_INIT".into(), "0000000000000000".into());
-                        out.cells[entry_lc.0 as usize]
+                        out.cells[entry_lc]
                             .params
                             .insert("CARRY_ENABLE".into(), "1".into());
-                        out.cells[entry_lc.0 as usize]
+                        out.cells[entry_lc]
                             .params
                             .insert("CIN_CONST".into(), "1".into());
-                        out.cells[entry_lc.0 as usize]
+                        out.cells[entry_lc]
                             .params
                             .insert("CIN_SET".into(), "0".into());
                         out.connect(entry_lc, "I1", PortDir::Input, ci_net)
@@ -978,13 +977,15 @@ impl Packer for Ice40Packer<'_> {
                 let mut last_co_net: Option<NetId> = None;
                 let mut chain_dff_ctrl: Option<ChainDffCtrl> = None;
                 for (step_idx, &carry_cid) in chain.iter().enumerate() {
-                    let c = &netlist.cells[carry_cid.0 as usize];
-                    let ci_sig = cell_port_signal(netlist, c, "CI");
-                    let i0_sig =
-                        cell_port_signal(netlist, c, "I0").unwrap_or(Signal::Const(ConstBit::Zero));
-                    let i1_sig =
-                        cell_port_signal(netlist, c, "I1").unwrap_or(Signal::Const(ConstBit::Zero));
-                    let co_net = match cell_port_signal(netlist, c, "CO") {
+                    let c = &netlist.cells[carry_cid];
+                    let ci_sig = netlist.port_signal(c.id, "CI");
+                    let i0_sig = netlist
+                        .port_signal(c.id, "I0")
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    let i1_sig = netlist
+                        .port_signal(c.id, "I1")
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    let co_net = match netlist.port_signal(c.id, "CO") {
                         Some(Signal::Net(n)) => Some(n),
                         _ => None,
                     };
@@ -996,9 +997,9 @@ impl Packer for Ice40Packer<'_> {
                                 if consumed_cells.contains(&lcid) {
                                     return false;
                                 }
-                                let lc = &netlist.cells[lcid.0 as usize];
-                                cell_port_signal(netlist, lc, "I1") == Some(i0_sig)
-                                    && cell_port_signal(netlist, lc, "I2") == Some(i1_sig)
+                                let lc = &netlist.cells[lcid];
+                                netlist.port_signal(lc.id, "I1") == Some(i0_sig)
+                                    && netlist.port_signal(lc.id, "I2") == Some(i1_sig)
                             })
                         }),
                         Some(Signal::Const(cb)) if step_idx == 0 => {
@@ -1008,12 +1009,13 @@ impl Packer for Ice40Packer<'_> {
                                 {
                                     return None;
                                 }
-                                let i3_ok = cell_port_signal(netlist, lc, "I3")
+                                let i3_ok = netlist
+                                    .port_signal(lc.id, "I3")
                                     .unwrap_or(Signal::Const(ConstBit::Zero))
                                     == Signal::Const(cb);
                                 (i3_ok
-                                    && cell_port_signal(netlist, lc, "I1") == Some(i0_sig)
-                                    && cell_port_signal(netlist, lc, "I2") == Some(i1_sig))
+                                    && netlist.port_signal(lc.id, "I1") == Some(i0_sig)
+                                    && netlist.port_signal(lc.id, "I2") == Some(i1_sig))
                                 .then_some(lc.id)
                             })
                         }
@@ -1021,16 +1023,16 @@ impl Packer for Ice40Packer<'_> {
                     };
 
                     let lc_cid = out.add_cell(c.hier_name.clone(), "ICESTORM_LC");
-                    out.cells[lc_cid.0 as usize]
+                    out.cells[lc_cid]
                         .params
                         .insert("CARRY_ENABLE".into(), "1".into());
                     if step_idx == 0
                         && let Some(set_val) = initial_const_ci
                     {
-                        out.cells[lc_cid.0 as usize]
+                        out.cells[lc_cid]
                             .params
                             .insert("CIN_CONST".into(), "1".into());
-                        out.cells[lc_cid.0 as usize]
+                        out.cells[lc_cid]
                             .params
                             .insert("CIN_SET".into(), if set_val { "1" } else { "0" }.into());
                     }
@@ -1038,7 +1040,7 @@ impl Packer for Ice40Packer<'_> {
                     let mut lut_init: u16 = 0;
                     if let Some(lcid) = fused_lut {
                         consumed_cells.insert(lcid);
-                        let lcell = &netlist.cells[lcid.0 as usize];
+                        let lcell = &netlist.cells[lcid];
                         let raw_init = lcell.params.get("LUT_INIT").ok_or_else(|| {
                             PackError::Failed(format!(
                                 "SB_LUT4 `{}` missing LUT_INIT",
@@ -1046,7 +1048,7 @@ impl Packer for Ice40Packer<'_> {
                             ))
                         })?;
                         lut_init = parse_exact_bin_param(raw_init, 16, "LUT_INIT")? as u16;
-                        if let Some(sig_i0) = cell_port_signal(netlist, lcell, "I0") {
+                        if let Some(sig_i0) = netlist.port_signal(lcell.id, "I0") {
                             match sig_i0 {
                                 Signal::Net(n) => out
                                     .connect(lc_cid, "I0", PortDir::Input, n)
@@ -1062,28 +1064,28 @@ impl Packer for Ice40Packer<'_> {
                                 }
                             }
                         }
-                        if let Some(Signal::Net(o_net)) = cell_port_signal(netlist, lcell, "O") {
+                        if let Some(Signal::Net(o_net)) = netlist.port_signal(lcell.id, "O") {
                             let fused_dff = if !top_port_net_to_key.contains_key(&o_net)
-                                && netlist.nets[o_net.0 as usize].users.len() == 1
+                                && netlist.nets[o_net].users.len() == 1
                             {
-                                let u = &netlist.nets[o_net.0 as usize].users[0];
+                                let u = &netlist.nets[o_net].users[0];
                                 if !consumed_cells.contains(&u.cell)
                                     && netlist.interner.resolve(u.port) == "D"
                                 {
-                                    let dcell = &netlist.cells[u.cell.0 as usize];
+                                    let dcell = &netlist.cells[u.cell];
                                     let dkind = netlist.interner.resolve(dcell.kind);
                                     classify_sb_dff(dkind).and_then(|dff| {
                                         let ctrl = (
-                                            cell_port_signal(netlist, dcell, "C"),
+                                            netlist.port_signal(dcell.id, "C"),
                                             if dff.has_en {
-                                                cell_port_signal(netlist, dcell, "E")
+                                                netlist.port_signal(dcell.id, "E")
                                             } else {
                                                 None
                                             },
                                             if dff.has_sr {
-                                                cell_port_signal(netlist, dcell, "R").or_else(
-                                                    || cell_port_signal(netlist, dcell, "S"),
-                                                )
+                                                netlist
+                                                    .port_signal(dcell.id, "R")
+                                                    .or_else(|| netlist.port_signal(dcell.id, "S"))
                                             } else {
                                                 None
                                             },
@@ -1106,23 +1108,23 @@ impl Packer for Ice40Packer<'_> {
 
                             if let Some((dff_cid, dff)) = fused_dff {
                                 consumed_cells.insert(dff_cid);
-                                let dcell = &netlist.cells[dff_cid.0 as usize];
+                                let dcell = &netlist.cells[dff_cid];
                                 let dkind = netlist.interner.resolve(dcell.kind);
-                                out.cells[lc_cid.0 as usize]
+                                out.cells[lc_cid]
                                     .params
                                     .insert("DFF_ENABLE".into(), "1".into());
                                 if dff.set_noreset {
-                                    out.cells[lc_cid.0 as usize]
+                                    out.cells[lc_cid]
                                         .params
                                         .insert("SET_NORESET".into(), "1".into());
                                 }
                                 if dff.async_sr {
-                                    out.cells[lc_cid.0 as usize]
+                                    out.cells[lc_cid]
                                         .params
                                         .insert("ASYNC_SR".into(), "1".into());
                                 }
                                 if dff.neg_clk {
-                                    out.cells[lc_cid.0 as usize]
+                                    out.cells[lc_cid]
                                         .params
                                         .insert("NEG_CLK".into(), "1".into());
                                 }
@@ -1198,7 +1200,7 @@ impl Packer for Ice40Packer<'_> {
                             .map_err(|e| PackError::Failed(e.to_string()))?;
                     }
 
-                    out.cells[lc_cid.0 as usize]
+                    out.cells[lc_cid]
                         .params
                         .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
 
@@ -1212,7 +1214,7 @@ impl Packer for Ice40Packer<'_> {
 
                             let passout = out
                                 .add_cell(format!("$carry_passout_{}", carry_cid.0), "ICESTORM_LC");
-                            out.cells[passout.0 as usize]
+                            out.cells[passout]
                                 .params
                                 .insert("LUT_INIT".into(), "1111111100000000".into());
                             out.connect(passout, "I3", PortDir::Input, ded_co)
@@ -1239,7 +1241,7 @@ impl Packer for Ice40Packer<'_> {
                         cands.iter().find(|&&lcid| !consumed_cells.contains(&lcid))
                 {
                     consumed_cells.insert(tail_lcid);
-                    let lcell = &netlist.cells[tail_lcid.0 as usize];
+                    let lcell = &netlist.cells[tail_lcid];
                     let raw_init = lcell.params.get("LUT_INIT").ok_or_else(|| {
                         PackError::Failed(format!("SB_LUT4 `{}` missing LUT_INIT", lcell.hier_name))
                     })?;
@@ -1276,7 +1278,7 @@ impl Packer for Ice40Packer<'_> {
                             }
                         }
                     }
-                    out.cells[tail_lc.0 as usize]
+                    out.cells[tail_lc]
                         .params
                         .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
                     chain_lcs.push(tail_lc);
@@ -1320,13 +1322,13 @@ impl Packer for Ice40Packer<'_> {
             if classify_sb_dff(netlist.interner.resolve(cell.kind)).is_none() {
                 continue;
             }
-            let Some(Signal::Net(d_net)) = cell_port_signal(netlist, cell, "D") else {
+            let Some(Signal::Net(d_net)) = netlist.port_signal(cell.id, "D") else {
                 continue;
             };
             if top_port_net_to_key.contains_key(&d_net) {
                 continue;
             }
-            let net_obj = &netlist.nets[d_net.0 as usize];
+            let net_obj = &netlist.nets[d_net];
             if net_obj.users.len() != 1 {
                 continue;
             }
@@ -1336,7 +1338,7 @@ impl Packer for Ice40Packer<'_> {
             if consumed_cells.contains(&drv.cell) {
                 continue;
             }
-            let drv_cell = &netlist.cells[drv.cell.0 as usize];
+            let drv_cell = &netlist.cells[drv.cell];
             if netlist.interner.resolve(drv_cell.kind) == "SB_LUT4"
                 && netlist.interner.resolve(drv.port) == "O"
             {
@@ -1393,7 +1395,7 @@ impl Packer for Ice40Packer<'_> {
                 }
 
                 let cid = out.add_cell(cell.hier_name.clone(), "ICESTORM_LC");
-                out.cells[cid.0 as usize]
+                out.cells[cid]
                     .params
                     .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
                 for (pname, dir, nid) in net_conns {
@@ -1404,7 +1406,7 @@ impl Packer for Ice40Packer<'_> {
                 let cid = out.add_cell(cell.hier_name.clone(), "ICESTORM_LC");
                 let fused = dff_fused_lut.get(&cell.id).copied();
                 if let Some(lcid) = fused {
-                    let lcell = &netlist.cells[lcid.0 as usize];
+                    let lcell = &netlist.cells[lcid];
                     let raw_init = lcell.params.get("LUT_INIT").ok_or_else(|| {
                         PackError::Failed(format!("SB_LUT4 `{}` missing LUT_INIT", lcell.hier_name))
                     })?;
@@ -1444,7 +1446,7 @@ impl Packer for Ice40Packer<'_> {
                             }
                         }
                     }
-                    out.cells[cid.0 as usize]
+                    out.cells[cid]
                         .params
                         .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
                     for (lpname, nid) in lut_in_conns {
@@ -1452,27 +1454,23 @@ impl Packer for Ice40Packer<'_> {
                             .map_err(|e| PackError::Failed(e.to_string()))?;
                     }
                 } else {
-                    out.cells[cid.0 as usize]
+                    out.cells[cid]
                         .params
                         .insert("LUT_INIT".into(), "1010101010101010".into());
                 }
-                out.cells[cid.0 as usize]
+                out.cells[cid]
                     .params
                     .insert("DFF_ENABLE".into(), "1".into());
                 if dff.set_noreset {
-                    out.cells[cid.0 as usize]
+                    out.cells[cid]
                         .params
                         .insert("SET_NORESET".into(), "1".into());
                 }
                 if dff.async_sr {
-                    out.cells[cid.0 as usize]
-                        .params
-                        .insert("ASYNC_SR".into(), "1".into());
+                    out.cells[cid].params.insert("ASYNC_SR".into(), "1".into());
                 }
                 if dff.neg_clk {
-                    out.cells[cid.0 as usize]
-                        .params
-                        .insert("NEG_CLK".into(), "1".into());
+                    out.cells[cid].params.insert("NEG_CLK".into(), "1".into());
                 }
 
                 for p in &cell.ports {
@@ -1508,8 +1506,7 @@ impl Packer for Ice40Packer<'_> {
                         .map_err(|e| PackError::Failed(e.to_string()))?;
                 }
             } else if kind == "SB_IO" {
-                let Some(Signal::Net(pad_net)) = cell_port_signal(netlist, cell, "PACKAGE_PIN")
-                else {
+                let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, "PACKAGE_PIN") else {
                     return Err(PackError::Failed(format!(
                         "SB_IO `{}` missing PACKAGE_PIN top-port connection",
                         cell.hier_name
@@ -1546,18 +1543,18 @@ impl Packer for Ice40Packer<'_> {
                     .map(|s| parse_u32_param(s, "PIN_TYPE"))
                     .transpose()?
                     .unwrap_or(0);
-                out.cells[io_cid.0 as usize]
+                out.cells[io_cid]
                     .params
                     .insert("PIN_TYPE".into(), format!("{:06b}", pin_type & 0x3f));
                 if let Some(pu) = cell.params.get("PULLUP") {
                     let v = parse_u32_param(pu, "PULLUP")?;
-                    out.cells[io_cid.0 as usize]
+                    out.cells[io_cid]
                         .params
                         .insert("PULLUP".into(), (v & 1).to_string());
                 }
                 if let Some(nt) = cell.params.get("NEG_TRIGGER") {
                     let v = parse_u32_param(nt, "NEG_TRIGGER")?;
-                    out.cells[io_cid.0 as usize]
+                    out.cells[io_cid]
                         .params
                         .insert("NEG_TRIGGER".into(), (v & 1).to_string());
                 }
@@ -1618,8 +1615,7 @@ impl Packer for Ice40Packer<'_> {
                     }
                 }
             } else if kind == "SB_GB_IO" {
-                let Some(Signal::Net(pad_net)) = cell_port_signal(netlist, cell, "PACKAGE_PIN")
-                else {
+                let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, "PACKAGE_PIN") else {
                     return Err(PackError::Failed(format!(
                         "SB_GB_IO `{}` missing PACKAGE_PIN top-port connection",
                         cell.hier_name
@@ -1679,25 +1675,25 @@ impl Packer for Ice40Packer<'_> {
                     .map(|s| parse_u32_param(s, "PIN_TYPE"))
                     .transpose()?
                     .unwrap_or(0b000001);
-                out.cells[io_cid.0 as usize]
+                out.cells[io_cid]
                     .params
                     .insert("PIN_TYPE".into(), format!("{:06b}", pin_type & 0x3f));
-                out.cells[io_cid.0 as usize]
+                out.cells[io_cid]
                     .params
                     .insert("FORCE_IE".into(), "1".into());
                 if let Some(pu) = cell.params.get("PULLUP") {
                     let v = parse_u32_param(pu, "PULLUP")?;
-                    out.cells[io_cid.0 as usize]
+                    out.cells[io_cid]
                         .params
                         .insert("PULLUP".into(), (v & 1).to_string());
                 }
                 if let Some(nt) = cell.params.get("NEG_TRIGGER") {
                     let v = parse_u32_param(nt, "NEG_TRIGGER")?;
-                    out.cells[io_cid.0 as usize]
+                    out.cells[io_cid]
                         .params
                         .insert("NEG_TRIGGER".into(), (v & 1).to_string());
                 }
-                let has_other_pad_users = netlist.nets[pad_net.0 as usize].users.iter().any(|u| {
+                let has_other_pad_users = netlist.nets[pad_net].users.iter().any(|u| {
                     !(u.cell == cell.id && netlist.interner.resolve(u.port) == "PACKAGE_PIN")
                 });
                 if has_other_pad_users {
@@ -1708,7 +1704,7 @@ impl Packer for Ice40Packer<'_> {
                 }
                 // 2) Companion SB_GB locked to the pad's dedicated global buffer.
                 let gb_cid = out.add_cell(format!("{}$gb", cell.hier_name), "SB_GB");
-                out.cells[gb_cid.0 as usize]
+                out.cells[gb_cid]
                     .params
                     .insert("FOR_PAD_IN".into(), "1".into());
                 // Preserve PACKAGE_PIN on pad_net (0 sinks) so STA propagates `create_clock`
@@ -1753,12 +1749,12 @@ impl Packer for Ice40Packer<'_> {
                 }
                 let ram_cid = out.add_cell(cell.hier_name.clone(), "ICESTORM_RAM");
                 if neg_r {
-                    out.cells[ram_cid.0 as usize]
+                    out.cells[ram_cid]
                         .params
                         .insert("NEG_CLK_R".into(), "1".into());
                 }
                 if neg_w {
-                    out.cells[ram_cid.0 as usize]
+                    out.cells[ram_cid]
                         .params
                         .insert("NEG_CLK_W".into(), "1".into());
                 }
@@ -1780,10 +1776,10 @@ impl Packer for Ice40Packer<'_> {
                         cell.hier_name
                     )));
                 }
-                out.cells[ram_cid.0 as usize]
+                out.cells[ram_cid]
                     .params
                     .insert("READ_MODE".into(), read_mode.to_string());
-                out.cells[ram_cid.0 as usize]
+                out.cells[ram_cid]
                     .params
                     .insert("WRITE_MODE".into(), write_mode.to_string());
 
@@ -1791,7 +1787,7 @@ impl Packer for Ice40Packer<'_> {
                     let key = format!("INIT_{row:X}");
                     if let Some(raw) = cell.params.get(&key) {
                         let norm = normalize_ram_init_hex(raw, &key)?;
-                        out.cells[ram_cid.0 as usize].params.insert(key, norm);
+                        out.cells[ram_cid].params.insert(key, norm);
                     }
                 }
 
@@ -1854,7 +1850,7 @@ impl Packer for Ice40Packer<'_> {
                 let mac_cid = out.add_cell(cell.hier_name.clone(), "SB_MAC16");
                 for (k, v) in &cell.params {
                     let parsed = parse_u32_param(v, k)?;
-                    out.cells[mac_cid.0 as usize]
+                    out.cells[mac_cid]
                         .params
                         .insert(k.clone(), parsed.to_string());
                 }
@@ -1906,12 +1902,12 @@ impl Packer for Ice40Packer<'_> {
                             cell.hier_name
                         )));
                     }
-                    out.cells[osc_cid.0 as usize]
+                    out.cells[osc_cid]
                         .params
                         .insert("CLKHF_DIV".into(), format!("0b{div:02b}"));
                     if let Some(trim) = cell.params.get("TRIM_EN") {
                         let tv = parse_u32_param(trim, "TRIM_EN")?;
-                        out.cells[osc_cid.0 as usize]
+                        out.cells[osc_cid]
                             .params
                             .insert("TRIM_EN".into(), format!("0b{}", tv & 1));
                     }
@@ -1939,7 +1935,7 @@ impl Packer for Ice40Packer<'_> {
                     )));
                 }
                 let pll_cid = out.add_cell(cell.hier_name.clone(), "ICESTORM_PLL");
-                let params = &mut out.cells[pll_cid.0 as usize].params;
+                let params = &mut out.cells[pll_cid].params;
                 params.insert("PLLTYPE".into(), plltype.to_string());
 
                 let fb = cell
@@ -2025,7 +2021,7 @@ impl Packer for Ice40Packer<'_> {
                 }
 
                 if is_pad {
-                    let Some(Signal::Net(pad_net)) = cell_port_signal(netlist, cell, "PACKAGEPIN")
+                    let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, "PACKAGEPIN")
                     else {
                         return Err(PackError::Failed(format!(
                             "{kind} `{}` missing PACKAGEPIN top-port connection",
@@ -2075,10 +2071,9 @@ impl Packer for Ice40Packer<'_> {
                             "PLLOUT_B pad BEL {b_io_bel:?} already occupied"
                         )));
                     }
-                    let has_other_pad_users =
-                        netlist.nets[pad_net.0 as usize].users.iter().any(|u| {
-                            !(u.cell == cell.id && netlist.interner.resolve(u.port) == "PACKAGEPIN")
-                        });
+                    let has_other_pad_users = netlist.nets[pad_net].users.iter().any(|u| {
+                        !(u.cell == cell.id && netlist.interner.resolve(u.port) == "PACKAGEPIN")
+                    });
                     if has_other_pad_users {
                         return Err(PackError::Failed(format!(
                             "{kind} `{}` PACKAGEPIN net `{port_key}` cannot also drive fabric sinks; use SB_PLL40_2_PAD Port A or SB_PLL40_CORE",
@@ -2171,14 +2166,14 @@ impl Packer for Ice40Packer<'_> {
                 let io_cid = out.add_cell(format!("$io_{port_key}"), "SB_IO");
                 match tp.dir {
                     PortDir::Input => {
-                        out.cells[io_cid.0 as usize]
+                        out.cells[io_cid]
                             .params
                             .insert("PIN_TYPE".into(), "000001".into());
                         out.connect(io_cid, "D_IN_0", PortDir::Output, net_id)
                             .map_err(|e| PackError::Failed(e.to_string()))?;
                     }
                     PortDir::Output => {
-                        out.cells[io_cid.0 as usize]
+                        out.cells[io_cid]
                             .params
                             .insert("PIN_TYPE".into(), "011000".into());
                         out.connect(io_cid, "D_OUT_0", PortDir::Input, net_id)

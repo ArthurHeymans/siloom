@@ -280,7 +280,7 @@ impl PhysicalPinSwapper {
                 continue;
             };
             net_drv_cell[ni] = Some(drv.cell);
-            let cell = &packed.netlist.cells[drv.cell.0 as usize];
+            let cell = &packed.netlist.cells[drv.cell];
             let kind = packed.netlist.interner.resolve(cell.kind);
             let out_port = packed.netlist.interner.resolve(drv.port);
             if arch.is_timing_endpoint(&packed.netlist, cell) {
@@ -326,7 +326,7 @@ impl PhysicalPinSwapper {
             let Some(cid) = net_drv_cell[ni] else {
                 continue;
             };
-            let cell = &packed.netlist.cells[cid.0 as usize];
+            let cell = &packed.netlist.cells[cid];
             if arch.is_timing_endpoint(&packed.netlist, cell) {
                 continue;
             }
@@ -362,7 +362,7 @@ impl PhysicalPinSwapper {
                     let mut net_ids = [None; 4];
                     for (slot, pin) in INPUTS[..n].iter().enumerate() {
                         if let Some(ip) = InputPin::find(&packed.netlist, cid, pin)
-                            && !packed.netlist.nets[ip.net.0 as usize].is_clock
+                            && !packed.netlist.nets[ip.net].is_clock
                         {
                             let w_ps = match (
                                 net_drv_cell[ip.net.0 as usize]
@@ -397,7 +397,7 @@ impl PhysicalPinSwapper {
                             applied += 1;
                         }
                         if applied > 0 {
-                            packed.netlist.cells[cid.0 as usize]
+                            packed.netlist.cells[cid]
                                 .params
                                 .insert(init_key.into(), format!("{table:0width$b}"));
                             total_swaps += applied;
@@ -407,7 +407,7 @@ impl PhysicalPinSwapper {
             }
 
             // Propagate updated arrival time to `nid`.
-            let cell = &packed.netlist.cells[cid.0 as usize];
+            let cell = &packed.netlist.cells[cid];
             let kind = packed.netlist.interner.resolve(cell.kind);
             let out_port = packed.netlist.nets[ni]
                 .driver
@@ -724,7 +724,7 @@ impl PhysicalPinSwapper {
                     InputPin::find(&packed.netlist, id, pin)
                         .map(|p| p.net)
                         .filter(|&net| {
-                            let info = &packed.netlist.nets[net.0 as usize];
+                            let info = &packed.netlist.nets[net];
                             !info.is_clock && info.users.len() <= MAX_SWAP_NET_FANOUT
                         })
                 });
@@ -852,7 +852,7 @@ impl PhysicalPinSwapper {
                     continue;
                 };
                 if let Some(pin) = InputPin::find(&packed.netlist, id, INPUTS[i]) {
-                    if packed.netlist.nets[pin.net.0 as usize].is_clock {
+                    if packed.netlist.nets[pin.net].is_clock {
                         has_clock_in = true;
                         break;
                     }
@@ -927,11 +927,9 @@ impl PhysicalPinSwapper {
         }
         let mut total = 0usize;
         for (cid, cell_moves) in by_cell {
-            let Ok(Some((spec_idx, gate))) = parse_lut_partial(
-                &packed.netlist,
-                &packed.netlist.cells[cid.0 as usize],
-                &self.library,
-            ) else {
+            let Ok(Some((spec_idx, gate))) =
+                parse_lut_partial(&packed.netlist, &packed.netlist.cells[cid], &self.library)
+            else {
                 continue;
             };
             let n = gate.inputs.len();
@@ -1019,7 +1017,7 @@ impl PhysicalPinSwapper {
                 }
             }
             if changed > 0 {
-                packed.netlist.cells[cid.0 as usize]
+                packed.netlist.cells[cid]
                     .params
                     .insert(spec.init_param.into(), format!("{new_table:0width$b}"));
                 total += changed;
@@ -1240,14 +1238,14 @@ struct InputPin {
 
 impl InputPin {
     fn find(nl: &Netlist, id: CellId, name: &str) -> Option<Self> {
-        let ports = &nl.cells[id.0 as usize].ports;
+        let ports = &nl.cells[id].ports;
         let slot = ports
             .iter()
             .position(|p| p.dir == PortDir::Input && nl.interner.resolve(p.port) == name)?;
         let Signal::Net(net) = ports[slot].signal else {
             return None;
         };
-        let user = nl.nets[net.0 as usize]
+        let user = nl.nets[net]
             .users
             .iter()
             .position(|u| u.cell == id && u.port == ports[slot].port)?;
@@ -1256,7 +1254,7 @@ impl InputPin {
 }
 
 fn has_input_port(nl: &Netlist, id: CellId, name: &str) -> bool {
-    nl.cells[id.0 as usize]
+    nl.cells[id]
         .ports
         .iter()
         .any(|p| p.dir == PortDir::Input && nl.interner.resolve(p.port) == name)
@@ -1264,20 +1262,20 @@ fn has_input_port(nl: &Netlist, id: CellId, name: &str) -> bool {
 
 fn move_input_port(nl: &mut Netlist, id: CellId, pin: InputPin, new_name: &str) {
     let sym = nl.interner.intern(new_name);
-    nl.cells[id.0 as usize].ports[pin.slot].port = sym;
-    nl.nets[pin.net.0 as usize].users[pin.user].port = sym;
+    nl.cells[id].ports[pin.slot].port = sym;
+    nl.nets[pin.net].users[pin.user].port = sym;
 }
 
 // Keep port and backlink order intact, so applying the same transposition
 // to the same slots/entries is an exact rollback.
 fn swap_inputs(nl: &mut Netlist, id: CellId, a: InputPin, b: InputPin) {
-    let ports = &mut nl.cells[id.0 as usize].ports;
+    let ports = &mut nl.cells[id].ports;
     let signal = ports[a.slot].signal;
     ports[a.slot].signal = std::mem::replace(&mut ports[b.slot].signal, signal);
-    let a_user = &nl.nets[a.net.0 as usize].users[a.user];
+    let a_user = &nl.nets[a.net].users[a.user];
     let port = a_user.port;
-    let b_user = &mut nl.nets[b.net.0 as usize].users[b.user];
-    nl.nets[a.net.0 as usize].users[a.user].port = std::mem::replace(&mut b_user.port, port);
+    let b_user = &mut nl.nets[b.net].users[b.user];
+    nl.nets[a.net].users[a.user].port = std::mem::replace(&mut b_user.port, port);
 }
 
 fn swap_table(table: u16, width: usize, a: usize, b: usize) -> u16 {

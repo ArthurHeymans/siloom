@@ -29,7 +29,7 @@ fn build_lut_network(layers: usize, width: usize) -> Netlist {
         let mut next = Vec::with_capacity(width);
         for i in 0..width {
             let c = nl.add_cell(format!("u_{l}_{i}"), "LUT4");
-            nl.cells[c.0 as usize]
+            nl.cells[c]
                 .params
                 .insert("INIT".into(), inits[(l + i) % inits.len()].into());
             let o = nl.add_net(format!("n_{l}_{i}"));

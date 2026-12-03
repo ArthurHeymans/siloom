@@ -234,7 +234,7 @@ IOB_1.PINTYPE_5 B0[11]
         bits: vec![Signal::Net(n_y)],
     });
     let lut = nl.add_cell("u_lut", "SB_LUT4");
-    nl.cells[lut.0 as usize]
+    nl.cells[lut]
         .params
         .insert("LUT_INIT".into(), "0101010101010101".into());
     nl.connect(lut, "I0", PortDir::Input, n_a).unwrap();
@@ -329,7 +329,7 @@ padin_glb_netwk.0 2 10 20
         bits: vec![Signal::Net(n_pad)],
     });
     let gb_io = nl.add_cell("u_gb_io", "SB_GB_IO");
-    nl.cells[gb_io.0 as usize]
+    nl.cells[gb_io]
         .params
         .insert("PIN_TYPE".into(), "000001".into());
     nl.connect(gb_io, "PACKAGE_PIN", PortDir::Input, n_pad)
@@ -401,10 +401,10 @@ padin_glb_netwk.0 2 10 20
         bits: vec![Signal::Net(n_pu_pad)],
     });
     let io_pu = pu_nl.add_cell("u_io", "SB_IO");
-    pu_nl.cells[io_pu.0 as usize]
+    pu_nl.cells[io_pu]
         .params
         .insert("PIN_TYPE".into(), "000001".into());
-    pu_nl.cells[io_pu.0 as usize]
+    pu_nl.cells[io_pu]
         .params
         .insert("PULLUP".into(), "1".into());
     pu_nl
@@ -491,20 +491,16 @@ NegClk B0[4]
 
         // NR variant: NEG_CLK_R=1, NEG_CLK_W=0, WRITE_MODE=1, READ_MODE=2.
         let ram = nl.add_cell("u_ram", "SB_RAM40_4KNR");
-        nl.cells[ram.0 as usize]
-            .params
-            .insert("WRITE_MODE".into(), "1".into());
-        nl.cells[ram.0 as usize]
-            .params
-            .insert("READ_MODE".into(), "2".into());
+        nl.cells[ram].params.insert("WRITE_MODE".into(), "1".into());
+        nl.cells[ram].params.insert("READ_MODE".into(), "2".into());
         // Asymmetric INIT_0 (hex), INIT_1 (binary with 'x'), INIT_F (hex).
-        nl.cells[ram.0 as usize]
+        nl.cells[ram]
             .params
             .insert("INIT_0".into(), "0xdeadbeef".into());
-        nl.cells[ram.0 as usize]
+        nl.cells[ram]
             .params
             .insert("INIT_1".into(), "1010xxxx".into());
-        nl.cells[ram.0 as usize]
+        nl.cells[ram]
             .params
             .insert("INIT_F".into(), "256'h123456789abcdef0".into());
         nl.connect(ram, "RCLKN", PortDir::Input, rclk).unwrap();
@@ -628,24 +624,20 @@ CLKLF 0 2 glb_netwk_5
     nl.connect(sp, "CLOCK", PortDir::Input, clk).unwrap();
 
     let mac = nl.add_cell("u_mac", "SB_MAC16");
-    nl.cells[mac.0 as usize]
-        .params
-        .insert("A_REG".into(), "1".into());
-    nl.cells[mac.0 as usize]
+    nl.cells[mac].params.insert("A_REG".into(), "1".into());
+    nl.cells[mac]
         .params
         .insert("TOPOUTPUT_SELECT".into(), "2'b10".into());
-    nl.cells[mac.0 as usize]
+    nl.cells[mac]
         .params
         .insert("NEG_TRIGGER".into(), "1".into());
     nl.connect(mac, "CLK", PortDir::Input, clk).unwrap();
 
     let osc = nl.add_cell("u_osc", "SB_HFOSC");
-    nl.cells[osc.0 as usize]
+    nl.cells[osc]
         .params
         .insert("CLKHF_DIV".into(), "0b10".into());
-    nl.cells[osc.0 as usize]
-        .params
-        .insert("TRIM_EN".into(), "0b1".into());
+    nl.cells[osc].params.insert("TRIM_EN".into(), "0b1".into());
     nl.connect(osc, "CLKHF", PortDir::Output, clk).unwrap();
 
     let losc = nl.add_cell("u_losc", "SB_LFOSC");
@@ -823,7 +815,7 @@ ENABLE_ICEGATE_PORTA 0 1 PLLCONFIG_19
         bits: vec![Signal::Net(n_pad)],
     });
     let pll = nl.add_cell("u_pll", "SB_PLL40_PAD");
-    let p = &mut nl.cells[pll.0 as usize].params;
+    let p = &mut nl.cells[pll].params;
     p.insert("FEEDBACK_PATH".into(), "SIMPLE".into());
     p.insert("DELAY_ADJUSTMENT_MODE_FEEDBACK".into(), "DYNAMIC".into());
     p.insert("DIVR".into(), "0".into());
@@ -884,7 +876,7 @@ ENABLE_ICEGATE_PORTA 0 1 PLLCONFIG_19
     let mut fanout_nl = nl.clone();
     let fanout_out = fanout_nl.add_net("fanout_y");
     let lut = fanout_nl.add_cell("u_bad_lut", "SB_LUT4");
-    fanout_nl.cells[lut.0 as usize]
+    fanout_nl.cells[lut]
         .params
         .insert("LUT_INIT".into(), "0101010101010101".into());
     fanout_nl.connect(lut, "I0", PortDir::Input, n_pad).unwrap();
@@ -1136,9 +1128,7 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
         });
     }
     let lut = nl.add_cell("u_inv", "LUT1");
-    nl.cells[lut.0 as usize]
-        .params
-        .insert("INIT".into(), "01".into());
+    nl.cells[lut].params.insert("INIT".into(), "01".into());
     nl.connect(lut, "I0", PortDir::Input, d).unwrap();
     nl.connect(lut, "F", PortDir::Output, mid).unwrap();
 
@@ -1236,7 +1226,7 @@ CarryInSet B1[10]
     nl.connect(carry, "CO", PortDir::Output, co).unwrap();
 
     let lut = nl.add_cell("u_s0", "SB_LUT4");
-    nl.cells[lut.0 as usize]
+    nl.cells[lut]
         .params
         .insert("LUT_INIT".into(), "1100001100111100".into()); // I1 ^ I2 ^ I3
     nl.connect_signal(lut, "I0", PortDir::Input, Signal::Const(ConstBit::Zero))

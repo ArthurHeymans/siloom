@@ -181,7 +181,7 @@ impl CanonicalBuilder {
         };
         let init_bits = format_bin_init(table & mask, arity);
         let cid = self.nl.add_cell(name, kind);
-        self.nl.cells[cid.0 as usize]
+        self.nl.cells[cid]
             .params
             .insert("INIT".to_owned(), init_bits);
         const PINS: [&str; 4] = ["I0", "I1", "I2", "I3"];

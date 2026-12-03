@@ -216,7 +216,7 @@ pub fn what_if_move(design: &Design, args: &WhatIfMoveArgs) -> Result<WhatIfMove
             return Err(ToolError::CellInCluster(spec.cell.clone()));
         }
 
-        let cell = &nl.cells[cell_id.0 as usize];
+        let cell = &nl.cells[cell_id];
         let cell_kind = nl.interner.resolve(cell.kind);
         let src_bel = *pr.cell_to_bel.get(&cell_id).ok_or_else(|| {
             ToolError::IllegalPlacement(format!("cell `{}` is unplaced", spec.cell))
@@ -281,7 +281,7 @@ pub fn what_if_move(design: &Design, args: &WhatIfMoveArgs) -> Result<WhatIfMove
         }
 
         let displaced = if let Some(&occ_id) = bel_to_cell.get(&dst_bel) {
-            let occ_cell = &nl.cells[occ_id.0 as usize];
+            let occ_cell = &nl.cells[occ_id];
             let occ_kind = nl.interner.resolve(occ_cell.kind);
             if packed.fixed_bels.contains_key(&occ_id) {
                 return Err(ToolError::CellFixed(occ_cell.hier_name.clone()));

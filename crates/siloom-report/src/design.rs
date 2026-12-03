@@ -83,7 +83,7 @@ pub fn mock_design_with_period_ns(period_ns: f64) -> Result<Design, DesignError>
 
     let mut nl = Netlist::new("mock_pipeline");
     let clk_net = nl.add_net("clk");
-    nl.nets[clk_net.0 as usize].is_clock = true;
+    nl.nets[clk_net].is_clock = true;
     nl.top_ports.push(TopPort {
         name: "clk".to_owned(),
         dir: PortDir::Input,

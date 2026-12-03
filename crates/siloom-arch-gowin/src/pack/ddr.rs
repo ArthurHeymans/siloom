@@ -1,6 +1,6 @@
 //! Gowin DDR3 PHY (`DLL`, `DQS`, `OSER8*`, `IDES8*`), `rPLL`/`OSC*`, differential IO, and `INS_LOC` packing.
 
-use super::{ConstNets, detach_port_from_routing, port_net, strip_port_brackets};
+use super::{ConstNets, detach_port_from_routing, strip_port_brackets};
 use crate::arch::{GowinArch, is_gowin_dff, is_gowin_lut};
 use crate::device::GowinDb;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -16,12 +16,12 @@ pub(super) fn pack_pll_cell(
     cell: CellId,
 ) -> Result<(), PackError> {
     strip_port_brackets(nl, cell);
-    let internal_fb = nl.cells[cell.0 as usize]
+    let internal_fb = nl.cells[cell]
         .params
         .get("CLKFB_SEL")
         .is_none_or(|v| v.eq_ignore_ascii_case("internal"));
     if internal_fb
-        && let Some(fb_net) = port_net(nl, cell, "CLKFB")
+        && let Some(fb_net) = nl.port_net(cell, "CLKFB")
         && (consts.is_gnd(Some(fb_net)) || consts.is_vcc(Some(fb_net)))
     {
         detach_port_from_routing(nl, cell, "CLKFB");
@@ -68,7 +68,7 @@ pub(super) fn pack_dll_cell(
     cell: CellId,
     device: &dyn GowinDb,
 ) -> Result<(), PackError> {
-    let cell_name = nl.cells[cell.0 as usize].hier_name.clone();
+    let cell_name = nl.cells[cell].hier_name.clone();
     if device.is_gw5a() {
         return Err(PackError::Failed(format!(
             "DLL `{cell_name}` is not yet supported on GW5A family `{}`",
@@ -76,7 +76,7 @@ pub(super) fn pack_dll_cell(
         )));
     }
     strip_port_brackets(nl, cell);
-    let c = &nl.cells[cell.0 as usize];
+    let c = &nl.cells[cell];
     if let Some(cs) = c.params.get("CODESCAL") {
         let cs = cs.trim();
         if !matches!(
@@ -128,7 +128,7 @@ pub(super) fn lock_dll_for_dqs_lanes(
                 if prev != best {
                     return Err(PackError::Failed(format!(
                         "DLL `{}` drives DQS lanes belonging to different DLL corners ({:?} vs {:?})",
-                        nl.cells[dll_cid.0 as usize].hier_name,
+                        nl.cells[dll_cid].hier_name,
                         device.bel_coord(prev),
                         device.bel_coord(best)
                     )));
@@ -142,7 +142,7 @@ pub(super) fn lock_dll_for_dqs_lanes(
                 if existing != target_bel {
                     return Err(PackError::Failed(format!(
                         "DLL `{}` locked to {:?}, which contradicts its DQS lane corner {:?}",
-                        nl.cells[dll_cid.0 as usize].hier_name,
+                        nl.cells[dll_cid].hier_name,
                         device.bel_coord(existing),
                         device.bel_coord(target_bel)
                     )));
@@ -150,7 +150,7 @@ pub(super) fn lock_dll_for_dqs_lanes(
             } else if fixed_bels.values().any(|&b| b == target_bel) {
                 return Err(PackError::Failed(format!(
                     "DLL `{}` target corner BEL {:?} is already occupied",
-                    nl.cells[dll_cid.0 as usize].hier_name,
+                    nl.cells[dll_cid].hier_name,
                     device.bel_coord(target_bel)
                 )));
             } else {
@@ -188,7 +188,7 @@ pub(super) fn pack_dqs_cell_place_and_validate(
     used_dqs_bels: &mut FxHashSet<BelId>,
     dll_to_dqs_coords: &mut FxHashMap<CellId, Vec<siloom_physdb::TileCoord>>,
 ) -> Result<(u32, NetId), PackError> {
-    let cell_name = nl.cells[cell.0 as usize].hier_name.clone();
+    let cell_name = nl.cells[cell].hier_name.clone();
     if device.is_gw5a() {
         return Err(PackError::Failed(format!(
             "DQS `{cell_name}` is not yet supported on GW5A family `{}`",
@@ -204,7 +204,7 @@ pub(super) fn pack_dqs_cell_place_and_validate(
     strip_port_brackets(nl, cell);
 
     // Validate DQS_MODE, RD_PNTR, and FIFO_MODE_SEL early (matching gowin_pack.py).
-    let dqs_mode = nl.cells[cell.0 as usize]
+    let dqs_mode = nl.cells[cell]
         .params
         .get("DQS_MODE")
         .map_or("X1", String::as_str);
@@ -213,7 +213,7 @@ pub(super) fn pack_dqs_cell_place_and_validate(
             "DQS `{cell_name}` has unsupported DQS_MODE=`{dqs_mode}` (only `X4` is supported)"
         )));
     }
-    if let Some(rd_pntr) = nl.cells[cell.0 as usize].params.get("RD_PNTR") {
+    if let Some(rd_pntr) = nl.cells[cell].params.get("RD_PNTR") {
         let s = rd_pntr.trim();
         let non_zero = if !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'1') {
             s.bytes().any(|b| b == b'1')
@@ -226,7 +226,7 @@ pub(super) fn pack_dqs_cell_place_and_validate(
             )));
         }
     }
-    if let Some(fifo_sel) = nl.cells[cell.0 as usize].params.get("FIFO_MODE_SEL") {
+    if let Some(fifo_sel) = nl.cells[cell].params.get("FIFO_MODE_SEL") {
         let s = fifo_sel.trim();
         let non_zero = if !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'1') {
             s.bytes().any(|b| b == b'1')
@@ -239,7 +239,7 @@ pub(super) fn pack_dqs_cell_place_and_validate(
             )));
         }
     }
-    let Some(dqs_fclk) = port_net(nl, cell, "FCLK") else {
+    let Some(dqs_fclk) = nl.port_net(cell, "FCLK") else {
         return Err(PackError::Failed(format!(
             "DQS `{cell_name}`.FCLK must be connected to a fast clock net"
         )));
@@ -252,9 +252,9 @@ pub(super) fn pack_dqs_cell_place_and_validate(
 
     // Resolve the exact strobe IOB pad feeding DQSIN.
     let resolved_pad_bel = pad_bel.or_else(|| {
-        port_net(nl, cell, "DQSIN").and_then(|nid| {
-            nl.nets[nid.0 as usize].driver.as_ref().and_then(|d| {
-                let dk = nl.interner.resolve(nl.cells[d.cell.0 as usize].kind);
+        nl.port_net(cell, "DQSIN").and_then(|nid| {
+            nl.nets[nid].driver.as_ref().and_then(|d| {
+                let dk = nl.cell_kind(d.cell);
                 let dp = nl.interner.resolve(d.port);
                 (matches!(dk, "IBUF" | "IOBUF") && dp == "O")
                     .then(|| fixed_bels.get(&d.cell).copied())
@@ -317,7 +317,7 @@ pub(super) fn pack_dqs_cell_place_and_validate(
     let mut step_dll_cell: Option<CellId> = None;
     for bit in 0..8usize {
         let pname = format!("DLLSTEP{bit}");
-        let Some(nid) = port_net(nl, cell, &pname) else {
+        let Some(nid) = nl.port_net(cell, &pname) else {
             return Err(PackError::Failed(format!(
                 "DQS `{cell_name}`.{pname} must be connected to DLL.STEP{bit}"
             )));
@@ -327,12 +327,12 @@ pub(super) fn pack_dqs_cell_place_and_validate(
                 "DQS `{cell_name}`.{pname} cannot be tied to a constant (must be driven by DLL.STEP{bit})"
             )));
         }
-        let Some(drv) = nl.nets[nid.0 as usize].driver.as_ref() else {
+        let Some(drv) = nl.nets[nid].driver.as_ref() else {
             return Err(PackError::Failed(format!(
                 "DQS `{cell_name}`.{pname} has no driver"
             )));
         };
-        let dk = nl.interner.resolve(nl.cells[drv.cell.0 as usize].kind);
+        let dk = nl.cell_kind(drv.cell);
         let dp = nl.interner.resolve(drv.port);
         let expected = format!("STEP{bit}");
         if dk != "DLL" || dp != expected {
@@ -344,8 +344,7 @@ pub(super) fn pack_dqs_cell_place_and_validate(
             if prev_dll != drv.cell {
                 return Err(PackError::Failed(format!(
                     "DQS `{cell_name}`.{pname} is driven by a different DLL (`{}`) than DLLSTEP0 (`{}`)",
-                    nl.cells[drv.cell.0 as usize].hier_name,
-                    nl.cells[prev_dll.0 as usize].hier_name
+                    nl.cells[drv.cell].hier_name, nl.cells[prev_dll].hier_name
                 )));
             }
         } else {
@@ -364,7 +363,7 @@ pub(super) fn pack_dqs_cell_place_and_validate(
     let gnd_ctrl_ports: Vec<String> = if has_lut4 {
         ["WSTEP4", "WSTEP5", "WSTEP6", "WSTEP7", "RESET"]
             .into_iter()
-            .filter(|&p| consts.is_gnd(port_net(nl, cell, p)))
+            .filter(|&p| consts.is_gnd(nl.port_net(cell, p)))
             .map(str::to_owned)
             .collect()
     } else {
@@ -376,19 +375,17 @@ pub(super) fn pack_dqs_cell_place_and_validate(
         let lut_name = format!("{cell_name}$gnd_ctrl");
         let lut_out = nl.add_net(format!("{lut_name}$f"));
         let lut = nl.add_cell(lut_name, "LUT1");
-        nl.cells[lut.0 as usize]
-            .params
-            .insert("INIT".into(), "00".into());
+        nl.cells[lut].params.insert("INIT".into(), "00".into());
         nl.connect(lut, "I0", PortDir::Input, gnd_net)
             .map_err(|e| PackError::Failed(e.to_string()))?;
         nl.connect(lut, "F", PortDir::Output, lut_out)
             .map_err(|e| PackError::Failed(e.to_string()))?;
         for pname in &gnd_ctrl_ports {
             detach_port_from_routing(nl, cell, pname);
-            for p in &mut nl.cells[cell.0 as usize].ports {
+            for p in &mut nl.cells[cell].ports {
                 if nl.interner.resolve(p.port) == pname {
                     p.signal = Signal::Net(lut_out);
-                    nl.nets[lut_out.0 as usize]
+                    nl.nets[lut_out]
                         .users
                         .push(siloom_ir::PinRef { cell, port: p.port });
                 }
@@ -430,11 +427,8 @@ pub(super) fn pack_iologic_cell(
     absorbed_luts: &mut FxHashSet<CellId>,
 ) -> Result<(), PackError> {
     strip_port_brackets(nl, cell);
-    let cell_name = nl.cells[cell.0 as usize].hier_name.clone();
-    let kind = nl
-        .interner
-        .resolve(nl.cells[cell.0 as usize].kind)
-        .to_owned();
+    let cell_name = nl.cells[cell].hier_name.clone();
+    let kind = nl.interner.resolve(nl.cells[cell].kind).to_owned();
     let is_out = matches!(kind.as_str(), "OSER8" | "OSER8_MEM");
     let is_mem = matches!(kind.as_str(), "OSER8_MEM" | "IDES8_MEM");
     if device.is_gw5a() {
@@ -443,7 +437,7 @@ pub(super) fn pack_iologic_cell(
             device.family_code()
         )));
     }
-    let Some(iol_fclk) = port_net(nl, cell, "FCLK") else {
+    let Some(iol_fclk) = nl.port_net(cell, "FCLK") else {
         return Err(PackError::Failed(format!(
             "{kind} `{cell_name}`.FCLK must be connected to a fast clock net"
         )));
@@ -454,7 +448,7 @@ pub(super) fn pack_iologic_cell(
         )));
     }
     {
-        let params = &mut nl.cells[cell.0 as usize].params;
+        let params = &mut nl.cells[cell].params;
         match kind.as_str() {
             "OSER8" => {
                 params
@@ -482,12 +476,12 @@ pub(super) fn pack_iologic_cell(
 
     // 1. Strictly match parent IOB cell via Q0 -> IOB.I (OSER8*) or IOB.O -> D (IDES8*).
     let iob_cid = if is_out {
-        let Some(q0_net) = port_net(nl, cell, "Q0") else {
+        let Some(q0_net) = nl.port_net(cell, "Q0") else {
             return Err(PackError::Failed(format!(
                 "{kind} `{cell_name}`.Q0 must drive an OBUF/IOBUF/TBUF.I pin"
             )));
         };
-        let users = &nl.nets[q0_net.0 as usize].users;
+        let users = &nl.nets[q0_net].users;
         if users.len() != 1 {
             return Err(PackError::Failed(format!(
                 "{kind} `{cell_name}`.Q0 must have exact fanout 1 to IOB.I (found {} users)",
@@ -495,7 +489,7 @@ pub(super) fn pack_iologic_cell(
             )));
         }
         let u = &users[0];
-        let uk = nl.interner.resolve(nl.cells[u.cell.0 as usize].kind);
+        let uk = nl.cell_kind(u.cell);
         let up = nl.interner.resolve(u.port);
         if !matches!(uk, "OBUF" | "IOBUF" | "TBUF") || up != "I" {
             return Err(PackError::Failed(format!(
@@ -504,17 +498,17 @@ pub(super) fn pack_iologic_cell(
         }
         u.cell
     } else {
-        let Some(d_net) = port_net(nl, cell, "D") else {
+        let Some(d_net) = nl.port_net(cell, "D") else {
             return Err(PackError::Failed(format!(
                 "{kind} `{cell_name}`.D must be driven by an IBUF/IOBUF.O pin"
             )));
         };
-        let Some(drv) = nl.nets[d_net.0 as usize].driver.as_ref() else {
+        let Some(drv) = nl.nets[d_net].driver.as_ref() else {
             return Err(PackError::Failed(format!(
                 "{kind} `{cell_name}`.D has no driver"
             )));
         };
-        let dk = nl.interner.resolve(nl.cells[drv.cell.0 as usize].kind);
+        let dk = nl.cell_kind(drv.cell);
         let dp = nl.interner.resolve(drv.port);
         if !matches!(dk, "IBUF" | "IOBUF") || dp != "O" {
             return Err(PackError::Failed(format!(
@@ -527,7 +521,7 @@ pub(super) fn pack_iologic_cell(
     let Some(&iob_bel) = fixed_bels.get(&iob_cid) else {
         return Err(PackError::Failed(format!(
             "{kind} `{cell_name}` parent IOB `{}` is not constrained to a package pin",
-            nl.cells[iob_cid.0 as usize].hier_name
+            nl.cells[iob_cid].hier_name
         )));
     };
     let Some(coord) = device.bel_coord(iob_bel) else {
@@ -577,14 +571,14 @@ pub(super) fn pack_iologic_cell(
     if let Some((&other_cid, _)) = fixed_bels.iter().find(|&(&cid, &b)| {
         cid != iob_cid && device.bel_coord(b) == Some(coord) && device.bel_name(b) == "IOBB"
     }) {
-        let is_diff_n = nl.cells[other_cid.0 as usize]
+        let is_diff_n = nl.cells[other_cid]
             .params
             .get("DIFF")
             .is_some_and(|v| v == "N");
         if !is_diff_n {
             return Err(PackError::Failed(format!(
                 "{kind} `{cell_name}` at ({},{}) conflicts with non-differential IOBB cell `{}`",
-                coord.x, coord.y, nl.cells[other_cid.0 as usize].hier_name
+                coord.x, coord.y, nl.cells[other_cid].hier_name
             )));
         }
     }
@@ -607,15 +601,13 @@ pub(super) fn pack_iologic_cell(
 
     // Non-GW2A families (e.g. GW1N-9C) expose `DAADJ0`/`DAADJ1` on IOLOGIC BELs;
     // tie them to `$PACKER_GND` / `$PACKER_VCC` (matching nextpnr `pack_iologic.cc:23-34`).
-    if device.bel_pin_wire(primary_bel, "DAADJ0").is_some()
-        && port_net(nl, cell, "DAADJ0").is_none()
+    if device.bel_pin_wire(primary_bel, "DAADJ0").is_some() && nl.port_net(cell, "DAADJ0").is_none()
     {
         let gnd = consts.get_or_create(nl, false)?;
         nl.connect(cell, "DAADJ0", PortDir::Input, gnd)
             .map_err(|e| PackError::Failed(e.to_string()))?;
     }
-    if device.bel_pin_wire(primary_bel, "DAADJ1").is_some()
-        && port_net(nl, cell, "DAADJ1").is_none()
+    if device.bel_pin_wire(primary_bel, "DAADJ1").is_some() && nl.port_net(cell, "DAADJ1").is_none()
     {
         let vcc = consts.get_or_create(nl, true)?;
         nl.connect(cell, "DAADJ1", PortDir::Input, vcc)
@@ -623,13 +615,13 @@ pub(super) fn pack_iologic_cell(
     }
 
     // Create companion IOLOGIC_DUMMY on IOLOGICBO/IOLOGICBI with PCLK, RESET, DDRENABLE, MAIN_CELL.
-    let lsren = nl.cells[cell.0 as usize].params.get("LSREN").cloned();
-    let gsren = nl.cells[cell.0 as usize].params.get("GSREN").cloned();
+    let lsren = nl.cells[cell].params.get("LSREN").cloned();
+    let gsren = nl.cells[cell].params.get("GSREN").cloned();
     let dummy_hier = format!("{cell_name}$aux");
     let dummy_id = nl.add_cell(dummy_hier, "IOLOGIC_DUMMY");
     {
         let mode_key = if is_out { "OUTMODE" } else { "INMODE" };
-        let dummy = &mut nl.cells[dummy_id.0 as usize];
+        let dummy = &mut nl.cells[dummy_id];
         dummy.params.insert(mode_key.into(), "DDRENABLE".into());
         dummy.attrs.insert("IOLOGIC_TYPE".into(), "DUMMY".into());
         dummy.attrs.insert("MAIN_CELL".into(), cell_name.clone());
@@ -641,7 +633,7 @@ pub(super) fn pack_iologic_cell(
         }
     }
     for shared_pin in ["PCLK", "RESET"] {
-        if let Some(nid) = port_net(nl, cell, shared_pin) {
+        if let Some(nid) = nl.port_net(cell, shared_pin) {
             nl.connect(dummy_id, shared_pin, PortDir::Input, nid)
                 .map_err(|e| PackError::Failed(e.to_string()))?;
         }
@@ -660,17 +652,17 @@ pub(super) fn pack_iologic_cell(
                              pin: &str,
                              expected_dqs_ports: &[&str]|
          -> Result<(), PackError> {
-            let Some(nid) = port_net(nl, cell, pin) else {
+            let Some(nid) = nl.port_net(cell, pin) else {
                 return Err(PackError::Failed(format!(
                     "{kind} `{cell_name}`.{pin} must be connected to DQS.{expected_dqs_ports:?}"
                 )));
             };
-            let Some(drv) = nl.nets[nid.0 as usize].driver.as_ref() else {
+            let Some(drv) = nl.nets[nid].driver.as_ref() else {
                 return Err(PackError::Failed(format!(
                     "{kind} `{cell_name}`.{pin} has no driver"
                 )));
             };
-            let dk = nl.interner.resolve(nl.cells[drv.cell.0 as usize].kind);
+            let dk = nl.cell_kind(drv.cell);
             let dp = nl.interner.resolve(drv.port);
             if dk != "DQS" || !expected_dqs_ports.contains(&dp) {
                 return Err(PackError::Failed(format!(
@@ -680,27 +672,27 @@ pub(super) fn pack_iologic_cell(
             let Some(&(dqs_group, dqs_fclk)) = dqs_cell_info.get(&drv.cell) else {
                 return Err(PackError::Failed(format!(
                     "{kind} `{cell_name}`.{pin} driver DQS `{}` has no assigned byte lane",
-                    nl.cells[drv.cell.0 as usize].hier_name
+                    nl.cells[drv.cell].hier_name
                 )));
             };
             if dqs_group != pad_group {
                 return Err(PackError::Failed(format!(
                     "cross-lane DQS violation: {kind} `{cell_name}`.{pin} is on pad lane DQ{pad_group} but driven by DQS{dqs_group} (`{}`)",
-                    nl.cells[drv.cell.0 as usize].hier_name
+                    nl.cells[drv.cell].hier_name
                 )));
             }
             if dqs_fclk != iol_fclk {
                 return Err(PackError::Failed(format!(
                     "{kind} `{cell_name}`.FCLK net `{}` does not match DQS `{}`.FCLK net `{}`",
-                    nl.nets[iol_fclk.0 as usize].hier_name,
-                    nl.cells[drv.cell.0 as usize].hier_name,
-                    nl.nets[dqs_fclk.0 as usize].hier_name
+                    nl.nets[iol_fclk].hier_name,
+                    nl.cells[drv.cell].hier_name,
+                    nl.nets[dqs_fclk].hier_name
                 )));
             }
             Ok(())
         };
         if is_out {
-            let tclk_src = nl.cells[cell.0 as usize]
+            let tclk_src = nl.cells[cell]
                 .params
                 .get("TCLK_SOURCE")
                 .map_or("DQSW0", String::as_str);
@@ -730,14 +722,14 @@ pub(super) fn pack_iologic_cell(
         detach_port_from_routing(nl, cell, "Q0");
         detach_port_from_routing(nl, iob_cid, "I");
 
-        let q1_net = port_net(nl, cell, "Q1");
-        let iob_oen_net = port_net(nl, iob_cid, "OEN");
-        let q1_has_users = q1_net.is_some_and(|n| !nl.nets[n.0 as usize].users.is_empty());
+        let q1_net = nl.port_net(cell, "Q1");
+        let iob_oen_net = nl.port_net(iob_cid, "OEN");
+        let q1_has_users = q1_net.is_some_and(|n| !nl.nets[n].users.is_empty());
 
         if let Some(q1_nid) = q1_net
             && q1_has_users
         {
-            let users = nl.nets[q1_nid.0 as usize].users.clone();
+            let users = nl.nets[q1_nid].users.clone();
             if users.len() != 1 {
                 return Err(PackError::Failed(format!(
                     "{kind} `{cell_name}`.Q1 must have exact fanout 1 to its parent IOB.OEN (found {} users)",
@@ -752,19 +744,16 @@ pub(super) fn pack_iologic_cell(
             } else {
                 // Only allow an exact identity buffer LUT (`F == <pin>`), rejecting inverters
                 // or non-identity logic so polarity inversions are never silently discarded.
-                let uk = nl
-                    .interner
-                    .resolve(nl.cells[u.cell.0 as usize].kind)
-                    .to_owned();
+                let uk = nl.interner.resolve(nl.cells[u.cell].kind).to_owned();
                 let is_id_buf = lut_pin_index(&uk, &up).is_some_and(|pin_idx| {
-                    nl.cells[u.cell.0 as usize]
+                    nl.cells[u.cell]
                         .params
                         .get("INIT")
                         .is_some_and(|init| lut_is_identity_of(&uk, init, pin_idx))
                 });
-                let buf_f = is_id_buf.then(|| port_net(nl, u.cell, "F")).flatten();
+                let buf_f = is_id_buf.then(|| nl.port_net(u.cell, "F")).flatten();
                 let drives_iob_oen = buf_f.is_some_and(|f_nid| {
-                    let fu = &nl.nets[f_nid.0 as usize].users;
+                    let fu = &nl.nets[f_nid].users;
                     fu.len() == 1
                         && fu[0].cell == iob_cid
                         && nl.interner.resolve(fu[0].port) == "OEN"
@@ -773,7 +762,7 @@ pub(super) fn pack_iologic_cell(
                     if fixed_bels.contains_key(&u.cell) {
                         return Err(PackError::Failed(format!(
                             "{kind} `{cell_name}`.Q1 OEN buffer LUT `{}` is locked by INS_LOC and cannot be absorbed",
-                            nl.cells[u.cell.0 as usize].hier_name
+                            nl.cells[u.cell].hier_name
                         )));
                     }
                     detach_port_from_routing(nl, cell, "Q1");
@@ -792,11 +781,11 @@ pub(super) fn pack_iologic_cell(
                 detach_port_from_routing(nl, cell, "Q1");
             }
             // Never silently detach an independent fabric OEN when Q1 is not driving it.
-            let iob_kind = nl.interner.resolve(nl.cells[iob_cid.0 as usize].kind);
+            let iob_kind = nl.cell_kind(iob_cid);
             if matches!(iob_kind, "IOBUF" | "TBUF") && iob_oen_net.is_some() {
                 return Err(PackError::Failed(format!(
                     "{iob_kind} `{}` co-located with {kind} `{cell_name}` has an independent OEN net not driven by {kind}.Q1",
-                    nl.cells[iob_cid.0 as usize].hier_name
+                    nl.cells[iob_cid].hier_name
                 )));
             }
         }
@@ -820,7 +809,7 @@ pub(super) fn pack_iologic_cell(
             let new_name = format!("Q{}", bit + offset);
             let new_sym = nl.interner.intern(&new_name);
             let mut remapped_net = None;
-            for p in &mut nl.cells[cell.0 as usize].ports {
+            for p in &mut nl.cells[cell].ports {
                 if nl.interner.resolve(p.port) == old_name {
                     p.port = new_sym;
                     if let Signal::Net(nid) = p.signal {
@@ -829,7 +818,7 @@ pub(super) fn pack_iologic_cell(
                 }
             }
             if let Some(nid) = remapped_net
-                && let Some(drv) = nl.nets[nid.0 as usize].driver.as_mut()
+                && let Some(drv) = nl.nets[nid].driver.as_mut()
                 && drv.cell == cell
             {
                 drv.port = new_sym;
@@ -966,12 +955,9 @@ pub(super) fn is_true_lvds_io_type(io_type: &str) -> bool {
 /// Pack a Gowin internal oscillator (`OSC`/`OSCZ`/`OSCH`/`OSCF`/`OSCW`/`OSCO`/`OSCA`):
 /// normalize `FREQ_DIV` to a binary string and reject odd divisors (required by `gowin_pack`).
 pub(super) fn pack_osc_cell(nl: &mut Netlist, cell: CellId) -> Result<(), PackError> {
-    let cell_name = nl.cells[cell.0 as usize].hier_name.clone();
-    let kind = nl
-        .interner
-        .resolve(nl.cells[cell.0 as usize].kind)
-        .to_owned();
-    if let Some(raw) = nl.cells[cell.0 as usize].params.get("FREQ_DIV").cloned() {
+    let cell_name = nl.cells[cell].hier_name.clone();
+    let kind = nl.interner.resolve(nl.cells[cell].kind).to_owned();
+    if let Some(raw) = nl.cells[cell].params.get("FREQ_DIV").cloned() {
         let is_bin = !raw.is_empty() && raw.bytes().all(|b| b == b'0' || b == b'1');
         let val = if is_bin {
             u64::from_str_radix(&raw, 2).ok()
@@ -989,7 +975,7 @@ pub(super) fn pack_osc_cell(nl: &mut Netlist, cell: CellId) -> Result<(), PackEr
             )));
         }
         if !is_bin {
-            nl.cells[cell.0 as usize]
+            nl.cells[cell]
                 .params
                 .insert("FREQ_DIV".into(), format!("{val:032b}"));
         }

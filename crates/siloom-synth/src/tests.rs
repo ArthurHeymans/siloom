@@ -19,9 +19,7 @@ fn design(n: usize) -> (Netlist, Vec<NetId>) {
 fn lut(nl: &mut Netlist, name: &str, pins: &[NetId], init: &str) -> (CellId, NetId) {
     let n = pins.len();
     let cell = nl.add_cell(name, &format!("LUT{n}"));
-    nl.cells[cell.0 as usize]
-        .params
-        .insert("INIT".into(), init.into());
+    nl.cells[cell].params.insert("INIT".into(), init.into());
     for (i, &net) in pins.iter().enumerate() {
         nl.connect(cell, &format!("I{i}"), PortDir::Input, net)
             .unwrap();
@@ -36,10 +34,10 @@ fn compare(a: &Netlist, b: &Netlist) -> EquivalenceResult {
 }
 
 fn lut_depth(nl: &Netlist, output: NetId) -> usize {
-    let Some(driver) = &nl.nets[output.0 as usize].driver else {
+    let Some(driver) = &nl.nets[output].driver else {
         return 0;
     };
-    let cell = &nl.cells[driver.cell.0 as usize];
+    let cell = &nl.cells[driver.cell];
     1 + cell
         .ports
         .iter()
@@ -136,7 +134,7 @@ mod physical {
         } else {
             ("INIT", "F")
         };
-        nl.cells[lut.0 as usize]
+        nl.cells[lut]
             .params
             .insert(init_key.into(), format!("0x{init:x}"));
         for (i, net) in std::iter::once(late)
@@ -241,7 +239,7 @@ mod physical {
                 (650, 450)
             );
             let nl = &packed.netlist;
-            let cell = &nl.cells[lut.0 as usize];
+            let cell = &nl.cells[lut];
             assert_eq!(
                 cell.params[init_key],
                 format!("{expected:0width$b}", width = 1 << n)
@@ -249,11 +247,7 @@ mod physical {
             assert_eq!(cell.ports[0].signal, Signal::Net(early));
             assert_eq!(cell.ports[1].signal, Signal::Net(late));
             for (net, pin) in [(early, "I0"), (late, "I1")] {
-                let user = nl.nets[net.0 as usize]
-                    .users
-                    .iter()
-                    .find(|u| u.cell == lut)
-                    .unwrap();
+                let user = nl.nets[net].users.iter().find(|u| u.cell == lut).unwrap();
                 assert_eq!(nl.interner.resolve(user.port), pin);
             }
             assert_eq!(packed.pin_map, pin_map);
@@ -418,8 +412,8 @@ mod physical {
         );
 
         let original = nl.clone();
-        let nc_l1_before = original.cells[nc_l1_id.0 as usize].clone();
-        let nc_out_before = original.cells[nc_out_id.0 as usize].clone();
+        let nc_l1_before = original.cells[nc_l1_id].clone();
+        let nc_out_before = original.cells[nc_out_id].clone();
 
         let changed = PhysicalLutRemapper::default()
             .remap_critical_cones(&mut nl, &before_report)
@@ -521,12 +515,10 @@ mod physical {
 
         let mut nl = Netlist::new("routed_pin_swap");
         let clk_gen = nl.add_cell("clk_gen", "LUT4");
-        nl.cells[clk_gen.0 as usize]
+        nl.cells[clk_gen]
             .params
             .insert("INIT".into(), "0xffff".into());
-        nl.cells[clk_gen.0 as usize]
-            .attrs
-            .insert("keep".into(), "1".into());
+        nl.cells[clk_gen].attrs.insert("keep".into(), "1".into());
         let clk = nl.add_net("clk");
         for p in ["I0", "I1", "I2", "I3"] {
             nl.connect_signal(clk_gen, p, PortDir::Input, Signal::Const(ConstBit::Zero))
@@ -617,7 +609,7 @@ mod physical {
         );
 
         // Late-arriving far net `q_0` must now be assigned to fastest LUT pin `I3`.
-        let i3_sig = packed.netlist.cells[lut_id.0 as usize]
+        let i3_sig = packed.netlist.cells[lut_id]
             .ports
             .iter()
             .find(|p| packed.netlist.interner.resolve(p.port) == "I3")
@@ -660,14 +652,12 @@ mod physical {
         let b = amb.add_net("b");
         let out = amb.add_net("out");
         let l_amb = amb.add_cell("l", "LUT4");
-        amb.cells[l_amb.0 as usize]
-            .params
-            .insert("INIT".into(), "1010".into());
+        amb.cells[l_amb].params.insert("INIT".into(), "1010".into());
         amb.connect(l_amb, "I2", PortDir::Input, a).unwrap();
         amb.connect(l_amb, "I3", PortDir::Input, b).unwrap();
         amb.connect(l_amb, "F", PortDir::Output, out).unwrap();
         let lib = TechLibrary::generic();
-        assert!(crate::cone::parse_lut_partial(&amb, &amb.cells[l_amb.0 as usize], &lib).is_err());
+        assert!(crate::cone::parse_lut_partial(&amb, &amb.cells[l_amb], &lib).is_err());
 
         // Real packer-promoted LUT2 (F = I2 & !I3) -> LUT4 with disconnected I0/I1:
         // truth table is independent of I0/I1: bits 4..7 = 1 (`0000_0000_1111_0000`).
@@ -679,7 +669,7 @@ mod physical {
         let d_far = nl.add_cell("d_far", "DFF");
         let d_near = nl.add_cell("d_near", "DFF");
         let lut = nl.add_cell("lut", "LUT4");
-        nl.cells[lut.0 as usize]
+        nl.cells[lut]
             .params
             .insert("INIT".into(), "0000000011110000".into());
         nl.connect(d_far, "Q", PortDir::Output, n_far).unwrap();
@@ -711,17 +701,14 @@ mod physical {
         assert_eq!(swaps, 1);
         // Late net `n_far` must move onto fastest pin `I3`, and INIT must permute
         // `I2 & !I3` -> `!I2 & I3` (bits 8..11 = 1 -> `0000111100000000`).
-        let i3 = packed.netlist.cells[lut.0 as usize]
+        let i3 = packed.netlist.cells[lut]
             .ports
             .iter()
             .find(|p| packed.netlist.interner.resolve(p.port) == "I3")
             .unwrap()
             .signal;
         assert_eq!(i3, Signal::Net(n_far));
-        assert_eq!(
-            packed.netlist.cells[lut.0 as usize].params["INIT"],
-            "0000111100000000"
-        );
+        assert_eq!(packed.netlist.cells[lut].params["INIT"], "0000111100000000");
     }
 }
 
@@ -730,7 +717,7 @@ fn mapper_absorbs_the_late_input_into_the_output_lut() {
     use std::collections::BTreeMap;
 
     fn arrival(nl: &Netlist, net: NetId, late: NetId) -> i32 {
-        match &nl.nets[net.0 as usize].driver {
+        match &nl.nets[net].driver {
             None => {
                 if net == late {
                     900
@@ -739,7 +726,7 @@ fn mapper_absorbs_the_late_input_into_the_output_lut() {
                 }
             }
             Some(driver) => {
-                100 + nl.cells[driver.cell.0 as usize]
+                100 + nl.cells[driver.cell]
                     .ports
                     .iter()
                     .filter_map(|pin| match (pin.dir, pin.signal) {
@@ -849,7 +836,7 @@ fn cut_mapper_collapses_cascades_to_minimum_depth_and_keeps_family_ports() {
     assert_eq!((original.cells.len(), lut_depth(&original, y)), (5, 5));
     assert_eq!((nl.cells.len(), lut_depth(&nl, y)), (2, 2));
     assert_eq!(compare(&original, &nl), EquivalenceResult::Verified);
-    let root = &nl.nets[y.0 as usize].driver.as_ref().unwrap();
+    let root = &nl.nets[y].driver.as_ref().unwrap();
     assert_eq!(nl.interner.resolve(root.port), "F");
 }
 
@@ -860,14 +847,14 @@ fn cuts_cross_lut_port_conventions_and_reuse_a_boundary_driver() {
     let (_, shared) = lut(&mut nl, "shared", &[tmp, x[2]], "1000");
     let (out, y) = lut(&mut nl, "out", &[shared, x[3], x[4], x[5]], "0x8000");
     let o = nl.interner.intern("O");
-    nl.cells[out.0 as usize].ports.last_mut().unwrap().port = o;
-    nl.nets[y.0 as usize].driver.as_mut().unwrap().port = o;
+    nl.cells[out].ports.last_mut().unwrap().port = o;
+    nl.nets[y].driver.as_mut().unwrap().port = o;
     port(&mut nl, "y", PortDir::Output, &[shared, y]);
     let original = nl.clone();
     AigLutMapper::default().run(&mut nl).unwrap();
     assert_eq!(nl.cells.len(), 2);
-    assert_eq!(nl.nets[y.0 as usize].driver.as_ref().unwrap().port, o);
-    assert_eq!(nl.nets[shared.0 as usize].users.len(), 1);
+    assert_eq!(nl.nets[y].driver.as_ref().unwrap().port, o);
+    assert_eq!(nl.nets[shared].users.len(), 1);
     assert_eq!(compare(&original, &nl), EquivalenceResult::Verified);
 }
 
@@ -922,7 +909,7 @@ fn custom_fixed_arity_lut_retains_primitive_and_init_convention() {
         nl.connect_signal(sb, pin, PortDir::Input, Signal::Const(ConstBit::Zero))
             .unwrap();
     }
-    nl.cells[sb.0 as usize]
+    nl.cells[sb]
         .params
         .insert("LUT_INIT".into(), "16'h5555".into());
     port(&mut nl, "y", PortDir::Output, &[y]);
@@ -955,9 +942,7 @@ fn mapper_preserves_fixed_cells_and_provenance_oracle_checks_flop_inputs() {
     nl.connect(ff, "D", PortDir::Input, d).unwrap();
     nl.connect(ff, "CLK", PortDir::Input, x[1]).unwrap();
     nl.connect(ff, "Q", PortDir::Output, q).unwrap();
-    nl.cells[ff.0 as usize]
-        .attrs
-        .insert("keep".into(), "1".into());
+    nl.cells[ff].attrs.insert("keep".into(), "1".into());
     let (_, y) = lut(&mut nl, "y", &[q, x[2]], "0110");
     let ob = nl.add_cell("obuf", "OBUF");
     let pad = nl.add_net("pad");
@@ -972,7 +957,7 @@ fn mapper_preserves_fixed_cells_and_provenance_oracle_checks_flop_inputs() {
     AigLutMapper::default().run(&mut nl).unwrap();
     assert_eq!(compare(&expected, &nl), EquivalenceResult::Verified);
     for &id in &[ff, ib, ob] {
-        let mut original = expected.cells[id.0 as usize].clone();
+        let mut original = expected.cells[id].clone();
         let after = nl
             .cells
             .iter()
@@ -982,15 +967,13 @@ fn mapper_preserves_fixed_cells_and_provenance_oracle_checks_flop_inputs() {
         assert_eq!(&original, after);
     }
     let flop = nl.cells.iter().find(|c| c.hier_name == "ff").unwrap().id;
-    let root = nl.nets[d.0 as usize].driver.as_ref().unwrap().cell;
+    let root = nl.nets[d].driver.as_ref().unwrap().cell;
     assert_eq!(
         nl.provenance.cell_spans(flop),
         nl.provenance.cell_spans(root)
     );
     assert_eq!(nl.provenance.cell_spans(root), nl.provenance.net_spans(d));
-    nl.cells[root.0 as usize]
-        .params
-        .insert("INIT".into(), "01".into());
+    nl.cells[root].params.insert("INIT".into(), "01".into());
     assert!(
         matches!(compare(&expected, &nl), EquivalenceResult::Counterexample(details) if details.contains("ff.D differs"))
     );
@@ -1005,16 +988,14 @@ fn unknown_cells_are_fixed_by_mapper_and_not_verified_by_oracle() {
     let out_net = nl.add_net("opaque.out");
     nl.connect(opaque, "IN", PortDir::Input, in_net).unwrap();
     nl.connect(opaque, "OUT", PortDir::Output, out_net).unwrap();
-    nl.cells[opaque.0 as usize]
-        .params
-        .insert("mode".into(), "2".into());
+    nl.cells[opaque].params.insert("mode".into(), "2".into());
     let (_, y) = lut(&mut nl, "y", &[out_net], "01");
     port(&mut nl, "y", PortDir::Output, &[y]);
-    let mut fixed = nl.cells[opaque.0 as usize].clone();
+    let mut fixed = nl.cells[opaque].clone();
     AigLutMapper::default().run(&mut nl).unwrap();
     fixed.id = CellId(0);
     assert_eq!(nl.cells[0], fixed);
-    assert!(nl.nets[in_net.0 as usize].driver.is_some());
+    assert!(nl.nets[in_net].driver.is_some());
     assert!(
         matches!(compare(&nl, &nl), EquivalenceResult::NotVerified(reason) if reason.contains("UNKNOWN"))
     );
@@ -1219,10 +1200,10 @@ fn recover_area_caps_per_po_required_time_with_deep_unrelated_po() {
         _ => panic!("fast_y must be a net"),
     };
     fn lut_depth(nl: &Netlist, net: NetId) -> usize {
-        let Some(drv) = &nl.nets[net.0 as usize].driver else {
+        let Some(drv) = &nl.nets[net].driver else {
             return 0;
         };
-        let cell = &nl.cells[drv.cell.0 as usize];
+        let cell = &nl.cells[drv.cell];
         if !nl.interner.resolve(cell.kind).starts_with("LUT") {
             return 0;
         }

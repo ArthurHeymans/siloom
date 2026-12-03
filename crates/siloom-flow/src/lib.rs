@@ -225,7 +225,7 @@ fn incremental_timing_repair(
             .net_criticality
             .iter()
             .filter_map(|(&nid, &c)| {
-                let fanout = packed.netlist.nets[nid.0 as usize].users.len();
+                let fanout = packed.netlist.nets[nid].users.len();
                 (c >= CRIT_THRESHOLD && fanout <= MAX_REPAIR_FANOUT).then_some((c, nid))
             })
             .collect();

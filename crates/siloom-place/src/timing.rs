@@ -119,12 +119,9 @@ impl PlacementTiming {
 
         for net in &nl.nets {
             let ni = net.id.0 as usize;
-            let drv_kind = net
-                .driver
-                .as_ref()
-                .map(|d| nl.interner.resolve(nl.cells[d.cell.0 as usize].kind));
+            let drv_kind = net.driver.as_ref().map(|d| nl.cell_kind(d.cell));
             if let Some(drv) = &net.driver {
-                let dcell = &nl.cells[drv.cell.0 as usize];
+                let dcell = &nl.cells[drv.cell];
                 let dkind = nl.interner.resolve(dcell.kind);
                 let out_port = nl.interner.resolve(drv.port);
                 net_drv_cell[ni] = Some(drv.cell);
@@ -154,10 +151,9 @@ impl PlacementTiming {
                                 continue;
                             }
                             let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
-                            let in_drv_ref = nl.nets[in_nid.0 as usize].driver.as_ref();
+                            let in_drv_ref = nl.nets[in_nid].driver.as_ref();
                             let in_drv = in_drv_ref.map(|d| d.cell);
-                            let in_drv_kind = in_drv_ref
-                                .map(|d| nl.interner.resolve(nl.cells[d.cell.0 as usize].kind));
+                            let in_drv_kind = in_drv_ref.map(|d| nl.cell_kind(d.cell));
                             let dedicated = arch.is_dedicated_wire(in_drv_kind, dkind, in_port);
                             comb_fanin[ni].push(CombFanin {
                                 in_net: in_nid,
@@ -179,7 +175,7 @@ impl PlacementTiming {
                 }
             }
             for u in &net.users {
-                let ucell = &nl.cells[u.cell.0 as usize];
+                let ucell = &nl.cells[u.cell];
                 let ukind = nl.interner.resolve(ucell.kind);
                 let uport = nl.interner.resolve(u.port);
                 if arch.is_clock_port(ukind, uport) {

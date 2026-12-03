@@ -76,7 +76,7 @@ fn timing_report_handles_mixed_io_reg_launch_and_unconstrained_endpoints() {
 
     let mut nl = Netlist::new("mixed_launch");
     let clk_net = nl.add_net("clk");
-    nl.nets[clk_net.0 as usize].is_clock = true;
+    nl.nets[clk_net].is_clock = true;
     nl.top_ports.push(TopPort {
         name: "clk".to_owned(),
         dir: PortDir::Input,
@@ -158,7 +158,7 @@ fn timing_report_fallback_without_reg_to_reg_matches_wns() {
 
     let mut nl = Netlist::new("io_only_launch");
     let clk_net = nl.add_net("clk");
-    nl.nets[clk_net.0 as usize].is_clock = true;
+    nl.nets[clk_net].is_clock = true;
     nl.top_ports.push(TopPort {
         name: "clk".to_owned(),
         dir: PortDir::Input,
@@ -332,7 +332,7 @@ fn congestion_map_counts_both_pip_endpoints_direct_links_and_excludes_clock_pips
     nl.connect(c2, "D", PortDir::Input, n_fabric).unwrap();
 
     let n_clk = nl.add_net("clk");
-    nl.nets[n_clk.0 as usize].is_clock = true;
+    nl.nets[n_clk].is_clock = true;
     nl.connect(c3, "O", PortDir::Output, n_clk).unwrap();
     nl.connect(c2, "CLK", PortDir::Input, n_clk).unwrap();
 
@@ -647,7 +647,7 @@ fn html_report_is_self_contained_xss_safe_and_uses_strict_csp_hashes() {
 
     let mut nl = Netlist::new("</script><script>alert(1)</script>");
     let clk_net = nl.add_net("clk");
-    nl.nets[clk_net.0 as usize].is_clock = true;
+    nl.nets[clk_net].is_clock = true;
     nl.top_ports.push(TopPort {
         name: "clk".to_owned(),
         dir: PortDir::Input,

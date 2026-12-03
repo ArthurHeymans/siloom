@@ -391,7 +391,7 @@ fn steering_excludes_globals_and_preserves_fractional_criticality() {
     let constant = nl.add_net("constant");
     let clock = nl.add_net("implicit_clock");
     let explicit_clock = nl.add_net("explicit_clock");
-    nl.nets[explicit_clock.0 as usize].is_clock = true;
+    nl.nets[explicit_clock].is_clock = true;
     let source = nl.add_cell("source", "LUT4");
     let vcc = nl.add_cell("vcc", "VCC");
     for (net, driver, port) in [
