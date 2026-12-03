@@ -39,7 +39,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
     }
     let bsram_states: FxHashSet<svlang::netlist::StateId> = bsram_plans
         .iter()
-        .flat_map(|p| p.reads.iter().map(|r| r.state_id))
+        .flat_map(|p| p.reads.iter().filter_map(|r| r.state_id))
         .collect();
     let bsram_mem_reads: FxHashSet<ValueId> = bsram_plans
         .iter()
@@ -52,6 +52,23 @@ pub(crate) fn lower_sv_netlist_with_elab(
         opts.target.max_dsp_mult9x9,
         opts.target.max_dsp_mult18x18,
     )?;
+    let mut bsram_mem_read_nets: FxHashMap<ValueId, Vec<Signal>> = FxHashMap::default();
+    for plan in &bsram_plans {
+        for (ri, rp) in plan.reads.iter().enumerate() {
+            if rp.state_id.is_none() {
+                let w = sv.values[rp.mem_read_vid.0 as usize].width as usize;
+                let mut nets = Vec::with_capacity(w);
+                for bit in 0..w {
+                    let nid = b.nl.add_net(format!(
+                        "{}$m{}$bsram_r{ri}_do[{bit}]",
+                        plan.mem_name, plan.mem_id.0
+                    ));
+                    nets.push(Signal::Net(nid));
+                }
+                bsram_mem_read_nets.insert(rp.mem_read_vid, nets);
+            }
+        }
+    }
 
     // Pre-allocate output nets for inferred `RAM16SDP4` async read ports so
     // Step 3 (`ValueKind::MemRead`) can wire consumers before Step 4d emits cells.
@@ -196,6 +213,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
         &ram16_plans,
         &bsram_states,
         &dff_ctrls,
+        opts.target.extended_dffs,
     );
 
     // 1. Pre-allocate top-level input port nets (and optional IBUF cells).
@@ -311,7 +329,8 @@ pub(crate) fn lower_sv_netlist_with_elab(
             continue;
         }
         if let Some(clk) = &st.clock {
-            mark_root(clk.signal);
+            let (clk_vid, _) = dff_opt::unwrap_clock_spec(sv, *clk, opts.target.extended_dffs);
+            mark_root(clk_vid);
         }
         if let Some(arst) = &st.async_reset {
             mark_root(arst.signal);
@@ -393,6 +412,18 @@ pub(crate) fn lower_sv_netlist_with_elab(
             }
         }
     }
+    let is_bsram_oob_mux = |vid: ValueId| -> bool {
+        matches!(
+            &sv.values[vid.0 as usize].kind,
+            ValueKind::Op { op: NetOp::Mux, args }
+                if args.len() == 3
+                    && bsram_mem_read_nets.contains_key(&args[1])
+                    && matches!(
+                        &sv.values[args[2].0 as usize].kind,
+                        ValueKind::Const(cv) if (0..cv.w).all(|i| cv.bit_state(i) == BitState::X)
+                    )
+        )
+    };
     let mut absorbed_mux = vec![false; sv.values.len()];
     for (vi, v) in sv.values.iter().enumerate() {
         if !live_val[vi] {
@@ -407,6 +438,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
             let f_idx = args[2].0 as usize;
             if live_val[f_idx]
                 && val_uses[f_idx] == 1
+                && !is_bsram_oob_mux(args[2])
                 && matches!(sv.values[f_idx].kind, ValueKind::Op { op: NetOp::Mux, .. })
             {
                 absorbed_mux[f_idx] = true;
@@ -439,7 +471,16 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 b.lower_mux_chain(sv, vid, &absorbed_mux, &val_bits)?
             }
             ValueKind::Op { op, args } => {
-                if args.len() == 2
+                if *op == NetOp::Mux
+                    && args.len() == 3
+                    && bsram_mem_read_nets.contains_key(&args[1])
+                    && matches!(
+                        &sv.values[args[2].0 as usize].kind,
+                        ValueKind::Const(cv) if (0..cv.w).all(|i| cv.bit_state(i) == BitState::X)
+                    )
+                {
+                    val_bits[args[1].0 as usize].clone()
+                } else if args.len() == 2
                     && let Some(const_res) = try_fold_affine_cmp(sv, op, args[0], args[1])
                 {
                     vec![Signal::Const(if const_res {
@@ -463,7 +504,9 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 }
             }
             ValueKind::MemRead { .. } => {
-                if bsram_mem_reads.contains(&vid) {
+                if let Some(nets) = bsram_mem_read_nets.get(&vid) {
+                    nets.clone()
+                } else if bsram_mem_reads.contains(&vid) {
                     vec![Signal::Const(ConstBit::Zero); v.width as usize]
                 } else if let Some(bits) = ram16_read_bits.get(&vid) {
                     bits.clone()
@@ -500,11 +543,12 @@ pub(crate) fn lower_sv_netlist_with_elab(
             continue;
         }
         let clk_spec = st.clock.expect("validated above");
-        let clk_sig = val_bits[clk_spec.signal.0 as usize][0];
+        let (clk_vid, negedge) =
+            dff_opt::unwrap_clock_spec(sv, clk_spec, opts.target.extended_dffs);
+        let clk_sig = val_bits[clk_vid.0 as usize][0];
         if let Signal::Net(cn) = clk_sig {
             b.nl.nets[cn].is_clock = true;
         }
-        let negedge = clk_spec.edge == Edge::Negedge;
         let ctrl = dff_ctrls[si].as_ref();
         let next_vid = ctrl.map_or(st.next, |c| c.data);
         let next_bits = &val_bits[next_vid.0 as usize];
@@ -793,8 +837,25 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 Some((s, true)) => val_bits[s.0 as usize][0],
                 Some((s, false)) => b.not1(val_bits[s.0 as usize][0])?,
             };
-            let rd_addr = &val_bits[rp.rd_addr.0 as usize];
-            let q_bits = &state_q[rp.state_id.0 as usize];
+            let rd_addr_raw = &val_bits[rp.rd_addr.0 as usize];
+            let rd_addr_inv: Vec<Signal> = if rp.rd_addr_invert {
+                let mut inv = Vec::with_capacity(rd_addr_raw.len());
+                for &sig in rd_addr_raw {
+                    inv.push(b.not1(sig)?);
+                }
+                inv
+            } else {
+                Vec::new()
+            };
+            let rd_addr = if rp.rd_addr_invert {
+                &rd_addr_inv
+            } else {
+                rd_addr_raw
+            };
+            let q_bits = match rp.state_id {
+                Some(sid) => &state_q[sid.0 as usize],
+                None => &bsram_mem_read_nets[&rp.mem_read_vid],
+            };
 
             for (si, slice) in plan.slices.iter().enumerate() {
                 let cname = match (plan.reads.len() == 1, plan.slices.len() == 1) {

@@ -82,6 +82,33 @@ pub(crate) fn extract_dff_ctrl(sv: &SvNetlist, sid: StateId) -> ExtractedDffCtrl
     }
 }
 
+/// Unwrap 1-bit clock inverters (`~clk` / `!clk`) into a negated clock edge when
+/// the target supports native falling-edge DFF primitives (`extended_dffs`).
+pub(crate) fn unwrap_clock_spec(
+    sv: &SvNetlist,
+    clk: svlang::netlist::ClockSpec,
+    extended_dffs: bool,
+) -> (ValueId, bool) {
+    let mut sig = clk.signal;
+    let mut negedge = clk.edge == svlang::netlist::Edge::Negedge;
+    if !extended_dffs {
+        return (sig, negedge);
+    }
+    for _ in 0..8 {
+        match &sv.values[sig.0 as usize].kind {
+            ValueKind::Op {
+                op: NetOp::Not | NetOp::LogNot,
+                args,
+            } if args.len() == 1 && sv.values[args[0].0 as usize].width == 1 => {
+                sig = args[0];
+                negedge = !negedge;
+            }
+            _ => break,
+        }
+    }
+    (sig, negedge)
+}
+
 /// Backward reachability from primary outputs, black-box inputs, and BSRAM ports.
 /// Returns `(live_values, live_states)` so dead registers and peeled muxes are
 /// never bit-blasted into LUTs or DFFs.
@@ -95,6 +122,7 @@ pub(crate) fn compute_liveness(
     ram16_plans: &[InferredRam16],
     bsram_states: &FxHashSet<StateId>,
     dff_ctrls: &[Option<ExtractedDffCtrl>],
+    extended_dffs: bool,
 ) -> (Vec<bool>, Vec<bool>) {
     let mut live_val = vec![false; sv.values.len()];
     let mut live_state = vec![false; sv.states.len()];
@@ -128,6 +156,19 @@ pub(crate) fn compute_liveness(
             }
         }
     }
+    let bsram_mem_reads: FxHashSet<ValueId> = bsram_plans
+        .iter()
+        .flat_map(|p| p.reads.iter().map(|r| r.mem_read_vid))
+        .collect();
+    let bsram_reg_addr_reads: FxHashSet<ValueId> = bsram_plans
+        .iter()
+        .flat_map(|p| {
+            p.reads
+                .iter()
+                .filter(|r| r.state_id.is_none())
+                .map(|r| r.mem_read_vid)
+        })
+        .collect();
     for plan in bsram_plans {
         if let Some(wp) = plan.write {
             enqueue(wp.wr_clk, &mut live_val, &mut q);
@@ -136,7 +177,9 @@ pub(crate) fn compute_liveness(
             enqueue(wp.wr_data, &mut live_val, &mut q);
         }
         for rp in &plan.reads {
-            live_state[rp.state_id.0 as usize] = true;
+            if let Some(sid) = rp.state_id {
+                live_state[sid.0 as usize] = true;
+            }
             enqueue(rp.rd_clk, &mut live_val, &mut q);
             enqueue(rp.rd_addr, &mut live_val, &mut q);
             if let Some((en_vid, _)) = rp.rd_en {
@@ -158,7 +201,17 @@ pub(crate) fn compute_liveness(
     while let Some(vid) = q.pop_front() {
         match &sv.values[vid.0 as usize].kind {
             ValueKind::Op { op, args } => {
-                if args.len() == 2 && crate::try_fold_affine_cmp(sv, op, args[0], args[1]).is_some()
+                if *op == NetOp::Mux
+                    && args.len() == 3
+                    && bsram_reg_addr_reads.contains(&args[1])
+                    && matches!(
+                        &sv.values[args[2].0 as usize].kind,
+                        ValueKind::Const(cv) if (0..cv.w).all(|i| cv.bit_state(i) == svlang::BitState::X)
+                    )
+                {
+                    enqueue(args[1], &mut live_val, &mut q);
+                } else if args.len() == 2
+                    && crate::try_fold_affine_cmp(sv, op, args[0], args[1]).is_some()
                 {
                     // Constant-folded comparison needs no operands.
                 } else if let Some((idx_vid, _, _)) = crate::effective_shift_affine(sv, op, args) {
@@ -171,7 +224,9 @@ pub(crate) fn compute_liveness(
                 }
             }
             ValueKind::MemRead { addr, .. } => {
-                enqueue(*addr, &mut live_val, &mut q);
+                if !bsram_mem_reads.contains(&vid) {
+                    enqueue(*addr, &mut live_val, &mut q);
+                }
             }
             ValueKind::StateOut(sid) => {
                 let si = sid.0 as usize;
@@ -179,7 +234,8 @@ pub(crate) fn compute_liveness(
                     live_state[si] = true;
                     let st = &sv.states[si];
                     if let Some(c) = st.clock {
-                        enqueue(c.signal, &mut live_val, &mut q);
+                        let (clk_vid, _) = unwrap_clock_spec(sv, c, extended_dffs);
+                        enqueue(clk_vid, &mut live_val, &mut q);
                     }
                     if let Some(ar) = st.async_reset {
                         enqueue(ar.signal, &mut live_val, &mut q);
