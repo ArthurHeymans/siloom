@@ -113,49 +113,115 @@ pub(super) fn lock_dll_for_dqs_lanes(
     if dll_bels.is_empty() {
         return Ok(());
     }
+    let bottom_y = dll_bels.iter().map(|&(_, c)| c.y).max().unwrap_or(0);
+    let bottom_right_dll = dll_bels
+        .iter()
+        .copied()
+        .filter(|&(_, c)| c.y == bottom_y && bottom_y > 0)
+        .max_by_key(|&(b, c)| (c.x, b.0))
+        .map(|(b, _)| b);
+
     for (&dll_cid, dqs_coords) in dll_to_dqs_coords {
-        let mut chosen: Option<BelId> = None;
-        for &dc in dqs_coords {
-            let best = dll_bels
-                .iter()
-                .min_by_key(|&&(b, c)| {
-                    let dist = c.x.abs_diff(dc.x) as u32 + c.y.abs_diff(dc.y) as u32;
-                    (dist, c.y, c.x, b.0)
-                })
-                .map(|&(b, _)| b)
-                .expect("dll_bels non-empty");
-            if let Some(prev) = chosen {
-                if prev != best {
-                    return Err(PackError::Failed(format!(
-                        "DLL `{}` drives DQS lanes belonging to different DLL corners ({:?} vs {:?})",
-                        nl.cells[dll_cid].hier_name,
-                        device.bel_coord(prev),
-                        device.bel_coord(best)
-                    )));
-                }
-            } else {
-                chosen = Some(best);
-            }
+        if dqs_coords.is_empty() {
+            continue;
         }
-        if let Some(target_bel) = chosen {
-            if let Some(&existing) = fixed_bels.get(&dll_cid) {
-                if existing != target_bel {
-                    return Err(PackError::Failed(format!(
-                        "DLL `{}` locked to {:?}, which contradicts its DQS lane corner {:?}",
-                        nl.cells[dll_cid].hier_name,
-                        device.bel_coord(existing),
-                        device.bel_coord(target_bel)
-                    )));
-                }
-            } else if fixed_bels.values().any(|&b| b == target_bel) {
+        // All DQS lanes driven by a single DLL must lie on the same chip edge
+        // (same row `y` or same column `x`); reject perpendicular edges (e.g. left + top)
+        // even when they share a nearest corner.
+        let first = dqs_coords[0];
+        let same_row = dqs_coords.iter().all(|c| c.y == first.y);
+        let same_col = dqs_coords.iter().all(|c| c.x == first.x);
+        if !(same_row || same_col) {
+            return Err(PackError::Failed(format!(
+                "DLL `{}` drives DQS lanes on different chip edges / different DLL corners (first at ({},{}))",
+                nl.cells[dll_cid].hier_name, first.x, first.y
+            )));
+        }
+        // Compute the legal DLL candidate set for each DQS lane and intersect them.
+        // - Every DQS lane requires a corner DLL on the SAME chip edge (same `y` or same `x`).
+        // - On GW2A-18C's verified bottom edge (`y == bottom_y > 0`), the bottom-right corner
+        //   DLL (`R55C56`) legally drives both halves via the left-half DLLSTEP bridge, so a
+        //   bottom-edge lane accepts both its nearest bottom-edge corner and `bottom_right_dll`.
+        // - Other edges (top/left/right) only allow the single nearest corner on that same edge
+        //   until cross-half bridges on those edges are verified against vendor bitstreams.
+        let mut common: Option<Vec<BelId>> = None;
+        let mut unanimous_nearest: Option<BelId> = None;
+        let mut split_nearest = false;
+        for &dc in dqs_coords {
+            let same_edge_dlls: Vec<(BelId, siloom_physdb::TileCoord)> = dll_bels
+                .iter()
+                .copied()
+                .filter(|&(_, c)| c.y == dc.y || c.x == dc.x)
+                .collect();
+            let Some(&(nearest, _)) = same_edge_dlls.iter().min_by_key(|&&(b, c)| {
+                let dist = c.x.abs_diff(dc.x) as u32 + c.y.abs_diff(dc.y) as u32;
+                (dist, c.y, c.x, b.0)
+            }) else {
                 return Err(PackError::Failed(format!(
-                    "DLL `{}` target corner BEL {:?} is already occupied",
-                    nl.cells[dll_cid].hier_name,
-                    device.bel_coord(target_bel)
+                    "DLL `{}` drives DQS lane at ({},{}) with no corner DLL on the same edge",
+                    nl.cells[dll_cid].hier_name, dc.x, dc.y
                 )));
-            } else {
-                fixed_bels.insert(dll_cid, target_bel);
+            };
+            match unanimous_nearest {
+                None => unanimous_nearest = Some(nearest),
+                Some(prev) if prev != nearest => split_nearest = true,
+                _ => {}
             }
+            let mut lane_candidates = vec![nearest];
+            if dc.y == bottom_y
+                && bottom_y > 0
+                && let Some(br) = bottom_right_dll
+                && !lane_candidates.contains(&br)
+            {
+                lane_candidates.push(br);
+            }
+            common = Some(match common {
+                None => lane_candidates,
+                Some(prev) => prev
+                    .into_iter()
+                    .filter(|b| lane_candidates.contains(b))
+                    .collect(),
+            });
+        }
+        let candidates = common.unwrap_or_default();
+        if candidates.is_empty() {
+            return Err(PackError::Failed(format!(
+                "DLL `{}` drives DQS lanes belonging to different DLL corners/edges with no common legal DLL",
+                nl.cells[dll_cid].hier_name
+            )));
+        }
+
+        if let Some(&existing) = fixed_bels.get(&dll_cid) {
+            if !candidates.contains(&existing) {
+                return Err(PackError::Failed(format!(
+                    "DLL `{}` locked to {:?}, which is not a legal DLL corner for its DQS lanes",
+                    nl.cells[dll_cid].hier_name,
+                    device.bel_coord(existing)
+                )));
+            }
+        } else {
+            // Prefer unanimous nearest corner when all lanes agree, otherwise prefer
+            // bottom-right (`R55C56`); fall back to any other legal unoccupied candidate.
+            let preferred = if !split_nearest {
+                unanimous_nearest
+            } else {
+                bottom_right_dll
+            };
+            let ordered: Vec<BelId> = preferred
+                .into_iter()
+                .filter(|b| candidates.contains(b))
+                .chain(candidates.iter().copied().filter(|&b| Some(b) != preferred))
+                .collect();
+            let Some(target_bel) = ordered
+                .into_iter()
+                .find(|b| !fixed_bels.values().any(|used| used == b))
+            else {
+                return Err(PackError::Failed(format!(
+                    "DLL `{}` has no unoccupied legal corner BEL",
+                    nl.cells[dll_cid].hier_name
+                )));
+            };
+            fixed_bels.insert(dll_cid, target_bel);
         }
     }
     Ok(())
@@ -565,7 +631,10 @@ pub(super) fn pack_iologic_cell(
         )));
     };
 
-    // Ensure companion IOBB is not occupied by an unrelated non-differential IO.
+    // Ensure companion IOBB does not conflict in the same I/O direction as the
+    // `IOLOGIC_DUMMY` half: `OSER8*` (`IOLOGICBO`) only conflicts with an output-capable
+    // non-diff `IOBB` (`OBUF`/`TBUF`/`IOBUF`), while `IDES8*` (`IOLOGICBI`) only
+    // conflicts with an input-capable non-diff `IOBB` (`IBUF`/`IOBUF`).
     if let Some((&other_cid, _)) = fixed_bels.iter().find(|&(&cid, &b)| {
         cid != iob_cid && device.bel_coord(b) == Some(coord) && device.bel_name(b) == "IOBB"
     }) {
@@ -573,7 +642,13 @@ pub(super) fn pack_iologic_cell(
             .params
             .get("DIFF")
             .is_some_and(|v| v == "N");
-        if !is_diff_n {
+        let other_kind = nl.cell_kind(other_cid);
+        let direction_conflict = if is_out {
+            matches!(other_kind, "OBUF" | "TBUF" | "IOBUF")
+        } else {
+            matches!(other_kind, "IBUF" | "IOBUF")
+        };
+        if !is_diff_n && direction_conflict {
             return Err(PackError::Failed(format!(
                 "{kind} `{cell_name}` at ({},{}) conflicts with non-differential IOBB cell `{}`",
                 coord.x, coord.y, nl.cells[other_cid].hier_name
@@ -596,6 +671,58 @@ pub(super) fn pack_iologic_cell(
         )));
     }
     fixed_bels.insert(cell, primary_bel);
+
+    // If the opposite-direction IOLOGIC half (`IOLOGICAO` <-> `IOLOGICAI`) is already
+    // placed on this tile, compare all connected input ports by their resolved physical
+    // wire (`LSR0`, `CLK0`, `FCLKA`, etc.) — catching pin aliases such as `RESET` vs `SET`
+    // or `CLEAR` on `LSR0` so the router never spins on an unresolvable wire short.
+    let mate_name = if is_out { "IOLOGICAI" } else { "IOLOGICAO" };
+    if let Some((&mate_cid, &mate_bel)) = fixed_bels.iter().find(|&(&cid, &b)| {
+        cid != cell && device.bel_coord(b) == Some(coord) && device.bel_name(b) == mate_name
+    }) {
+        let cell_inputs: Vec<(String, siloom_physdb::WireId, NetId)> = nl.cells[cell]
+            .ports
+            .iter()
+            .filter(|p| p.dir == PortDir::Input)
+            .filter_map(|p| {
+                let Signal::Net(nid) = p.signal else {
+                    return None;
+                };
+                let pname = nl.interner.resolve(p.port).to_owned();
+                let wire = device.bel_pin_wire(primary_bel, &pname)?;
+                Some((pname, wire, nid))
+            })
+            .collect();
+        let mate_inputs: Vec<(String, siloom_physdb::WireId, NetId)> = nl.cells[mate_cid]
+            .ports
+            .iter()
+            .filter(|p| p.dir == PortDir::Input)
+            .filter_map(|p| {
+                let Signal::Net(nid) = p.signal else {
+                    return None;
+                };
+                let pname = nl.interner.resolve(p.port).to_owned();
+                let wire = device.bel_pin_wire(mate_bel, &pname)?;
+                Some((pname, wire, nid))
+            })
+            .collect();
+        for (p1, w1, n1) in &cell_inputs {
+            for (p2, w2, n2) in &mate_inputs {
+                if w1 == w2 && n1 != n2 {
+                    return Err(PackError::Failed(format!(
+                        "{kind} `{cell_name}`.{p1} and {} `{}`.{p2} on ({},{}) share physical wire {:?} but are driven by different nets (`{}` vs `{}`)",
+                        nl.cell_kind(mate_cid),
+                        nl.cells[mate_cid].hier_name,
+                        coord.x,
+                        coord.y,
+                        w1,
+                        nl.nets[*n1].hier_name,
+                        nl.nets[*n2].hier_name
+                    )));
+                }
+            }
+        }
+    }
 
     // Non-GW2A families (e.g. GW1N-9C) expose `DAADJ0`/`DAADJ1` on IOLOGIC BELs;
     // tie them to `$PACKER_GND` / `$PACKER_VCC` (matching nextpnr `pack_iologic.cc:23-34`).
