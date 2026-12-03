@@ -982,18 +982,10 @@ impl DelayTable {
     }
 
     /// Calibrate a `(dx, dy)` delay table from `db` via one bounded Dijkstra
-    /// from an interior logic BEL output pin (~5–15 ms on a 25k-LUT FPGA).
-    pub fn build(db: &dyn DeviceView) -> Self {
-        Self::build_with(db, None, 8)
-    }
-
-    /// Calibrate a `(dx, dy)` delay table using `arch`'s logic-BEL seed pin and
-    /// maximum fabric PIP span.
-    pub fn build_for_arch(db: &dyn DeviceView, arch: &dyn Arch) -> Self {
-        Self::build_with(db, Some(arch), u32::from(arch.max_fabric_pip_span().max(1)))
-    }
-
-    fn build_with(db: &dyn DeviceView, arch: Option<&dyn Arch>, fabric_max_hop: u32) -> Self {
+    /// from an interior logic BEL output pin (~5–15 ms on a 25k-LUT FPGA),
+    /// using `arch`'s [`Arch::delay_seed_pin`] and maximum fabric PIP span.
+    pub fn build(db: &dyn DeviceView, arch: &dyn Arch) -> Self {
+        let fabric_max_hop = u32::from(arch.max_fabric_pip_span().max(1));
         const MAX_SPAN: usize = 48;
         const MAX_DIST_PS: i32 = 20_000;
 
@@ -1007,37 +999,11 @@ impl DelayTable {
             let Some(kind) = db.bel_kind(bel) else {
                 continue;
             };
-            let w = if let Some(a) = arch {
-                let Some(pin) = a.delay_seed_pin(kind) else {
-                    continue;
-                };
-                match db.bel_pin_wire(bel, pin) {
-                    Some(w) => w,
-                    None => continue,
-                }
-            } else {
-                if !matches!(
-                    kind,
-                    "LUT4"
-                        | "LUT6"
-                        | "LUT"
-                        | "LUT1"
-                        | "LUT2"
-                        | "LUT3"
-                        | "ICESTORM_LC"
-                        | "TRELLIS_SLICE"
-                ) {
-                    continue;
-                }
-                match db
-                    .bel_pin_wire(bel, "F")
-                    .or_else(|| db.bel_pin_wire(bel, "O"))
-                    .or_else(|| db.bel_pin_wire(bel, "O6"))
-                    .or_else(|| db.bel_pin_wire(bel, "F0"))
-                {
-                    Some(w) => w,
-                    None => continue,
-                }
+            let Some(w) = arch
+                .delay_seed_pin(kind)
+                .and_then(|pin| db.bel_pin_wire(bel, pin))
+            else {
+                continue;
             };
             let Some(coord) = db.bel_coord(bel) else {
                 continue;
@@ -1081,21 +1047,7 @@ impl DelayTable {
             let Some(kind) = db.bel_kind(bel) else {
                 continue;
             };
-            let is_logic = if let Some(a) = arch {
-                a.delay_seed_pin(kind).is_some()
-            } else {
-                matches!(
-                    kind,
-                    "LUT4"
-                        | "LUT6"
-                        | "LUT"
-                        | "LUT1"
-                        | "LUT2"
-                        | "LUT3"
-                        | "ICESTORM_LC"
-                        | "TRELLIS_SLICE"
-                )
-            };
+            let is_logic = arch.delay_seed_pin(kind).is_some();
             if !is_logic {
                 continue;
             }
@@ -1357,7 +1309,7 @@ mod tests {
     #[test]
     fn delay_table_calibrates_monotonically_on_mock_grid() {
         let db = ChipDb::mock_grid(6, 6);
-        let dt = DelayTable::build(&db);
+        let dt = DelayTable::build(&db, &MockArch);
         assert!(dt.is_calibrated());
         assert_eq!(dt.lookahead_delay_ps(0, 0), 0);
         let d1 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 3, y: 2 });

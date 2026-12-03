@@ -247,7 +247,7 @@ impl PhysicalPinSwapper {
         packed: &mut PackedDesign,
         pr: &PlacedRouted,
     ) -> usize {
-        let delay_table = DelayTable::build_for_arch(db, arch);
+        let delay_table = DelayTable::build(db, arch);
         self.assign_pins_preroute_with_delay(db, arch, packed, pr, &delay_table)
     }
 
@@ -629,7 +629,7 @@ impl PhysicalPinSwapper {
         sdc: &SdcConstraints,
         sta: &mut StaEngine,
     ) -> Result<usize, SynthError> {
-        let mut router_ctx = RouterCtx::new(db, 1);
+        let mut router_ctx = RouterCtx::new(db, arch, 1);
         self.run_routed_aware_with_ctx(db, arch, packed, pr, sdc, sta, &mut router_ctx)
     }
 

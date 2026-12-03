@@ -329,7 +329,7 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         RelocCtx::new(
             &ctx,
             &nets,
-            siloom_physdb::DelayTable::build_for_arch(ctx.db, ctx.arch),
+            siloom_physdb::DelayTable::build(ctx.db, ctx.arch),
         )
         .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
         .unwrap();

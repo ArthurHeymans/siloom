@@ -434,9 +434,8 @@ pub fn place_route_and_refine(
 ) -> FlowResult<PnrOutcome> {
     let placer = AnalyticalPlacer::default();
     let parallel = threads > 1;
-    let delay_table = DelayTable::build_for_arch(view, arch);
-    let mut router_ctx =
-        RouterCtx::new_for_arch_with_delay(view, arch, delay_table.clone(), threads);
+    let delay_table = DelayTable::build(view, arch);
+    let mut router_ctx = RouterCtx::with_delay_table(view, arch, delay_table.clone(), threads);
     let mut sta = StaEngine::default();
     let mut timings = StageTimings::default();
 
@@ -1116,7 +1115,7 @@ fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &Tec
         .map(|p| i64::from(arch.cell_delay(spec.kind, p, spec.output_port).max.0))
         .sum::<i64>()
         / (n as i64);
-    let dt = siloom_physdb::DelayTable::build_for_arch(view, arch);
+    let dt = siloom_physdb::DelayTable::build(view, arch);
     let hop_ps = i64::from(dt.est_delay_ps(
         siloom_physdb::TileCoord { x: 0, y: 0 },
         siloom_physdb::TileCoord { x: 1, y: 1 },

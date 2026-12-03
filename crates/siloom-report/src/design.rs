@@ -151,7 +151,7 @@ pub fn mock_design_with_period_ns(period_ns: f64) -> Result<Design, DesignError>
     let packed = MockPacker.pack(&nl, &*db)?;
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 42)?;
     let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, 1);
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
     router.route_with_sink_criticality(
         &*db,
         &*arch,

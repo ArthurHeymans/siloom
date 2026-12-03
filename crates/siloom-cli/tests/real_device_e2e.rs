@@ -221,7 +221,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     };
     let mut pr_1t = base_pr.clone();
     let mut pr_4t = base_pr;
-    RouterCtx::new(&device, 1)
+    RouterCtx::new(&device, &arch, 1)
         .route_with_sink_criticality(
             &device,
             &arch,
@@ -233,7 +233,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
             true,
         )
         .expect("1T route inv_and");
-    RouterCtx::new(&device, 4)
+    RouterCtx::new(&device, &arch, 4)
         .route_with_sink_criticality(
             &device,
             &arch,

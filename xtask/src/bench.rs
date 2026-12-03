@@ -262,7 +262,7 @@ fn run_synthetic_case(
 
     let t_route = Instant::now();
     let mut pr_1t = state.to_placed_routed();
-    let mut router_1t = RouterCtx::new(db, 1);
+    let mut router_1t = RouterCtx::new(db, &arch, 1);
     router_1t.route_with_sink_criticality(
         db,
         &arch,
@@ -291,7 +291,7 @@ fn run_synthetic_case(
         BaselinePlacer.place(db, &arch, &packed, 42)?
     };
     let mut pr_4t = state2.to_placed_routed();
-    let mut router_4t = RouterCtx::new(db, 4);
+    let mut router_4t = RouterCtx::new(db, &arch, 4);
     router_4t.route_with_sink_criticality(
         db,
         &arch,

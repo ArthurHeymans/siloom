@@ -122,7 +122,7 @@ fn timing_report_handles_mixed_io_reg_launch_and_unconstrained_endpoints() {
     let packed = MockPacker.pack(&nl, &*db).unwrap();
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 1).unwrap();
     let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, 1);
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
         .route_with_sink_criticality(
             &*db,
@@ -184,7 +184,7 @@ fn timing_report_fallback_without_reg_to_reg_matches_wns() {
     let packed = MockPacker.pack(&nl, &*db).unwrap();
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 1).unwrap();
     let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, 1);
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
         .route_with_sink_criticality(
             &*db,
@@ -525,7 +525,7 @@ fn what_if_move_excludes_sinkless_nets_from_rerouted_nets() {
     let packed = MockPacker.pack(&nl, &*db).unwrap();
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 1).unwrap();
     let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, 1);
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
         .route_with_sink_criticality(
             &*db,
@@ -680,7 +680,7 @@ fn html_report_is_self_contained_xss_safe_and_uses_strict_csp_hashes() {
     let packed = MockPacker.pack(&nl, &*db).unwrap();
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 7).unwrap();
     let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, 1);
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
         .route_with_sink_criticality(
             &*db,

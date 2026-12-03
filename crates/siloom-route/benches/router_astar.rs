@@ -60,7 +60,7 @@ fn main() {
     let arch = MockArch;
     let (packed, base_pr) = build_placed_mesh(&db, 8, 8);
 
-    let mut ctx_1t = RouterCtx::new(&db, 1);
+    let mut ctx_1t = RouterCtx::new(&db, &arch, 1);
     measure("router_astar/mesh_8x8_1t", 15, || {
         let mut pr = base_pr.clone();
         ctx_1t
@@ -78,7 +78,7 @@ fn main() {
         black_box(pr.net_pips.len());
     });
 
-    let mut ctx_4t = RouterCtx::new(&db, 4);
+    let mut ctx_4t = RouterCtx::new(&db, &arch, 4);
     measure("router_astar/mesh_8x8_4t", 15, || {
         let mut pr = base_pr.clone();
         ctx_4t

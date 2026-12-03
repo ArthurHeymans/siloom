@@ -2024,21 +2024,17 @@ pub struct RouterCtx {
 }
 
 impl RouterCtx {
-    /// Prepare a reusable routing context for `db` with `num_threads` worker threads.
-    pub fn new(db: &dyn DeviceView, num_threads: usize) -> Self {
-        Self::new_with_parts(db, DelayTable::build(db), FABRIC_PIP_MAX_SPAN, num_threads)
+    /// Prepare a reusable routing context for `db` with `num_threads` worker
+    /// threads, calibrated for `arch` (its maximum fabric PIP span and
+    /// logic-BEL delay seed pin).
+    pub fn new(db: &dyn DeviceView, arch: &dyn Arch, num_threads: usize) -> Self {
+        let delay_table = DelayTable::build(db, arch);
+        Self::with_delay_table(db, arch, delay_table, num_threads)
     }
 
-    /// Prepare a reusable routing context calibrated for `arch` (using `arch`'s
-    /// maximum fabric PIP span and logic-BEL delay seed pin).
-    pub fn new_for_arch(db: &dyn DeviceView, arch: &dyn Arch, num_threads: usize) -> Self {
-        let delay_table = DelayTable::build_for_arch(db, arch);
-        Self::new_for_arch_with_delay(db, arch, delay_table, num_threads)
-    }
-
-    /// Prepare a reusable routing context using a prebuilt [`DelayTable`] so
-    /// callers can share one calibrated table across placement, pin swapping, and routing.
-    pub fn new_for_arch_with_delay(
+    /// Like [`Self::new`], reusing a prebuilt [`DelayTable`] so callers can
+    /// share one calibrated table across placement, pin swapping, and routing.
+    pub fn with_delay_table(
         db: &dyn DeviceView,
         arch: &dyn Arch,
         delay_table: DelayTable,
@@ -3000,7 +2996,7 @@ impl PathFinderRouter {
         net_criticality: &BTreeMap<NetId, u32>,
         sink_criticality: &BTreeMap<SinkCritKey, u32>,
     ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(db, 1);
+        let mut ctx = RouterCtx::new(db, arch, 1);
         ctx.route_with_sink_criticality(
             db,
             arch,
@@ -3026,7 +3022,7 @@ impl PathFinderRouter {
         net_criticality: &BTreeMap<NetId, u32>,
         sink_criticality: &BTreeMap<SinkCritKey, u32>,
     ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(db, 1);
+        let mut ctx = RouterCtx::new(db, arch, 1);
         ctx.reroute_nets(
             db,
             arch,
@@ -3091,7 +3087,7 @@ impl ParallelPathFinderRouter {
         net_criticality: &BTreeMap<NetId, u32>,
         sink_criticality: &BTreeMap<SinkCritKey, u32>,
     ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(db, self.num_threads);
+        let mut ctx = RouterCtx::new(db, arch, self.num_threads);
         ctx.route_with_sink_criticality(
             db,
             arch,
@@ -3115,7 +3111,7 @@ impl ParallelPathFinderRouter {
         net_criticality: &BTreeMap<NetId, u32>,
         sink_criticality: &BTreeMap<SinkCritKey, u32>,
     ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(db, 1);
+        let mut ctx = RouterCtx::new(db, arch, 1);
         ctx.reroute_nets(
             db,
             arch,
@@ -4151,7 +4147,7 @@ mod tests {
             vec![("I3".into(), i3, 0), ("I2".into(), i2, 90)],
         );
 
-        let mut ctx = RouterCtx::new(&db, 1);
+        let mut ctx = RouterCtx::new(&db, &MockArch, 1);
         ctx.route_with_sink_criticality_and_free_pins(
             &db,
             &MockArch,
@@ -4348,7 +4344,7 @@ mod tests {
             let packed = PackedDesign::from_netlist(nl);
             let mut pr_1t = pr_base.clone();
             let mut pr_4t = pr_base;
-            RouterCtx::new(&db, 1)
+            RouterCtx::new(&db, &arch, 1)
                 .route_with_sink_criticality(
                     &db,
                     &arch,
@@ -4360,7 +4356,7 @@ mod tests {
                     true,
                 )
                 .expect("1T route must succeed");
-            RouterCtx::new(&db, 4)
+            RouterCtx::new(&db, &arch, 4)
                 .route_with_sink_criticality(
                     &db,
                     &arch,

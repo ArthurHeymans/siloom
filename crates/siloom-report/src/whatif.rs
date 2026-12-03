@@ -338,7 +338,7 @@ pub fn what_if_move(design: &Design, args: &WhatIfMoveArgs) -> Result<WhatIfMove
         for &nid in &dirty_nets {
             pr.net_pips.remove(&nid);
         }
-        let mut router = RouterCtx::new(db, 1);
+        let mut router = RouterCtx::new(db, arch, 1);
         router
             .reroute_nets(
                 db,
