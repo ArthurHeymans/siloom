@@ -927,11 +927,11 @@ fn wide_lut_mux5_to_mux7_pack_into_hardwired_relative_clusters() {
             let dz = leaf_dz(wide_leaf(nl, level, "a"));
             assert!(cl.members.contains(&(dff_hi, 0, 0, dz + 1)));
         }
-        // The DFF on the mux output has no `OF -> XD` path: pass-through LUT1
-        // (as is the DFF on the DFF-less LUT6 slice).
+        // The DFF on the mux output has no `OF -> XD` path: pass-through LUT.
+        // The DFF on the DFF-less LUT6 leaf clones the driving LUT directly.
         let mut passed = vec![("u_dff_out$pass_lut", "u_dff_out")];
         if level == 7 {
-            passed.push(("u_dff_hi$pass_lut", "u_dff_hi"));
+            passed.push(("u_dff_hi$clone_lut", "u_dff_hi"));
         }
         for (pass, ff) in passed {
             let (pass, ff) = (cell_named(nl, pass), cell_named(nl, ff));
@@ -3718,4 +3718,66 @@ fn sdpb_inputs_left_unconnected_are_tied_to_gnd() {
         assert_eq!(pnl.port_net(cell, pin), Some(gnd), "{pin}");
     }
     assert_eq!(pnl.port_net(cell, "CLKA"), Some(clk));
+}
+
+#[test]
+fn shannon_infers_mux2_lut5_from_and_or_cone() {
+    // 4:1 mux lowered by AIG mapping as OR2( !s1 & mux(s0,a,b), s1 & mux(s0,c,d) ):
+    // 3 LUTs -> Shannon decomposition rewrites into 2 LUT4s + 1 MUX2_LUT5.
+    let mut nl = Netlist::new("shannon_mux4");
+    let a = nl.add_net("a");
+    let b = nl.add_net("b");
+    let c = nl.add_net("c");
+    let d = nl.add_net("d");
+    let s0 = nl.add_net("s0");
+    let s1 = nl.add_net("s1");
+    let lo = nl.add_net("lo");
+    let hi = nl.add_net("hi");
+    let y = nl.add_net("y");
+
+    // lo = !s1 & (s0 ? b : a) over (I0=a, I1=b, I2=s0, I3=s1)
+    let mut lo_init = 0u16;
+    let mut hi_init = 0u16;
+    for r in 0..16u16 {
+        let (va, vb, vs0, vs1) = (r & 1, (r >> 1) & 1, (r >> 2) & 1, (r >> 3) & 1);
+        if vs1 == 0 && ((vs0 == 0 && va == 1) || (vs0 == 1 && vb == 1)) {
+            lo_init |= 1 << r;
+        }
+        if vs1 == 1 && ((vs0 == 0 && va == 1) || (vs0 == 1 && vb == 1)) {
+            hi_init |= 1 << r;
+        }
+    }
+    let c_lo = nl.add_cell("u_lo", "LUT4");
+    nl.cells[c_lo]
+        .params
+        .insert("INIT".into(), format!("{lo_init:016b}"));
+    nl.connect(c_lo, "I0", PortDir::Input, a).unwrap();
+    nl.connect(c_lo, "I1", PortDir::Input, b).unwrap();
+    nl.connect(c_lo, "I2", PortDir::Input, s0).unwrap();
+    nl.connect(c_lo, "I3", PortDir::Input, s1).unwrap();
+    nl.connect(c_lo, "F", PortDir::Output, lo).unwrap();
+
+    let c_hi = nl.add_cell("u_hi", "LUT4");
+    nl.cells[c_hi]
+        .params
+        .insert("INIT".into(), format!("{hi_init:016b}"));
+    nl.connect(c_hi, "I0", PortDir::Input, c).unwrap();
+    nl.connect(c_hi, "I1", PortDir::Input, d).unwrap();
+    nl.connect(c_hi, "I2", PortDir::Input, s0).unwrap();
+    nl.connect(c_hi, "I3", PortDir::Input, s1).unwrap();
+    nl.connect(c_hi, "F", PortDir::Output, hi).unwrap();
+
+    let c_or = nl.add_cell("u_or", "LUT2");
+    nl.cells[c_or].params.insert("INIT".into(), "1110".into());
+    nl.connect(c_or, "I0", PortDir::Input, lo).unwrap();
+    nl.connect(c_or, "I1", PortDir::Input, hi).unwrap();
+    nl.connect(c_or, "F", PortDir::Output, y).unwrap();
+
+    let mut claimed = rustc_hash::FxHashSet::default();
+    crate::shannon::infer_shannon_wide_muxes(&mut nl, &mut claimed).unwrap();
+
+    let mux5 = nl.cells_of_kind("MUX2_LUT5").count();
+    let luts = nl.cells_of_kind("LUT4").count();
+    assert_eq!(mux5, 1, "expected 1 reconstructed MUX2_LUT5");
+    assert_eq!(luts, 2, "expected 2 leaf LUT4s");
 }

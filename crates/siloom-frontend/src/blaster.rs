@@ -603,6 +603,58 @@ impl<'a> Blaster<'a> {
         non_const >= 5
     }
 
+    /// Carry-chain threshold for COUT-only magnitude comparators (`<`, `<=`).
+    /// Because a comparator ALU chain requires head + tail + parity cells (~n + 3
+    /// sites) plus `.I1->.COUT` entry overhead, widths `<= 6` map faster and smaller
+    /// as balanced LUT trees.
+    pub(crate) fn use_alu_for_cmp(&self, a: &[Signal], b: &[Signal]) -> bool {
+        let hi = Self::active_hi(a, b);
+        if !self.alu_carry_chains || !(7..=48).contains(&hi) {
+            return false;
+        }
+        let non_const = a[..hi]
+            .iter()
+            .zip(&b[..hi])
+            .filter(|(ab, bb)| !matches!(ab, Signal::Const(_)) || !matches!(bb, Signal::Const(_)))
+            .count();
+        non_const >= 7
+    }
+
+    pub(crate) fn cmp_unsigned_lt(
+        &mut self,
+        a: &[Signal],
+        b: &[Signal],
+    ) -> Result<Signal, FrontendError> {
+        if Self::is_two_state_const(a) || Self::is_two_state_const(b) || !self.use_alu_for_cmp(a, b)
+        {
+            self.cmp_tree_lt(a, b)
+        } else {
+            let (_, cout) = self.ripple_sub(a, b)?;
+            // Unsigned a < b iff borrow occurred (cout == 0).
+            self.not1(cout)
+        }
+    }
+
+    pub(crate) fn cmp_signed_lt(
+        &mut self,
+        a: &[Signal],
+        b: &[Signal],
+    ) -> Result<Signal, FrontendError> {
+        if a.is_empty() {
+            return Ok(Signal::Const(ConstBit::Zero));
+        }
+        let last = a.len() - 1;
+        let a_msb = a[last];
+        let b_msb = b[last];
+        let lt_low = self.cmp_unsigned_lt(&a[..last], &b[..last])?;
+        // Signed a < b iff (a_msb & !b_msb) | (a_msb == b_msb & lt_low).
+        let nb = self.not1(b_msb)?;
+        let neg_lt_pos = self.and2(a_msb, nb)?;
+        let same_sign = self.xnor2(a_msb, b_msb)?;
+        let low_term = self.and2(same_sign, lt_low)?;
+        self.or2(neg_lt_pos, low_term)
+    }
+
     pub(crate) fn ripple_add(
         &mut self,
         a: &[Signal],
@@ -1187,53 +1239,33 @@ impl<'a> Blaster<'a> {
                 };
                 Ok(vec![res])
             }
-            NetOp::ULt if Self::is_two_state_const(arg(0)) || Self::is_two_state_const(arg(1)) => {
-                let (a, b) = (arg(0).clone(), arg(1).clone());
-                Ok(vec![self.cmp_tree_lt(&a, &b)?])
-            }
-            NetOp::ULe if Self::is_two_state_const(arg(0)) || Self::is_two_state_const(arg(1)) => {
-                let (a, b) = (arg(0).clone(), arg(1).clone());
-                let gt = self.cmp_tree_lt(&b, &a)?;
-                Ok(vec![self.not1(gt)?])
-            }
             NetOp::ULt => {
-                let (_, cout) = self.ripple_sub(arg(0), arg(1))?;
-                // Unsigned a < b iff borrow occurred (cout == 0).
-                Ok(vec![self.not1(cout)?])
+                let (a, b) = (arg(0).clone(), arg(1).clone());
+                Ok(vec![self.cmp_unsigned_lt(&a, &b)?])
             }
             NetOp::ULe => {
-                // Unsigned a <= b iff !(b < a), i.e. borrow(b - a) == 0 => cout(b - a) == 1.
-                let (_, cout) = self.ripple_sub(arg(1), arg(0))?;
-                Ok(vec![cout])
+                // Unsigned a <= b iff !(b < a).
+                let (a, b) = (arg(0).clone(), arg(1).clone());
+                if Self::is_two_state_const(&a)
+                    || Self::is_two_state_const(&b)
+                    || !self.use_alu_for_cmp(&b, &a)
+                {
+                    let gt = self.cmp_tree_lt(&b, &a)?;
+                    Ok(vec![self.not1(gt)?])
+                } else {
+                    let (_, cout) = self.ripple_sub(&b, &a)?;
+                    Ok(vec![cout])
+                }
             }
             NetOp::SLt => {
-                let a = arg(0);
-                let b = arg(1);
-                if a.is_empty() {
-                    return Ok(vec![Signal::Const(ConstBit::Zero)]);
-                }
-                // Signed a < b: flip MSBs and compare unsigned!
-                let mut af = a.clone();
-                let mut bf = b.clone();
-                let last = af.len() - 1;
-                af[last] = self.not1(af[last])?;
-                bf[last] = self.not1(bf[last])?;
-                let (_, cout) = self.ripple_sub(&af, &bf)?;
-                Ok(vec![self.not1(cout)?])
+                let (a, b) = (arg(0).clone(), arg(1).clone());
+                Ok(vec![self.cmp_signed_lt(&a, &b)?])
             }
             NetOp::SLe => {
-                let a = arg(0);
-                let b = arg(1);
-                if a.is_empty() {
-                    return Ok(vec![Signal::Const(ConstBit::One)]);
-                }
-                let mut af = a.clone();
-                let mut bf = b.clone();
-                let last = af.len() - 1;
-                af[last] = self.not1(af[last])?;
-                bf[last] = self.not1(bf[last])?;
-                let (_, cout) = self.ripple_sub(&bf, &af)?;
-                Ok(vec![cout])
+                // Signed a <= b iff !(b < a).
+                let (a, b) = (arg(0).clone(), arg(1).clone());
+                let gt = self.cmp_signed_lt(&b, &a)?;
+                Ok(vec![self.not1(gt)?])
             }
             NetOp::Mux => {
                 let sel = arg(0)[0];

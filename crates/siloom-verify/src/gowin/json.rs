@@ -205,9 +205,13 @@ fn validate_bel_compatibility(
             .strip_prefix("IOB")
             .is_some_and(|s| s.len() == 1 && matches!(s.as_bytes()[0], b'A'..=b'J')),
         "BUFG" => bel_name.starts_with("BUFG") || bel_name.starts_with("DHCE"),
-        k if k.starts_with("MUX2_LUT") => bel_name
-            .strip_prefix("MUX2")
-            .is_some_and(|d| is_single_digit_range(d, 7)),
+        "MUX2_LUT5" => matches!(
+            bel_name,
+            "MUX0" | "MUX2" | "MUX4" | "MUX6" | "MUX20" | "MUX22" | "MUX24" | "MUX26"
+        ),
+        "MUX2_LUT6" => matches!(bel_name, "MUX1" | "MUX5" | "MUX21" | "MUX25"),
+        "MUX2_LUT7" => matches!(bel_name, "MUX3" | "MUX23"),
+        "MUX2_LUT8" => matches!(bel_name, "MUX7" | "MUX27"),
         "GSR" => bel_name == "GSR",
         "SDP" => bel_name == "BSRAM",
         _ => false,
