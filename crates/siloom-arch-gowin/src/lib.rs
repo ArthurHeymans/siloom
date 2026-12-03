@@ -26,7 +26,7 @@ pub use arch::{
 pub use cst::GowinCst;
 pub use device::{
     GOWIN_NAMES_SCHEMA_VERSION, GowinArchivedDevice, GowinBel, GowinDb, GowinDevice, GowinError,
-    GowinNamesArchive, GowinPip, LoadedGowinNames,
+    GowinNamesArchive, GowinPip, LoadedGowinNames, apycula_archive_digest,
 };
 pub use emit::GowinEmitter;
 pub use legality::{

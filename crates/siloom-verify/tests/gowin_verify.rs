@@ -1,52 +1,6 @@
 use siloom_ir::{ConstBit, Netlist, PortDir, Signal, TopPort};
 use siloom_synth::EquivalenceResult;
-use siloom_verify::{GowinWireResolver, RoutingCoverage, verify_gowin_pnr_json};
-use std::collections::BTreeMap;
-
-/// Independent in-memory Gowin wire/PIP resolver modeling BOTH PIP endpoints.
-struct TestGowinResolver {
-    bel_pins: BTreeMap<(String, String), String>,
-    pips: BTreeMap<String, (String, String)>,
-    const_wires: BTreeMap<String, bool>,
-}
-
-impl TestGowinResolver {
-    fn new() -> Self {
-        Self {
-            bel_pins: BTreeMap::new(),
-            pips: BTreeMap::new(),
-            const_wires: BTreeMap::new(),
-        }
-    }
-
-    fn pin(&mut self, bel: &str, port: &str, wire: &str) {
-        self.bel_pins
-            .insert((bel.to_owned(), port.to_owned()), wire.to_owned());
-    }
-
-    fn pip(&mut self, pip_name: &str, src_wire: &str, dst_wire: &str) {
-        self.pips.insert(
-            pip_name.to_owned(),
-            (src_wire.to_owned(), dst_wire.to_owned()),
-        );
-    }
-}
-
-impl GowinWireResolver for TestGowinResolver {
-    fn bel_pin_wire(&self, bel: &str, port: &str) -> Option<String> {
-        self.bel_pins
-            .get(&(bel.to_owned(), port.to_owned()))
-            .cloned()
-    }
-
-    fn pip_endpoints(&self, pip_name: &str) -> Option<(String, String)> {
-        self.pips.get(pip_name).cloned()
-    }
-
-    fn const_wire(&self, wire_name: &str) -> Option<bool> {
-        self.const_wires.get(wire_name).copied()
-    }
-}
+use siloom_verify::{MapWireResolver, RoutingCoverage, verify_gowin_pnr_json};
 
 fn make_gowin_inv_and_ref() -> Netlist {
     let mut nl = Netlist::new("top");
@@ -151,16 +105,16 @@ fn gowin_inv_and_pnr_json_verifies_endpoints_and_full_routing() {
     assert!(v_ep.is_verified(), "{v_ep:?}");
     assert_eq!(v_ep.coverage, RoutingCoverage::EndpointsOnly);
 
-    let mut resolver = TestGowinResolver::new();
-    resolver.pin("X0Y1/IOBA", "O", "X0Y1/O");
-    resolver.pin("X0Y2/IOBA", "O", "X0Y2/O");
-    resolver.pin("X1Y1/LUT0", "I2", "X1Y1/C0");
-    resolver.pin("X1Y1/LUT0", "I3", "X1Y1/D0");
-    resolver.pin("X1Y1/LUT0", "F", "X1Y1/F0");
-    resolver.pin("X0Y3/IOBA", "I", "X0Y3/I");
-    resolver.pip("P_A_TO_C0", "X0Y1/O", "X1Y1/C0");
-    resolver.pip("P_B_TO_D0", "X0Y2/O", "X1Y1/D0");
-    resolver.pip("P_F0_TO_Y", "X1Y1/F0", "X0Y3/I");
+    let mut resolver = MapWireResolver::default();
+    resolver.add_bel_pin("X0Y1/IOBA", "O", "X0Y1/O");
+    resolver.add_bel_pin("X0Y2/IOBA", "O", "X0Y2/O");
+    resolver.add_bel_pin("X1Y1/LUT0", "I2", "X1Y1/C0");
+    resolver.add_bel_pin("X1Y1/LUT0", "I3", "X1Y1/D0");
+    resolver.add_bel_pin("X1Y1/LUT0", "F", "X1Y1/F0");
+    resolver.add_bel_pin("X0Y3/IOBA", "I", "X0Y3/I");
+    resolver.add_pip("P_A_TO_C0", "X0Y1/O", "X1Y1/C0");
+    resolver.add_pip("P_B_TO_D0", "X0Y2/O", "X1Y1/D0");
+    resolver.add_pip("P_F0_TO_Y", "X1Y1/F0", "X0Y3/I");
 
     let v_full = verify_gowin_pnr_json(&ref_nl, pnr_json, None, Some(&resolver));
     assert!(v_full.is_fully_verified(), "{v_full:?}");
@@ -240,18 +194,18 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
       }
     }"#;
 
-    let mut resolver = TestGowinResolver::new();
-    resolver.pin("X0Y1/IOBA", "O", "X0Y1/O");
-    resolver.pin("X0Y2/IOBA", "O", "X0Y2/O");
-    resolver.pin("X1Y1/LUT0", "I0", "X1Y1/A0");
-    resolver.pin("X1Y1/LUT0", "I1", "X1Y1/B0");
-    resolver.pin("X1Y1/LUT0", "F", "X1Y1/F0");
-    resolver.pin("X0Y3/IOBA", "I", "X0Y3/I");
-    resolver.pip("P_A_TO_A0", "X0Y1/O", "X1Y1/A0");
-    resolver.pip("P_B_TO_B0", "X0Y2/O", "X1Y1/B0");
-    resolver.pip("P_A_TO_B0", "X0Y1/O", "X1Y1/B0");
-    resolver.pip("P_B_TO_A0", "X0Y2/O", "X1Y1/A0");
-    resolver.pip("P_F0_TO_Y", "X1Y1/F0", "X0Y3/I");
+    let mut resolver = MapWireResolver::default();
+    resolver.add_bel_pin("X0Y1/IOBA", "O", "X0Y1/O");
+    resolver.add_bel_pin("X0Y2/IOBA", "O", "X0Y2/O");
+    resolver.add_bel_pin("X1Y1/LUT0", "I0", "X1Y1/A0");
+    resolver.add_bel_pin("X1Y1/LUT0", "I1", "X1Y1/B0");
+    resolver.add_bel_pin("X1Y1/LUT0", "F", "X1Y1/F0");
+    resolver.add_bel_pin("X0Y3/IOBA", "I", "X0Y3/I");
+    resolver.add_pip("P_A_TO_A0", "X0Y1/O", "X1Y1/A0");
+    resolver.add_pip("P_B_TO_B0", "X0Y2/O", "X1Y1/B0");
+    resolver.add_pip("P_A_TO_B0", "X0Y1/O", "X1Y1/B0");
+    resolver.add_pip("P_B_TO_A0", "X0Y2/O", "X1Y1/A0");
+    resolver.add_pip("P_F0_TO_Y", "X1Y1/F0", "X0Y3/I");
 
     assert!(verify_gowin_pnr_json(&ref_nl, base_json, None, Some(&resolver)).is_fully_verified());
 
@@ -437,27 +391,27 @@ fn gowin_dff_reset_polarity_ce_sr_priority_latch_and_full_routing_mutations() {
       }
     }"#;
 
-    let mut resolver = TestGowinResolver::new();
-    resolver.pin("X0Y1/IOBA", "O", "X0Y1/O");
-    resolver.pin("X0Y2/IOBA", "O", "X0Y2/O");
-    resolver.pin("X0Y3/IOBA", "O", "X0Y3/O");
-    resolver.pin("X0Y4/IOBA", "O", "X0Y4/O");
-    resolver.pin("X1Y1/LUT0", "I0", "X1Y1/A0");
-    resolver.pin("X1Y1/LUT0", "F", "X1Y1/F0");
-    resolver.pin("X1Y1/DFF0", "CLK", "X1Y1/CLK0");
-    resolver.pin("X1Y1/DFF0", "D", "X1Y1/D0");
-    resolver.pin("X1Y1/DFF0", "CE", "X1Y1/CE0");
-    resolver.pin("X1Y1/DFF0", "RESET", "X1Y1/LSR0");
-    resolver.pin("X1Y1/DFF0", "SET", "X1Y1/LSR0");
-    resolver.pin("X1Y1/DFF0", "CLEAR", "X1Y1/LSR0");
-    resolver.pin("X1Y1/DFF0", "Q", "X1Y1/Q0");
-    resolver.pin("X0Y5/IOBA", "I", "X0Y5/I");
-    resolver.pip("P_CLK", "X0Y1/O", "X1Y1/CLK0");
-    resolver.pip("P_D", "X0Y2/O", "X1Y1/D0");
-    resolver.pip("P_CE", "X0Y3/O", "X1Y1/CE0");
-    resolver.pip("P_RST_IN", "X0Y4/O", "X1Y1/A0");
-    resolver.pip("P_LSR", "X1Y1/F0", "X1Y1/LSR0");
-    resolver.pip("P_Q", "X1Y1/Q0", "X0Y5/I");
+    let mut resolver = MapWireResolver::default();
+    resolver.add_bel_pin("X0Y1/IOBA", "O", "X0Y1/O");
+    resolver.add_bel_pin("X0Y2/IOBA", "O", "X0Y2/O");
+    resolver.add_bel_pin("X0Y3/IOBA", "O", "X0Y3/O");
+    resolver.add_bel_pin("X0Y4/IOBA", "O", "X0Y4/O");
+    resolver.add_bel_pin("X1Y1/LUT0", "I0", "X1Y1/A0");
+    resolver.add_bel_pin("X1Y1/LUT0", "F", "X1Y1/F0");
+    resolver.add_bel_pin("X1Y1/DFF0", "CLK", "X1Y1/CLK0");
+    resolver.add_bel_pin("X1Y1/DFF0", "D", "X1Y1/D0");
+    resolver.add_bel_pin("X1Y1/DFF0", "CE", "X1Y1/CE0");
+    resolver.add_bel_pin("X1Y1/DFF0", "RESET", "X1Y1/LSR0");
+    resolver.add_bel_pin("X1Y1/DFF0", "SET", "X1Y1/LSR0");
+    resolver.add_bel_pin("X1Y1/DFF0", "CLEAR", "X1Y1/LSR0");
+    resolver.add_bel_pin("X1Y1/DFF0", "Q", "X1Y1/Q0");
+    resolver.add_bel_pin("X0Y5/IOBA", "I", "X0Y5/I");
+    resolver.add_pip("P_CLK", "X0Y1/O", "X1Y1/CLK0");
+    resolver.add_pip("P_D", "X0Y2/O", "X1Y1/D0");
+    resolver.add_pip("P_CE", "X0Y3/O", "X1Y1/CE0");
+    resolver.add_pip("P_RST_IN", "X0Y4/O", "X1Y1/A0");
+    resolver.add_pip("P_LSR", "X1Y1/F0", "X1Y1/LSR0");
+    resolver.add_pip("P_Q", "X1Y1/Q0", "X0Y5/I");
 
     assert!(verify_gowin_pnr_json(&ref_nl, base_json, None, Some(&resolver)).is_fully_verified());
 

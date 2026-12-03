@@ -36,6 +36,50 @@ pub trait GowinWireResolver {
     }
 }
 
+/// [`GowinWireResolver`] backed by explicit lookup tables, e.g. collected
+/// from a device database for the BELs and PIPs a design actually uses.
+#[derive(Debug, Default, Clone)]
+pub struct MapWireResolver {
+    bel_pins: BTreeMap<(String, String), String>,
+    pips: BTreeMap<String, (String, String)>,
+    const_wires: BTreeMap<String, bool>,
+}
+
+impl MapWireResolver {
+    /// Record that `bel.port` connects to `wire`.
+    pub fn add_bel_pin(&mut self, bel: &str, port: &str, wire: &str) {
+        self.bel_pins
+            .insert((bel.to_owned(), port.to_owned()), wire.to_owned());
+    }
+
+    /// Record the directed endpoints of PIP `name`.
+    pub fn add_pip(&mut self, name: &str, src_wire: &str, dst_wire: &str) {
+        self.pips
+            .insert(name.to_owned(), (src_wire.to_owned(), dst_wire.to_owned()));
+    }
+
+    /// Record that `wire` is a constant root (`false` = GND, `true` = VCC).
+    pub fn add_const_wire(&mut self, wire: &str, value: bool) {
+        self.const_wires.insert(wire.to_owned(), value);
+    }
+}
+
+impl GowinWireResolver for MapWireResolver {
+    fn bel_pin_wire(&self, bel: &str, port: &str) -> Option<String> {
+        self.bel_pins
+            .get(&(bel.to_owned(), port.to_owned()))
+            .cloned()
+    }
+
+    fn pip_endpoints(&self, pip_name: &str) -> Option<(String, String)> {
+        self.pips.get(pip_name).cloned()
+    }
+
+    fn const_wire(&self, wire_name: &str) -> Option<bool> {
+        self.const_wires.get(wire_name).copied()
+    }
+}
+
 /// Decoded result of a Gowin PNR JSON file.
 #[derive(Debug, Clone)]
 pub struct DecodedGowin {

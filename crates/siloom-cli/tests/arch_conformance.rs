@@ -6,8 +6,9 @@
 //! self-test) through `siloom-frontend` + `siloom-synth`, asserting both
 //! expected primitive inference and combinational/cone functional equivalence.
 
-use siloom_arch_gowin::{gowin_primitive_stub_list, gowin_tech_library};
+use siloom_arch_gowin::gowin_tech_library;
 use siloom_arch_ice40::ice40_tech_library;
+use siloom_cli::targets::gowin_frontend_options;
 use siloom_frontend::{
     FrontendOptions, TargetCapabilities, elaborate_sv_args, elaborate_sv_source,
 };
@@ -20,22 +21,13 @@ use siloom_testkit::netlist::{count_cells, count_kind};
 
 fn gowin_opts() -> FrontendOptions {
     FrontendOptions {
-        lib: gowin_tech_library(),
-        io_buffers: Some(("IBUF".into(), "OBUF".into())),
-        iobuf_kind: Some("IOBUF".into()),
-        blast_memories_up_to: 256,
         target: TargetCapabilities {
             max_dsp_mult9x9: 8,
             max_dsp_mult18x18: 4,
             infer_ram16: true,
             ..TargetCapabilities::all()
         },
-        black_box_stubs: gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        single_unit: true,
-        ..FrontendOptions::default()
+        ..gowin_frontend_options(None)
     }
 }
 

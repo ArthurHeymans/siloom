@@ -18,6 +18,9 @@ pub enum GowinError {
     UnknownPin { pin: String, pkg: String },
     #[error("Gowin archive error: {0}")]
     Archive(String),
+    /// Reading or writing a `.slmar` device cache failed.
+    #[error(transparent)]
+    Cache(#[from] siloom_archive::ArchiveError),
 }
 
 impl From<GowinError> for siloom_pack::PackError {
@@ -699,7 +702,52 @@ pub struct GowinArchivedDevice {
     diff_iob_true_lvds: FxHashMap<BelId, bool>,
 }
 
+/// Bump when the Apycula importer changes what it produces, so `.slmar`
+/// caches built by an older importer are rebuilt.
+const APYCULA_IMPORTER_REV: &[u8] = b"gowin-apycula-v12-ram16sdp4";
+
+/// Upstream digest for a cache built from an Apycula `.msgpack.xz` DB: covers
+/// the importer revision, the raw DB bytes, and the selected family and part.
+pub fn apycula_archive_digest(raw_db: &[u8], family: &str, part: &str) -> u64 {
+    let mut key = Vec::with_capacity(
+        raw_db.len() + APYCULA_IMPORTER_REV.len() + family.len() + part.len() + 3,
+    );
+    for chunk in [APYCULA_IMPORTER_REV, raw_db, family.as_bytes()] {
+        key.extend_from_slice(chunk);
+        key.push(0);
+    }
+    key.extend_from_slice(part.as_bytes());
+    siloom_archive::fnv1a_bytes(&key)
+}
+
 impl GowinArchivedDevice {
+    /// Path of the vendor-name sidecar (`<archive>.gwnames`) next to a `.slmar` cache.
+    pub fn names_path(archive_path: &str) -> String {
+        format!("{archive_path}.gwnames")
+    }
+
+    /// Open a cached device (`archive_path` plus its `.gwnames` sidecar) built
+    /// from the device database whose digest is `upstream_digest`.
+    pub fn open(archive_path: &str, upstream_digest: u64) -> Result<Self, GowinError> {
+        let view = LoadedArchive::from_file_with_digest(archive_path, upstream_digest)?;
+        let names = LoadedGowinNames::from_file(Self::names_path(archive_path))?;
+        Self::new(view, names)
+    }
+
+    /// Write `device` as a cache (`archive_path` plus `.gwnames` sidecar) and
+    /// open it.
+    pub fn write_cache(
+        device: &GowinDevice,
+        upstream_digest: u64,
+        archive_path: &str,
+    ) -> Result<Self, GowinError> {
+        let view = LoadedArchive::write_cache(device, upstream_digest, archive_path)?;
+        let names_bytes = GowinNamesArchive::from_device(device, upstream_digest)?.to_bytes()?;
+        siloom_archive::write_file_atomic(Self::names_path(archive_path), &names_bytes)
+            .map_err(siloom_archive::ArchiveError::from)?;
+        Self::new(view, LoadedGowinNames::from_bytes(&names_bytes)?)
+    }
+
     pub fn new(view: LoadedArchive, names: LoadedGowinNames) -> Result<Self, GowinError> {
         let bad = |m: String| Err(GowinError::Archive(m));
         let root = names.root();

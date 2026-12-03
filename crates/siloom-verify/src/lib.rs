@@ -19,7 +19,9 @@ pub mod ice40;
 
 pub use align::{BoundaryMap, TileSite, align_boundaries, site_flop_name};
 pub use canon::{CANON_DFF_KIND, VerifyError, canonical_library};
-pub use gowin::{DecodedGowin, GowinWireResolver, decode_gowin_pnr_json, lower_gowin_reference};
+pub use gowin::{
+    DecodedGowin, GowinWireResolver, MapWireResolver, decode_gowin_pnr_json, lower_gowin_reference,
+};
 pub use ice40::{AscFile, DecodedIce40, Ice40BitDb, Ice40Pcf, decode_asc, lower_ice40_reference};
 
 use siloom_ir::Netlist;

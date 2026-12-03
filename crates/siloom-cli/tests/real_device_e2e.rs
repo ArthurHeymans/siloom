@@ -10,16 +10,16 @@
 
 use siloom_arch_gowin::{
     GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
-    GowinNamesArchive, GowinPacker, LoadedGowinNames, gowin_primitive_stub_list,
-    gowin_tech_library, promote_global_clocks,
+    GowinNamesArchive, GowinPacker, LoadedGowinNames, gowin_tech_library, promote_global_clocks,
 };
 use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
 };
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst};
+use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver, ice40_frontend_options};
 use siloom_flow::{Effort, OptFlags, place_route_and_refine};
-use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_args};
+use siloom_frontend::{FrontendOptions, elaborate_sv_args};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
@@ -28,8 +28,7 @@ use siloom_sta::SdcConstraints;
 use siloom_testkit::devices::{
     find_apycula_db, find_attosoc_dir, find_ice40_chipdb, repo_root, require_real_db, tool_in_path,
 };
-use siloom_verify::{GowinWireResolver, Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
-use std::collections::BTreeMap;
+use siloom_verify::{Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -294,15 +293,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     }
 
     // 2. Pure-Rust SV frontend -> iCE40 UP5K counter12.v -> PnR -> archcheck -> Full ASC verify!
-    let c12_sv_opts = FrontendOptions {
-        lib: lib.clone(),
-        target: TargetCapabilities {
-            alu_carry_chains: true,
-            ..TargetCapabilities::default()
-        },
-        single_unit: true,
-        ..FrontendOptions::default()
-    };
+    let c12_sv_opts = ice40_frontend_options();
     let c12_sv_raw = elaborate_sv_args(
         &[smoke_dir.join("counter12.v").to_string_lossy().into_owned()],
         &c12_sv_opts,
@@ -413,80 +404,9 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
-struct DeviceGowinResolver {
-    bel_pins: BTreeMap<(String, String), String>,
-    pips: BTreeMap<String, (String, String)>,
-}
-
-impl DeviceGowinResolver {
-    fn from_placed_routed(dev: &GowinDevice, pr: &PlacedRouted) -> Self {
-        let mut bel_pins = BTreeMap::new();
-        for &bel in pr.cell_to_bel.values() {
-            let Some(t) = dev.bel_coord(bel) else {
-                continue;
-            };
-            let bel_full = format!("X{}Y{}/{}", t.x, t.y, dev.bel_name(bel));
-            for (pin_name, wire) in dev.bel_pins(bel) {
-                bel_pins.insert((bel_full.clone(), pin_name.to_owned()), dev.wire_name(wire));
-            }
-        }
-        let mut pips = BTreeMap::new();
-        for pip_list in pr.net_pips.values() {
-            for &pip in pip_list {
-                if let (Some(src), Some(dst)) = (dev.pip_src(pip), dev.pip_dst(pip)) {
-                    pips.insert(dev.pip_name(pip), (dev.wire_name(src), dev.wire_name(dst)));
-                }
-            }
-        }
-        Self { bel_pins, pips }
-    }
-}
-
-impl GowinWireResolver for DeviceGowinResolver {
-    fn bel_pin_wire(&self, bel: &str, port: &str) -> Option<String> {
-        self.bel_pins
-            .get(&(bel.to_owned(), port.to_owned()))
-            .cloned()
-    }
-    fn pip_endpoints(&self, pip_name: &str) -> Option<(String, String)> {
-        self.pips.get(pip_name).cloned()
-    }
-    fn const_wire(&self, wire_name: &str) -> Option<bool> {
-        if wire_name.ends_with("/VSS") {
-            Some(false)
-        } else if wire_name.ends_with("/VCC") {
-            Some(true)
-        } else {
-            None
-        }
-    }
-}
-
 fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
     let view: &dyn DeviceView = device;
-    let count_bel = |kind: &str| {
-        (0..view.num_bels())
-            .filter(|&i| view.bel_kind(BelId(i as u32)) == Some(kind))
-            .count()
-    };
-    let opts = FrontendOptions {
-        lib: gowin_tech_library(),
-        io_buffers: Some(("IBUF".into(), "OBUF".into())),
-        iobuf_kind: Some("IOBUF".into()),
-        blast_memories_up_to: 256,
-        target: TargetCapabilities {
-            max_dsp_mult9x9: count_bel("MULT9X9"),
-            max_dsp_mult18x18: count_bel("MULT18X18"),
-            infer_ram16: count_bel("RAM16SDP4") > 0,
-            ..TargetCapabilities::all()
-        },
-        black_box_stubs: gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        single_unit: true,
-        ..FrontendOptions::default()
-    };
+    let opts = gowin_frontend_options(Some(view));
     let raw = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate SV for Gowin");
     OptFlags {
@@ -539,7 +459,7 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let inv_pnr_json = GowinEmitter { device: &device }
         .emit_config(&device, &inv_out.packed, &inv_out.pr)
         .expect("emit gowin inv_and PNR JSON");
-    let resolver = DeviceGowinResolver::from_placed_routed(&device, &inv_out.pr);
+    let resolver = gowin_wire_resolver(&device, &inv_out.pr);
     let verdict = verify_gowin_pnr_json(&inv_nl, &inv_pnr_json, None, Some(&resolver));
     assert!(
         verdict.is_fully_verified(),
@@ -919,16 +839,7 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let lib = gowin_tech_library();
     let opts = FrontendOptions {
         top: Some("ddr3_phy_smoke".into()),
-        lib: gowin_tech_library(),
-        io_buffers: Some(("IBUF".into(), "OBUF".into())),
-        iobuf_kind: Some("IOBUF".into()),
-        blast_memories_up_to: 256,
-        black_box_stubs: gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        single_unit: true,
-        ..FrontendOptions::default()
+        ..gowin_frontend_options(None)
     };
     let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate ddr3_phy_smoke.sv");

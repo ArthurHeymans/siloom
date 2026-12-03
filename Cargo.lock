@@ -1144,6 +1144,7 @@ dependencies = [
  "siloom-arch-gowin",
  "siloom-arch-ice40",
  "siloom-archive",
+ "siloom-cli",
  "siloom-flow",
  "siloom-frontend",
  "siloom-ir",

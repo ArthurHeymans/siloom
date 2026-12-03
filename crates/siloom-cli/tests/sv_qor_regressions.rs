@@ -5,11 +5,12 @@
 //! primitive-inventory, datapath-connectivity, LUT-count, structural-LUT-depth, and
 //! formal-equivalence budgets so frontend or synthesis regressions fail CI immediately.
 
+use siloom_cli::targets::{gowin_frontend_options, ice40_frontend_options};
 use siloom_testkit::netlist::{count_cells, count_kind, max_lut_depth};
 use std::collections::BTreeSet;
 
-use siloom_arch_gowin::{gowin_primitive_stub_list, gowin_tech_library};
-use siloom_arch_ice40::{ice40_primitive_stub_list, ice40_tech_library};
+use siloom_arch_gowin::gowin_tech_library;
+use siloom_arch_ice40::ice40_tech_library;
 use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_source};
 use siloom_ir::Signal;
 use siloom_synth::{
@@ -122,17 +123,8 @@ endmodule
 "#;
     let lib = gowin_tech_library();
     let opts = FrontendOptions {
-        lib: lib.clone(),
         top: Some("top".into()),
-        io_buffers: Some(("IBUF".into(), "OBUF".into())),
-        iobuf_kind: Some("IOBUF".into()),
-        blast_memories_up_to: 256,
-        target: TargetCapabilities::all(),
-        black_box_stubs: gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        ..FrontendOptions::default()
+        ..gowin_frontend_options(None)
     };
     let mut nl = elaborate_sv_source("minisoc.sv", sv, &opts).expect("elaborate Gowin mini-SoC");
     AigLutMapper::with_library(lib.clone())
@@ -350,14 +342,11 @@ module top (
 endmodule
 "#;
     let lib = ice40_tech_library();
+    // Generic lowering (no `ALU` carry chains) so the cone oracle can check it.
     let opts = FrontendOptions {
-        lib: lib.clone(),
         top: Some("top".into()),
-        black_box_stubs: ice40_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        ..FrontendOptions::default()
+        target: TargetCapabilities::default(),
+        ..ice40_frontend_options()
     };
     let raw = elaborate_sv_source("uart_tx.sv", sv, &opts).expect("elaborate UART TX");
     let mut mapped = raw.clone();

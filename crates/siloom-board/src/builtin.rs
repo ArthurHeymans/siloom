@@ -1,6 +1,6 @@
 //! Built-in verified board profiles embedded into `siloom-board`.
 
-use crate::profile::BoardProfile;
+use crate::profile::{BoardProfile, ProfileError};
 
 const TANG_NANO_9K_TOML: &str = include_str!("../profiles/tangnano9k.toml");
 const MCH2022_TOML: &str = include_str!("../profiles/mch2022.toml");
@@ -24,6 +24,18 @@ impl BoardProfile {
             "mch2022" | "mch2022-badge" | "mch2022_badge" => Some(Self::mch2022()),
             _ => None,
         }
+    }
+
+    /// Resolve `spec` as a built-in profile name/alias or, failing that, a
+    /// path to a board profile `.toml` file.
+    pub fn resolve(spec: &str) -> Result<Self, ProfileError> {
+        if let Some(profile) = Self::builtin(spec) {
+            return Ok(profile);
+        }
+        if std::path::Path::new(spec).is_file() {
+            return Self::from_toml_file(spec);
+        }
+        Err(ProfileError::Unknown(spec.to_owned()))
     }
 
     /// Names of all built-in board profiles.

@@ -8,18 +8,19 @@
 
 use serde::Serialize;
 use siloom_arch_gowin::{
-    GowinArch, GowinCst, GowinDevice, GowinEmitter, GowinPacker, gowin_primitive_stub_list,
-    gowin_tech_library, promote_global_clocks,
+    GowinArch, GowinCst, GowinDevice, GowinEmitter, GowinPacker, gowin_tech_library,
+    promote_global_clocks,
 };
 use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, Ice40SpeedGrade,
     ice40_tech_library,
 };
+use siloom_cli::targets::{gowin_frontend_options, ice40_frontend_options};
 use siloom_flow::{Effort, OptFlags, place_route_and_refine};
-use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_args};
+use siloom_frontend::elaborate_sv_args;
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
-use siloom_physdb::{BelId, ChipDb, DeviceView, MockArch, PlacedRouted, archcheck};
+use siloom_physdb::{ChipDb, DeviceView, MockArch, PlacedRouted, archcheck};
 use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
 use siloom_route::RouterCtx;
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
@@ -727,15 +728,7 @@ pub fn run_real_bench(
             let sdc_path = smoke_dir.join("counter12.sdc");
             let t_all = Instant::now();
             let t_fe = Instant::now();
-            let fe_opts = FrontendOptions {
-                lib: lib.clone(),
-                target: TargetCapabilities {
-                    alu_carry_chains: true,
-                    ..TargetCapabilities::default()
-                },
-                single_unit: true,
-                ..FrontendOptions::default()
-            };
+            let fe_opts = ice40_frontend_options();
             let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
             let nl = OptFlags {
                 enabled: true,
@@ -977,29 +970,7 @@ pub fn run_real_bench(
         let arch = GowinArch::from_device(&device);
         let lib = gowin_tech_library();
         let view: &dyn DeviceView = &device;
-        let count_bel = |kind: &str| {
-            (0..view.num_bels())
-                .filter(|&i| view.bel_kind(BelId(i as u32)) == Some(kind))
-                .count()
-        };
-        let fe_opts = FrontendOptions {
-            lib: lib.clone(),
-            io_buffers: Some(("IBUF".into(), "OBUF".into())),
-            iobuf_kind: Some("IOBUF".into()),
-            blast_memories_up_to: 256,
-            target: TargetCapabilities {
-                max_dsp_mult9x9: count_bel("MULT9X9"),
-                max_dsp_mult18x18: count_bel("MULT18X18"),
-                infer_ram16: count_bel("RAM16SDP4") > 0,
-                ..TargetCapabilities::all()
-            },
-            black_box_stubs: gowin_primitive_stub_list()
-                .iter()
-                .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-                .collect(),
-            single_unit: true,
-            ..FrontendOptions::default()
-        };
+        let fe_opts = gowin_frontend_options(Some(view));
 
         let cases: [(&str, PathBuf, PathBuf, Option<PathBuf>); 2] = [
             (
