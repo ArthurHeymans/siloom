@@ -61,7 +61,7 @@ fn emitter_rejects_conflicting_mux_selections() {
 #[test]
 fn archcheck_rejects_incompatible_tile_clocks() {
     let dev = Ice40Device::from_icestorm_chipdb(minimal_logic_chipdb(), "p1").unwrap();
-    let arch = Ice40Arch;
+    let arch = Ice40Arch::default();
     let mut nl = Netlist::new("clk_conflict");
     let clk_a = nl.add_net("clk_a");
     let clk_b = nl.add_net("clk_b");
@@ -213,7 +213,7 @@ IOB_1.PINTYPE_5 B0[11]
 
     let dev = Ice40Device::from_icestorm_chipdb(&chipdb, "p1").unwrap();
     let pcf = Ice40Pcf::parse("set_io a 1\nset_io y 2\n").unwrap();
-    let arch = Ice40Arch;
+    let arch = Ice40Arch::default();
     let packer = Ice40Packer {
         device: &dev,
         pcf: &pcf,

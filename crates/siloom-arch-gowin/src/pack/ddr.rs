@@ -376,10 +376,8 @@ pub(super) fn pack_dqs_cell_place_and_validate(
         let lut_out = nl.add_net(format!("{lut_name}$f"));
         let lut = nl.add_cell(lut_name, "LUT1");
         nl.cells[lut].params.insert("INIT".into(), "00".into());
-        nl.connect(lut, "I0", PortDir::Input, gnd_net)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
-        nl.connect(lut, "F", PortDir::Output, lut_out)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+        nl.connect(lut, "I0", PortDir::Input, gnd_net)?;
+        nl.connect(lut, "F", PortDir::Output, lut_out)?;
         for pname in &gnd_ctrl_ports {
             detach_port_from_routing(nl, cell, pname);
             for p in &mut nl.cells[cell].ports {
@@ -604,14 +602,12 @@ pub(super) fn pack_iologic_cell(
     if device.bel_pin_wire(primary_bel, "DAADJ0").is_some() && nl.port_net(cell, "DAADJ0").is_none()
     {
         let gnd = consts.get_or_create(nl, false)?;
-        nl.connect(cell, "DAADJ0", PortDir::Input, gnd)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+        nl.connect(cell, "DAADJ0", PortDir::Input, gnd)?;
     }
     if device.bel_pin_wire(primary_bel, "DAADJ1").is_some() && nl.port_net(cell, "DAADJ1").is_none()
     {
         let vcc = consts.get_or_create(nl, true)?;
-        nl.connect(cell, "DAADJ1", PortDir::Input, vcc)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+        nl.connect(cell, "DAADJ1", PortDir::Input, vcc)?;
     }
 
     // Create companion IOLOGIC_DUMMY on IOLOGICBO/IOLOGICBI with PCLK, RESET, DDRENABLE, MAIN_CELL.
@@ -634,8 +630,7 @@ pub(super) fn pack_iologic_cell(
     }
     for shared_pin in ["PCLK", "RESET"] {
         if let Some(nid) = nl.port_net(cell, shared_pin) {
-            nl.connect(dummy_id, shared_pin, PortDir::Input, nid)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
+            nl.connect(dummy_id, shared_pin, PortDir::Input, nid)?;
         }
     }
     fixed_bels.insert(dummy_id, aux_bel);

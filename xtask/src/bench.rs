@@ -15,7 +15,7 @@ use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, Ice40SpeedGrade,
     ice40_tech_library,
 };
-use siloom_flow::{Effort, OptFlags, place_route_and_refine, total_pips};
+use siloom_flow::{Effort, OptFlags, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_args};
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
@@ -88,30 +88,17 @@ struct RealBenchRow {
 
 /// Canonical, version-stable FNV-1a 64-bit hash of placement & routing state.
 fn fnv1a_placed_routed(pr: &PlacedRouted) -> u64 {
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
-    let mut h = OFFSET;
-    let mut mix_u32 = |v: u32| {
-        for b in v.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(PRIME);
-        }
-    };
-    mix_u32(1); // schema version tag
-    mix_u32(pr.cell_to_bel.len() as u32);
+    let mut words: Vec<u32> = vec![1, pr.cell_to_bel.len() as u32]; // schema version tag, count
     for (&c, &b) in &pr.cell_to_bel {
-        mix_u32(c.0);
-        mix_u32(b.0);
+        words.extend([c.0, b.0]);
     }
-    mix_u32(pr.net_pips.len() as u32);
+    words.push(pr.net_pips.len() as u32);
     for (&n, pips) in &pr.net_pips {
-        mix_u32(n.0);
-        mix_u32(pips.len() as u32);
-        for &p in pips {
-            mix_u32(p.0);
-        }
+        words.extend([n.0, pips.len() as u32]);
+        words.extend(pips.iter().map(|p| p.0));
     }
-    h
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    siloom_archive::fnv1a_bytes(&bytes)
 }
 
 fn synthetic_chain(name: &str, depth: usize) -> Result<Netlist, Box<dyn std::error::Error>> {
@@ -333,7 +320,7 @@ fn run_synthetic_case(
         cells: packed.netlist.cells.len(),
         nets: packed.netlist.nets.len(),
         hpwl: state.hpwl(db, &packed.netlist),
-        total_pips: total_pips(&pr_1t),
+        total_pips: pr_1t.total_pips(),
         wns_ps: full.wns_ps,
         fmax_mhz: full.fmax_mhz,
         archcheck_ok,
@@ -804,7 +791,7 @@ pub fn run_real_bench(
                 dffs: count_cells_by(&outcome.packed.netlist, |k| k.starts_with("SB_DFF")),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: total_pips(&outcome.pr),
+                total_pips: outcome.pr.total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -924,7 +911,7 @@ pub fn run_real_bench(
                 dffs: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: total_pips(&outcome.pr),
+                total_pips: outcome.pr.total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -1040,7 +1027,7 @@ pub fn run_real_bench(
                 dffs: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: total_pips(&outcome.pr),
+                total_pips: outcome.pr.total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -1179,7 +1166,7 @@ pub fn run_real_bench(
                 dffs: count_cells_by(&outcome.packed.netlist, |k| k.starts_with("DFF")),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: total_pips(&outcome.pr),
+                total_pips: outcome.pr.total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,

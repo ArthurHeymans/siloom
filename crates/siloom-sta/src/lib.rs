@@ -1282,9 +1282,7 @@ fn filter_list_matches(
 }
 
 fn resolve_io_delays(
-    delays: &BTreeMap<String, DelayPair>,
-    entries: &[IoDelayEntry],
-    sdc: &SdcConstraints,
+    source_entries: &[IoDelayEntry],
     idx: &NameIndex<'_>,
     clock_infos: &FxHashMap<String, ClockInfo>,
     is_input: bool,
@@ -1293,34 +1291,6 @@ fn resolve_io_delays(
         "set_input_delay"
     } else {
         "set_output_delay"
-    };
-
-    // Use preserved parsed entries when present; fall back to the legacy
-    // `input_delays_ps`/`output_delays_ps` map only when populated directly.
-    let owned_fallback: Vec<IoDelayEntry>;
-    let source_entries: &[IoDelayEntry] = if !entries.is_empty() {
-        entries
-    } else if !delays.is_empty() {
-        if sdc.clocks.len() != 1 {
-            return Err(StaError::UnmatchedConstraint(format!(
-                "{kind_label} populated without clock binding requires exactly one primary clock"
-            )));
-        }
-        let only_clk = sdc.clocks.keys().next().unwrap().clone();
-        owned_fallback = delays
-            .iter()
-            .map(|(target, &pair)| IoDelayEntry {
-                target: target.clone(),
-                target_kind: TargetKind::Any,
-                clock: only_clk.clone(),
-                delay: pair,
-                has_min: true,
-                has_max: true,
-            })
-            .collect();
-        &owned_fallback
-    } else {
-        &[]
     };
 
     let mut out = Vec::with_capacity(source_entries.len());
@@ -1493,22 +1463,9 @@ impl StaEngine {
         }
 
         // Resolve `set_input_delay` and `set_output_delay`.
-        let input_delays = resolve_io_delays(
-            &sdc.input_delays_ps,
-            &sdc.input_delay_entries,
-            sdc,
-            &idx,
-            &clock_infos,
-            true,
-        )?;
-        let output_delays = resolve_io_delays(
-            &sdc.output_delays_ps,
-            &sdc.output_delay_entries,
-            sdc,
-            &idx,
-            &clock_infos,
-            false,
-        )?;
+        let input_delays = resolve_io_delays(&sdc.input_delay_entries, &idx, &clock_infos, true)?;
+        let output_delays =
+            resolve_io_delays(&sdc.output_delay_entries, &idx, &clock_infos, false)?;
 
         // Compute topological net order (combinational DAG).
         let n_nets = netlist.nets.len();
@@ -3766,10 +3723,16 @@ mod tests {
              set_output_delay -clock clk -min -0.9 [get_ports dout]\n",
         )
         .unwrap();
-        assert_eq!(sdc.input_delays_ps["din"].max.0, 1700);
-        assert_eq!(sdc.input_delays_ps["din"].min.0, -600);
-        assert_eq!(sdc.output_delays_ps["dout"].max.0, 1500);
-        assert_eq!(sdc.output_delays_ps["dout"].min.0, -900);
+        let delay = |entries: &[IoDelayEntry], max: bool| {
+            entries
+                .iter()
+                .find(|e| if max { e.has_max } else { e.has_min })
+                .map(|e| if max { e.delay.max.0 } else { e.delay.min.0 })
+        };
+        assert_eq!(delay(&sdc.input_delay_entries, true), Some(1700));
+        assert_eq!(delay(&sdc.input_delay_entries, false), Some(-600));
+        assert_eq!(delay(&sdc.output_delay_entries, true), Some(1500));
+        assert_eq!(delay(&sdc.output_delay_entries, false), Some(-900));
 
         let mut sta = StaEngine::default();
         let det = sta

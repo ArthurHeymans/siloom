@@ -13,7 +13,7 @@ use siloom_arch_ice40::{
 };
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_flow::{
-    Effort, FlowResult, OptFlags, OptOutcome, maybe_phys_remap, place_route_and_refine, total_pips,
+    Effort, FlowResult, OptFlags, OptOutcome, maybe_phys_remap, place_route_and_refine,
 };
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
@@ -549,7 +549,7 @@ fn run_ice40(args: Ice40Args) -> FlowResult<()> {
         view.meta().package,
         outcome.packed.netlist.cells.len(),
         outcome.packed.netlist.nets.len(),
-        total_pips(&outcome.pr),
+        outcome.pr.total_pips(),
         outcome.hpwl,
         outcome.pin_swaps,
         if outcome.td_place { "yes" } else { "no" },
@@ -856,7 +856,7 @@ fn run_gowin(args: GowinArgs) -> FlowResult<()> {
         view.meta().speed_grade,
         outcome.packed.netlist.cells.len(),
         outcome.packed.netlist.nets.len(),
-        total_pips(&outcome.pr),
+        outcome.pr.total_pips(),
         outcome.hpwl,
         outcome.pin_swaps,
         if outcome.td_place { "yes" } else { "no" },

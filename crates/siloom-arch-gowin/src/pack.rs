@@ -43,8 +43,7 @@ pub(crate) fn rewire_port(
     net: NetId,
 ) -> Result<(), PackError> {
     nl.disconnect_port(cell, port);
-    nl.connect(cell, port, dir, net)
-        .map_err(|e| PackError::Failed(e.to_string()))
+    Ok(nl.connect(cell, port, dir, net)?)
 }
 
 /// Copy an input port's net on `cell` to a second port name `dst_port`.
@@ -114,8 +113,7 @@ impl ConstNets {
         }
         let n = nl.add_net(name);
         let c = nl.add_cell(format!("{name}$drv"), kind);
-        nl.connect(c, port, PortDir::Output, n)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+        nl.connect(c, port, PortDir::Output, n)?;
         *slot = Some(n);
         Ok(n)
     }
@@ -519,10 +517,7 @@ impl Packer for GowinPacker<'_> {
                         PackError::Failed(format!("missing CST IO_LOC for port `{port_name}`"))
                     })?;
                     matched_cst.insert(port_name.clone());
-                    let bel = self
-                        .device
-                        .pin_bel(pin)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    let bel = self.device.pin_bel(pin)?;
                     if fixed_bels.values().any(|&b| b == bel) {
                         return Err(PackError::Failed(format!(
                             "duplicate IO_LOC pin `{pin}` for port `{port_name}`"
@@ -613,10 +608,7 @@ impl Packer for GowinPacker<'_> {
                     };
 
                     if let Some(pin_n) = resolved_pin_n {
-                        let bel_n = self
-                            .device
-                            .pin_bel(&pin_n)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        let bel_n = self.device.pin_bel(&pin_n)?;
                         let coord_p = self.device.bel_coord(bel);
                         let coord_n = self.device.bel_coord(bel_n);
                         let name_p = self.device.bel_name(bel);
@@ -871,9 +863,7 @@ impl Packer for GowinPacker<'_> {
                 "GSR"
             };
             let gsr_cell = packed_nl.add_cell(gsr_name, "GSR");
-            packed_nl
-                .connect(gsr_cell, "GSRI", PortDir::Input, vcc)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
+            packed_nl.connect(gsr_cell, "GSRI", PortDir::Input, vcc)?;
             fixed_bels.insert(gsr_cell, gsr_bel);
         }
 
@@ -888,23 +878,17 @@ impl Packer for GowinPacker<'_> {
             let pincfg_cell = packed_nl.add_cell("PINCFG", "PINCFG");
             for unk in ["UNK0_VCC", "UNK1_VCC", "UNK2_VCC", "UNK3_VCC", "UNK4_VCC"] {
                 if self.device.bel_pin_wire(pincfg_bel, unk).is_some() {
-                    packed_nl
-                        .connect(pincfg_cell, unk, PortDir::Input, vcc)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    packed_nl.connect(pincfg_cell, unk, PortDir::Input, vcc)?;
                 }
             }
             if self.cst.i2c_as_gpio && self.device.bel_pin_wire(pincfg_bel, "I2C").is_some() {
-                packed_nl
-                    .connect(pincfg_cell, "I2C", PortDir::Input, vcc)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                packed_nl.connect(pincfg_cell, "I2C", PortDir::Input, vcc)?;
                 packed_nl.cells[pincfg_cell]
                     .params
                     .insert("I2C".into(), "00000000000000000000000000000001".into());
             }
             if self.cst.sspi_as_gpio && self.device.bel_pin_wire(pincfg_bel, "SSPI").is_some() {
-                packed_nl
-                    .connect(pincfg_cell, "SSPI", PortDir::Input, vcc)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                packed_nl.connect(pincfg_cell, "SSPI", PortDir::Input, vcc)?;
                 packed_nl.cells[pincfg_cell]
                     .params
                     .insert("SSPI".into(), "00000000000000000000000000000001".into());
@@ -1018,12 +1002,8 @@ impl Packer for GowinPacker<'_> {
                     .insert("INIT".into(), "1111111100000000".into());
                 let pass_net = packed_nl.add_net(format!("{dff_name}$pass_d"));
                 rewire_port(&mut packed_nl, dff_id, "D", PortDir::Input, pass_net)?;
-                packed_nl
-                    .connect(pass_lut, "I3", PortDir::Input, d_net)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                packed_nl
-                    .connect(pass_lut, "F", PortDir::Output, pass_net)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                packed_nl.connect(pass_lut, "I3", PortDir::Input, d_net)?;
+                packed_nl.connect(pass_lut, "F", PortDir::Output, pass_net)?;
 
                 paired_luts.insert(pass_lut);
                 pass_lut
@@ -1119,10 +1099,8 @@ pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<u
         let bufg_cell = nl.add_cell(bufg_name, "BUFG");
         let gclk_net = nl.add_net(gclk_name);
         nl.nets[gclk_net].is_clock = true;
-        nl.connect(bufg_cell, "I", PortDir::Input, clk_net)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
-        nl.connect(bufg_cell, "O", PortDir::Output, gclk_net)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+        nl.connect(bufg_cell, "I", PortDir::Input, clk_net)?;
+        nl.connect(bufg_cell, "O", PortDir::Output, gclk_net)?;
 
         // Rewire all clock-pin users of `clk_net` onto `gclk_net`.
         let clk_pins: Vec<(CellId, String)> = nl.nets[clk_net]

@@ -341,10 +341,8 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
                         norm.cells[inv_cid]
                             .params
                             .insert("LUT_INIT".into(), "0101010101010101".into());
-                        norm.connect(inv_cid, "I0", PortDir::Input, b_net)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
-                        norm.connect(inv_cid, "O", PortDir::Output, inv_net)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        norm.connect(inv_cid, "I0", PortDir::Input, b_net)?;
+                        norm.connect(inv_cid, "O", PortDir::Output, inv_net)?;
                         Signal::Net(inv_net)
                     }
                     other => other,
@@ -371,14 +369,10 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
             // Emit SB_CARRY + SB_LUT4 pair that Ice40Packer fuses into 1 ICESTORM_LC.
             if let Some(Signal::Net(co_net)) = cout_sig {
                 let carry_cid = norm.add_cell(format!("{hier}$carry"), "SB_CARRY");
-                norm.connect_signal(carry_cid, "I0", PortDir::Input, i0_sig)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                norm.connect_signal(carry_cid, "I1", PortDir::Input, i1_sig)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                norm.connect_signal(carry_cid, "CI", PortDir::Input, cin_sig)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                norm.connect(carry_cid, "CO", PortDir::Output, co_net)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                norm.connect_signal(carry_cid, "I0", PortDir::Input, i0_sig)?;
+                norm.connect_signal(carry_cid, "I1", PortDir::Input, i1_sig)?;
+                norm.connect_signal(carry_cid, "CI", PortDir::Input, cin_sig)?;
+                norm.connect(carry_cid, "CO", PortDir::Output, co_net)?;
             }
             if let Some(Signal::Net(s_net)) = sum_sig {
                 let lut_cid = norm.add_cell(format!("{hier}$sum"), "SB_LUT4");
@@ -386,16 +380,11 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
                 norm.cells[lut_cid]
                     .params
                     .insert("LUT_INIT".into(), "1100001100111100".into());
-                norm.connect_signal(lut_cid, "I0", PortDir::Input, Signal::Const(ConstBit::Zero))
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                norm.connect_signal(lut_cid, "I1", PortDir::Input, i0_sig)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                norm.connect_signal(lut_cid, "I2", PortDir::Input, i1_sig)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                norm.connect_signal(lut_cid, "I3", PortDir::Input, cin_sig)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                norm.connect(lut_cid, "O", PortDir::Output, s_net)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                norm.connect_signal(lut_cid, "I0", PortDir::Input, Signal::Const(ConstBit::Zero))?;
+                norm.connect_signal(lut_cid, "I1", PortDir::Input, i0_sig)?;
+                norm.connect_signal(lut_cid, "I2", PortDir::Input, i1_sig)?;
+                norm.connect_signal(lut_cid, "I3", PortDir::Input, cin_sig)?;
+                norm.connect(lut_cid, "O", PortDir::Output, s_net)?;
             }
         } else if let Some(arity) = generic_lut_arity(&old_kind) {
             let expected_bits = 1usize << arity;
@@ -651,19 +640,16 @@ fn promote_ice40_globals(
             out.cells[gb_cid]
                 .params
                 .insert("FOR_PAD_IN".into(), "1".into());
-            out.connect(gb_cid, "PACKAGE_PIN", PortDir::Output, orig_net)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
+            out.connect(gb_cid, "PACKAGE_PIN", PortDir::Output, orig_net)?;
         } else {
             out.connect(
                 gb_cid,
                 "USER_SIGNAL_TO_GLOBAL_BUFFER",
                 PortDir::Input,
                 orig_net,
-            )
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+            )?;
         }
-        out.connect(gb_cid, "GLOBAL_BUFFER_OUTPUT", PortDir::Output, glb_net)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+        out.connect(gb_cid, "GLOBAL_BUFFER_OUTPUT", PortDir::Output, glb_net)?;
         fixed_bels.insert(gb_cid, gb_bel);
         reserved_globals.insert(glb);
         promoted += 1;
@@ -714,8 +700,7 @@ impl Packer for Ice40Packer<'_> {
                     "0000000000000000".into()
                 },
             );
-            out.connect(cid, "O", PortDir::Output, nid)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
+            out.connect(cid, "O", PortDir::Output, nid)?;
             *slot = Some(nid);
             Ok(nid)
         };
@@ -896,13 +881,10 @@ impl Packer for Ice40Packer<'_> {
                         out.cells[entry_lc]
                             .params
                             .insert("CIN_SET".into(), "0".into());
-                        out.connect(entry_lc, "I1", PortDir::Input, ci_net)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
-                        out.connect(entry_lc, "I2", PortDir::Input, ci_net)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        out.connect(entry_lc, "I1", PortDir::Input, ci_net)?;
+                        out.connect(entry_lc, "I2", PortDir::Input, ci_net)?;
                         let entry_co = out.add_net(format!("$carry_entry_co_{}", head.0));
-                        out.connect(entry_lc, "COUT", PortDir::Output, entry_co)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        out.connect(entry_lc, "COUT", PortDir::Output, entry_co)?;
                         prev_ded_cout = Some(entry_co);
                         chain_lcs.push(entry_lc);
                     }
@@ -985,9 +967,7 @@ impl Packer for Ice40Packer<'_> {
                         lut_init = parse_exact_bin_param(raw_init, 16, "LUT_INIT")? as u16;
                         if let Some(sig_i0) = netlist.port_signal(lcell.id, "I0") {
                             match sig_i0 {
-                                Signal::Net(n) => out
-                                    .connect(lc_cid, "I0", PortDir::Input, n)
-                                    .map_err(|e| PackError::Failed(e.to_string()))?,
+                                Signal::Net(n) => out.connect(lc_cid, "I0", PortDir::Input, n)?,
                                 Signal::Const(ConstBit::Zero) => {
                                     lut_init = fold_lut4_const(lut_init, 0, false);
                                 }
@@ -1095,28 +1075,23 @@ impl Packer for Ice40Packer<'_> {
                                             )));
                                         }
                                     };
-                                    out.connect(lc_cid, mapped.0, mapped.1, nid)
-                                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                                    out.connect(lc_cid, mapped.0, mapped.1, nid)?;
                                 }
                             } else {
-                                out.connect(lc_cid, "O", PortDir::Output, o_net)
-                                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                                out.connect(lc_cid, "O", PortDir::Output, o_net)?;
                             }
                         }
                         if let Some(ded_in) = prev_ded_cout {
-                            out.connect(lc_cid, "I3", PortDir::Input, ded_in)
-                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            out.connect(lc_cid, "I3", PortDir::Input, ded_in)?;
                         } else if let Some(Signal::Net(ci_n)) = ci_sig {
-                            out.connect(lc_cid, "I3", PortDir::Input, ci_n)
-                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            out.connect(lc_cid, "I3", PortDir::Input, ci_n)?;
                         } else if let Some(Signal::Const(ConstBit::One)) = ci_sig {
                             lut_init = fold_lut4_const(lut_init, 3, true);
                         } else if let Some(Signal::Const(ConstBit::Zero)) = ci_sig {
                             lut_init = fold_lut4_const(lut_init, 3, false);
                         }
                     } else if let Some(ded_in) = prev_ded_cout {
-                        out.connect(lc_cid, "I3", PortDir::Input, ded_in)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        out.connect(lc_cid, "I3", PortDir::Input, ded_in)?;
                     }
 
                     for (port_name, sig) in [("I1", i0_sig), ("I2", i1_sig)] {
@@ -1131,8 +1106,7 @@ impl Packer for Ice40Packer<'_> {
                                 )));
                             }
                         };
-                        out.connect(lc_cid, port_name, PortDir::Input, nid)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        out.connect(lc_cid, port_name, PortDir::Input, nid)?;
                     }
 
                     out.cells[lc_cid]
@@ -1142,8 +1116,7 @@ impl Packer for Ice40Packer<'_> {
                     if let Some(co_n) = co_net {
                         if needs_passout.contains(&carry_cid) {
                             let ded_co = out.add_net(format!("$carry_ded_co_{}", carry_cid.0));
-                            out.connect(lc_cid, "COUT", PortDir::Output, ded_co)
-                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            out.connect(lc_cid, "COUT", PortDir::Output, ded_co)?;
                             prev_ded_cout = Some(ded_co);
                             chain_lcs.push(lc_cid);
 
@@ -1152,16 +1125,13 @@ impl Packer for Ice40Packer<'_> {
                             out.cells[passout]
                                 .params
                                 .insert("LUT_INIT".into(), "1111111100000000".into());
-                            out.connect(passout, "I3", PortDir::Input, ded_co)
-                                .map_err(|e| PackError::Failed(e.to_string()))?;
-                            out.connect(passout, "O", PortDir::Output, co_n)
-                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            out.connect(passout, "I3", PortDir::Input, ded_co)?;
+                            out.connect(passout, "O", PortDir::Output, co_n)?;
                             chain_lcs.push(passout);
                             last_co_net = None;
                             continue;
                         } else {
-                            out.connect(lc_cid, "COUT", PortDir::Output, co_n)
-                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            out.connect(lc_cid, "COUT", PortDir::Output, co_n)?;
                             prev_ded_cout = Some(co_n);
                         }
                     } else {
@@ -1185,9 +1155,7 @@ impl Packer for Ice40Packer<'_> {
                     for p in &lcell.ports {
                         let pname = netlist.interner.resolve(p.port);
                         match p.signal {
-                            Signal::Net(nid) => out
-                                .connect(tail_lc, pname, p.dir, nid)
-                                .map_err(|e| PackError::Failed(e.to_string()))?,
+                            Signal::Net(nid) => out.connect(tail_lc, pname, p.dir, nid)?,
                             Signal::Const(ConstBit::Zero) => {
                                 let idx = match pname {
                                     "I0" => 0,
@@ -1334,8 +1302,7 @@ impl Packer for Ice40Packer<'_> {
                     .params
                     .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
                 for (pname, dir, nid) in net_conns {
-                    out.connect(cid, pname, dir, nid)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    out.connect(cid, pname, dir, nid)?;
                 }
             } else if let Some(dff) = classify_sb_dff(kind) {
                 let cid = out.add_cell(cell.hier_name.clone(), "ICESTORM_LC");
@@ -1385,8 +1352,7 @@ impl Packer for Ice40Packer<'_> {
                         .params
                         .insert("LUT_INIT".into(), format!("{lut_init:016b}"));
                     for (lpname, nid) in lut_in_conns {
-                        out.connect(cid, lpname, PortDir::Input, nid)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        out.connect(cid, lpname, PortDir::Input, nid)?;
                     }
                 } else {
                     out.cells[cid]
@@ -1437,8 +1403,7 @@ impl Packer for Ice40Packer<'_> {
                             )));
                         }
                     };
-                    out.connect(cid, mapped.0, mapped.1, nid)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    out.connect(cid, mapped.0, mapped.1, nid)?;
                 }
             } else if kind == "SB_IO" {
                 let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, "PACKAGE_PIN") else {
@@ -1459,10 +1424,7 @@ impl Packer for Ice40Packer<'_> {
                 let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
                     PackError::Failed(format!("missing PCF `set_io` for SB_IO port `{port_key}`"))
                 })?;
-                let bel_id = self
-                    .device
-                    .pin_bel(pin_name)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                let bel_id = self.device.pin_bel(pin_name)?;
                 if !used_pad_bels.insert(bel_id) {
                     return Err(PackError::Failed(format!(
                         "pad BEL {bel_id:?} (pin `{pin_name}`) already occupied"
@@ -1508,8 +1470,7 @@ impl Packer for Ice40Packer<'_> {
                         }
                         _ => continue,
                     };
-                    out.connect(io_cid, pname, p.dir, nid)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    out.connect(io_cid, pname, p.dir, nid)?;
                 }
                 fixed_bels.insert(io_cid, bel_id);
             } else if kind == "SB_GB" {
@@ -1538,8 +1499,7 @@ impl Packer for Ice40Packer<'_> {
                                     )));
                                 }
                             };
-                            out.connect(gb_cid, pname, p.dir, nid)
-                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            out.connect(gb_cid, pname, p.dir, nid)?;
                         }
                         other => {
                             return Err(PackError::Failed(format!(
@@ -1570,14 +1530,8 @@ impl Packer for Ice40Packer<'_> {
                         "missing PCF `set_io` for SB_GB_IO port `{port_key}`"
                     ))
                 })?;
-                let loc = self
-                    .device
-                    .pin_loc(pin_name)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                let io_bel = self
-                    .device
-                    .pin_bel(pin_name)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                let loc = self.device.pin_loc(pin_name)?;
+                let io_bel = self.device.pin_bel(pin_name)?;
                 let &glb = self.device.gbufpin.get(&loc).ok_or_else(|| {
                     PackError::Failed(format!(
                         "SB_GB_IO `{}` pin `{pin_name}` at {loc:?} is not a global-buffer pad (.gbufpin)",
@@ -1644,8 +1598,7 @@ impl Packer for Ice40Packer<'_> {
                     .insert("FOR_PAD_IN".into(), "1".into());
                 // Preserve PACKAGE_PIN on pad_net (0 sinks) so STA propagates `create_clock`
                 // from the top-level port through SB_GB_IO to GLOBAL_BUFFER_OUTPUT.
-                out.connect(gb_cid, "PACKAGE_PIN", PortDir::Output, pad_net)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                out.connect(gb_cid, "PACKAGE_PIN", PortDir::Output, pad_net)?;
 
                 for p in &cell.ports {
                     let pname = netlist.interner.resolve(p.port);
@@ -1653,8 +1606,7 @@ impl Packer for Ice40Packer<'_> {
                         "PACKAGE_PIN" => {}
                         "GLOBAL_BUFFER_OUTPUT" => {
                             if let Signal::Net(nid) = p.signal {
-                                out.connect(gb_cid, "GLOBAL_BUFFER_OUTPUT", PortDir::Output, nid)
-                                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                                out.connect(gb_cid, "GLOBAL_BUFFER_OUTPUT", PortDir::Output, nid)?;
                             }
                         }
                         other => {
@@ -1668,8 +1620,7 @@ impl Packer for Ice40Packer<'_> {
                                 }
                                 _ => continue,
                             };
-                            out.connect(io_cid, other, p.dir, nid)
-                                .map_err(|e| PackError::Failed(e.to_string()))?;
+                            out.connect(io_cid, other, p.dir, nid)?;
                         }
                     }
                 }
@@ -1746,8 +1697,7 @@ impl Packer for Ice40Packer<'_> {
                         }
                         _ => continue,
                     };
-                    out.connect(ram_cid, &norm_name, p.dir, nid)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    out.connect(ram_cid, &norm_name, p.dir, nid)?;
                 }
             } else if kind == "SB_SPRAM256KA" {
                 if !self.has_bel_kind("SB_SPRAM256KA") {
@@ -1772,8 +1722,7 @@ impl Packer for Ice40Packer<'_> {
                         }
                         _ => continue,
                     };
-                    out.connect(sp_cid, &norm_name, p.dir, nid)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    out.connect(sp_cid, &norm_name, p.dir, nid)?;
                 }
             } else if kind == "SB_MAC16" {
                 if !self.has_bel_kind("SB_MAC16") {
@@ -1813,8 +1762,7 @@ impl Packer for Ice40Packer<'_> {
                         }
                         _ => continue,
                     };
-                    out.connect(mac_cid, &norm_name, p.dir, nid)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    out.connect(mac_cid, &norm_name, p.dir, nid)?;
                 }
             } else if matches!(kind, "SB_HFOSC" | "SB_LFOSC") {
                 if !self.has_bel_kind(kind) {
@@ -1859,8 +1807,7 @@ impl Packer for Ice40Packer<'_> {
                         }
                         _ => continue,
                     };
-                    out.connect(osc_cid, pname, p.dir, nid)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    out.connect(osc_cid, pname, p.dir, nid)?;
                 }
             } else if let Some((plltype, is_pad)) = classify_pll40(kind) {
                 if !self.has_bel_kind("ICESTORM_PLL") {
@@ -1977,14 +1924,8 @@ impl Packer for Ice40Packer<'_> {
                             "missing PCF `set_io` for {kind} PACKAGEPIN `{port_key}`"
                         ))
                     })?;
-                    let loc = self
-                        .device
-                        .pin_loc(pin_name)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
-                    let io_bel = self
-                        .device
-                        .pin_bel(pin_name)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    let loc = self.device.pin_loc(pin_name)?;
+                    let io_bel = self.device.pin_bel(pin_name)?;
                     let pll_bel = self.device.find_pll_bel_for_pad(loc).ok_or_else(|| {
                         PackError::Failed(format!(
                             "{kind} `{}` pin `{pin_name}` at {loc:?} does not match any unlocked PLL PAD site",
@@ -2020,8 +1961,7 @@ impl Packer for Ice40Packer<'_> {
                     fixed_bels.insert(pll_cid, pll_bel);
                     // Preserve PACKAGEPIN on pad_net (zero sinks, verified above) so STA can
                     // propagate top-level `create_clock` constraints through PAD PLLs.
-                    out.connect(pll_cid, "PACKAGEPIN", PortDir::Output, pad_net)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    out.connect(pll_cid, "PACKAGEPIN", PortDir::Output, pad_net)?;
                 }
 
                 for p in &cell.ports {
@@ -2046,8 +1986,7 @@ impl Packer for Ice40Packer<'_> {
                         }
                         _ => continue,
                     };
-                    out.connect(pll_cid, &mapped_name, p.dir, nid)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    out.connect(pll_cid, &mapped_name, p.dir, nid)?;
                 }
             } else {
                 return Err(PackError::UnsupportedPrimitive(
@@ -2073,10 +2012,7 @@ impl Packer for Ice40Packer<'_> {
                     PackError::Failed(format!("missing PCF `set_io` for top port `{port_key}`"))
                 })?;
                 matched_pcf_ports.insert(port_key.clone());
-                let bel_id = self
-                    .device
-                    .pin_bel(pin_name)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                let bel_id = self.device.pin_bel(pin_name)?;
                 if !used_pad_bels.insert(bel_id) {
                     return Err(PackError::Failed(format!(
                         "pad BEL {bel_id:?} (pin `{pin_name}`) already occupied"
@@ -2104,15 +2040,13 @@ impl Packer for Ice40Packer<'_> {
                         out.cells[io_cid]
                             .params
                             .insert("PIN_TYPE".into(), "000001".into());
-                        out.connect(io_cid, "D_IN_0", PortDir::Output, net_id)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        out.connect(io_cid, "D_IN_0", PortDir::Output, net_id)?;
                     }
                     PortDir::Output => {
                         out.cells[io_cid]
                             .params
                             .insert("PIN_TYPE".into(), "011000".into());
-                        out.connect(io_cid, "D_OUT_0", PortDir::Input, net_id)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        out.connect(io_cid, "D_OUT_0", PortDir::Input, net_id)?;
                     }
                     PortDir::Inout => {
                         return Err(PackError::Failed(format!(

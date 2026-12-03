@@ -337,10 +337,6 @@ fn collect_bb_input_roots(
     roots
 }
 
-/// Bit-blast a word-level [`svlang::Netlist`] into a technology-mapped [`siloom_ir::Netlist`].
-pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlist, FrontendError> {
-    lower_sv_netlist_with_elab(sv, None, &[], opts)
-}
 /// Format an elaborated `svlang` parameter [`CVal`] as either a printable ASCII
 /// string (matching Verilog string literals like `"27"`, `"false"`, `"0000"`) or
 /// a binary bit-string (matching Yosys/Gowin parameter encoding).

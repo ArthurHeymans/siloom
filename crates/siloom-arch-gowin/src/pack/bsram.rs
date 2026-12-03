@@ -427,8 +427,7 @@ pub(super) fn pack_ram16_cell(nl: &mut Netlist, cell: CellId) -> Result<(), Pack
         if let Some(net) = nl.port_net(cell, &pname) {
             nl.disconnect_port(cell, &pname);
             for lut in 0..4 {
-                nl.connect(cell, &format!("RAD{k}_{lut}"), PortDir::Input, net)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                nl.connect(cell, &format!("RAD{k}_{lut}"), PortDir::Input, net)?;
             }
         }
     }

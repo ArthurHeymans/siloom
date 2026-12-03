@@ -11,45 +11,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Maximum number of provenance spans attached to a single timing path step.
 const MAX_SPANS_PER_STEP: usize = 4;
 
-/// Compute total half-perimeter wirelength (HPWL) directly from `pr.cell_to_bel`.
-///
-/// Matches `PhysState::hpwl` without requiring a `PhysState` allocation.
-pub fn compute_hpwl(db: &dyn DeviceView, netlist: &Netlist, pr: &PlacedRouted) -> u64 {
-    netlist
-        .nets
-        .iter()
-        .map(|net| {
-            let mut min_x = u16::MAX;
-            let mut max_x = 0u16;
-            let mut min_y = u16::MAX;
-            let mut max_y = 0u16;
-            let mut count = 0usize;
-
-            let mut visit = |cell: CellId| {
-                if let Some(c) = pr.cell_to_bel.get(&cell).and_then(|&b| db.bel_coord(b)) {
-                    min_x = min_x.min(c.x);
-                    max_x = max_x.max(c.x);
-                    min_y = min_y.min(c.y);
-                    max_y = max_y.max(c.y);
-                    count += 1;
-                }
-            };
-
-            if let Some(drv) = &net.driver {
-                visit(drv.cell);
-            }
-            for u in &net.users {
-                visit(u.cell);
-            }
-            if count >= 2 {
-                u64::from(max_x - min_x) + u64::from(max_y - min_y)
-            } else {
-                0
-            }
-        })
-        .sum()
-}
-
 /// Device metadata summary.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DeviceSummary {
@@ -160,7 +121,7 @@ pub fn design_summary(design: &Design) -> DesignSummary {
         })
         .collect();
 
-    let total_pips: usize = design.pr.net_pips.values().map(Vec::len).sum();
+    let total_pips = design.pr.total_pips();
     let routed = design
         .pr
         .net_pips
@@ -195,7 +156,7 @@ pub fn design_summary(design: &Design) -> DesignSummary {
             total_pips,
         },
         bels,
-        hpwl: compute_hpwl(db, nl, &design.pr),
+        hpwl: design.pr.hpwl(db, nl),
         timing: TimingHeadline {
             wns_ps: design.report.wns_ps,
             tns_ps,

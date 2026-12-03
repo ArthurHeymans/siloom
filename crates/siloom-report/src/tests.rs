@@ -2,7 +2,7 @@
 //! reconstruction, transactional what-if moves, and XSS-safe offline HTML report
 //! generation.
 
-use crate::analysis::{compute_hpwl, congestion_map, design_summary, timing_report};
+use crate::analysis::{congestion_map, design_summary, timing_report};
 use crate::design::{Design, mock_design, mock_design_with_period_ns};
 use crate::html::{render_html_report, sha256_base64};
 use crate::whatif::{MoveSpec, ToolError, WhatIfMoveArgs, what_if_move};
@@ -30,7 +30,7 @@ fn summary_hpwl_matches_phys_state_hpwl() {
 
     assert_eq!(summary.hpwl, expected_hpwl);
     assert_eq!(
-        compute_hpwl(&*design.db, &design.packed.netlist, &design.pr),
+        design.pr.hpwl(&*design.db, &design.packed.netlist),
         expected_hpwl
     );
     assert_eq!(summary.device.width, 8);

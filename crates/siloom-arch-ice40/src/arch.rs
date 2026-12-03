@@ -62,11 +62,6 @@ pub struct Ice40Arch {
     pub speed: Ice40SpeedGrade,
 }
 
-/// Default `Ice40Arch` value (`Up5k` timing profile) preserving unit-struct
-/// construction (`let arch = Ice40Arch;`) for existing callers.
-#[allow(non_upper_case_globals)]
-pub const Ice40Arch: Ice40Arch = Ice40Arch::new(Ice40SpeedGrade::Up5k);
-
 impl Ice40Arch {
     /// Construct an `Ice40Arch` with an explicit speed grade (`Hx`, `Lp`, `Up5k`).
     pub const fn new(speed: Ice40SpeedGrade) -> Self {

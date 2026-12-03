@@ -157,36 +157,8 @@ impl PhysState {
         }
     }
 
-    /// Compute Half-Perimeter Wirelength (HPWL) across all multi-pin nets.
+    /// Half-perimeter wirelength of the current placement (see [`siloom_physdb::hpwl`]).
     pub fn hpwl(&self, db: &dyn DeviceView, netlist: &Netlist) -> u64 {
-        let mut total = 0u64;
-        for net in &netlist.nets {
-            let mut min_x = u16::MAX;
-            let mut max_x = 0u16;
-            let mut min_y = u16::MAX;
-            let mut max_y = 0u16;
-            let mut count = 0usize;
-
-            let mut visit = |cell: CellId| {
-                if let Some(c) = self.cell_to_bel[cell.0 as usize].and_then(|b| db.bel_coord(b)) {
-                    min_x = min_x.min(c.x);
-                    max_x = max_x.max(c.x);
-                    min_y = min_y.min(c.y);
-                    max_y = max_y.max(c.y);
-                    count += 1;
-                }
-            };
-
-            if let Some(drv) = &net.driver {
-                visit(drv.cell);
-            }
-            for u in &net.users {
-                visit(u.cell);
-            }
-            if count >= 2 {
-                total += (max_x - min_x) as u64 + (max_y - min_y) as u64;
-            }
-        }
-        total
+        siloom_physdb::hpwl(db, netlist, |cell| self.cell_to_bel[cell.0 as usize])
     }
 }

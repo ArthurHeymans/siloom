@@ -2011,8 +2011,6 @@ pub struct RouterCtx {
     uphill_graph: Option<UphillGraph>,
     class_lookahead: Option<ClassLookahead>,
     delay_table: DelayTable,
-    fabric_h_per_tile: i64,
-    global_h_per_tile: i64,
     max_fabric_span: i64,
     state: RouteState,
     scratch: Scratch,
@@ -2061,21 +2059,14 @@ impl RouterCtx {
         max_fabric_span: i64,
         num_threads: usize,
     ) -> Self {
-        let (owned_graph, num_wires, fabric_h_per_tile, global_h_per_tile) =
-            if let Some(fg) = db.fast_router_graph() {
-                (
-                    None,
-                    fg.wire_coords.len(),
-                    fg.fabric_h_per_tile,
-                    fg.global_h_per_tile,
-                )
-            } else {
+        let (owned_graph, num_wires) = match db.fast_router_graph() {
+            Some(fg) => (None, fg.wire_coords.len()),
+            None => {
                 let g = PreparedGraph::new_with_max_span(db, max_fabric_span);
                 let nw = g.wire_coords.len();
-                let fh = g.fabric_h_per_tile;
-                let gh = g.global_h_per_tile;
-                (Some(g), nw, fh, gh)
-            };
+                (Some(g), nw)
+            }
+        };
         let threads = num_threads.max(1);
         let pool = if threads > 1 {
             rayon::ThreadPoolBuilder::new()
@@ -2091,8 +2082,6 @@ impl RouterCtx {
             uphill_graph: None,
             class_lookahead: None,
             delay_table,
-            fabric_h_per_tile,
-            global_h_per_tile,
             max_fabric_span,
             state: RouteState::new(num_wires, max_fabric_span),
             scratch: Scratch::new(num_wires),
@@ -2132,14 +2121,6 @@ impl RouterCtx {
     /// multi-target free-pin A* during the most recent routing call.
     pub fn take_pin_moves(&mut self) -> BTreeMap<SinkCritKey, String> {
         std::mem::take(&mut self.last_pin_moves)
-    }
-
-    pub fn fabric_heuristic_per_tile(&self) -> i64 {
-        self.fabric_h_per_tile
-    }
-
-    pub fn global_heuristic_per_tile(&self) -> i64 {
-        self.global_h_per_tile
     }
 
     /// Full timing-driven PathFinder route (serial when `num_threads == 1`,

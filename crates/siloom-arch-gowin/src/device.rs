@@ -20,6 +20,12 @@ pub enum GowinError {
     Archive(String),
 }
 
+impl From<GowinError> for siloom_pack::PackError {
+    fn from(e: GowinError) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GowinBel {
     pub id: BelId,

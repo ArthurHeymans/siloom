@@ -3,11 +3,11 @@
 //! Operates exclusively on a cloned [`PlacedRouted`] so the base [`Design`]
 //! is never mutated.
 
-use crate::analysis::{compute_endpoint_tns, compute_hpwl};
+use crate::analysis::compute_endpoint_tns;
 use crate::design::Design;
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, NetId};
-use siloom_physdb::{BelId, DeviceView, PlacedRouted, TileBelIndex, archcheck};
+use siloom_physdb::{BelId, DeviceView, TileBelIndex, archcheck};
 use siloom_route::RouterCtx;
 use siloom_sta::{StaEngine, TimingEngine};
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,10 +151,6 @@ fn bel_location(db: &dyn DeviceView, bel: BelId) -> Result<BelLocation, ToolErro
         y: coord.y,
         z,
     })
-}
-
-fn total_pips(pr: &PlacedRouted) -> usize {
-    pr.net_pips.values().map(Vec::len).sum()
 }
 
 /// Execute a transactional speculative move + incremental reroute + STA on a
@@ -374,18 +370,18 @@ pub fn what_if_move(design: &Design, args: &WhatIfMoveArgs) -> Result<WhatIfMove
         .map_err(|e| ToolError::StaFailed(e.to_string()))?;
 
     let before = MoveMetrics {
-        hpwl: compute_hpwl(db, nl, &design.pr),
+        hpwl: design.pr.hpwl(db, nl),
         wns_ps: design.report.wns_ps,
         tns_ps: compute_endpoint_tns(arch, nl, &design.report, &design.sdc),
         fmax_mhz: design.report.fmax_mhz,
-        total_pips: total_pips(&design.pr),
+        total_pips: design.pr.total_pips(),
     };
     let after = MoveMetrics {
-        hpwl: compute_hpwl(db, nl, &pr),
+        hpwl: pr.hpwl(db, nl),
         wns_ps: after_report.wns_ps,
         tns_ps: compute_endpoint_tns(arch, nl, &after_report, &design.sdc),
         fmax_mhz: after_report.fmax_mhz,
-        total_pips: total_pips(&pr),
+        total_pips: pr.total_pips(),
     };
     let delta = MoveMetricsDelta {
         hpwl: after.hpwl as i64 - before.hpwl as i64,

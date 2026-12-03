@@ -246,14 +246,10 @@ pub(super) fn infer_gowin_wide_muxes(
             }
             nl.cells[cid].kind = nl.interner.intern(target_kind);
             nl.cells[cid].params.remove("INIT");
-            nl.connect(cid, "I0", PortDir::Input, i0)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
-            nl.connect(cid, "I1", PortDir::Input, i1)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
-            nl.connect(cid, "S0", PortDir::Input, ns)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
-            nl.connect(cid, "O", PortDir::Output, nf)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
+            nl.connect(cid, "I0", PortDir::Input, i0)?;
+            nl.connect(cid, "I1", PortDir::Input, i1)?;
+            nl.connect(cid, "S0", PortDir::Input, ns)?;
+            nl.connect(cid, "O", PortDir::Output, nf)?;
         }
     }
     Ok(())
@@ -317,8 +313,7 @@ pub(crate) fn promote_small_luts_to_fast_pins(nl: &mut Netlist) -> Result<(), Pa
         nl.cells[ci].kind = lut4_sym;
         nl.cells[ci].params.insert("INIT".into(), new_init);
         for &(_, new_p, nid) in &remapped_nets {
-            nl.connect(cid, new_p, PortDir::Input, nid)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
+            nl.connect(cid, new_p, PortDir::Input, nid)?;
         }
     }
     Ok(())
@@ -515,10 +510,8 @@ pub(super) fn pack_alu_chains(
         let blk = nl.add_cell(blk_name.clone(), "ALU");
         let blk_net = nl.add_net(blk_name);
         rewire_port(nl, head, "CIN", PortDir::Input, blk_net)?;
-        let connect = |nl: &mut Netlist, c, p, d, n| {
-            nl.connect(c, p, d, n)
-                .map_err(|e| PackError::Failed(e.to_string()))
-        };
+        let connect =
+            |nl: &mut Netlist, c, p, d, n| -> Result<(), PackError> { Ok(nl.connect(c, p, d, n)?) };
         connect(nl, blk, "COUT", PortDir::Output, blk_net)?;
         connect(nl, blk, "I2", PortDir::Input, vcc)?;
         let blk_params = &mut nl.cells[blk].params;

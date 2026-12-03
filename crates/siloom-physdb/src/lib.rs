@@ -654,6 +654,51 @@ pub struct PlacedRouted {
     pub net_pips: BTreeMap<NetId, Vec<PipId>>,
 }
 
+impl PlacedRouted {
+    /// Total number of routing PIPs used by all nets.
+    pub fn total_pips(&self) -> usize {
+        self.net_pips.values().map(Vec::len).sum()
+    }
+
+    /// Half-perimeter wirelength of the current placement (see [`hpwl`]).
+    pub fn hpwl(&self, db: &dyn DeviceView, netlist: &Netlist) -> u64 {
+        hpwl(db, netlist, |cell| self.cell_to_bel.get(&cell).copied())
+    }
+}
+
+/// Total half-perimeter wirelength (HPWL) over all nets with at least two
+/// placed pins, using `bel_of` to look up each cell's BEL.
+pub fn hpwl(
+    db: &dyn DeviceView,
+    netlist: &Netlist,
+    bel_of: impl Fn(CellId) -> Option<BelId>,
+) -> u64 {
+    netlist
+        .nets
+        .iter()
+        .map(|net| {
+            let mut min_x = u16::MAX;
+            let mut max_x = 0u16;
+            let mut min_y = u16::MAX;
+            let mut max_y = 0u16;
+            let mut count = 0usize;
+            let pins = net.driver.iter().chain(&net.users);
+            for c in pins.filter_map(|p| bel_of(p.cell).and_then(|b| db.bel_coord(b))) {
+                min_x = min_x.min(c.x);
+                max_x = max_x.max(c.x);
+                min_y = min_y.min(c.y);
+                max_y = max_y.max(c.y);
+                count += 1;
+            }
+            if count >= 2 {
+                u64::from(max_x - min_x) + u64::from(max_y - min_y)
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
 #[derive(Debug, Error)]
 pub enum ArchCheckError {
     #[error("cell {0:?} is unplaced")]
