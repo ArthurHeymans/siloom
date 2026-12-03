@@ -127,6 +127,7 @@ fn custom_tech_library_and_fail_closed_diagnostics() {
             clk_port: "CK",
         }],
         comb_cells: Vec::new(),
+        boxes: Vec::new(),
     };
     let sv = r#"
         module m(input logic clk, input logic [2:0] a, b, output logic [2:0] y);

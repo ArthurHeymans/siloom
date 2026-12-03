@@ -10,6 +10,7 @@ mod equiv;
 pub mod generic;
 mod mapper;
 mod rewrite;
+mod sat;
 pub mod tech;
 
 pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};

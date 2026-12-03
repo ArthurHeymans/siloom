@@ -519,3 +519,41 @@ fn recover_area_caps_per_po_required_time_with_deep_unrelated_po() {
         lut_depth(&nl, fast_net, &|k: &str| k.starts_with("LUT"))
     );
 }
+
+#[test]
+fn oracle_checks_box_configuration_and_input_cones() {
+    // y = box.Q ^ x1, with box.D = x0 & x1.
+    let build = |init: &str, box_param: &str| {
+        let (mut nl, x) = input_design(2);
+        let (_, d) = add_lut(&mut nl, "d", &x, init);
+        let q = nl.add_net("q");
+        let bx = nl.add_cell("ram", "BOX");
+        nl.cells[bx].params.insert("MODE".into(), box_param.into());
+        nl.connect(bx, "D", PortDir::Input, d).unwrap();
+        nl.connect(bx, "Q", PortDir::Output, q).unwrap();
+        let (_, y) = add_lut(&mut nl, "y", &[q, x[1]], "0110");
+        add_top_port(&mut nl, "y", PortDir::Output, &[y]);
+        nl
+    };
+    let mut lib = TechLibrary::generic();
+    lib.boxes.push("BOX");
+    let oracle = ConeEquivOracle::default().with_library(lib);
+    let base = build("1000", "a");
+    assert_eq!(
+        oracle.check_combinational(&base, &build("1000", "a")),
+        EquivalenceResult::Verified
+    );
+    assert!(matches!(
+        oracle.check_combinational(&base, &build("1000", "b")),
+        EquivalenceResult::NotVerified(_)
+    ));
+    assert!(matches!(
+        oracle.check_combinational(&base, &build("1110", "a")),
+        EquivalenceResult::Counterexample(reason) if reason.contains("ram.D")
+    ));
+    // Without the box in the library the cell is rejected (fail closed).
+    assert!(matches!(
+        ConeEquivOracle::default().check_combinational(&base, &base),
+        EquivalenceResult::NotVerified(_)
+    ));
+}

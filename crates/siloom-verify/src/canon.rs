@@ -29,6 +29,11 @@ use thiserror::Error;
 /// Canonical flip-flop cell kind understood by [`canonical_library`].
 pub const CANON_DFF_KIND: &str = "CANON_DFF";
 
+/// Canonical opaque hard block (e.g. block RAM). Reference and candidate boxes
+/// must have the same name and parameters; every input pin is checked as a
+/// combinational cone and every output is a free variable.
+pub const CANON_BOX_KIND: &str = "CANON_BOX";
+
 /// Errors produced while decoding, lowering, or aligning netlists.
 #[derive(Debug, Error)]
 pub enum VerifyError {
@@ -82,6 +87,7 @@ pub fn canonical_library() -> TechLibrary {
             clk_port: "CLK",
         }],
         comb_cells: Vec::new(),
+        boxes: vec![CANON_BOX_KIND],
     }
 }
 
@@ -267,6 +273,26 @@ impl CanonicalBuilder {
         out_net: NetId,
     ) -> Result<(), VerifyError> {
         self.add_lut_to(name, &[a, b, c], 0x0096, out_net)
+    }
+
+    /// Add an opaque [`CANON_BOX_KIND`] cell with canonical `params`, logical
+    /// input pins, and logical output pins.
+    pub fn add_box(
+        &mut self,
+        name: impl Into<String>,
+        params: std::collections::BTreeMap<String, String>,
+        inputs: &[(String, Signal)],
+        outputs: &[(String, NetId)],
+    ) -> Result<(), VerifyError> {
+        let cid = self.nl.add_cell(name, CANON_BOX_KIND);
+        self.nl.cells[cid].params = params;
+        for (pin, sig) in inputs {
+            self.nl.connect_signal(cid, pin, PortDir::Input, *sig)?;
+        }
+        for (pin, net) in outputs {
+            self.nl.connect(cid, pin, PortDir::Output, *net)?;
+        }
+        Ok(())
     }
 
     /// Lower a flip-flop specification into a canonical [`CANON_DFF_KIND`] cell.
