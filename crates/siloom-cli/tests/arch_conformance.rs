@@ -26,10 +26,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn count_kind(nl: &Netlist, kind: &str) -> usize {
-    nl.cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == kind)
-        .count()
+    nl.cells_of_kind(kind).count()
 }
 
 fn count_kind_prefix(nl: &Netlist, prefix: &str) -> usize {

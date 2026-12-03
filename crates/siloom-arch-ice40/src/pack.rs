@@ -489,11 +489,7 @@ fn promote_ice40_globals(
     if total_gb_bels == 0 {
         return Ok(());
     }
-    let existing_gbs = out
-        .cells
-        .iter()
-        .filter(|c| out.interner.resolve(c.kind) == "SB_GB")
-        .count();
+    let existing_gbs = out.cells_of_kind("SB_GB").count();
     let used_gbs = existing_gbs.max(reserved_globals.len());
     let budget = total_gb_bels.saturating_sub(used_gbs).min(4);
     if budget == 0 {
@@ -730,12 +726,7 @@ impl Packer for Ice40Packer<'_> {
         let mut reserved_globals: FxHashSet<u8> = FxHashSet::default();
 
         // 1. Identify and pack `SB_CARRY` chains (+ fused `SB_LUT4`s consuming CO on I3).
-        let carry_cells: Vec<CellId> = netlist
-            .cells
-            .iter()
-            .filter(|c| netlist.interner.resolve(c.kind) == "SB_CARRY")
-            .map(|c| c.id)
-            .collect();
+        let carry_cells: Vec<CellId> = netlist.cells_of_kind("SB_CARRY").map(|c| c.id).collect();
 
         if !carry_cells.is_empty() {
             let mut co_driver: FxHashMap<NetId, CellId> = FxHashMap::default();

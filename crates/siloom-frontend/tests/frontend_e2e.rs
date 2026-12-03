@@ -93,21 +93,9 @@ fn sv_counter_with_sync_reset_and_io_buffers_maps_and_verifies() {
         ..FrontendOptions::default()
     };
     let raw = elaborate_sv_source("blinker.sv", sv, &opts).expect("elaborate blinker");
-    let dff_count = raw
-        .cells
-        .iter()
-        .filter(|c| raw.interner.resolve(c.kind) == "DFF")
-        .count();
-    let ibuf_count = raw
-        .cells
-        .iter()
-        .filter(|c| raw.interner.resolve(c.kind) == "IBUF")
-        .count();
-    let obuf_count = raw
-        .cells
-        .iter()
-        .filter(|c| raw.interner.resolve(c.kind) == "OBUF")
-        .count();
+    let dff_count = raw.cells_of_kind("DFF").count();
+    let ibuf_count = raw.cells_of_kind("IBUF").count();
+    let obuf_count = raw.cells_of_kind("OBUF").count();
     assert_eq!(dff_count, 8);
     assert_eq!(ibuf_count, 2);
     assert_eq!(obuf_count, 6);
@@ -261,12 +249,7 @@ fn gowin_blackbox_rpll_inout_iobuf_and_async_negedge_dffs() {
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate gowin features");
-    let count = |kind: &str| {
-        nl.cells
-            .iter()
-            .filter(|c| nl.interner.resolve(c.kind) == kind)
-            .count()
-    };
+    let count = |kind: &str| nl.cells_of_kind(kind).count();
     assert_eq!(count("rPLL"), 1);
     assert_eq!(count("IOBUF"), 2);
     assert_eq!(count("DFFC"), 1);
@@ -316,11 +299,7 @@ fn gowin_infers_sdpb_bsram_for_sync_fifo_memory() {
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("fifo_ram.v", sv, &opts).expect("infer SDPB");
-    let sdpb_cells: Vec<_> = nl
-        .cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == "SDPB")
-        .collect();
+    let sdpb_cells: Vec<_> = nl.cells_of_kind("SDPB").collect();
     assert_eq!(sdpb_cells.len(), 1, "expected 1 inferred SDPB cell");
     assert_eq!(sdpb_cells[0].params["BIT_WIDTH_0"], "8");
     assert_eq!(sdpb_cells[0].params["BIT_WIDTH_1"], "8");
@@ -364,12 +343,7 @@ fn gowin_extracts_dffe_dffre_and_sweeps_dead_registers() {
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("ctrl_ffs.v", sv, &opts).expect("elaborate ctrl_ffs");
-    let count = |kind: &str| {
-        nl.cells
-            .iter()
-            .filter(|c| nl.interner.resolve(c.kind) == kind)
-            .count()
-    };
+    let count = |kind: &str| nl.cells_of_kind(kind).count();
     assert_eq!(count("DFFRE"), 4, "expected 4 DFFREs");
     assert_eq!(count("DFFE"), 4, "expected 4 DFFEs");
     assert_eq!(count("DFF"), 0, "dead_reg should be swept");
@@ -490,12 +464,7 @@ fn gowin_plla_stub_and_hierarchical_inout_passthrough() {
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate PLLA + hier inout");
-    let count = |kind: &str| {
-        nl.cells
-            .iter()
-            .filter(|c| nl.interner.resolve(c.kind) == kind)
-            .count()
-    };
+    let count = |kind: &str| nl.cells_of_kind(kind).count();
     assert_eq!(count("PLLA"), 1);
     assert_eq!(count("IOBUF"), 2);
     assert!(
@@ -596,11 +565,7 @@ fn affine_indexed_part_select_avoids_barrel_shifter() {
         .iter()
         .filter(|c| nl.interner.resolve(c.kind).starts_with("LUT"))
         .count();
-    let alu_count = nl
-        .cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == "ALU")
-        .count();
+    let alu_count = nl.cells_of_kind("ALU").count();
     // Without affine-shift lowering, `burst[idx*9 +: 9] <= rdata` emits >5,000 LUTs and >200 ALUs.
     assert!(
         lut_count < 160,
@@ -996,11 +961,7 @@ endmodule
         .expect("map");
 
     // 32-bit addition should use hard ALU carry chains (not the old <=24-bit LUT fallback).
-    let alu_count = mapped
-        .cells
-        .iter()
-        .filter(|c| mapped.interner.resolve(c.kind) == "ALU")
-        .count();
+    let alu_count = mapped.cells_of_kind("ALU").count();
     assert_eq!(alu_count, 32, "32-bit adder should emit 32 ALU cells");
 
     // Exhaustively check next-state semantics of `q` across all 16 `(rst, s1, s2, s3)`
@@ -1373,16 +1334,8 @@ endmodule
         .run(&mut nl)
         .expect("map DSP");
 
-    let mult9: Vec<_> = nl
-        .cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == "MULT9X9")
-        .collect();
-    let mult18: Vec<_> = nl
-        .cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == "MULT18X18")
-        .collect();
+    let mult9: Vec<_> = nl.cells_of_kind("MULT9X9").collect();
+    let mult18: Vec<_> = nl.cells_of_kind("MULT18X18").collect();
     assert_eq!(mult9.len(), 1, "8x8 non-const mul should infer 1 MULT9X9");
     assert_eq!(
         mult18.len(),
@@ -1442,20 +1395,12 @@ endmodule
     let budgeted =
         elaborate_sv_source("dsp_budget.sv", sv, &budgeted_opts).expect("elaborate budgeted DSP");
     assert_eq!(
-        budgeted
-            .cells
-            .iter()
-            .filter(|c| budgeted.interner.resolve(c.kind) == "MULT9X9")
-            .count(),
+        budgeted.cells_of_kind("MULT9X9").count(),
         0,
         "max_dsp_mult9x9=0 must emit no MULT9X9"
     );
     assert_eq!(
-        budgeted
-            .cells
-            .iter()
-            .filter(|c| budgeted.interner.resolve(c.kind) == "MULT18X18")
-            .count(),
+        budgeted.cells_of_kind("MULT18X18").count(),
         1,
         "max_dsp_mult18x18=1 must cap MULT18X18 at 1"
     );
@@ -1508,11 +1453,7 @@ endmodule
         .run(&mut nl)
         .expect("map RAM16");
 
-    let ram16s: Vec<_> = nl
-        .cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == "RAM16SDP4")
-        .collect();
+    let ram16s: Vec<_> = nl.cells_of_kind("RAM16SDP4").collect();
     // 16x8 -> 2 RAM16SDP4 slices; 8x8 -> 2 RAM16SDP4 slices = 4 total.
     assert_eq!(ram16s.len(), 4, "expected 4 RAM16SDP4 cells");
 
@@ -1610,9 +1551,7 @@ endmodule
     };
     let nl = elaborate_sv_source("dup_ram16.sv", sv_dup, &opts).expect("elaborate colliding RAM16");
     let ram_names: rustc_hash::FxHashSet<&str> = nl
-        .cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == "RAM16SDP4")
+        .cells_of_kind("RAM16SDP4")
         .map(|c| c.hier_name.as_str())
         .collect();
     assert_eq!(
@@ -1640,11 +1579,7 @@ endmodule
 "#;
     let dead_nl = elaborate_sv_source("dead_ram16.sv", sv_dead, &opts).expect("elaborate dead RAM");
     assert_eq!(
-        dead_nl
-            .cells
-            .iter()
-            .filter(|c| dead_nl.interner.resolve(c.kind) == "RAM16SDP4")
-            .count(),
+        dead_nl.cells_of_kind("RAM16SDP4").count(),
         0,
         "dead RAM read must not allocate physical RAM16SDP4"
     );

@@ -431,6 +431,14 @@ impl Netlist {
         self.interner.resolve(self.cells[cell].kind)
     }
 
+    /// All cells whose primitive kind is exactly `kind`.
+    pub fn cells_of_kind<'a>(&'a self, kind: &str) -> impl Iterator<Item = &'a Cell> + 'a {
+        let sym = self.interner.get(kind);
+        self.cells
+            .iter()
+            .filter(move |c| sym.is_some_and(|s| c.kind == s))
+    }
+
     /// Signal connected to the first port named `port` on `cell`.
     pub fn port_signal(&self, cell: CellId, port: &str) -> Option<Signal> {
         let sym = self.interner.get(port)?;

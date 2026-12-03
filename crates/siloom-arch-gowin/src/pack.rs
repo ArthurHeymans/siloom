@@ -1049,11 +1049,7 @@ pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<u
     let total_bufg_bels = (0..device.num_bels())
         .filter(|&i| device.bel_kind(BelId(i as u32)) == Some("BUFG"))
         .count();
-    let existing_bufgs = nl
-        .cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == "BUFG")
-        .count();
+    let existing_bufgs = nl.cells_of_kind("BUFG").count();
     let mut spare_bufgs = total_bufg_bels.saturating_sub(existing_bufgs);
     if spare_bufgs == 0 {
         return Ok(0);

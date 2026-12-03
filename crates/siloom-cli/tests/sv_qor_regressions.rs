@@ -16,10 +16,7 @@ use siloom_synth::{
 };
 
 fn count_kind(nl: &Netlist, kind: &str) -> usize {
-    nl.cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == kind)
-        .count()
+    nl.cells_of_kind(kind).count()
 }
 
 fn count_luts(nl: &Netlist, lib: &siloom_synth::TechLibrary) -> usize {
