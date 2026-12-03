@@ -5,6 +5,12 @@
 //! bit-blasts the resulting word-level netlist into a technology-mapped [`siloom_ir::Netlist`]
 //! targeting any [`siloom_synth::TechLibrary`] (ready for [`siloom_synth::AigLutMapper`] and
 //! [`siloom_synth::ConeEquivOracle`]).
+//!
+//! The output uses the generic cell set documented in [`siloom_synth::generic`]
+//! (LUTs, `DFF*`, `ALU`, IO buffers), which every packer accepts. The optional
+//! [`TargetCapabilities`] block-RAM, distributed-RAM and DSP inference passes
+//! emit Gowin hard-block primitives directly and are only meant for the Gowin
+//! flow; other targets get those memories and multipliers as logic.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 mod bsram;
@@ -15,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
 use siloom_synth::TechLibrary;
+use siloom_synth::generic::{DffReset, GenericDff};
 use svlang::netlist::{
     Edge, LowerConfig, LowerOutcome, NetOp, Netlist as SvNetlist, ValueId, ValueKind,
 };
@@ -38,17 +45,23 @@ pub enum FrontendError {
 }
 
 /// Target-architecture lowering capabilities opted into by the caller.
+///
+/// `alu_carry_chains` and `extended_dffs` only use generic cells (see
+/// [`siloom_synth::generic`]); `infer_block_ram`, `infer_ram16` and the DSP
+/// budgets emit Gowin primitives (`SDPB`/`SDPX9B`, `RAM16SDP4`,
+/// `MULT9X9`/`MULT18X18`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TargetCapabilities {
     /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry chains.
     pub alu_carry_chains: bool,
-    /// Emit extended flip-flop primitives (`DFFN`/`DFFC`/`DFFP`/`DFFE`/`DFFR`/`DFFS`…).
+    /// Emit the full generic flip-flop set (negative edge, clock enable,
+    /// synchronous and asynchronous reset/set; see [`siloom_synth::generic::GenericDff`]).
     pub extended_dffs: bool,
-    /// Infer synchronous 18Kbit SDP block RAMs (`SDPB`/`SDPX9B`) before memory blasting.
+    /// Infer Gowin synchronous 18Kbit SDP block RAMs (`SDPB`/`SDPX9B`) before memory blasting.
     pub infer_block_ram: bool,
-    /// Maximum number of `MULT9X9` DSP blocks to infer (`0` disables `MULT9X9`).
+    /// Maximum number of Gowin `MULT9X9` DSP blocks to infer (`0` disables `MULT9X9`).
     pub max_dsp_mult9x9: usize,
-    /// Maximum number of `MULT18X18` DSP blocks to infer (`0` disables `MULT18X18`).
+    /// Maximum number of Gowin `MULT18X18` DSP blocks to infer (`0` disables `MULT18X18`).
     pub max_dsp_mult18x18: usize,
     /// Infer Gowin `RAM16SDP4` distributed SSRAMs for small (`4..=16`-deep) memories.
     pub infer_ram16: bool,
@@ -1040,17 +1053,17 @@ fn lower_sv_netlist_with_elab(
                         )));
                     }
                 };
-                let (kind, rst_port) = match (negedge, is_one, bit_ce_opt.is_some()) {
-                    (false, false, false) => ("DFFC", "CLEAR"),
-                    (false, false, true) => ("DFFCE", "CLEAR"),
-                    (false, true, false) => ("DFFP", "PRESET"),
-                    (false, true, true) => ("DFFPE", "PRESET"),
-                    (true, false, false) => ("DFFNC", "CLEAR"),
-                    (true, false, true) => ("DFFNCE", "CLEAR"),
-                    (true, true, false) => ("DFFNP", "PRESET"),
-                    (true, true, true) => ("DFFNPE", "PRESET"),
+                let dff = GenericDff {
+                    negedge,
+                    enable: bit_ce_opt.is_some(),
+                    reset: if is_one {
+                        DffReset::AsyncPreset
+                    } else {
+                        DffReset::AsyncClear
+                    },
                 };
-                let cid = b.nl.add_cell(&cell_name, kind);
+                let rst_port = dff.reset.port().expect("async reset has a port");
+                let cid = b.nl.add_cell(&cell_name, dff.kind());
                 let d_net = b.ensure_net(d_sig)?;
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
@@ -1061,17 +1074,17 @@ fn lower_sv_netlist_with_elab(
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
             } else if let Some((rst_sig, cv)) = sync_rst {
                 let is_one = cv.bit_state(i as u32) == BitState::One;
-                let (kind, rst_port) = match (negedge, is_one, bit_ce_opt.is_some()) {
-                    (false, false, false) => ("DFFR", "RESET"),
-                    (false, false, true) => ("DFFRE", "RESET"),
-                    (false, true, false) => ("DFFS", "SET"),
-                    (false, true, true) => ("DFFSE", "SET"),
-                    (true, false, false) => ("DFFNR", "RESET"),
-                    (true, false, true) => ("DFFNRE", "RESET"),
-                    (true, true, false) => ("DFFNS", "SET"),
-                    (true, true, true) => ("DFFNSE", "SET"),
+                let dff = GenericDff {
+                    negedge,
+                    enable: bit_ce_opt.is_some(),
+                    reset: if is_one {
+                        DffReset::SyncSet
+                    } else {
+                        DffReset::SyncReset
+                    },
                 };
-                let cid = b.nl.add_cell(&cell_name, kind);
+                let rst_port = dff.reset.port().expect("sync reset has a port");
+                let cid = b.nl.add_cell(&cell_name, dff.kind());
                 let d_net = b.ensure_net(d_sig)?;
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
@@ -1081,8 +1094,12 @@ fn lower_sv_netlist_with_elab(
                 }
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
             } else if let Some(ce_sig) = bit_ce_opt {
-                let kind = if negedge { "DFFNE" } else { "DFFE" };
-                let cid = b.nl.add_cell(&cell_name, kind);
+                let dff = GenericDff {
+                    negedge,
+                    enable: true,
+                    reset: DffReset::None,
+                };
+                let cid = b.nl.add_cell(&cell_name, dff.kind());
                 let d_net = b.ensure_net(d_sig)?;
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;

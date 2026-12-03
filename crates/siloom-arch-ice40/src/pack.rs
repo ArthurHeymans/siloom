@@ -250,22 +250,27 @@ impl Ice40Packer<'_> {
     }
 }
 
-fn map_generic_dff_kind(kind: &str) -> Option<&'static str> {
-    match kind {
-        "DFF" => Some("SB_DFF"),
-        "DFFN" => Some("SB_DFFN"),
-        "DFFE" => Some("SB_DFFE"),
-        "DFFNE" => Some("SB_DFFNE"),
-        "DFFC" => Some("SB_DFFR"),
-        "DFFP" => Some("SB_DFFS"),
-        "DFFNC" => Some("SB_DFFNR"),
-        "DFFNP" => Some("SB_DFFNS"),
-        "DFFR" => Some("SB_DFFSR"),
-        "DFFS" => Some("SB_DFFSS"),
-        "DFFNR" => Some("SB_DFFNSR"),
-        "DFFNS" => Some("SB_DFFNSS"),
-        _ => None,
-    }
+/// iCE40 `SB_DFF*` primitive implementing generic flip-flop `kind` (see
+/// [`siloom_synth::generic`]). Clock enable combined with reset/set is not
+/// mapped.
+fn ice40_dff_kind(kind: &str) -> Option<&'static str> {
+    use siloom_synth::generic::DffReset::{AsyncClear, AsyncPreset, None, SyncReset, SyncSet};
+    let dff = siloom_synth::generic::GenericDff::parse(kind)?;
+    Some(match (dff.negedge, dff.enable, dff.reset) {
+        (false, false, None) => "SB_DFF",
+        (true, false, None) => "SB_DFFN",
+        (false, true, None) => "SB_DFFE",
+        (true, true, None) => "SB_DFFNE",
+        (false, false, AsyncClear) => "SB_DFFR",
+        (true, false, AsyncClear) => "SB_DFFNR",
+        (false, false, AsyncPreset) => "SB_DFFS",
+        (true, false, AsyncPreset) => "SB_DFFNS",
+        (false, false, SyncReset) => "SB_DFFSR",
+        (true, false, SyncReset) => "SB_DFFNSR",
+        (false, false, SyncSet) => "SB_DFFSS",
+        (true, false, SyncSet) => "SB_DFFNSS",
+        (_, true, _) => return Option::None,
+    })
 }
 
 fn generic_lut_arity(kind: &str) -> Option<usize> {
@@ -285,7 +290,7 @@ fn generic_lut_arity(kind: &str) -> Option<usize> {
 fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, PackError> {
     let needs_norm = netlist.cells.iter().any(|c| {
         let k = netlist.interner.resolve(c.kind);
-        generic_lut_arity(k).is_some() || map_generic_dff_kind(k).is_some() || k == "ALU"
+        generic_lut_arity(k).is_some() || ice40_dff_kind(k).is_some() || k == "ALU"
     });
     if !needs_norm {
         return Ok(None);
@@ -426,7 +431,7 @@ fn normalize_generic_sv_cells(netlist: &Netlist) -> Result<Option<Netlist>, Pack
                     }
                 }
             }
-        } else if let Some(sb_dff) = map_generic_dff_kind(&old_kind) {
+        } else if let Some(sb_dff) = ice40_dff_kind(&old_kind) {
             let sym_kind = norm.interner.intern(sb_dff);
             norm.cells[c_idx].kind = sym_kind;
             let cell_id = norm.cells[c_idx].id;

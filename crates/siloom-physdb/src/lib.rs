@@ -513,6 +513,7 @@ pub trait Arch: Send + Sync {
     }
     /// Whether the connection `(drv_kind -> sink_kind.sink_port)` traverses a
     /// dedicated zero-fabric-hop intra-slice/carry wire for placement timing estimation.
+    /// The default treats the generic `ALU` carry input (`CIN`) as dedicated.
     fn is_dedicated_wire(
         &self,
         _drv_kind: Option<&str>,
@@ -523,6 +524,7 @@ pub trait Arch: Send + Sync {
     }
     /// If `bel_kind` is a representative interior logic BEL suitable for calibrating
     /// [`DelayTable`], return the output pin name whose wire enters the fabric switchbox.
+    /// The default accepts generic `LUT*` BELs with output `F` (as on [`ChipDb::mock_grid`]).
     fn delay_seed_pin(&self, bel_kind: &str) -> Option<&'static str> {
         matches!(bel_kind, "LUT4" | "LUT" | "LUT1" | "LUT2" | "LUT3").then_some("F")
     }

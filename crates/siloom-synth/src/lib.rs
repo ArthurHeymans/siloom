@@ -7,6 +7,7 @@ use thiserror::Error;
 
 mod cone;
 mod equiv;
+pub mod generic;
 mod mapper;
 mod rewrite;
 pub mod tech;

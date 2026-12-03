@@ -3,7 +3,7 @@
 //! Subcommands:
 //! - `cargo xtask ci`: run the full local/CI gate (fmt, clippy, test, doc, workspace checks, bench).
 //! - `cargo xtask check-workspace`: structurally verify manifest inheritance, crate dependency
-//!   layering, uniform `siloom-arch-*` module skeletons, frontend vendor-neutrality, and
+//!   layering, uniform `siloom-arch-*` module skeletons, no vendor-named frontend modules, and
 //!   `unsafe_code` quarantine.
 //! - `cargo xtask bench [--fast]`: run the synthetic QoR, `archcheck`, equal-budget worker-count
 //!   determinism (1T vs 4T), and incremental-STA oracle suite.
@@ -266,7 +266,8 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 2. Frontend must stay free of vendor-specific stub files.
+    // 2. No vendor-named modules in the frontend (vendor primitive stubs live in
+    //    the arch crates; see `siloom_synth::generic` for the shared cell set).
     let mut frontend_files = Vec::new();
     collect_rs_files(
         &root.join("crates/siloom-frontend/src"),
