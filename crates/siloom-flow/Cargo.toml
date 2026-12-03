@@ -13,5 +13,8 @@ siloom-route.workspace = true
 siloom-sta.workspace = true
 siloom-synth.workspace = true
 
+[dev-dependencies]
+siloom-testkit.workspace = true
+
 [lints]
 workspace = true

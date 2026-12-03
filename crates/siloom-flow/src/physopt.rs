@@ -1,6 +1,7 @@
-use crate::cone::{INPUTS, parse_lut, parse_lut_partial};
-use crate::mapper::is_keep_attr;
-use crate::{AigLutMapper, SynthError, TechLibrary};
+//! Post-placement physical synthesis: timing-driven LUT input pin swapping
+//! ([`PhysicalPinSwapper`]) and critical-cone LUT remapping
+//! ([`PhysicalLutRemapper`]).
+
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{
     Arch, BelId, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, TileCoord,
@@ -8,6 +9,10 @@ use siloom_physdb::{
 };
 use siloom_route::{FreePinAlts, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
+use siloom_synth::{
+    AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut,
+    parse_lut_partial,
+};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -1287,3 +1292,6 @@ fn swap_table(table: u16, width: usize, a: usize, b: usize) -> u16 {
     }
     result
 }
+
+#[cfg(test)]
+mod tests;

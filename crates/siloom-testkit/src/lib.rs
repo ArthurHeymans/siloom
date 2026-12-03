@@ -3,7 +3,7 @@
 //! - [`netlist`]: small netlist builders and structural queries for assertions.
 //! - [`devices`]: discovery of real device databases (IceStorm chipdb, Apycula)
 //!   and external tools, honouring the `SILOOM_*` environment variables.
-//! - [`bench`]: a minimal timing harness for `harness = false` benches.
+//! - [`bench`](mod@bench): a minimal timing harness for `harness = false` benches.
 //!
 //! Only used as a dev-dependency (and by `xtask`); never a runtime dependency.
 

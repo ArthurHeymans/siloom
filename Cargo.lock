@@ -643,6 +643,7 @@ dependencies = [
  "siloom-route",
  "siloom-sta",
  "siloom-synth",
+ "siloom-testkit",
 ]
 
 [[package]]
@@ -740,9 +741,6 @@ version = "0.1.0"
 dependencies = [
  "rustc-hash",
  "siloom-ir",
- "siloom-physdb",
- "siloom-route",
- "siloom-sta",
  "siloom-testkit",
  "thiserror",
 ]

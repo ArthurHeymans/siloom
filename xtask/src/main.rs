@@ -210,12 +210,13 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
                 "siloom-ir must be the leaf IR crate, but depends on: {normal_internal_deps:?}"
             ));
         }
-        if name == "siloom-physdb" {
+        // Leaf-adjacent crates: the device model and the logic-synthesis core
+        // (AIG, LUT mapping, equivalence) only build on the IR, so the
+        // frontend, verifier and arch crates do not pull in PnR machinery.
+        if matches!(name, "siloom-physdb" | "siloom-synth" | "siloom-testkit") {
             for dep in &normal_internal_deps {
                 if *dep != "siloom-ir" {
-                    violations.push(format!(
-                        "siloom-physdb may only depend on siloom-ir, not `{dep}`"
-                    ));
+                    violations.push(format!("{name} may only depend on siloom-ir, not `{dep}`"));
                 }
             }
         }

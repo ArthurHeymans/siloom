@@ -1,6 +1,6 @@
 //! Transactional speculative move & incremental reroute (`siloom_what_if_move`).
 //!
-//! Operates exclusively on a cloned [`PlacedRouted`] so the base [`Design`]
+//! Operates exclusively on a cloned [`PlacedRouted`](siloom_physdb::PlacedRouted) so the base [`Design`]
 //! is never mutated.
 
 use crate::analysis::compute_endpoint_tns;

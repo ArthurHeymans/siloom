@@ -1,6 +1,9 @@
 //! Reusable PnR + STA flow orchestration shared by CLI, benchmarks, and embedding callers.
 
 pub mod conformance;
+mod physopt;
+
+pub use physopt::{PhysicalLutRemapper, PhysicalPinSwapper};
 
 use siloom_ir::{NetId, Netlist};
 use siloom_pack::Packer;
@@ -12,8 +15,7 @@ use siloom_place::{
 use siloom_route::{RouteStats, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
-    PhysicalLutRemapper, PhysicalPinSwapper, TechLibrary,
+    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass, TechLibrary,
 };
 use std::collections::BTreeMap;
 use std::time::Instant;

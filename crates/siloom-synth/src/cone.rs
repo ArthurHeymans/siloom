@@ -3,15 +3,19 @@ use siloom_ir::param::parse_lut_init;
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 use std::collections::BTreeMap;
 
-pub(crate) struct Gate {
-    pub(crate) inputs: Vec<Signal>,
-    pub(crate) output: NetId,
-    pub(crate) table: u16,
+/// A single-output combinational cell with its LSB-first truth table.
+pub struct Gate {
+    pub inputs: Vec<Signal>,
+    pub output: NetId,
+    pub table: u16,
 }
 
-pub(crate) const INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
+/// LUT input port names in truth-table order (`I0` is the LSB address bit).
+pub const INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
 
-pub(crate) fn parse_lut(
+/// Parse `cell` as a LUT of `lib`; returns the matching `lib.luts` index and
+/// its gate, `Ok(None)` if `cell` is not a LUT, or an error for a malformed LUT.
+pub fn parse_lut(
     nl: &Netlist,
     cell: &Cell,
     lib: &TechLibrary,
@@ -43,7 +47,7 @@ pub(crate) fn parse_lut(
 /// Like [`parse_lut`], but allows unused/disconnected `I0..I{n-1}` inputs
 /// (such as Gowin fast-pin-promoted `LUT4` cells where `I0`/`I1` are left
 /// unconnected and the truth table is independent of them).
-pub(crate) fn parse_lut_partial(
+pub fn parse_lut_partial(
     nl: &Netlist,
     cell: &Cell,
     lib: &TechLibrary,

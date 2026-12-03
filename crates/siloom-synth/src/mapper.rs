@@ -42,7 +42,11 @@ impl AigLutMapper {
         Ok(())
     }
 
-    pub(crate) fn map_with_arrivals_masked(
+    /// Like [`Self::map_with_arrivals`], but only cells with
+    /// `remappable[cell] == true` may be re-covered (all others stay fixed),
+    /// and the result is returned instead of written back. `Ok(None)` means
+    /// nothing changed.
+    pub fn map_with_arrivals_masked(
         &self,
         netlist: &Netlist,
         arrivals_ps: &BTreeMap<NetId, i32>,
@@ -63,7 +67,8 @@ impl AigLutMapper {
     }
 }
 
-pub(crate) fn is_keep_attr(cell: &siloom_ir::Cell) -> bool {
+/// Whether `cell` carries a truthy Yosys `keep` attribute.
+pub fn is_keep_attr(cell: &siloom_ir::Cell) -> bool {
     cell.attrs.get("keep").is_some_and(|v| {
         let t = v.trim();
         t.eq_ignore_ascii_case("true")
