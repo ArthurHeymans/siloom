@@ -1,0 +1,1254 @@
+//! Lowering elaborated `svlang` word-level RTL netlists to gate-level [`siloom_ir::Netlist`].
+
+use crate::affine::{effective_shift_affine, try_fold_affine_cmp};
+use crate::blaster::{Blaster, flatten_next_state_mux_tree};
+use crate::{FrontendError, FrontendOptions, collect_bb_input_roots, format_sv_param};
+use crate::{bsram, dff_opt, inout};
+use rustc_hash::{FxHashMap, FxHashSet};
+use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
+use siloom_synth::generic::{DffReset, GenericDff};
+use svlang::BitState;
+use svlang::netlist::{Edge, NetOp, Netlist as SvNetlist, ValueId, ValueKind};
+use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir as SvPortDir, SymbolId, SymbolKind};
+
+pub(crate) fn lower_sv_netlist_with_elab(
+    sv: &SvNetlist,
+    elab: Option<&ElaboratedDesign>,
+    active_blackboxes: &[String],
+    opts: &FrontendOptions,
+) -> Result<Netlist, FrontendError> {
+    let bsram_plans = if opts.target.infer_block_ram && !sv.memories.is_empty() {
+        bsram::analyze_sdp_bsrams(sv)
+    } else {
+        Vec::new()
+    };
+    let mut inferred_mems: FxHashSet<svlang::netlist::MemId> =
+        bsram_plans.iter().map(|p| p.mem_id).collect();
+    let ram16_plans = if opts.target.infer_ram16 && !sv.memories.is_empty() {
+        let bb_roots = collect_bb_input_roots(sv, elab, active_blackboxes);
+        bsram::analyze_ram16s(sv, &inferred_mems, &bb_roots)
+    } else {
+        Vec::new()
+    };
+    inferred_mems.extend(ram16_plans.iter().map(|p| p.mem_id));
+    if let Some(unhandled) = sv.memories.iter().find(|m| !inferred_mems.contains(&m.id)) {
+        return Err(FrontendError::Unsupported(format!(
+            "unblasted memory array `{}` ({}x{}) is not yet supported in bit-blasting",
+            unhandled.name, unhandled.depth, unhandled.width
+        )));
+    }
+    let bsram_states: FxHashSet<svlang::netlist::StateId> = bsram_plans
+        .iter()
+        .flat_map(|p| p.reads.iter().map(|r| r.state_id))
+        .collect();
+    let bsram_mem_reads: FxHashSet<ValueId> = bsram_plans
+        .iter()
+        .flat_map(|p| p.reads.iter().map(|r| r.mem_read_vid))
+        .collect();
+    let mut b = Blaster::new(
+        &sv.top,
+        &opts.lib,
+        opts.target.alu_carry_chains,
+        opts.target.max_dsp_mult9x9,
+        opts.target.max_dsp_mult18x18,
+    )?;
+
+    // Pre-allocate output nets for inferred `RAM16SDP4` async read ports so
+    // Step 3 (`ValueKind::MemRead`) can wire consumers before Step 4d emits cells.
+    let mut ram16_read_bits: FxHashMap<ValueId, Vec<Signal>> = FxHashMap::default();
+    for plan in &ram16_plans {
+        for (ri, rp) in plan.reads.iter().enumerate() {
+            let mut bits = Vec::with_capacity(plan.width as usize);
+            for bit in 0..plan.width {
+                let n = b.nl.add_net(format!(
+                    "{}$m{}$ram16_r{ri}_do[{bit}]",
+                    plan.mem_name, plan.mem_id.0
+                ));
+                bits.push(Signal::Net(n));
+            }
+            ram16_read_bits.insert(rp.mem_read_vid, bits);
+        }
+    }
+
+    // 0. Identify synthetic top-level `inout` triples (`P__siloom_{in,out,oe}`)
+    //    rewritten by `inout::rewrite_inout_source`.
+    let out_by_name: FxHashMap<&str, usize> = sv
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.name.as_str(), i))
+        .collect();
+    let mut inout_bases: FxHashSet<String> = FxHashSet::default();
+    for inp in &sv.inputs {
+        if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX) {
+            let out_name = format!("{base}{}", inout::OUT_SUFFIX);
+            let oe_name = format!("{base}{}", inout::OE_SUFFIX);
+            if let (Some(&oi), Some(&ei)) = (
+                out_by_name.get(out_name.as_str()),
+                out_by_name.get(oe_name.as_str()),
+            ) && sv.outputs[oi].width == inp.width
+                && sv.outputs[ei].width == inp.width
+            {
+                inout_bases.insert(base.to_owned());
+            }
+        }
+    }
+
+    // 0b. Pre-allocate nets for black-box instance output ports so `ValueKind::Undriven`
+    //     for those outputs resolves to the cell's output nets instead of erroring.
+    let sym_to_val: FxHashMap<SymbolId, ValueId> = sv.symbol_values.iter().copied().collect();
+    let bb_set: FxHashSet<&str> = active_blackboxes.iter().map(String::as_str).collect();
+    let mut bb_insts: Vec<&svlang::semantic::elab_ir::Instance> = Vec::new();
+    let mut bb_output_bits: FxHashMap<ValueId, Vec<Signal>> = FxHashMap::default();
+    if let Some(design) = elab {
+        // Map ValueIds aliased by top-level internal wires to their short top-level
+        // names (e.g. `clk`, `aux_clk`) so SDC `get_nets {clk}` matches PLLA/rPLL outputs.
+        // Skip names that collide with top-level I/O pad ports when `io_buffers` are enabled
+        // so fabric clock nets and pad nets never share the same name.
+        let top_port_names: FxHashSet<&str> = if opts.io_buffers.is_some() {
+            sv.inputs
+                .iter()
+                .map(|i| i.name.as_str())
+                .chain(sv.outputs.iter().map(|o| o.name.as_str()))
+                .collect()
+        } else {
+            FxHashSet::default()
+        };
+        let mut top_val_name: FxHashMap<ValueId, &str> = FxHashMap::default();
+        if let Some(top_inst) = design.instances.iter().find(|i| i.path == sv.top) {
+            for &sym_id in &top_inst.symbols {
+                if let Some(&vid) = sym_to_val.get(&sym_id) {
+                    let sym = design.symbol(sym_id);
+                    let name = sym.name.as_str();
+                    if name.is_empty() || top_port_names.contains(name) {
+                        continue;
+                    }
+                    top_val_name
+                        .entry(vid)
+                        .and_modify(|cur| {
+                            if (name.len(), name) < (cur.len(), *cur) {
+                                *cur = name;
+                            }
+                        })
+                        .or_insert(name);
+                }
+            }
+        }
+        for inst in &design.instances {
+            if !bb_set.contains(inst.definition.as_str()) {
+                continue;
+            }
+            bb_insts.push(inst);
+            for &sym_id in &inst.ports {
+                let sym = design.symbol(sym_id);
+                if matches!(
+                    sym.kind,
+                    SymbolKind::Port {
+                        dir: SvPortDir::Output,
+                        ..
+                    }
+                ) && let Some(&vid) = sym_to_val.get(&sym_id)
+                {
+                    let w = sv.values[vid.0 as usize].width as usize;
+                    let base_name = top_val_name
+                        .get(&vid)
+                        .map(|s| (*s).to_owned())
+                        .unwrap_or_else(|| format!("{}.{}", inst.path, sym.name));
+                    let mut nets = Vec::with_capacity(w);
+                    for i in 0..w {
+                        let nname = if w == 1 {
+                            base_name.clone()
+                        } else {
+                            format!("{base_name}[{i}]")
+                        };
+                        let nid = b.nl.add_net(nname);
+                        if matches!(inst.definition.as_str(), "rPLL" | "PLLVR" | "PLLA")
+                            && sym.name.starts_with("CLKOUT")
+                        {
+                            b.nl.nets[nid].is_clock = true;
+                        }
+                        nets.push(Signal::Net(nid));
+                    }
+                    bb_output_bits.insert(vid, nets);
+                }
+            }
+        }
+    }
+
+    // 0c. Extract Gowin DFF sync-reset / clock-enable controls and compute backward
+    //     liveness so peeled muxes and dead registers are never bit-blasted.
+    let dff_ctrls: Vec<Option<dff_opt::ExtractedDffCtrl>> = sv
+        .states
+        .iter()
+        .enumerate()
+        .map(|(si, _)| {
+            let sid = svlang::netlist::StateId(si as u32);
+            (opts.target.extended_dffs && !bsram_states.contains(&sid))
+                .then(|| dff_opt::extract_dff_ctrl(sv, sid))
+        })
+        .collect();
+    let (live_val, live_state) = dff_opt::compute_liveness(
+        sv,
+        elab,
+        &bb_insts,
+        &sym_to_val,
+        &bsram_plans,
+        &ram16_plans,
+        &bsram_states,
+        &dff_ctrls,
+    );
+
+    // 1. Pre-allocate top-level input port nets (and optional IBUF cells).
+    let mut input_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.inputs.len());
+    let mut inout_in_nets: FxHashMap<String, Vec<NetId>> = FxHashMap::default();
+    for inp in &sv.inputs {
+        let w = inp.width as usize;
+        if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX)
+            && inout_bases.contains(base)
+        {
+            let mut fab_nets = Vec::with_capacity(w);
+            let mut fab_sigs = Vec::with_capacity(w);
+            for i in 0..w {
+                let pname = if w == 1 {
+                    format!("{base}$iobuf_o")
+                } else {
+                    format!("{base}[{i}]$iobuf_o")
+                };
+                let n = b.nl.add_net(pname);
+                fab_nets.push(n);
+                fab_sigs.push(Signal::Net(n));
+            }
+            inout_in_nets.insert(base.to_owned(), fab_nets);
+            input_bits.push(fab_sigs);
+            continue;
+        }
+        let mut pad_bits = Vec::with_capacity(w);
+        let mut fab_bits = Vec::with_capacity(w);
+        for i in 0..w {
+            let pname = if w == 1 {
+                inp.name.clone()
+            } else {
+                format!("{}[{i}]", inp.name)
+            };
+            let pad_net = b.nl.add_net(pname.clone());
+            pad_bits.push(Signal::Net(pad_net));
+            if let Some((ref ibuf_kind, _)) = opts.io_buffers {
+                let fab_net = b.nl.add_net(format!("{pname}$ibuf"));
+                let cid = b.nl.add_cell(format!("{pname}$ibuf_cell"), ibuf_kind);
+                b.connect(cid, "I", PortDir::Input, Signal::Net(pad_net))?;
+                b.connect(cid, "O", PortDir::Output, Signal::Net(fab_net))?;
+                fab_bits.push(Signal::Net(fab_net));
+            } else {
+                fab_bits.push(Signal::Net(pad_net));
+            }
+        }
+        b.nl.top_ports.push(TopPort {
+            name: inp.name.clone(),
+            dir: PortDir::Input,
+            bits: pad_bits,
+        });
+        input_bits.push(fab_bits);
+    }
+
+    // 2. Pre-allocate Q nets for all live flip-flop states (validating sequential constraints).
+    let mut state_q: Vec<Vec<Signal>> = Vec::with_capacity(sv.states.len());
+    for (si, st) in sv.states.iter().enumerate() {
+        if !live_state[si] {
+            state_q.push(Vec::new());
+            continue;
+        }
+        if st.latch_enable.is_some() {
+            return Err(FrontendError::Unsupported(format!(
+                "level-sensitive latch `{}` is not supported",
+                st.name
+            )));
+        }
+        if st.async_reset.is_some() && !opts.target.extended_dffs {
+            return Err(FrontendError::Unsupported(format!(
+                "asynchronous reset on `{}` is not yet supported in generic lowering",
+                st.name
+            )));
+        }
+        let Some(clk) = st.clock else {
+            return Err(FrontendError::Unsupported(format!(
+                "state `{}` has no clock",
+                st.name
+            )));
+        };
+        if clk.edge != Edge::Posedge && !opts.target.extended_dffs {
+            return Err(FrontendError::Unsupported(format!(
+                "negedge clock on `{}` is not yet supported in generic lowering",
+                st.name
+            )));
+        }
+        let w = st.width as usize;
+        let mut qs = Vec::with_capacity(w);
+        for i in 0..w {
+            let qname = if w == 1 {
+                st.name.clone()
+            } else {
+                format!("{}[{i}]", st.name)
+            };
+            qs.push(Signal::Net(b.nl.add_net(qname)));
+        }
+        state_q.push(qs);
+    }
+
+    // 2b. Identify single-use linear `NetOp::Mux` chains (`Mux(c, t, Mux(...))`)
+    //     so their root lowers as a decoded binary mux tree or balanced O(log N)
+    //     priority-mux tree instead of an O(N)-deep linear chain.
+    let mut val_uses = vec![0u32; sv.values.len()];
+    let mut mark_root = |vid: ValueId| {
+        if let Some(slot) = val_uses.get_mut(vid.0 as usize) {
+            *slot = slot.saturating_add(2);
+        }
+    };
+    for out in &sv.outputs {
+        mark_root(out.value);
+    }
+    for (si, st) in sv.states.iter().enumerate() {
+        if !live_state[si] || bsram_states.contains(&svlang::netlist::StateId(si as u32)) {
+            continue;
+        }
+        if let Some(clk) = &st.clock {
+            mark_root(clk.signal);
+        }
+        if let Some(arst) = &st.async_reset {
+            mark_root(arst.signal);
+            mark_root(arst.value);
+        }
+        if let Some(ctrl) = &dff_ctrls[si] {
+            mark_root(ctrl.data);
+            for &(ce, _) in &ctrl.ce_terms {
+                mark_root(ce);
+            }
+            if let Some((sr, _, _)) = ctrl.sync_rst {
+                mark_root(sr);
+            }
+        } else {
+            mark_root(st.next);
+        }
+    }
+    for plan in &bsram_plans {
+        if let Some(wp) = plan.write {
+            mark_root(wp.wr_clk);
+            mark_root(wp.wr_en);
+            mark_root(wp.wr_addr);
+            mark_root(wp.wr_data);
+        }
+        for rp in &plan.reads {
+            mark_root(rp.rd_clk);
+            mark_root(rp.rd_addr);
+            if let Some((en_vid, _)) = rp.rd_en {
+                mark_root(en_vid);
+            }
+        }
+    }
+    for plan in &ram16_plans {
+        mark_root(plan.write.wr_clk);
+        mark_root(plan.write.wr_en);
+        mark_root(plan.write.wr_addr);
+        mark_root(plan.write.wr_data);
+        for rp in &plan.reads {
+            mark_root(rp.rd_addr);
+        }
+    }
+    if let Some(design) = elab {
+        for inst in &bb_insts {
+            for &sym_id in &inst.ports {
+                let sym = design.symbol(sym_id);
+                if matches!(
+                    sym.kind,
+                    SymbolKind::Port {
+                        dir: SvPortDir::Input,
+                        ..
+                    }
+                ) && let Some(&vid) = sym_to_val.get(&sym_id)
+                {
+                    mark_root(vid);
+                }
+            }
+        }
+    }
+    for (vi, v) in sv.values.iter().enumerate() {
+        if !live_val[vi] {
+            continue;
+        }
+        if let ValueKind::Op { op, args } = &v.kind {
+            if args.len() == 2 && try_fold_affine_cmp(sv, op, args[0], args[1]).is_some() {
+                continue;
+            }
+            if let Some((idx_vid, _, _)) = effective_shift_affine(sv, op, args) {
+                for a in [args[0], idx_vid] {
+                    if let Some(slot) = val_uses.get_mut(a.0 as usize) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            } else {
+                for &a in args {
+                    if let Some(slot) = val_uses.get_mut(a.0 as usize) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    let mut absorbed_mux = vec![false; sv.values.len()];
+    for (vi, v) in sv.values.iter().enumerate() {
+        if !live_val[vi] {
+            continue;
+        }
+        if let ValueKind::Op {
+            op: NetOp::Mux,
+            args,
+        } = &v.kind
+            && args.len() == 3
+        {
+            let f_idx = args[2].0 as usize;
+            if live_val[f_idx]
+                && val_uses[f_idx] == 1
+                && matches!(sv.values[f_idx].kind, ValueKind::Op { op: NetOp::Mux, .. })
+            {
+                absorbed_mux[f_idx] = true;
+            }
+        }
+    }
+
+    // 3. Lower every live value node in topological order.
+    let mut val_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.values.len());
+    for (vi, v) in sv.values.iter().enumerate() {
+        if !live_val[vi] || absorbed_mux[vi] {
+            val_bits.push(Vec::new());
+            continue;
+        }
+        let vid = ValueId(vi as u32);
+        let bits = match &v.kind {
+            ValueKind::Input(idx) => input_bits[*idx].clone(),
+            ValueKind::Const(cval) => (0..v.width)
+                .map(|i| match cval.bit_state(i) {
+                    BitState::One => Signal::Const(ConstBit::One),
+                    // 2-state FPGA synthesis lowers X/Z don't-care constants to 0.
+                    BitState::Zero | BitState::X | BitState::Z => Signal::Const(ConstBit::Zero),
+                })
+                .collect(),
+            ValueKind::StateOut(sid) => state_q[sid.0 as usize].clone(),
+            ValueKind::Op {
+                op: NetOp::Mux,
+                args,
+            } if args.len() == 3 && absorbed_mux[args[2].0 as usize] => {
+                b.lower_mux_chain(sv, vid, &absorbed_mux, &val_bits)?
+            }
+            ValueKind::Op { op, args } => {
+                if args.len() == 2
+                    && let Some(const_res) = try_fold_affine_cmp(sv, op, args[0], args[1])
+                {
+                    vec![Signal::Const(if const_res {
+                        ConstBit::One
+                    } else {
+                        ConstBit::Zero
+                    })]
+                } else if let Some((idx_vid, stride, offset)) = effective_shift_affine(sv, op, args)
+                {
+                    b.lower_affine_shift(
+                        op,
+                        &val_bits[args[0].0 as usize],
+                        idx_vid,
+                        &val_bits[idx_vid.0 as usize],
+                        stride,
+                        offset,
+                        v.width as usize,
+                    )?
+                } else {
+                    b.lower_op(op, args, v.width as usize, &val_bits)?
+                }
+            }
+            ValueKind::MemRead { .. } => {
+                if bsram_mem_reads.contains(&vid) {
+                    vec![Signal::Const(ConstBit::Zero); v.width as usize]
+                } else if let Some(bits) = ram16_read_bits.get(&vid) {
+                    bits.clone()
+                } else {
+                    return Err(FrontendError::Unsupported(
+                        "unblasted memory read is not supported".into(),
+                    ));
+                }
+            }
+            ValueKind::Sampled(_) => {
+                return Err(FrontendError::Unsupported(
+                    "SVA sampled-value expression is not synthesizable".into(),
+                ));
+            }
+            ValueKind::Undriven(idx) => {
+                if let Some(bb_nets) = bb_output_bits.get(&vid) {
+                    bb_nets.clone()
+                } else {
+                    let u = &sv.undriven[*idx];
+                    return Err(FrontendError::Unsupported(format!(
+                        "undriven signal `{}`[{}:{}] ({:?})",
+                        u.signal, u.hi, u.lo, u.free
+                    )));
+                }
+            }
+        };
+        debug_assert_eq!(bits.len(), v.width as usize);
+        val_bits.push(bits);
+    }
+
+    // 4. Emit DFF cells for every live sequential state (skipping states absorbed into BSRAMs).
+    for (si, st) in sv.states.iter().enumerate() {
+        if !live_state[si] || bsram_states.contains(&svlang::netlist::StateId(si as u32)) {
+            continue;
+        }
+        let clk_spec = st.clock.expect("validated above");
+        let clk_sig = val_bits[clk_spec.signal.0 as usize][0];
+        if let Signal::Net(cn) = clk_sig {
+            b.nl.nets[cn].is_clock = true;
+        }
+        let negedge = clk_spec.edge == Edge::Negedge;
+        let ctrl = dff_ctrls[si].as_ref();
+        let next_vid = ctrl.map_or(st.next, |c| c.data);
+        let next_bits = &val_bits[next_vid.0 as usize];
+        let q_bits = &state_q[si];
+
+        let mut base_ce_sig: Option<Signal> = None;
+        if let Some(c) = ctrl {
+            for &(ce_vid, active_hi) in &c.ce_terms {
+                let raw_ce = val_bits[ce_vid.0 as usize][0];
+                let ce_hi = if active_hi { raw_ce } else { b.not1(raw_ce)? };
+                base_ce_sig = match (base_ce_sig, ce_hi) {
+                    (cur, Signal::Const(ConstBit::One)) => cur,
+                    (_, Signal::Const(ConstBit::Zero)) => Some(Signal::Const(ConstBit::Zero)),
+                    (Some(Signal::Const(ConstBit::Zero)), _) => Some(Signal::Const(ConstBit::Zero)),
+                    (None, sig) => Some(sig),
+                    (Some(prev), sig) => Some(b.and2(prev, sig)?),
+                };
+            }
+        }
+        let ce_sig_opt = match base_ce_sig {
+            None | Some(Signal::Const(ConstBit::One)) => None,
+            Some(other) => Some(Signal::Net(b.ensure_net(other)?)),
+        };
+
+        let async_rst = match st.async_reset {
+            Some(ar) => {
+                let raw_rst = val_bits[ar.signal.0 as usize][0];
+                let rst_hi = if ar.active_high {
+                    raw_rst
+                } else {
+                    b.not1(raw_rst)?
+                };
+                let rst_net = b.ensure_net(rst_hi)?;
+                Some((Signal::Net(rst_net), ar.value))
+            }
+            None => None,
+        };
+
+        let sync_rst = match ctrl.and_then(|c| c.sync_rst.as_ref()) {
+            Some((rst_vid, active_hi, cv)) => {
+                let raw_rst = val_bits[rst_vid.0 as usize][0];
+                let rst_hi = if *active_hi {
+                    raw_rst
+                } else {
+                    b.not1(raw_rst)?
+                };
+                match rst_hi {
+                    Signal::Const(ConstBit::Zero) => None,
+                    other => Some((Signal::Net(b.ensure_net(other)?), cv)),
+                }
+            }
+            None => None,
+        };
+
+        // Flatten single-use next-state mux trees into mutually exclusive
+        // `(path_cond, leaf)` arms so nested hold branches become native CE
+        // and sibling-hold selects are pruned from `D` conditions.
+        let flat = if opts.target.extended_dffs {
+            flatten_next_state_mux_tree(&mut b, sv, next_vid, q_bits, &val_bits, &val_uses)?
+        } else {
+            None
+        };
+
+        // Fallback per-bit Q-feedback mux pre-scan when `flat` did not apply.
+        let mut peeled_bits: Vec<(Signal, Vec<(Signal, bool)>)> =
+            Vec::with_capacity(st.width as usize);
+        let mut chain_counts: FxHashMap<Vec<(Signal, bool)>, usize> = FxHashMap::default();
+        if flat.is_none() && opts.target.extended_dffs {
+            for i in 0..st.width as usize {
+                let mut cur_d = next_bits[i];
+                let q_sig = q_bits[i];
+                let mut terms: Vec<(Signal, bool)> = Vec::new();
+                for _ in 0..4 {
+                    if let Some((nd, sel, active_hi)) = b.try_peel_lut_ce_raw(cur_d, q_sig) {
+                        terms.push((sel, active_hi));
+                        cur_d = nd;
+                    } else {
+                        break;
+                    }
+                }
+                if !terms.is_empty() {
+                    *chain_counts.entry(terms.clone()).or_insert(0) += 1;
+                }
+                peeled_bits.push((cur_d, terms));
+            }
+        }
+        let mut ce_cache: FxHashMap<Vec<(Signal, bool)>, Option<Signal>> = FxHashMap::default();
+
+        for i in 0..st.width as usize {
+            let mut d_sig = next_bits[i];
+            let q_sig = q_bits[i];
+            let mut bit_ce_opt = ce_sig_opt;
+            if let Some(fl) = &flat {
+                d_sig = fl[i].0;
+                bit_ce_opt = match (base_ce_sig, fl[i].1) {
+                    (base, None) | (base, Some(Signal::Const(ConstBit::One))) => match base {
+                        None | Some(Signal::Const(ConstBit::One)) => None,
+                        Some(o) => Some(Signal::Net(b.ensure_net(o)?)),
+                    },
+                    (None, Some(c)) | (Some(Signal::Const(ConstBit::One)), Some(c)) => {
+                        Some(Signal::Net(b.ensure_net(c)?))
+                    }
+                    (Some(base), Some(c)) => {
+                        let a = b.and2(base, c)?;
+                        Some(Signal::Net(b.ensure_net(a)?))
+                    }
+                };
+            } else if opts.target.extended_dffs
+                && let Some((peeled_d, terms)) = peeled_bits.get(i)
+                && !terms.is_empty()
+            {
+                let shared = chain_counts.get(terms).copied().unwrap_or(0);
+                // Without an existing CE, peeling always saves a feedback LUT.
+                // With an existing CE, composing saves `shared - 1` LUTs when
+                // >= 2 bits share the same lane enable chain.
+                if ce_sig_opt.is_none() || shared >= 2 {
+                    d_sig = *peeled_d;
+                    bit_ce_opt = if let Some(&cached) = ce_cache.get(terms) {
+                        cached
+                    } else {
+                        let mut acc = base_ce_sig;
+                        for &(sel, active_hi) in terms {
+                            let ce_hi = if active_hi { sel } else { b.not1(sel)? };
+                            acc = match (acc, ce_hi) {
+                                (cur, Signal::Const(ConstBit::One)) => cur,
+                                (_, Signal::Const(ConstBit::Zero)) => {
+                                    Some(Signal::Const(ConstBit::Zero))
+                                }
+                                (Some(Signal::Const(ConstBit::Zero)), _) => {
+                                    Some(Signal::Const(ConstBit::Zero))
+                                }
+                                (None, sig) => Some(sig),
+                                (Some(prev), sig) => Some(b.and2(prev, sig)?),
+                            };
+                        }
+                        let resolved = match acc {
+                            None | Some(Signal::Const(ConstBit::One)) => None,
+                            Some(other) => Some(Signal::Net(b.ensure_net(other)?)),
+                        };
+                        ce_cache.insert(terms.clone(), resolved);
+                        resolved
+                    };
+                }
+            }
+            let cell_name = if st.width == 1 {
+                format!("{}$dff", st.name)
+            } else {
+                format!("{}_{i}$dff", st.name)
+            };
+            if let Some((rst_sig, val_id)) = async_rst {
+                let rst_val = val_bits[val_id.0 as usize][i];
+                let is_one = match rst_val {
+                    Signal::Const(ConstBit::One) => true,
+                    Signal::Const(ConstBit::Zero | ConstBit::X | ConstBit::Z) => false,
+                    Signal::Net(_) => {
+                        return Err(FrontendError::Unsupported(format!(
+                            "non-constant asynchronous reset value on `{}`[{i}]",
+                            st.name
+                        )));
+                    }
+                };
+                let dff = GenericDff {
+                    negedge,
+                    enable: bit_ce_opt.is_some(),
+                    reset: if is_one {
+                        DffReset::AsyncPreset
+                    } else {
+                        DffReset::AsyncClear
+                    },
+                };
+                let rst_port = dff.reset.port().expect("async reset has a port");
+                let cid = b.nl.add_cell(&cell_name, dff.kind());
+                let d_net = b.ensure_net(d_sig)?;
+                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+                b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
+                if let Some(ce_sig) = bit_ce_opt {
+                    b.connect(cid, "CE", PortDir::Input, ce_sig)?;
+                }
+                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+            } else if let Some((rst_sig, cv)) = sync_rst {
+                let is_one = cv.bit_state(i as u32) == BitState::One;
+                let dff = GenericDff {
+                    negedge,
+                    enable: bit_ce_opt.is_some(),
+                    reset: if is_one {
+                        DffReset::SyncSet
+                    } else {
+                        DffReset::SyncReset
+                    },
+                };
+                let rst_port = dff.reset.port().expect("sync reset has a port");
+                let cid = b.nl.add_cell(&cell_name, dff.kind());
+                let d_net = b.ensure_net(d_sig)?;
+                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+                b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
+                if let Some(ce_sig) = bit_ce_opt {
+                    b.connect(cid, "CE", PortDir::Input, ce_sig)?;
+                }
+                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+            } else if let Some(ce_sig) = bit_ce_opt {
+                let dff = GenericDff {
+                    negedge,
+                    enable: true,
+                    reset: DffReset::None,
+                };
+                let cid = b.nl.add_cell(&cell_name, dff.kind());
+                let d_net = b.ensure_net(d_sig)?;
+                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+                b.connect(cid, "CE", PortDir::Input, ce_sig)?;
+                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+            } else if negedge {
+                let cid = b.nl.add_cell(&cell_name, "DFFN");
+                let d_net = b.ensure_net(d_sig)?;
+                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+            } else {
+                b.emit_dff(&cell_name, clk_sig, d_sig, q_sig)?;
+            }
+        }
+    }
+
+    // 4b. Emit black-box primitive instances (e.g. `rPLL`, `BUFG`, `OSC*`, `GSR`).
+    if let Some(design) = elab {
+        for inst in bb_insts {
+            let cid = b.nl.add_cell(inst.path.clone(), &inst.definition);
+            for (pname, cval_opt) in &inst.params {
+                if let Some(cv) = cval_opt {
+                    b.nl.cells[cid]
+                        .params
+                        .insert(pname.clone(), format_sv_param(cv));
+                }
+            }
+            for &sym_id in &inst.ports {
+                let sym = design.symbol(sym_id);
+                let SymbolKind::Port { dir, .. } = sym.kind else {
+                    continue;
+                };
+                let Some(&vid) = sym_to_val.get(&sym_id) else {
+                    continue;
+                };
+                let bits = &val_bits[vid.0 as usize];
+                let w = bits.len();
+                let pdir = match dir {
+                    SvPortDir::Output => PortDir::Output,
+                    SvPortDir::Inout => PortDir::Inout,
+                    _ => PortDir::Input,
+                };
+                for (i, &sig) in bits.iter().enumerate() {
+                    let port_name = if w == 1 {
+                        sym.name.clone()
+                    } else {
+                        format!("{}[{i}]", sym.name)
+                    };
+                    b.connect(cid, &port_name, pdir, sig)?;
+                }
+            }
+        }
+    }
+
+    // 4c. Emit inferred Gowin BSRAM (`SDPB` / `SDPX9B`) primitives (with optional width slicing & INIT_RAM_*).
+    for plan in &bsram_plans {
+        let mem = &sv.memories[plan.mem_id.0 as usize];
+        let write_sigs = plan.write.map(|wp| {
+            let wr_clk = val_bits[wp.wr_clk.0 as usize][0];
+            if let Signal::Net(cn) = wr_clk {
+                b.nl.nets[cn].is_clock = true;
+            }
+            (
+                wr_clk,
+                val_bits[wp.wr_en.0 as usize][0],
+                &val_bits[wp.wr_addr.0 as usize],
+                &val_bits[wp.wr_data.0 as usize],
+            )
+        });
+        for (ri, rp) in plan.reads.iter().enumerate() {
+            let rd_clk = val_bits[rp.rd_clk.0 as usize][0];
+            if let Signal::Net(cn) = rd_clk {
+                b.nl.nets[cn].is_clock = true;
+            }
+            let rd_en = match rp.rd_en {
+                None => Signal::Const(ConstBit::One),
+                Some((s, true)) => val_bits[s.0 as usize][0],
+                Some((s, false)) => b.not1(val_bits[s.0 as usize][0])?,
+            };
+            let rd_addr = &val_bits[rp.rd_addr.0 as usize];
+            let q_bits = &state_q[rp.state_id.0 as usize];
+
+            for (si, slice) in plan.slices.iter().enumerate() {
+                let cname = match (plan.reads.len() == 1, plan.slices.len() == 1) {
+                    (true, true) => format!("{}$m{}$bsram", plan.mem_name, plan.mem_id.0),
+                    (true, false) => format!("{}$m{}$bsram_s{si}", plan.mem_name, plan.mem_id.0),
+                    (false, true) => format!("{}$m{}$bsram_{ri}", plan.mem_name, plan.mem_id.0),
+                    (false, false) => {
+                        format!("{}$m{}$bsram_{ri}_s{si}", plan.mem_name, plan.mem_id.0)
+                    }
+                };
+                let cid = b.nl.add_cell(cname, slice.prim_kind);
+                {
+                    let params = &mut b.nl.cells[cid].params;
+                    params.insert("BIT_WIDTH_0".into(), slice.bit_width.to_string());
+                    params.insert("BIT_WIDTH_1".into(), slice.bit_width.to_string());
+                    params.insert("READ_MODE".into(), "0".into());
+                    params.insert("BLK_SEL_0".into(), "000".into());
+                    params.insert("BLK_SEL_1".into(), "000".into());
+                    params.insert("RESET_MODE".into(), "SYNC".into());
+                    if plan.has_init {
+                        let row_width: usize = if slice.prim_kind == "SDPX9B" {
+                            288
+                        } else {
+                            256
+                        };
+                        let mut rows: std::collections::BTreeMap<usize, Vec<u8>> =
+                            std::collections::BTreeMap::new();
+                        let bw = slice.bit_width as usize;
+                        for &(word_idx, ref cval) in &mem.init {
+                            let base_bit = (word_idx as usize) * bw;
+                            for local_bit in 0..(slice.bit_hi - slice.bit_lo) {
+                                let src_bit = slice.bit_lo + local_bit;
+                                if src_bit < cval.w && cval.bit_state(src_bit) == BitState::One {
+                                    let bit_pos = base_bit + local_bit as usize;
+                                    let row_idx = bit_pos / row_width;
+                                    let col_idx = bit_pos % row_width;
+                                    if row_idx < 64 {
+                                        let row = rows
+                                            .entry(row_idx)
+                                            .or_insert_with(|| vec![b'0'; row_width]);
+                                        row[row_width - 1 - col_idx] = b'1';
+                                    }
+                                }
+                            }
+                        }
+                        // Always emit `INIT_RAM_00` when any row is non-zero (Apycula
+                        // gates all BSRAM init processing on the presence of `INIT_RAM_00`).
+                        if !rows.is_empty() {
+                            rows.entry(0).or_insert_with(|| vec![b'0'; row_width]);
+                        }
+                        for (row_idx, bits) in rows {
+                            let s = String::from_utf8(bits).unwrap_or_default();
+                            params.insert(format!("INIT_RAM_{row_idx:02X}"), s);
+                        }
+                    }
+                }
+
+                // Port A (write; tied disabled for read-only ROMs)
+                let (wr_clk, wr_en, wr_addr_opt, wr_data_opt) = match write_sigs {
+                    Some((c, e, a, d)) => (c, e, Some(a), Some(d)),
+                    None => (rd_clk, Signal::Const(ConstBit::Zero), None, None),
+                };
+                b.connect(cid, "CLKA", PortDir::Input, wr_clk)?;
+                b.connect(cid, "CEA", PortDir::Input, wr_en)?;
+                b.connect(cid, "RESETA", PortDir::Input, Signal::Const(ConstBit::Zero))?;
+                for k in 0..3 {
+                    b.connect(
+                        cid,
+                        &format!("BLKSELA[{k}]"),
+                        PortDir::Input,
+                        Signal::Const(ConstBit::Zero),
+                    )?;
+                }
+                for bit_idx in 0..14u32 {
+                    let sig = if (slice.bit_width == 16 || slice.bit_width == 18) && bit_idx < 2
+                        || (slice.bit_width == 32 || slice.bit_width == 36) && bit_idx < 4
+                    {
+                        Signal::Const(ConstBit::One)
+                    } else if let Some(wr_addr) = wr_addr_opt
+                        && bit_idx >= slice.addr_shift
+                        && ((bit_idx - slice.addr_shift) as usize) < wr_addr.len()
+                    {
+                        wr_addr[(bit_idx - slice.addr_shift) as usize]
+                    } else {
+                        Signal::Const(ConstBit::Zero)
+                    };
+                    b.connect(cid, &format!("ADA[{bit_idx}]"), PortDir::Input, sig)?;
+                }
+                for i in 0..slice.bit_width as usize {
+                    let word_bit = slice.bit_lo as usize + i;
+                    let sig = if word_bit < slice.bit_hi as usize {
+                        wr_data_opt
+                            .and_then(|wd| wd.get(word_bit).copied())
+                            .unwrap_or(Signal::Const(ConstBit::Zero))
+                    } else {
+                        Signal::Const(ConstBit::Zero)
+                    };
+                    b.connect(cid, &format!("DI[{i}]"), PortDir::Input, sig)?;
+                }
+
+                // Port B (read)
+                b.connect(cid, "CLKB", PortDir::Input, rd_clk)?;
+                b.connect(cid, "CEB", PortDir::Input, rd_en)?;
+                b.connect(cid, "RESETB", PortDir::Input, Signal::Const(ConstBit::Zero))?;
+                b.connect(cid, "OCE", PortDir::Input, Signal::Const(ConstBit::One))?;
+                for k in 0..3 {
+                    b.connect(
+                        cid,
+                        &format!("BLKSELB[{k}]"),
+                        PortDir::Input,
+                        Signal::Const(ConstBit::Zero),
+                    )?;
+                }
+                for bit_idx in 0..14u32 {
+                    let sig = if bit_idx >= slice.addr_shift
+                        && ((bit_idx - slice.addr_shift) as usize) < rd_addr.len()
+                    {
+                        rd_addr[(bit_idx - slice.addr_shift) as usize]
+                    } else {
+                        Signal::Const(ConstBit::Zero)
+                    };
+                    b.connect(cid, &format!("ADB[{bit_idx}]"), PortDir::Input, sig)?;
+                }
+                for i in 0..(slice.bit_hi - slice.bit_lo) as usize {
+                    if let Some(&q_sig) = q_bits.get(slice.bit_lo as usize + i) {
+                        b.connect(cid, &format!("DO[{i}]"), PortDir::Output, q_sig)?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4d. Emit inferred Gowin `RAM16SDP4` distributed SSRAM primitives (with optional INIT_0..3).
+    for plan in &ram16_plans {
+        let mem = &sv.memories[plan.mem_id.0 as usize];
+        let wr_clk = val_bits[plan.write.wr_clk.0 as usize][0];
+        if let Signal::Net(cn) = wr_clk {
+            b.nl.nets[cn].is_clock = true;
+        }
+        let wr_en = val_bits[plan.write.wr_en.0 as usize][0];
+        let wr_addr = &val_bits[plan.write.wr_addr.0 as usize];
+        let wr_data = &val_bits[plan.write.wr_data.0 as usize];
+        let num_slices = plan.width.div_ceil(4) as usize;
+
+        for (ri, rp) in plan.reads.iter().enumerate() {
+            let rd_addr = &val_bits[rp.rd_addr.0 as usize];
+            let do_bits = &ram16_read_bits[&rp.mem_read_vid];
+
+            for si in 0..num_slices {
+                let bit_lo = (si * 4) as u32;
+                let bit_hi = ((si + 1) * 4).min(plan.width as usize) as u32;
+                let cname = match (plan.reads.len() == 1, num_slices == 1) {
+                    (true, true) => format!("{}$m{}$ram16", plan.mem_name, plan.mem_id.0),
+                    (true, false) => format!("{}$m{}$ram16_s{si}", plan.mem_name, plan.mem_id.0),
+                    (false, true) => format!("{}$m{}$ram16_r{ri}", plan.mem_name, plan.mem_id.0),
+                    (false, false) => {
+                        format!("{}$m{}$ram16_r{ri}_s{si}", plan.mem_name, plan.mem_id.0)
+                    }
+                };
+                let cid = b.nl.add_cell(cname, "RAM16SDP4");
+                {
+                    let params = &mut b.nl.cells[cid].params;
+                    let mut init_rows = [[b'0'; 16]; 4];
+                    if plan.has_init {
+                        for &(word_idx, ref cval) in &mem.init {
+                            if word_idx >= 16 {
+                                continue;
+                            }
+                            for local_bit in 0..(bit_hi - bit_lo) {
+                                let src_bit = bit_lo + local_bit;
+                                if src_bit < cval.w && cval.bit_state(src_bit) == BitState::One {
+                                    // `gowin_pack` reads `INIT_{i}` MSB-first (`init[::-1]`),
+                                    // so address `word_idx` sits at index `15 - word_idx`.
+                                    init_rows[local_bit as usize][15 - word_idx as usize] = b'1';
+                                }
+                            }
+                        }
+                    }
+                    for (i, row) in init_rows.iter().enumerate() {
+                        params.insert(
+                            format!("INIT_{i}"),
+                            String::from_utf8(row.to_vec()).unwrap_or_default(),
+                        );
+                    }
+                }
+                b.connect(cid, "CLK", PortDir::Input, wr_clk)?;
+                b.connect(cid, "WRE", PortDir::Input, wr_en)?;
+                for k in 0..4usize {
+                    let wa = wr_addr
+                        .get(k)
+                        .copied()
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    let ra = rd_addr
+                        .get(k)
+                        .copied()
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    b.connect(cid, &format!("WAD[{k}]"), PortDir::Input, wa)?;
+                    b.connect(cid, &format!("RAD[{k}]"), PortDir::Input, ra)?;
+                }
+                for k in 0..4usize {
+                    let word_bit = bit_lo as usize + k;
+                    let di = if word_bit < bit_hi as usize {
+                        wr_data
+                            .get(word_bit)
+                            .copied()
+                            .unwrap_or(Signal::Const(ConstBit::Zero))
+                    } else {
+                        Signal::Const(ConstBit::Zero)
+                    };
+                    b.connect(cid, &format!("DI[{k}]"), PortDir::Input, di)?;
+                    if let Some(&do_sig) = do_bits.get(word_bit) {
+                        b.connect(cid, &format!("DO[{k}]"), PortDir::Output, do_sig)?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Connect top-level output ports (and optional OBUF cells) + stitch `inout` IOBUFs.
+    let mut inout_out_sigs: FxHashMap<String, Vec<Signal>> = FxHashMap::default();
+    let mut inout_oe_sigs: FxHashMap<String, Vec<Signal>> = FxHashMap::default();
+    for out in &sv.outputs {
+        if let Some(base) = out.name.strip_suffix(inout::OUT_SUFFIX)
+            && inout_bases.contains(base)
+        {
+            inout_out_sigs.insert(base.to_owned(), val_bits[out.value.0 as usize].clone());
+            continue;
+        }
+        if let Some(base) = out.name.strip_suffix(inout::OE_SUFFIX)
+            && inout_bases.contains(base)
+        {
+            inout_oe_sigs.insert(base.to_owned(), val_bits[out.value.0 as usize].clone());
+            continue;
+        }
+        let w = out.width as usize;
+        let src_bits = &val_bits[out.value.0 as usize];
+        let mut pad_bits = Vec::with_capacity(w);
+        for (i, &src_sig) in src_bits.iter().enumerate().take(w) {
+            let pname = if w == 1 {
+                out.name.clone()
+            } else {
+                format!("{}[{i}]", out.name)
+            };
+            if let Some((_, ref obuf_kind)) = opts.io_buffers {
+                let pad_net = b.nl.add_net(pname.clone());
+                let cid = b.nl.add_cell(format!("{pname}$obuf_cell"), obuf_kind);
+                let in_net = b.ensure_net(src_sig)?;
+                b.connect(cid, "I", PortDir::Input, Signal::Net(in_net))?;
+                b.connect(cid, "O", PortDir::Output, Signal::Net(pad_net))?;
+                pad_bits.push(Signal::Net(pad_net));
+            } else {
+                let out_net = b.ensure_net(src_sig)?;
+                pad_bits.push(Signal::Net(out_net));
+            }
+        }
+        b.nl.top_ports.push(TopPort {
+            name: out.name.clone(),
+            dir: PortDir::Output,
+            bits: pad_bits,
+        });
+    }
+
+    let mut sorted_inouts: Vec<String> = inout_bases.into_iter().collect();
+    sorted_inouts.sort();
+    for base in sorted_inouts {
+        let in_nets = &inout_in_nets[&base];
+        let out_sigs = &inout_out_sigs[&base];
+        let oe_sigs = &inout_oe_sigs[&base];
+        let w = in_nets.len();
+        let iobuf_kind = opts.iobuf_kind.as_deref().unwrap_or("IOBUF");
+        let mut pad_bits = Vec::with_capacity(w);
+        for i in 0..w {
+            let pname = if w == 1 {
+                base.clone()
+            } else {
+                format!("{base}[{i}]")
+            };
+            let pad_net = b.nl.add_net(pname.clone());
+            let cid = b.nl.add_cell(format!("{pname}$iobuf_cell"), iobuf_kind);
+            let i_net = b.ensure_net(out_sigs[i])?;
+            let oen_sig = b.not1(oe_sigs[i])?;
+            let oen_net = b.ensure_net(oen_sig)?;
+            b.connect(cid, "I", PortDir::Input, Signal::Net(i_net))?;
+            b.connect(cid, "OEN", PortDir::Input, Signal::Net(oen_net))?;
+            b.connect(cid, "O", PortDir::Output, Signal::Net(in_nets[i]))?;
+            b.connect(cid, "IO", PortDir::Inout, Signal::Net(pad_net))?;
+            pad_bits.push(Signal::Net(pad_net));
+        }
+        b.nl.top_ports.push(TopPort {
+            name: base,
+            dir: PortDir::Inout,
+            bits: pad_bits,
+        });
+    }
+
+    if let Some((ref ibuf_kind, ref obuf_kind)) = opts.io_buffers
+        && !opts.explicit_io_pad_ports.is_empty()
+    {
+        unwrap_explicit_io_wrappers(&mut b.nl, ibuf_kind, obuf_kind, &opts.explicit_io_pad_ports);
+    }
+
+    Ok(dff_opt::sweep_dead_cells(&b.nl))
+}
+
+/// Bypass and disconnect redundant frontend-inserted `IBUF`/`OBUF` wrappers on top-level
+/// pad ports that connect exclusively to an explicit vendor IO primitive (e.g. `TLVDS_OBUF`).
+/// `sweep_dead_cells` subsequently removes the disconnected wrapper cells.
+fn unwrap_explicit_io_wrappers(
+    nl: &mut Netlist,
+    ibuf_kind: &str,
+    obuf_kind: &str,
+    explicit_io_pad_ports: &[(String, String, bool)],
+) {
+    let mut top_port_nets: FxHashSet<NetId> = FxHashSet::default();
+    for tp in &nl.top_ports {
+        for sig in &tp.bits {
+            if let Signal::Net(nid) = *sig {
+                top_port_nets.insert(nid);
+            }
+        }
+    }
+    let mut by_kind: FxHashMap<&str, Vec<(&str, bool)>> = FxHashMap::default();
+    for (kind, port, is_input) in explicit_io_pad_ports {
+        by_kind
+            .entry(kind.as_str())
+            .or_default()
+            .push((port.as_str(), *is_input));
+    }
+
+    let mut rewires: Vec<(siloom_ir::CellId, String, siloom_ir::CellId, NetId, bool)> = Vec::new();
+    for ci in 0..nl.cells.len() {
+        let cid = siloom_ir::CellId(ci as u32);
+        let kind = nl.interner.resolve(nl.cells[ci].kind);
+        let Some(pad_specs) = by_kind.get(kind) else {
+            continue;
+        };
+        for &(port_name, is_input) in pad_specs {
+            let cur_net = nl.cells[ci]
+                .ports
+                .iter()
+                .find(|p| nl.interner.resolve(p.port) == port_name)
+                .and_then(|p| match p.signal {
+                    Signal::Net(n) => Some(n),
+                    _ => None,
+                });
+            let Some(cur_net) = cur_net else {
+                continue;
+            };
+            if top_port_nets.contains(&cur_net) {
+                continue;
+            }
+            if is_input {
+                let Some(drv) = nl.nets[cur_net].driver.as_ref() else {
+                    continue;
+                };
+                if nl.nets[cur_net].users.len() != 1 {
+                    continue;
+                }
+                let w_cid = drv.cell;
+                if nl.cell_kind(w_cid) != ibuf_kind || nl.interner.resolve(drv.port) != "O" {
+                    continue;
+                }
+                let pad_net = nl.cells[w_cid]
+                    .ports
+                    .iter()
+                    .find(|p| nl.interner.resolve(p.port) == "I")
+                    .and_then(|p| match p.signal {
+                        Signal::Net(n) => Some(n),
+                        _ => None,
+                    });
+                if let Some(pad_net) = pad_net
+                    && top_port_nets.contains(&pad_net)
+                    && nl.nets[pad_net].driver.is_none()
+                    && nl.nets[pad_net].users.len() == 1
+                {
+                    rewires.push((cid, port_name.to_owned(), w_cid, pad_net, true));
+                }
+            } else {
+                let users = &nl.nets[cur_net].users;
+                if users.len() != 1 {
+                    continue;
+                }
+                let w_cid = users[0].cell;
+                if nl.cell_kind(w_cid) != obuf_kind || nl.interner.resolve(users[0].port) != "I" {
+                    continue;
+                }
+                let pad_net = nl.cells[w_cid]
+                    .ports
+                    .iter()
+                    .find(|p| nl.interner.resolve(p.port) == "O")
+                    .and_then(|p| match p.signal {
+                        Signal::Net(n) => Some(n),
+                        _ => None,
+                    });
+                if let Some(pad_net) = pad_net
+                    && top_port_nets.contains(&pad_net)
+                    && nl.nets[pad_net].users.is_empty()
+                    && nl.nets[pad_net]
+                        .driver
+                        .as_ref()
+                        .is_some_and(|d| d.cell == w_cid)
+                {
+                    rewires.push((cid, port_name.to_owned(), w_cid, pad_net, false));
+                }
+            }
+        }
+    }
+
+    if rewires.is_empty() {
+        return;
+    }
+    let mut removed_wrappers: FxHashSet<siloom_ir::CellId> = FxHashSet::default();
+    for (cid, port_name, w_cid, pad_net, is_input) in rewires {
+        removed_wrappers.insert(w_cid);
+        let p_sym = nl.interner.intern(&port_name);
+        let old_net = nl.cells[cid]
+            .ports
+            .iter()
+            .find(|p| p.port == p_sym)
+            .and_then(|p| match p.signal {
+                Signal::Net(n) => Some(n),
+                _ => None,
+            });
+        if let Some(old_net) = old_net {
+            let net = &mut nl.nets[old_net];
+            if net
+                .driver
+                .as_ref()
+                .is_some_and(|d| d.cell == cid || d.cell == w_cid)
+            {
+                net.driver = None;
+            }
+            net.users.retain(|u| u.cell != cid && u.cell != w_cid);
+        }
+        nl.cells[w_cid].ports.clear();
+        for p in &mut nl.cells[cid].ports {
+            if p.port == p_sym {
+                p.signal = Signal::Net(pad_net);
+            }
+        }
+        if is_input {
+            nl.nets[pad_net].users.clear();
+            nl.nets[pad_net].users.push(siloom_ir::PinRef {
+                cell: cid,
+                port: p_sym,
+            });
+        } else {
+            nl.nets[pad_net].driver = Some(siloom_ir::PinRef {
+                cell: cid,
+                port: p_sym,
+            });
+        }
+    }
+
+    // Compact out the bypassed wrapper cells and renumber remaining cell references.
+    nl.remove_cells(|c| removed_wrappers.contains(&c.id));
+}
