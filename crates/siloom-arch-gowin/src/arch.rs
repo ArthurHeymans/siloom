@@ -9,30 +9,10 @@ use siloom_ir::{CellId, Netlist};
 use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileBelIndex};
 use std::collections::BTreeMap;
 
+/// Whether `kind` is one of Gowin's flip-flop primitives, which are exactly
+/// the generic flip-flops of [`siloom_synth::generic::GenericDff`].
 pub fn is_gowin_dff(kind: &str) -> bool {
-    matches!(
-        kind,
-        "DFF"
-            | "DFFE"
-            | "DFFR"
-            | "DFFRE"
-            | "DFFS"
-            | "DFFSE"
-            | "DFFC"
-            | "DFFCE"
-            | "DFFP"
-            | "DFFPE"
-            | "DFFN"
-            | "DFFNE"
-            | "DFFNR"
-            | "DFFNRE"
-            | "DFFNS"
-            | "DFFNSE"
-            | "DFFNC"
-            | "DFFNCE"
-            | "DFFNP"
-            | "DFFNPE"
-    )
+    siloom_synth::generic::GenericDff::parse(kind).is_some()
 }
 
 /// `z` of `ALU0` (ALUs occupy `z = 30..=35`, one per slice `0..6`).

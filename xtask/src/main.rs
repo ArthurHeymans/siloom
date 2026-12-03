@@ -228,12 +228,19 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         let is_core = name != "siloom-cli" && name != "xtask" && !name.starts_with("siloom-arch-");
         if is_core {
             for dep in &normal_internal_deps {
-                if dep.starts_with("siloom-arch-") {
+                // `siloom-cli`'s library pulls in every architecture crate.
+                if dep.starts_with("siloom-arch-") || *dep == "siloom-cli" {
                     violations.push(format!(
-                        "core crate `{name}` must not depend on architecture crate `{dep}`"
+                        "core crate `{name}` must not depend on `{dep}` (architecture code)"
                     ));
                 }
             }
+        }
+        // Test helpers are dev-only (xtask is tooling, so it may use them).
+        if name != "xtask" && normal_internal_deps.contains(&"siloom-testkit") {
+            violations.push(format!(
+                "`{name}` may only use siloom-testkit as a dev-dependency"
+            ));
         }
         if name.starts_with("siloom-arch-") {
             for dep in &normal_internal_deps {

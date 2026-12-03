@@ -485,7 +485,6 @@ impl Netlist {
         let Some(old_sym) = self.interner.get(old_port) else {
             return false;
         };
-        let new_sym = self.interner.intern(new_port);
         let Some(pos) = self.cells[cell]
             .ports
             .iter()
@@ -493,6 +492,7 @@ impl Netlist {
         else {
             return false;
         };
+        let new_sym = self.interner.intern(new_port);
         if old_sym == new_sym {
             return true;
         }

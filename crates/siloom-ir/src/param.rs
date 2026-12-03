@@ -1,10 +1,12 @@
 //! Parsing of cell parameter values as stored on [`crate::Cell::params`].
 //!
-//! Parameters arrive either from Yosys JSON (integers as MSB-first bit-vector
-//! strings such as `"00000000000000000000000000000101"`) or from the siloom
-//! frontend and packers, which use the same encoding. Architecture crates,
+//! Parameters arrive from Yosys JSON and the siloom frontend, which encode
+//! integers as MSB-first bit-vector strings (`"00000000000000000000000000000101"`,
+//! read with [`parse_int`]), or are written by siloom's own packers as plain
+//! decimal or `0b…` (read with [`parse_packed_int`]). Architecture crates,
 //! synthesis, and the verifier all share these helpers so a value means the
-//! same thing everywhere.
+//! same thing everywhere. LUT truth tables are `u16`, so the LUT helpers
+//! support `arity <= 4` ([`MAX_LUT_ARITY`]).
 
 use std::collections::BTreeMap;
 
@@ -69,13 +71,20 @@ pub fn is_one(raw: &str) -> bool {
     matches!(raw.trim(), "1" | "1'b1" | "0b1")
 }
 
+/// Largest LUT arity the `u16` truth-table helpers support.
+pub const MAX_LUT_ARITY: usize = 4;
+
 /// Parse a LUT truth table for an `arity`-input LUT (`INIT` / `LUT_INIT`).
+/// Returns `None` for `arity > MAX_LUT_ARITY`.
 ///
 /// Accepts an exact-width binary string, `0x…`, Verilog `W'h…` / `W'b…` (the
 /// width must be `2^arity`), or bare hex. Like Yosys JSON, the rightmost
 /// binary digit is `INIT[0]`, selected when all inputs are zero; `I0` is the
 /// least significant address bit.
 pub fn parse_lut_init(raw: &str, arity: usize) -> Option<u16> {
+    if arity > MAX_LUT_ARITY {
+        return None;
+    }
     let width = 1usize << arity;
     let s = raw.trim();
     let (digits, radix) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -106,8 +115,11 @@ pub fn parse_lut_init(raw: &str, arity: usize) -> Option<u16> {
 }
 
 /// Parse an exact-width binary LUT truth table (`2^arity` digits, rightmost is
-/// `INIT[0]`).
+/// `INIT[0]`). Returns `None` for `arity > MAX_LUT_ARITY`.
 pub fn parse_exact_lut_init(raw: &str, arity: usize) -> Option<u16> {
+    if arity > MAX_LUT_ARITY {
+        return None;
+    }
     let s = raw.trim();
     if s.len() != 1usize << arity {
         return None;
@@ -117,7 +129,14 @@ pub fn parse_exact_lut_init(raw: &str, arity: usize) -> Option<u16> {
 
 /// Format a truth table as an exact-width binary `INIT` string (rightmost
 /// character is `INIT[0]`).
+///
+/// # Panics
+/// If `arity > MAX_LUT_ARITY`.
 pub fn format_lut_init(table: u16, arity: usize) -> String {
+    assert!(
+        arity <= MAX_LUT_ARITY,
+        "u16 truth tables support arity <= 4, got {arity}"
+    );
     let width = 1usize << arity;
     (0..width)
         .rev()
@@ -125,8 +144,15 @@ pub fn format_lut_init(table: u16, arity: usize) -> String {
         .collect()
 }
 
-/// Mask of the valid truth-table bits of an `arity`-input LUT (`arity <= 4`).
+/// Mask of the valid truth-table bits of an `arity`-input LUT.
+///
+/// # Panics
+/// If `arity > MAX_LUT_ARITY`.
 pub fn lut_mask(arity: usize) -> u16 {
+    assert!(
+        arity <= MAX_LUT_ARITY,
+        "u16 truth tables support arity <= 4, got {arity}"
+    );
     if arity >= 4 {
         u16::MAX
     } else {
@@ -194,5 +220,7 @@ mod tests {
             parse_exact_lut_init(&format_lut_init(0xcafe, 4), 4),
             Some(0xcafe)
         );
+        assert_eq!(parse_lut_init("32'hffff", 5), None);
+        assert_eq!(parse_exact_lut_init(&"1".repeat(32), 5), None);
     }
 }

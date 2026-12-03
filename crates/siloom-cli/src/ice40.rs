@@ -59,7 +59,7 @@ impl From<Ice40SpeedArg> for Ice40SpeedGrade {
 }
 
 /// Load the `--archive` cache for `device`, rebuilding it when missing, stale,
-/// or built for another part/package.
+/// or built for another part/package/speed grade (delays depend on the grade).
 fn open_archive(
     path: &str,
     digest: u64,
@@ -69,10 +69,18 @@ fn open_archive(
         .map_err(|e| e.to_string())
         .and_then(|a| {
             let (meta, want) = (a.meta(), &device.meta);
-            if meta.package != want.package || meta.part != want.part {
+            if meta.package != want.package
+                || meta.part != want.part
+                || meta.speed_grade != want.speed_grade
+            {
                 Err(format!(
-                    "archive is for {}/{} but {}/{} was requested",
-                    meta.part, meta.package, want.part, want.package
+                    "archive is for {}/{}/{} but {}/{}/{} was requested",
+                    meta.part,
+                    meta.package,
+                    meta.speed_grade,
+                    want.part,
+                    want.package,
+                    want.speed_grade
                 ))
             } else {
                 Ok(a)

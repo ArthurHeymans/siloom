@@ -839,7 +839,7 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let lib = gowin_tech_library();
     let opts = FrontendOptions {
         top: Some("ddr3_phy_smoke".into()),
-        ..gowin_frontend_options(None)
+        ..gowin_frontend_options(Some(&device as &dyn DeviceView))
     };
     let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate ddr3_phy_smoke.sv");
@@ -862,9 +862,8 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     // Verify DLL was automatically locked to bottom-right corner (55, 54) matching lane 7 DQS (46, 54).
     let dll_id = packed
         .netlist
-        .cells
-        .iter()
-        .find(|c| packed.netlist.interner.resolve(c.kind) == "DLL")
+        .cells_of_kind("DLL")
+        .next()
         .expect("DLL cell")
         .id;
     let dll_bel = packed

@@ -963,7 +963,8 @@ pub(super) fn pack_osc_cell(nl: &mut Netlist, cell: CellId) -> Result<(), PackEr
                 "{kind} `{cell_name}` FREQ_DIV={val} must be a positive even integer"
             )));
         }
-        if siloom_ir::param::parse_bin(&raw, 64).is_none() {
+        // Rewrite anything that is not already a clean binary string.
+        if raw.is_empty() || !raw.bytes().all(|b| matches!(b, b'0' | b'1')) {
             nl.cells[cell]
                 .params
                 .insert("FREQ_DIV".into(), format!("{val:032b}"));

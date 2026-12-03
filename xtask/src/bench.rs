@@ -615,6 +615,13 @@ fn print_scorecard(rows: &[RealBenchRow]) {
     }
 }
 
+/// Packed iCE40 logic cells with their flip-flop enabled.
+fn ice40_dff_count(nl: &Netlist) -> usize {
+    nl.cells_of_kind("ICESTORM_LC")
+        .filter(|c| siloom_ir::param::get_flag(&c.params, "DFF_ENABLE"))
+        .count()
+}
+
 pub fn run_real_bench(
     root: &Path,
     compare_nextpnr: bool,
@@ -693,10 +700,8 @@ pub fn run_real_bench(
                 design: "inv_and".into(),
                 part: device.meta.part.clone(),
                 cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells(&outcome.packed.netlist, |k| {
-                    k == "SB_LUT4" || k == "ICESTORM_LC"
-                }),
-                dffs: count_cells(&outcome.packed.netlist, |k| k.starts_with("SB_DFF")),
+                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed.netlist),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
                 total_pips: outcome.pr.total_pips(),
@@ -808,12 +813,7 @@ pub fn run_real_bench(
                 part: device.meta.part.clone(),
                 cells: outcome.packed.netlist.cells.len(),
                 luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: outcome
-                    .packed
-                    .netlist
-                    .cells_of_kind("ICESTORM_LC")
-                    .filter(|c| siloom_ir::param::get_flag(&c.params, "DFF_ENABLE"))
-                    .count(),
+                dffs: ice40_dff_count(&outcome.packed.netlist),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
                 total_pips: outcome.pr.total_pips(),
@@ -929,12 +929,7 @@ pub fn run_real_bench(
                 part: device.meta.part.clone(),
                 cells: outcome.packed.netlist.cells.len(),
                 luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: outcome
-                    .packed
-                    .netlist
-                    .cells_of_kind("ICESTORM_LC")
-                    .filter(|c| siloom_ir::param::get_flag(&c.params, "DFF_ENABLE"))
-                    .count(),
+                dffs: ice40_dff_count(&outcome.packed.netlist),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
                 total_pips: outcome.pr.total_pips(),

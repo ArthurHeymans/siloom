@@ -2,7 +2,7 @@
 //!
 //! | What | Lookup order |
 //! |---|---|
-//! | iCE40 chipdb | `$SILOOM_ICE40_CHIPDB` (or the variable passed in), `$ICESTORM_INSTALL_PREFIX/share/{icebox,fpga-icestorm/chipdb}`, `/usr/share/...` |
+//! | iCE40 chipdb | the variable passed in (e.g. `$SILOOM_ICE40_CHIPDB`), `$ICESTORM_INSTALL_PREFIX/share/{icebox,fpga-icestorm/chipdb}`, `/usr/share/...` |
 //! | Apycula DB | the variable passed in (e.g. `$SILOOM_GOWIN_DB`), `$APYCULA_DIR`, the installed `apycula` Python package |
 //! | PicoRV32 attosoc | `$SILOOM_ATTOSOC_DIR`, then a `nextpnr` checkout next to the repository |
 //!

@@ -6,8 +6,9 @@ use std::time::Instant;
 /// latency in microseconds.
 #[allow(clippy::print_stdout, reason = "bench output is the point")]
 pub fn measure(label: &str, iters: usize, mut f: impl FnMut()) {
+    let iters = iters.max(1);
     f();
-    let mut samples: Vec<u128> = (0..iters.max(1))
+    let mut samples: Vec<u128> = (0..iters)
         .map(|_| {
             let t0 = Instant::now();
             f();
