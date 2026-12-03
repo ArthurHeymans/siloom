@@ -3,6 +3,16 @@
 > **Project Name:** `siloom` (*silicon + loom*)  
 > **Goal:** A modern, open-source, library-first FPGA synthesis, static timing analysis (STA), and place-and-route (PnR) toolchain written in Rust—engineered for fast iteration, hardware-as-software CI, AI-native workflows, and high-velocity parallel agent development.
 
+> **Status note (December 2026).** This is the original design document and
+> roadmap; it describes intent, not the current code. See the
+> [README](../README.md) for what exists today. Notable differences so far:
+> the SystemVerilog frontend is the pure-Rust `svlang` (not C++ `slang`);
+> equivalence checking uses siloom's own `ConeEquivOracle` (no CaDiCaL); Gowin
+> devices are imported from Apycula `.msgpack.xz` / `.gwdb` (not Himbaechel
+> BBA); and there is no `salsa`, `siloom-core`, GPU placer, MCP/LSP/UI crate,
+> or `.slm` checkpoint format yet. The FPGA Interchange backend
+> (`siloom-arch-interchange`) is experimental and not wired into the CLI.
+
 ---
 
 ## 1. Core Thesis

@@ -98,8 +98,9 @@ pub struct FastRouterGraph<'a> {
 
 /// Storage-neutral device query API.
 ///
-/// Both the flat Gate-0 [`ChipDb`] and future tile-deduplicated `rkyv` archives
-/// implement this trait without leaking owned `Vec` layouts downstream.
+/// Implemented by the in-memory [`ChipDb`], the zero-copy `rkyv` archive in
+/// `siloom-archive`, and the architecture crates' device databases, so
+/// placement, routing and STA never see a concrete storage layout.
 pub trait DeviceView: Send + Sync {
     fn meta(&self) -> &DeviceMeta;
     fn num_bels(&self) -> usize;
@@ -225,7 +226,7 @@ impl DeviceView for ChipDb {
 
 impl ChipDb {
     /// Build a deterministic `width x height` synthetic FPGA grid with 8
-    /// routing tracks per tile for Gate-0 tests & parallel crate development.
+    /// routing tracks per tile, for tests, benches and `siloom mock`.
     pub fn mock_grid(width: u16, height: u16) -> Self {
         let mut db = ChipDb {
             meta: DeviceMeta {

@@ -1,5 +1,5 @@
 //! Per-family packing traits (`Packer`), configuration/bitstream emission
-//! (`BitstreamEmitter`), and a mock packer for the Gate-0 synthetic grid.
+//! (`BitstreamEmitter`), and a mock packer for the synthetic mock grid.
 
 use siloom_ir::{IrError, Netlist};
 use siloom_physdb::{DeviceView, PackedDesign, PlacedRouted};

@@ -1,12 +1,16 @@
 //! `cargo xtask` — Workspace hygiene, CI, and QoR oracle harness.
 //!
 //! Subcommands:
-//! - `cargo xtask ci`: run the full local/CI gate (fmt, clippy, test, doc, workspace checks, bench).
+//! - `cargo xtask ci`: run the full local/CI gate (fmt, clippy, test, doc, workspace checks,
+//!   `bench --fast`, `hw-selftest --dry-run`).
 //! - `cargo xtask check-workspace`: structurally verify manifest inheritance, crate dependency
 //!   layering, uniform `siloom-arch-*` module skeletons, no vendor-named frontend modules, and
 //!   `unsafe_code` quarantine.
 //! - `cargo xtask bench [--fast]`: run the synthetic QoR, `archcheck`, equal-budget worker-count
 //!   determinism (1T vs 4T), and incremental-STA oracle suite.
+//! - `cargo xtask bench --real [--compare-nextpnr]`: QoR and stage timing on real iCE40/Gowin
+//!   device databases (see `benchmarks/README.md`).
+//! - `cargo xtask hw-selftest`: Tang Nano 9K self-test host verifier (`--dry-run` or `--port`).
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod bench;
@@ -369,7 +373,11 @@ fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let cmd = args.next().unwrap_or_else(|| "bench".into());
+    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
+    let Some(cmd) = args.next() else {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    };
     match cmd.as_str() {
         "bench" => {
             let mut fast = false;
@@ -398,9 +406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ci" => run_ci(),
         "hw-selftest" => hw_selftest::run_hw_selftest(args),
         other => {
-            eprintln!(
-                "Usage: cargo xtask <ci | check-workspace | bench [--fast | --real [--compare-nextpnr]] | hw-selftest --dry-run | --port <dev>> (got `{other}`)"
-            );
+            eprintln!("{USAGE} (got `{other}`)");
             std::process::exit(2);
         }
     }
