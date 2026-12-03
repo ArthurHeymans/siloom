@@ -8,12 +8,12 @@ license.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
 siloom-ir.workspace = true
-siloom-physdb.workspace = true
-siloom-route.workspace = true
-siloom-sta.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+siloom-testkit.workspace = true
 
 [[bench]]
 name = "aig_mapper"

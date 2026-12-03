@@ -17,6 +17,7 @@ members = [
     "crates/siloom-arch-interchange",
     "crates/siloom-flow",
     "crates/siloom-report",
+    "crates/siloom-testkit",
     "crates/siloom-cli",
     "xtask",
 ]
@@ -57,6 +58,8 @@ siloom-arch-gowin = { version = "0.1.0", path = "crates/siloom-arch-gowin" }
 siloom-arch-interchange = { version = "0.1.0", path = "crates/siloom-arch-interchange" }
 siloom-flow = { version = "0.1.0", path = "crates/siloom-flow" }
 siloom-report = { version = "0.1.0", path = "crates/siloom-report" }
+siloom-cli = { version = "0.1.0", path = "crates/siloom-cli" }
+siloom-testkit = { version = "0.1.0", path = "crates/siloom-testkit" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

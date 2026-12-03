@@ -51,6 +51,10 @@ pub struct TechLibrary {
     pub luts: Vec<LutSpec>,
     pub flops: Vec<FlopSchema>,
     pub comb_cells: Vec<CombCellSpec>,
+    /// Opaque cell kinds (hard blocks such as block RAM) that the equivalence
+    /// oracle treats like flip-flops: matched by name and configuration, with
+    /// every output a free input and every input an observed sink.
+    pub boxes: Vec<&'static str>,
 }
 
 impl Default for TechLibrary {
@@ -155,6 +159,7 @@ impl TechLibrary {
                     table: 0,
                 },
             ],
+            boxes: Vec::new(),
         }
     }
 
@@ -198,6 +203,11 @@ impl TechLibrary {
     /// Look up a fixed combinational primitive by kind.
     pub fn match_comb_cell(&self, kind: &str) -> Option<&CombCellSpec> {
         self.comb_cells.iter().find(|c| c.kind == kind)
+    }
+
+    /// Whether `kind` is an opaque boundary cell (see [`Self::boxes`]).
+    pub fn is_box_kind(&self, kind: &str) -> bool {
+        self.boxes.contains(&kind)
     }
 
     /// Whether `kind` is any LUT primitive registered in this library.

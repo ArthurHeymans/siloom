@@ -6,8 +6,9 @@
 //! self-test) through `siloom-frontend` + `siloom-synth`, asserting both
 //! expected primitive inference and combinational/cone functional equivalence.
 
-use siloom_arch_gowin::{gowin_primitive_stub_list, gowin_tech_library};
+use siloom_arch_gowin::gowin_tech_library;
 use siloom_arch_ice40::ice40_tech_library;
+use siloom_cli::targets::gowin_frontend_options;
 use siloom_frontend::{
     FrontendOptions, TargetCapabilities, elaborate_sv_args, elaborate_sv_source,
 };
@@ -15,48 +16,18 @@ use siloom_ir::Netlist;
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass, TechLibrary,
 };
-use std::path::PathBuf;
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("siloom-cli lives under crates/siloom-cli")
-        .to_path_buf()
-}
-
-fn count_kind(nl: &Netlist, kind: &str) -> usize {
-    nl.cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == kind)
-        .count()
-}
-
-fn count_kind_prefix(nl: &Netlist, prefix: &str) -> usize {
-    nl.cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind).starts_with(prefix))
-        .count()
-}
+use siloom_testkit::devices::repo_root;
+use siloom_testkit::netlist::{count_cells, count_kind};
 
 fn gowin_opts() -> FrontendOptions {
     FrontendOptions {
-        lib: gowin_tech_library(),
-        io_buffers: Some(("IBUF".into(), "OBUF".into())),
-        iobuf_kind: Some("IOBUF".into()),
-        blast_memories_up_to: 256,
         target: TargetCapabilities {
             max_dsp_mult9x9: 8,
             max_dsp_mult18x18: 4,
             infer_ram16: true,
             ..TargetCapabilities::all()
         },
-        black_box_stubs: gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        single_unit: true,
-        ..FrontendOptions::default()
+        ..gowin_frontend_options(None)
     }
 }
 
@@ -105,13 +76,13 @@ fn conformance_logic_ops_verify_generic_and_gowin() {
 
     let raw_gen = elaborate_sv_source("logic_ops.sv", sv, &generic_opts()).unwrap();
     let mapped_gen = map_and_verify(&raw_gen, &TechLibrary::generic());
-    assert!(count_kind_prefix(&mapped_gen, "LUT") > 0);
+    assert!(count_cells(&mapped_gen, |k| k.starts_with("LUT")) > 0);
 
     let raw_gw = elaborate_sv_source("logic_ops.sv", sv, &gowin_opts()).unwrap();
     let mapped_gw = map_and_verify(&raw_gw, &gowin_tech_library());
     assert_eq!(count_kind(&mapped_gw, "IBUF"), 9);
     assert_eq!(count_kind(&mapped_gw, "OBUF"), 16);
-    assert!(count_kind_prefix(&mapped_gw, "LUT") > 0);
+    assert!(count_cells(&mapped_gw, |k| k.starts_with("LUT")) > 0);
 }
 
 #[test]
@@ -239,7 +210,7 @@ fn conformance_counter12_infers_dffs_and_carry_chain() {
     // Generic lowering: verify combinational next-state cone equivalence.
     let raw_gen = elaborate_sv_source("counter12.sv", sv, &generic_opts()).unwrap();
     let mapped_gen = map_and_verify(&raw_gen, &TechLibrary::generic());
-    assert_eq!(count_kind_prefix(&mapped_gen, "DFF"), 12);
+    assert_eq!(count_cells(&mapped_gen, |k| k.starts_with("DFF")), 12);
 
     // Gowin lowering: verify DFF + ALU carry chain inference.
     let raw_gw = elaborate_sv_source("counter12.sv", sv, &gowin_opts()).unwrap();
@@ -247,7 +218,7 @@ fn conformance_counter12_infers_dffs_and_carry_chain() {
     AigLutMapper::with_library(gowin_tech_library())
         .run(&mut mapped_gw)
         .unwrap();
-    assert_eq!(count_kind_prefix(&mapped_gw, "DFF"), 12);
+    assert_eq!(count_cells(&mapped_gw, |k| k.starts_with("DFF")), 12);
     assert!(
         count_kind(&mapped_gw, "ALU") >= 12,
         "expected >=12 ALU cells for 12-bit counter, got {}",
@@ -288,7 +259,7 @@ fn conformance_fsm_moore_mealy_verifies() {
 
     let raw_gw = elaborate_sv_source("fsm.sv", sv, &gowin_opts()).unwrap();
     let mapped_gw = map_and_verify(&raw_gw, &gowin_tech_library());
-    assert_eq!(count_kind_prefix(&mapped_gw, "DFF"), 2);
+    assert_eq!(count_cells(&mapped_gw, |k| k.starts_with("DFF")), 2);
 }
 
 #[test]
@@ -312,7 +283,7 @@ fn conformance_wide_mux_and_barrel_shifter_verify() {
 
     let raw_gw = elaborate_sv_source("mux_shift.sv", sv, &gowin_opts()).unwrap();
     let mapped_gw = map_and_verify(&raw_gw, &gowin_tech_library());
-    assert!(count_kind_prefix(&mapped_gw, "LUT") > 0);
+    assert!(count_cells(&mapped_gw, |k| k.starts_with("LUT")) > 0);
 }
 
 #[test]
@@ -433,7 +404,9 @@ fn conformance_ice40_tech_library_maps_comb_and_verifies() {
     };
     let raw = elaborate_sv_source("ice40_comb.sv", sv, &opts).unwrap();
     let mapped = map_and_verify(&raw, &lib);
-    assert!(count_kind_prefix(&mapped, "LUT") > 0 || count_kind(&mapped, "SB_LUT4") > 0);
+    assert!(
+        count_cells(&mapped, |k| k.starts_with("LUT")) > 0 || count_kind(&mapped, "SB_LUT4") > 0
+    );
 }
 
 #[test]
@@ -454,7 +427,8 @@ fn conformance_tangnano9k_hw_selftest_elaborates_and_maps_bsram() {
         .run(&mut mapped)
         .expect("AIG LUT mapping of tangnano9k_selftest.sv must succeed");
     assert!(
-        count_kind_prefix(&mapped, "LUT") < count_kind_prefix(&raw, "LUT"),
+        count_cells(&mapped, |k| k.starts_with("LUT"))
+            < count_cells(&raw, |k| k.starts_with("LUT")),
         "expected AIG optimization to reduce LUT count on tangnano9k_selftest"
     );
 }

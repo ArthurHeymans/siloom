@@ -28,50 +28,11 @@ use siloom_pack::{PackError, Packer};
 use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, RelativeCluster};
 use std::collections::BTreeMap;
 
-pub(crate) fn port_sig(nl: &Netlist, cell: CellId, port: &str) -> Option<Signal> {
-    let sym = nl.interner.get(port)?;
-    nl.cells[cell.0 as usize]
-        .ports
-        .iter()
-        .find(|p| p.port == sym)
-        .map(|p| p.signal)
-}
-
-pub(crate) fn port_net(nl: &Netlist, cell: CellId, port: &str) -> Option<NetId> {
-    match port_sig(nl, cell, port) {
-        Some(Signal::Net(n)) => Some(n),
-        _ => None,
-    }
-}
-
 /// Is `net` driven by `kind.port`?
 pub(crate) fn net_driven_by(nl: &Netlist, net: NetId, kind: &str, port: &str) -> Option<CellId> {
-    let drv = nl.nets[net.0 as usize].driver.as_ref()?;
-    let dk = nl.interner.resolve(nl.cells[drv.cell.0 as usize].kind);
+    let drv = nl.nets[net].driver.as_ref()?;
+    let dk = nl.cell_kind(drv.cell);
     (dk == kind && nl.interner.resolve(drv.port) == port).then_some(drv.cell)
-}
-
-/// Remove `cell.port` and detach it from its net (driver or user).
-fn disconnect_port(nl: &mut Netlist, cell: CellId, port: &str) {
-    let Some(sym) = nl.interner.get(port) else {
-        return;
-    };
-    let c = &mut nl.cells[cell.0 as usize];
-    let Some(pos) = c.ports.iter().position(|p| p.port == sym) else {
-        return;
-    };
-    let pc = c.ports.remove(pos);
-    if let Signal::Net(n) = pc.signal {
-        let net = &mut nl.nets[n.0 as usize];
-        if net
-            .driver
-            .as_ref()
-            .is_some_and(|d| d.cell == cell && d.port == sym)
-        {
-            net.driver = None;
-        }
-        net.users.retain(|u| !(u.cell == cell && u.port == sym));
-    }
 }
 
 pub(crate) fn rewire_port(
@@ -81,47 +42,8 @@ pub(crate) fn rewire_port(
     dir: PortDir,
     net: NetId,
 ) -> Result<(), PackError> {
-    disconnect_port(nl, cell, port);
-    nl.connect(cell, port, dir, net)
-        .map_err(|e| PackError::Failed(e.to_string()))
-}
-
-/// Rename `cell.old_port` to `cell.new_port`, updating net driver/user `PinRef`s.
-fn rename_cell_port(nl: &mut Netlist, cell: CellId, old_port: &str, new_port: &str) -> bool {
-    let Some(old_sym) = nl.interner.get(old_port) else {
-        return false;
-    };
-    let new_sym = nl.interner.intern(new_port);
-    if old_sym == new_sym {
-        return nl.cells[cell.0 as usize]
-            .ports
-            .iter()
-            .any(|p| p.port == old_sym);
-    }
-    let Some(pos) = nl.cells[cell.0 as usize]
-        .ports
-        .iter()
-        .position(|p| p.port == old_sym)
-    else {
-        return false;
-    };
-    let sig = nl.cells[cell.0 as usize].ports[pos].signal;
-    nl.cells[cell.0 as usize].ports[pos].port = new_sym;
-    if let Signal::Net(n) = sig {
-        let net = &mut nl.nets[n.0 as usize];
-        if let Some(d) = net.driver.as_mut()
-            && d.cell == cell
-            && d.port == old_sym
-        {
-            d.port = new_sym;
-        }
-        for u in &mut net.users {
-            if u.cell == cell && u.port == old_sym {
-                u.port = new_sym;
-            }
-        }
-    }
-    true
+    nl.disconnect_port(cell, port);
+    Ok(nl.connect(cell, port, dir, net)?)
 }
 
 /// Copy an input port's net on `cell` to a second port name `dst_port`.
@@ -131,7 +53,7 @@ fn copy_cell_port(
     src_port: &str,
     dst_port: &str,
 ) -> Result<(), PackError> {
-    if let Some(n) = port_net(nl, cell, src_port) {
+    if let Some(n) = nl.port_net(cell, src_port) {
         rewire_port(nl, cell, dst_port, PortDir::Input, n)?;
     }
     Ok(())
@@ -139,7 +61,7 @@ fn copy_cell_port(
 
 /// Remove `[` and `]` from all port names on `cell` (mirrors nextpnr `remove_brackets`).
 fn strip_port_brackets(nl: &mut Netlist, cell: CellId) {
-    let renames: Vec<(String, String)> = nl.cells[cell.0 as usize]
+    let renames: Vec<(String, String)> = nl.cells[cell]
         .ports
         .iter()
         .filter_map(|p| {
@@ -152,7 +74,7 @@ fn strip_port_brackets(nl: &mut Netlist, cell: CellId) {
         })
         .collect();
     for (old, new) in renames {
-        rename_cell_port(nl, cell, &old, &new);
+        nl.rename_port(cell, &old, &new);
     }
 }
 
@@ -191,60 +113,10 @@ impl ConstNets {
         }
         let n = nl.add_net(name);
         let c = nl.add_cell(format!("{name}$drv"), kind);
-        nl.connect(c, port, PortDir::Output, n)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+        nl.connect(c, port, PortDir::Output, n)?;
         *slot = Some(n);
         Ok(n)
     }
-}
-
-/// Remove `remove` cells, densely renumbering the rest (and their provenance).
-/// Returns the old-`CellId` -> new-`CellId` map.
-fn compact_remove_cells(nl: &mut Netlist, remove: &FxHashSet<CellId>) -> Vec<Option<CellId>> {
-    let old_cells = std::mem::take(&mut nl.cells);
-    let mut map: Vec<Option<CellId>> = vec![None; old_cells.len()];
-    let old_prov = std::mem::take(&mut nl.provenance);
-    let mut prov = siloom_ir::ProvenanceTable::default();
-    let copy_spans = |prov: &mut siloom_ir::ProvenanceTable, spans: &[siloom_ir::SpanId]| {
-        spans
-            .iter()
-            .map(|&sid| {
-                let sp = old_prov.span(sid).clone();
-                let file = prov.intern_file(old_prov.file_path(sp.file));
-                prov.add_span(siloom_ir::SourceSpan { file, ..sp })
-            })
-            .collect::<Vec<_>>()
-    };
-    for mut c in old_cells {
-        if remove.contains(&c.id) {
-            continue;
-        }
-        let new_id = CellId(nl.cells.len() as u32);
-        map[c.id.0 as usize] = Some(new_id);
-        for sid in copy_spans(&mut prov, old_prov.cell_spans(c.id)) {
-            prov.attach_cell_span(new_id, sid);
-        }
-        c.id = new_id;
-        nl.cells.push(c);
-    }
-    for net in &mut nl.nets {
-        net.driver = net.driver.take().and_then(|mut d| {
-            d.cell = map[d.cell.0 as usize]?;
-            Some(d)
-        });
-        net.users.retain_mut(|u| match map[u.cell.0 as usize] {
-            Some(nc) => {
-                u.cell = nc;
-                true
-            }
-            None => false,
-        });
-        for sid in copy_spans(&mut prov, old_prov.net_spans(net.id)) {
-            prov.attach_net_span(net.id, sid);
-        }
-    }
-    nl.provenance = prov;
-    map
 }
 
 /// Merge all Yosys `VCC`/`GND` cells into single `$PACKER_VCC`/`$PACKER_GND`
@@ -292,17 +164,17 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                     )));
                 }
                 *slot = Some(n);
-                nl.nets[n.0 as usize].hier_name = canon_name.into();
+                nl.nets[n].hier_name = canon_name.into();
             }
             Some(canon) => {
-                let users = std::mem::take(&mut nl.nets[n.0 as usize].users);
+                let users = std::mem::take(&mut nl.nets[n].users);
                 for u in users {
-                    for p in &mut nl.cells[u.cell.0 as usize].ports {
+                    for p in &mut nl.cells[u.cell].ports {
                         if p.port == u.port && p.signal == Signal::Net(n) {
                             p.signal = Signal::Net(canon);
                         }
                     }
-                    nl.nets[canon.0 as usize].users.push(u);
+                    nl.nets[canon].users.push(u);
                 }
                 for tp in &mut nl.top_ports {
                     for b in &mut tp.bits {
@@ -311,13 +183,13 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                         }
                     }
                 }
-                nl.nets[n.0 as usize].driver = None;
+                nl.nets[n].driver = None;
                 remove.insert(cid);
             }
         }
     }
     if !remove.is_empty() {
-        compact_remove_cells(nl, &remove);
+        nl.remove_cells(|c| remove.contains(&c.id));
     }
 
     // Lower literal 0/1 constants on supported primitive inputs onto the canonical constant nets.
@@ -380,7 +252,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
             };
             let n = consts.get_or_create(nl, one)?;
             nl.cells[ci].ports[pi].signal = Signal::Net(n);
-            nl.nets[n.0 as usize].users.push(siloom_ir::PinRef {
+            nl.nets[n].users.push(siloom_ir::PinRef {
                 cell: CellId(ci as u32),
                 port: p.port,
             });
@@ -389,25 +261,16 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
     Ok(consts)
 }
 
-/// Parse a Yosys/nextpnr integer parameter (`"0000...010"` binary or decimal).
-pub(crate) fn parse_int_param(v: &str) -> Option<u64> {
-    if !v.is_empty() && v.chars().all(|c| c == '0' || c == '1') {
-        u64::from_str_radix(v, 2).ok()
-    } else {
-        v.parse().ok()
-    }
-}
-
 /// Detach a cell's port from fabric net routing (driver or user list) while
 /// preserving the port entry on the cell for downstream `gowin_pack` emission.
 fn detach_port_from_routing(nl: &mut Netlist, cell: CellId, port_name: &str) {
-    let Some(sig) = port_sig(nl, cell, port_name) else {
+    let Some(sig) = nl.port_signal(cell, port_name) else {
         return;
     };
     let Signal::Net(nid) = sig else {
         return;
     };
-    let net = &mut nl.nets[nid.0 as usize];
+    let net = &mut nl.nets[nid];
     if net
         .driver
         .as_ref()
@@ -608,7 +471,7 @@ impl Packer for GowinPacker<'_> {
                     };
                     // Validate that the pad net has ONLY this buffer terminal (plus optional
                     // hardwired `DQS.DQSIN` taps) before excluding it from fabric routing.
-                    let ninfo = &packed_nl.nets[pad_net.0 as usize];
+                    let ninfo = &packed_nl.nets[pad_net];
                     let mut dqs_taps: Vec<CellId> = Vec::new();
                     let valid_pad_net = if pad_is_user {
                         let mut saw_self = false;
@@ -616,10 +479,7 @@ impl Packer for GowinPacker<'_> {
                         for u in &ninfo.users {
                             if u.cell == cell_id {
                                 saw_self = true;
-                            } else if packed_nl
-                                .interner
-                                .resolve(packed_nl.cells[u.cell.0 as usize].kind)
-                                == "DQS"
+                            } else if packed_nl.cell_kind(u.cell) == "DQS"
                                 && packed_nl.interner.resolve(u.port) == "DQSIN"
                             {
                                 dqs_taps.push(u.cell);
@@ -657,10 +517,7 @@ impl Packer for GowinPacker<'_> {
                         PackError::Failed(format!("missing CST IO_LOC for port `{port_name}`"))
                     })?;
                     matched_cst.insert(port_name.clone());
-                    let bel = self
-                        .device
-                        .pin_bel(pin)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    let bel = self.device.pin_bel(pin)?;
                     if fixed_bels.values().any(|&b| b == bel) {
                         return Err(PackError::Failed(format!(
                             "duplicate IO_LOC pin `{pin}` for port `{port_name}`"
@@ -684,7 +541,7 @@ impl Packer for GowinPacker<'_> {
                     let explicit_n_port_name: Option<String> = if let Some((n_port, n_net)) =
                         pad_n_net
                     {
-                        let n_ninfo = &packed_nl.nets[n_net.0 as usize];
+                        let n_ninfo = &packed_nl.nets[n_net];
                         let valid_n_pad = if pad_is_user {
                             n_ninfo.driver.is_none()
                                 && n_ninfo.users.len() == 1
@@ -751,10 +608,7 @@ impl Packer for GowinPacker<'_> {
                     };
 
                     if let Some(pin_n) = resolved_pin_n {
-                        let bel_n = self
-                            .device
-                            .pin_bel(&pin_n)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                        let bel_n = self.device.pin_bel(&pin_n)?;
                         let coord_p = self.device.bel_coord(bel);
                         let coord_n = self.device.bel_coord(bel_n);
                         let name_p = self.device.bel_name(bel);
@@ -827,13 +681,13 @@ impl Packer for GowinPacker<'_> {
                     }
 
                     if let Some((n_port, n_net)) = pad_n_net {
-                        packed_nl.nets[n_net.0 as usize].driver = None;
-                        packed_nl.nets[n_net.0 as usize].users.clear();
+                        packed_nl.nets[n_net].driver = None;
+                        packed_nl.nets[n_net].users.clear();
                         let n_sym = packed_nl.interner.intern(n_port);
                         packed_nl.cells[ci].ports.retain(|p| p.port != n_sym);
                     }
-                    packed_nl.nets[pad_net.0 as usize].driver = None;
-                    packed_nl.nets[pad_net.0 as usize].users.clear();
+                    packed_nl.nets[pad_net].driver = None;
+                    packed_nl.nets[pad_net].users.clear();
                 }
                 other => {
                     return Err(PackError::UnsupportedPrimitive(
@@ -853,7 +707,7 @@ impl Packer for GowinPacker<'_> {
                 )));
             }
             let n_cid = packed_nl.add_cell(comp.hier_name, &comp.kind);
-            let n_cell = &mut packed_nl.cells[n_cid.0 as usize];
+            let n_cell = &mut packed_nl.cells[n_cid];
             n_cell.params.insert("DIFF".into(), "N".into());
             n_cell.params.insert("DIFF_TYPE".into(), comp.diff_type);
             n_cell.attrs = comp.attrs;
@@ -891,7 +745,7 @@ impl Packer for GowinPacker<'_> {
             };
             let kind = packed_nl
                 .interner
-                .resolve(packed_nl.cells[cid.0 as usize].kind)
+                .resolve(packed_nl.cells[cid].kind)
                 .to_owned();
             let bel = resolve_ins_loc_bel(self.device, &kind, site).ok_or_else(|| {
                 PackError::Failed(format!(
@@ -974,7 +828,7 @@ impl Packer for GowinPacker<'_> {
             detach_dqs_dedicated_ports(&mut packed_nl, dqs);
         }
         if !absorbed_luts.is_empty() {
-            let remap = compact_remove_cells(&mut packed_nl, &absorbed_luts);
+            let remap = packed_nl.remove_cells(|c| absorbed_luts.contains(&c.id));
             fixed_bels = fixed_bels
                 .into_iter()
                 .filter_map(|(c, b)| Some((remap[c.0 as usize]?, b)))
@@ -1009,9 +863,7 @@ impl Packer for GowinPacker<'_> {
                 "GSR"
             };
             let gsr_cell = packed_nl.add_cell(gsr_name, "GSR");
-            packed_nl
-                .connect(gsr_cell, "GSRI", PortDir::Input, vcc)
-                .map_err(|e| PackError::Failed(e.to_string()))?;
+            packed_nl.connect(gsr_cell, "GSRI", PortDir::Input, vcc)?;
             fixed_bels.insert(gsr_cell, gsr_bel);
         }
 
@@ -1026,24 +878,18 @@ impl Packer for GowinPacker<'_> {
             let pincfg_cell = packed_nl.add_cell("PINCFG", "PINCFG");
             for unk in ["UNK0_VCC", "UNK1_VCC", "UNK2_VCC", "UNK3_VCC", "UNK4_VCC"] {
                 if self.device.bel_pin_wire(pincfg_bel, unk).is_some() {
-                    packed_nl
-                        .connect(pincfg_cell, unk, PortDir::Input, vcc)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
+                    packed_nl.connect(pincfg_cell, unk, PortDir::Input, vcc)?;
                 }
             }
             if self.cst.i2c_as_gpio && self.device.bel_pin_wire(pincfg_bel, "I2C").is_some() {
-                packed_nl
-                    .connect(pincfg_cell, "I2C", PortDir::Input, vcc)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                packed_nl.cells[pincfg_cell.0 as usize]
+                packed_nl.connect(pincfg_cell, "I2C", PortDir::Input, vcc)?;
+                packed_nl.cells[pincfg_cell]
                     .params
                     .insert("I2C".into(), "00000000000000000000000000000001".into());
             }
             if self.cst.sspi_as_gpio && self.device.bel_pin_wire(pincfg_bel, "SSPI").is_some() {
-                packed_nl
-                    .connect(pincfg_cell, "SSPI", PortDir::Input, vcc)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                packed_nl.cells[pincfg_cell.0 as usize]
+                packed_nl.connect(pincfg_cell, "SSPI", PortDir::Input, vcc)?;
+                packed_nl.cells[pincfg_cell]
                     .params
                     .insert("SSPI".into(), "00000000000000000000000000000001".into());
             }
@@ -1051,7 +897,7 @@ impl Packer for GowinPacker<'_> {
         }
 
         for (kind, net) in [("VCC", consts.vcc), ("GND", consts.gnd)] {
-            let drv = net.and_then(|n| packed_nl.nets[n.0 as usize].driver.as_ref());
+            let drv = net.and_then(|n| packed_nl.nets[n].driver.as_ref());
             if let Some(drv) = drv
                 && let std::collections::btree_map::Entry::Vacant(e) = fixed_bels.entry(drv.cell)
             {
@@ -1065,7 +911,8 @@ impl Packer for GowinPacker<'_> {
         let mut cls_sigs: FxHashMap<(usize, usize, usize), DffSig> = FxHashMap::default();
         let mut remaining_dffs = Vec::with_capacity(dff_cells.len());
         for dff_id in dff_cells {
-            let alu = port_net(&packed_nl, dff_id, "D")
+            let alu = packed_nl
+                .port_net(dff_id, "D")
                 .and_then(|d| net_driven_by(&packed_nl, d, "ALU", "SUM"))
                 .filter(|a| !alu_paired.contains(a));
             let Some((alu, p)) = alu.and_then(|a| alu_pos.get(&a).map(|p| (a, *p))) else {
@@ -1074,7 +921,7 @@ impl Packer for GowinPacker<'_> {
             };
             let slice = p.k % ALUS_PER_TILE;
             let dx = p.k / ALUS_PER_TILE;
-            let sig = dff_sig(&packed_nl, &packed_nl.cells[dff_id.0 as usize]);
+            let sig = dff_sig(&packed_nl, &packed_nl.cells[dff_id]);
             let key = (p.cluster, dx, slice / 2);
             if cls_sigs.get(&key).is_some_and(|prev| prev != &sig) {
                 remaining_dffs.push(dff_id);
@@ -1099,13 +946,14 @@ impl Packer for GowinPacker<'_> {
         let mut paired_luts: FxHashSet<CellId> = FxHashSet::default();
         let mut wide_cls_sigs: FxHashMap<(usize, i16, i16), DffSig> = FxHashMap::default();
         for dff_id in remaining_dffs {
-            let wide = port_net(&packed_nl, dff_id, "D")
-                .and_then(|d| packed_nl.nets[d.0 as usize].driver.as_ref())
+            let wide = packed_nl
+                .port_net(dff_id, "D")
+                .and_then(|d| packed_nl.nets[d].driver.as_ref())
                 .filter(|drv| packed_nl.interner.resolve(drv.port) == "F")
                 .and_then(|drv| wide_pos.get(&drv.cell).map(|p| (drv.cell, *p)))
                 .filter(|(lut, p)| !paired_luts.contains(lut) && p.canon_z / 2 < 6);
             if let Some((lut, p)) = wide {
-                let sig = dff_sig(&packed_nl, &packed_nl.cells[dff_id.0 as usize]);
+                let sig = dff_sig(&packed_nl, &packed_nl.cells[dff_id]);
                 let key = (p.cluster, p.dx, p.canon_z / 4);
                 if wide_cls_sigs.get(&key).is_none_or(|prev| prev == &sig) {
                     wide_cls_sigs.insert(key, sig);
@@ -1117,30 +965,27 @@ impl Packer for GowinPacker<'_> {
                 }
             }
             let (dff_name, d_net) = {
-                let dff = &packed_nl.cells[dff_id.0 as usize];
-                let d_net = port_net(&packed_nl, dff_id, "D").ok_or_else(|| {
+                let dff = &packed_nl.cells[dff_id];
+                let d_net = packed_nl.port_net(dff_id, "D").ok_or_else(|| {
                     PackError::Failed(format!("DFF `{}` missing net on port `D`", dff.hier_name))
                 })?;
                 (dff.hier_name.clone(), d_net)
             };
 
-            let direct_lut = packed_nl.nets[d_net.0 as usize]
-                .driver
-                .as_ref()
-                .and_then(|drv| {
-                    let drv_cell = &packed_nl.cells[drv.cell.0 as usize];
-                    let dk = packed_nl.interner.resolve(drv_cell.kind);
-                    let dp = packed_nl.interner.resolve(drv.port);
-                    if is_gowin_lut(dk)
-                        && dp == "F"
-                        && !paired_luts.contains(&drv.cell)
-                        && !wide_pos.contains_key(&drv.cell)
-                    {
-                        Some(drv.cell)
-                    } else {
-                        None
-                    }
-                });
+            let direct_lut = packed_nl.nets[d_net].driver.as_ref().and_then(|drv| {
+                let drv_cell = &packed_nl.cells[drv.cell];
+                let dk = packed_nl.interner.resolve(drv_cell.kind);
+                let dp = packed_nl.interner.resolve(drv.port);
+                if is_gowin_lut(dk)
+                    && dp == "F"
+                    && !paired_luts.contains(&drv.cell)
+                    && !wide_pos.contains_key(&drv.cell)
+                {
+                    Some(drv.cell)
+                } else {
+                    None
+                }
+            });
 
             let root_lut = if let Some(lut_id) = direct_lut {
                 paired_luts.insert(lut_id);
@@ -1152,17 +997,13 @@ impl Packer for GowinPacker<'_> {
                 // Insert pass-through LUT4 on the fastest input pin (`F = I3`, INIT = 0xFF00)
                 // instead of `I0` (`a_f` is ~400 ps slower than `d_f`).
                 let pass_lut = packed_nl.add_cell(format!("{dff_name}$pass_lut"), "LUT4");
-                packed_nl.cells[pass_lut.0 as usize]
+                packed_nl.cells[pass_lut]
                     .params
                     .insert("INIT".into(), "1111111100000000".into());
                 let pass_net = packed_nl.add_net(format!("{dff_name}$pass_d"));
                 rewire_port(&mut packed_nl, dff_id, "D", PortDir::Input, pass_net)?;
-                packed_nl
-                    .connect(pass_lut, "I3", PortDir::Input, d_net)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
-                packed_nl
-                    .connect(pass_lut, "F", PortDir::Output, pass_net)
-                    .map_err(|e| PackError::Failed(e.to_string()))?;
+                packed_nl.connect(pass_lut, "I3", PortDir::Input, d_net)?;
+                packed_nl.connect(pass_lut, "F", PortDir::Output, pass_net)?;
 
                 paired_luts.insert(pass_lut);
                 pass_lut
@@ -1208,11 +1049,7 @@ pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<u
     let total_bufg_bels = (0..device.num_bels())
         .filter(|&i| device.bel_kind(BelId(i as u32)) == Some("BUFG"))
         .count();
-    let existing_bufgs = nl
-        .cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == "BUFG")
-        .count();
+    let existing_bufgs = nl.cells_of_kind("BUFG").count();
     let mut spare_bufgs = total_bufg_bels.saturating_sub(existing_bufgs);
     if spare_bufgs == 0 {
         return Ok(0);
@@ -1224,23 +1061,19 @@ pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<u
         let Some(drv) = &net.driver else {
             continue;
         };
-        let drv_kind = nl.interner.resolve(nl.cells[drv.cell.0 as usize].kind);
+        let drv_kind = nl.cell_kind(drv.cell);
         if matches!(drv_kind, "BUFG" | "GSR" | "VCC" | "GND") {
             continue;
         }
         // Never double-buffer a net that already feeds an explicit `BUFG`.
-        if net
-            .users
-            .iter()
-            .any(|u| nl.interner.resolve(nl.cells[u.cell.0 as usize].kind) == "BUFG")
-        {
+        if net.users.iter().any(|u| nl.cell_kind(u.cell) == "BUFG") {
             continue;
         }
         let clk_users = net
             .users
             .iter()
             .filter(|u| {
-                let uk = nl.interner.resolve(nl.cells[u.cell.0 as usize].kind);
+                let uk = nl.cell_kind(u.cell);
                 let up = nl.interner.resolve(u.port);
                 arch.is_clock_port(uk, up)
             })
@@ -1256,23 +1089,21 @@ pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<u
         if spare_bufgs == 0 {
             break;
         }
-        let orig_name = nl.nets[clk_net.0 as usize].hier_name.clone();
+        let orig_name = nl.nets[clk_net].hier_name.clone();
         let bufg_name = format!("$PACKER_BUFG_{idx}_{orig_name}");
         let gclk_name = format!("{bufg_name}_O");
         let bufg_cell = nl.add_cell(bufg_name, "BUFG");
         let gclk_net = nl.add_net(gclk_name);
-        nl.nets[gclk_net.0 as usize].is_clock = true;
-        nl.connect(bufg_cell, "I", PortDir::Input, clk_net)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
-        nl.connect(bufg_cell, "O", PortDir::Output, gclk_net)
-            .map_err(|e| PackError::Failed(e.to_string()))?;
+        nl.nets[gclk_net].is_clock = true;
+        nl.connect(bufg_cell, "I", PortDir::Input, clk_net)?;
+        nl.connect(bufg_cell, "O", PortDir::Output, gclk_net)?;
 
         // Rewire all clock-pin users of `clk_net` onto `gclk_net`.
-        let clk_pins: Vec<(CellId, String)> = nl.nets[clk_net.0 as usize]
+        let clk_pins: Vec<(CellId, String)> = nl.nets[clk_net]
             .users
             .iter()
             .filter_map(|u| {
-                let uk = nl.interner.resolve(nl.cells[u.cell.0 as usize].kind);
+                let uk = nl.cell_kind(u.cell);
                 let up = nl.interner.resolve(u.port);
                 arch.is_clock_port(uk, up).then(|| (u.cell, up.to_owned()))
             })

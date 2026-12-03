@@ -3,7 +3,9 @@
 //! `siloom-verify` is a core crate with **no dependency on any `siloom-arch-*`
 //! crate**. It independently decodes emitted configuration artifacts—Lattice
 //! iCE40 `.asc` bitstreams and Gowin `gowin_pack`-compatible PNR JSON—into a
-//! canonical [`siloom_ir::Netlist`] (`LUT1..4` + `CANON_DFF`), aligns primary
+//! canonical [`siloom_ir::Netlist`] (`LUT1..4` + `CANON_DFF`, plus `CANON_BOX`
+//! for Gowin block RAM, whose configuration and pins are checked but whose
+//! memory array is not modeled), aligns primary
 //! I/O and sequential register boundaries under an explicit clock/reset/init
 //! contract, and proves functional equivalence using
 //! [`siloom_synth::ConeEquivOracle`].
@@ -19,7 +21,9 @@ pub mod ice40;
 
 pub use align::{BoundaryMap, TileSite, align_boundaries, site_flop_name};
 pub use canon::{CANON_DFF_KIND, VerifyError, canonical_library};
-pub use gowin::{DecodedGowin, GowinWireResolver, decode_gowin_pnr_json, lower_gowin_reference};
+pub use gowin::{
+    DecodedGowin, GowinWireResolver, MapWireResolver, decode_gowin_pnr_json, lower_gowin_reference,
+};
 pub use ice40::{AscFile, DecodedIce40, Ice40BitDb, Ice40Pcf, decode_asc, lower_ice40_reference};
 
 use siloom_ir::Netlist;
@@ -54,7 +58,7 @@ impl Default for VerificationContract {
     fn default() -> Self {
         Self {
             sat_step_budget: DEFAULT_SAT_BUDGET,
-            sequential_model: "exact combinational cone equivalence across bijective primary I/O and canonical DFF (Q, D, CLK, ARST, ARVAL, INITVAL) boundaries",
+            sequential_model: "exact combinational cone equivalence across bijective primary I/O, canonical DFF (Q, D, CLK, ARST, ARVAL, INITVAL) boundaries, and opaque CANON_BOX hard blocks (configuration and every pin; contents not modeled)",
         }
     }
 }

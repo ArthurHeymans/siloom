@@ -32,6 +32,10 @@ pub enum ArchiveError {
     VersionMismatch { found: u32, expected: u32 },
     #[error("corrupt archive structure: {0}")]
     Corrupt(String),
+    #[error("stale archive: upstream_digest {found:016x} != DB digest {expected:016x}")]
+    Stale { found: u64, expected: u64 },
+    #[error("cannot write archive: {0}")]
+    Write(#[from] std::io::Error),
 }
 
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize)]
@@ -368,6 +372,34 @@ impl LoadedArchive {
         Self::from_bytes(&raw)
     }
 
+    /// Load a cache file from disk, rejecting it unless it was built from the
+    /// device database whose digest is `upstream_digest`.
+    pub fn from_file_with_digest(
+        path: impl AsRef<std::path::Path>,
+        upstream_digest: u64,
+    ) -> Result<Self, ArchiveError> {
+        let loaded = Self::from_file(path)?;
+        if loaded.upstream_digest() != upstream_digest {
+            return Err(ArchiveError::Stale {
+                found: loaded.upstream_digest(),
+                expected: upstream_digest,
+            });
+        }
+        Ok(loaded)
+    }
+
+    /// Serialize `view` as a cache file at `path` (written atomically) and
+    /// return the loaded archive.
+    pub fn write_cache(
+        view: &dyn DeviceView,
+        upstream_digest: u64,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, ArchiveError> {
+        let bytes = ChipArchive::from_device_view(view, upstream_digest).to_bytes()?;
+        write_file_atomic(path, &bytes)?;
+        Self::from_bytes(&bytes)
+    }
+
     /// Memory-map and deeply validate an immutable [`ChipArchive`] directly from disk.
     ///
     /// # Safety
@@ -693,6 +725,52 @@ impl DeviceView for LoadedArchive {
             })
         }
     }
+}
+
+/// Write `bytes` to `path` via a uniquely named temporary file in the same
+/// directory and an atomic rename, so concurrent readers never observe a
+/// partially written cache file.
+pub fn write_file_atomic(path: impl AsRef<std::path::Path>, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = path.as_ref();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive");
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    let res = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&tmp_path, path)
+        });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 /// FNV-1a 64-bit digest helper for recording upstream chipdb hashes.

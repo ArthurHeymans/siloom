@@ -2,7 +2,7 @@
 //! reconstruction, transactional what-if moves, and XSS-safe offline HTML report
 //! generation.
 
-use crate::analysis::{compute_hpwl, congestion_map, design_summary, timing_report};
+use crate::analysis::{congestion_map, design_summary, timing_report};
 use crate::design::{Design, mock_design, mock_design_with_period_ns};
 use crate::html::{render_html_report, sha256_base64};
 use crate::whatif::{MoveSpec, ToolError, WhatIfMoveArgs, what_if_move};
@@ -30,7 +30,7 @@ fn summary_hpwl_matches_phys_state_hpwl() {
 
     assert_eq!(summary.hpwl, expected_hpwl);
     assert_eq!(
-        compute_hpwl(&*design.db, &design.packed.netlist, &design.pr),
+        design.pr.hpwl(&*design.db, &design.packed.netlist),
         expected_hpwl
     );
     assert_eq!(summary.device.width, 8);
@@ -76,7 +76,7 @@ fn timing_report_handles_mixed_io_reg_launch_and_unconstrained_endpoints() {
 
     let mut nl = Netlist::new("mixed_launch");
     let clk_net = nl.add_net("clk");
-    nl.nets[clk_net.0 as usize].is_clock = true;
+    nl.nets[clk_net].is_clock = true;
     nl.top_ports.push(TopPort {
         name: "clk".to_owned(),
         dir: PortDir::Input,
@@ -122,7 +122,7 @@ fn timing_report_handles_mixed_io_reg_launch_and_unconstrained_endpoints() {
     let packed = MockPacker.pack(&nl, &*db).unwrap();
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 1).unwrap();
     let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, 1);
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
         .route_with_sink_criticality(
             &*db,
@@ -158,7 +158,7 @@ fn timing_report_fallback_without_reg_to_reg_matches_wns() {
 
     let mut nl = Netlist::new("io_only_launch");
     let clk_net = nl.add_net("clk");
-    nl.nets[clk_net.0 as usize].is_clock = true;
+    nl.nets[clk_net].is_clock = true;
     nl.top_ports.push(TopPort {
         name: "clk".to_owned(),
         dir: PortDir::Input,
@@ -184,7 +184,7 @@ fn timing_report_fallback_without_reg_to_reg_matches_wns() {
     let packed = MockPacker.pack(&nl, &*db).unwrap();
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 1).unwrap();
     let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, 1);
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
         .route_with_sink_criticality(
             &*db,
@@ -332,7 +332,7 @@ fn congestion_map_counts_both_pip_endpoints_direct_links_and_excludes_clock_pips
     nl.connect(c2, "D", PortDir::Input, n_fabric).unwrap();
 
     let n_clk = nl.add_net("clk");
-    nl.nets[n_clk.0 as usize].is_clock = true;
+    nl.nets[n_clk].is_clock = true;
     nl.connect(c3, "O", PortDir::Output, n_clk).unwrap();
     nl.connect(c2, "CLK", PortDir::Input, n_clk).unwrap();
 
@@ -525,7 +525,7 @@ fn what_if_move_excludes_sinkless_nets_from_rerouted_nets() {
     let packed = MockPacker.pack(&nl, &*db).unwrap();
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 1).unwrap();
     let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, 1);
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
         .route_with_sink_criticality(
             &*db,
@@ -647,7 +647,7 @@ fn html_report_is_self_contained_xss_safe_and_uses_strict_csp_hashes() {
 
     let mut nl = Netlist::new("</script><script>alert(1)</script>");
     let clk_net = nl.add_net("clk");
-    nl.nets[clk_net.0 as usize].is_clock = true;
+    nl.nets[clk_net].is_clock = true;
     nl.top_ports.push(TopPort {
         name: "clk".to_owned(),
         dir: PortDir::Input,
@@ -680,7 +680,7 @@ fn html_report_is_self_contained_xss_safe_and_uses_strict_csp_hashes() {
     let packed = MockPacker.pack(&nl, &*db).unwrap();
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 7).unwrap();
     let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, 1);
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
         .route_with_sink_criticality(
             &*db,

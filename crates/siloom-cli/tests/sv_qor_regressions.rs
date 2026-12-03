@@ -5,80 +5,17 @@
 //! primitive-inventory, datapath-connectivity, LUT-count, structural-LUT-depth, and
 //! formal-equivalence budgets so frontend or synthesis regressions fail CI immediately.
 
+use siloom_cli::targets::{gowin_frontend_options, ice40_frontend_options};
+use siloom_testkit::netlist::{count_cells, count_kind, max_lut_depth};
 use std::collections::BTreeSet;
 
-use siloom_arch_gowin::{gowin_primitive_stub_list, gowin_tech_library};
-use siloom_arch_ice40::{ice40_primitive_stub_list, ice40_tech_library};
+use siloom_arch_gowin::gowin_tech_library;
+use siloom_arch_ice40::ice40_tech_library;
 use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_source};
-use siloom_ir::{NetId, Netlist, PortDir, Signal};
+use siloom_ir::Signal;
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
 };
-
-fn count_kind(nl: &Netlist, kind: &str) -> usize {
-    nl.cells
-        .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == kind)
-        .count()
-}
-
-fn count_luts(nl: &Netlist, lib: &siloom_synth::TechLibrary) -> usize {
-    nl.cells
-        .iter()
-        .filter(|c| lib.is_lut_kind(nl.interner.resolve(c.kind)))
-        .count()
-}
-
-/// Maximum structural LUT-only depth across all nets (non-LUT cells cut the path).
-/// Panics if a pure-LUT combinational cycle is encountered.
-fn max_structural_lut_depth(nl: &Netlist, lib: &siloom_synth::TechLibrary) -> usize {
-    let mut memo: Vec<Option<usize>> = vec![None; nl.nets.len()];
-    fn dfs(
-        nl: &Netlist,
-        lib: &siloom_synth::TechLibrary,
-        net: NetId,
-        memo: &mut [Option<usize>],
-        visiting: &mut [bool],
-    ) -> usize {
-        let idx = net.0 as usize;
-        if let Some(d) = memo[idx] {
-            return d;
-        }
-        assert!(
-            !visiting[idx],
-            "unexpected pure-LUT combinational cycle at net `{}`",
-            nl.nets[idx].hier_name
-        );
-        let Some(drv) = &nl.nets[idx].driver else {
-            memo[idx] = Some(0);
-            return 0;
-        };
-        let cell = &nl.cells[drv.cell.0 as usize];
-        if !lib.is_lut_kind(nl.interner.resolve(cell.kind)) {
-            memo[idx] = Some(0);
-            return 0;
-        }
-        visiting[idx] = true;
-        let mut best = 0usize;
-        for p in &cell.ports {
-            if p.dir == PortDir::Input
-                && let Signal::Net(in_n) = p.signal
-            {
-                best = best.max(dfs(nl, lib, in_n, memo, visiting));
-            }
-        }
-        visiting[idx] = false;
-        let d = best + 1;
-        memo[idx] = Some(d);
-        d
-    }
-    let mut visiting = vec![false; nl.nets.len()];
-    let mut worst = 0usize;
-    for nid in 0..nl.nets.len() {
-        worst = worst.max(dfs(nl, lib, NetId(nid as u32), &mut memo, &mut visiting));
-    }
-    worst
-}
 
 #[test]
 fn gowin_sv_minisoc_qor_and_primitive_budget() {
@@ -186,17 +123,8 @@ endmodule
 "#;
     let lib = gowin_tech_library();
     let opts = FrontendOptions {
-        lib: lib.clone(),
         top: Some("top".into()),
-        io_buffers: Some(("IBUF".into(), "OBUF".into())),
-        iobuf_kind: Some("IOBUF".into()),
-        blast_memories_up_to: 256,
-        target: TargetCapabilities::all(),
-        black_box_stubs: gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        ..FrontendOptions::default()
+        ..gowin_frontend_options(None)
     };
     let mut nl = elaborate_sv_source("minisoc.sv", sv, &opts).expect("elaborate Gowin mini-SoC");
     AigLutMapper::with_library(lib.clone())
@@ -227,7 +155,7 @@ endmodule
         let Signal::Net(pad_net) = sig else {
             panic!("fifo_dout[{bit}] is not a net");
         };
-        let obuf = &nl.cells[nl.nets[pad_net.0 as usize]
+        let obuf = &nl.cells[nl.nets[pad_net]
             .driver
             .as_ref()
             .expect("OBUF driver")
@@ -243,11 +171,8 @@ endmodule
         else {
             panic!("fifo_dout[{bit}] OBUF input is constant");
         };
-        let sdpb_drv = nl.nets[in_net.0 as usize]
-            .driver
-            .as_ref()
-            .expect("SDPB driver");
-        let sdpb = &nl.cells[sdpb_drv.cell.0 as usize];
+        let sdpb_drv = nl.nets[in_net].driver.as_ref().expect("SDPB driver");
+        let sdpb = &nl.cells[sdpb_drv.cell];
         assert_eq!(
             nl.interner.resolve(sdpb.kind),
             "SDPB",
@@ -280,8 +205,8 @@ endmodule
             .expect("ALU CIN")
             .signal;
         if let Signal::Net(cin_net) = cin
-            && let Some(drv) = &nl.nets[cin_net.0 as usize].driver
-            && nl.interner.resolve(nl.cells[drv.cell.0 as usize].kind) == "ALU"
+            && let Some(drv) = &nl.nets[cin_net].driver
+            && nl.cell_kind(drv.cell) == "ALU"
         {
             chained_links += 1;
         }
@@ -309,7 +234,7 @@ endmodule
     }
     assert_eq!(oen_nets.len(), 1, "all 16 IOBUFs must share 1 OEN net");
     let oen_net = *oen_nets.iter().next().unwrap();
-    let oen_drv = &nl.cells[nl.nets[oen_net.0 as usize]
+    let oen_drv = &nl.cells[nl.nets[oen_net]
         .driver
         .as_ref()
         .expect("OEN net driven")
@@ -333,7 +258,7 @@ endmodule
     else {
         panic!("OEN inverter input is constant");
     };
-    let dq_oe_cell = &nl.cells[nl.nets[dq_oe_net.0 as usize]
+    let dq_oe_cell = &nl.cells[nl.nets[dq_oe_net]
         .driver
         .as_ref()
         .expect("dq_oe driven")
@@ -350,8 +275,8 @@ endmodule
         dq_oe_cell.hier_name
     );
 
-    let luts = count_luts(&nl, &lib);
-    let depth = max_structural_lut_depth(&nl, &lib);
+    let luts = count_cells(&nl, |k| lib.is_lut_kind(k));
+    let depth = max_lut_depth(&nl, |k| lib.is_lut_kind(k));
     assert!(
         luts <= 80,
         "Gowin mini-SoC LUT regression: got {luts} (budget <= 80, baseline 64)"
@@ -417,14 +342,11 @@ module top (
 endmodule
 "#;
     let lib = ice40_tech_library();
+    // Generic lowering (no `ALU` carry chains) so the cone oracle can check it.
     let opts = FrontendOptions {
-        lib: lib.clone(),
         top: Some("top".into()),
-        black_box_stubs: ice40_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        ..FrontendOptions::default()
+        target: TargetCapabilities::default(),
+        ..ice40_frontend_options()
     };
     let raw = elaborate_sv_source("uart_tx.sv", sv, &opts).expect("elaborate UART TX");
     let mut mapped = raw.clone();
@@ -444,8 +366,8 @@ endmodule
         22,
         "expected 22 generic DFFs (8 cnt + 10 shreg + 4 rem)"
     );
-    let luts = count_luts(&mapped, &lib);
-    let depth = max_structural_lut_depth(&mapped, &lib);
+    let luts = count_cells(&mapped, |k| lib.is_lut_kind(k));
+    let depth = max_lut_depth(&mapped, |k| lib.is_lut_kind(k));
     assert!(
         luts <= 65,
         "UART TX LUT regression: got {luts} (budget <= 65, baseline 55)"

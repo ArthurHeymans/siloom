@@ -1,16 +1,21 @@
-use crate::{Aig, AigLit, TechLibrary, truth_mask};
+use crate::{Aig, AigLit, TechLibrary};
+use siloom_ir::param::parse_lut_init;
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 use std::collections::BTreeMap;
 
-pub(crate) struct Gate {
-    pub(crate) inputs: Vec<Signal>,
-    pub(crate) output: NetId,
-    pub(crate) table: u16,
+/// A single-output combinational cell with its LSB-first truth table.
+pub struct Gate {
+    pub inputs: Vec<Signal>,
+    pub output: NetId,
+    pub table: u16,
 }
 
-pub(crate) const INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
+/// LUT input port names in truth-table order (`I0` is the LSB address bit).
+pub const INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
 
-pub(crate) fn parse_lut(
+/// Parse `cell` as a LUT of `lib`; returns the matching `lib.luts` index and
+/// its gate, `Ok(None)` if `cell` is not a LUT, or an error for a malformed LUT.
+pub fn parse_lut(
     nl: &Netlist,
     cell: &Cell,
     lib: &TechLibrary,
@@ -33,7 +38,8 @@ pub(crate) fn parse_lut(
     if cell.params.len() != 1 {
         return Err(err("unsupported LUT parameters"));
     }
-    let table = parse_init(init, n).ok_or_else(|| err(&format!("invalid {}", spec.init_param)))?;
+    let table =
+        parse_lut_init(init, n).ok_or_else(|| err(&format!("invalid {}", spec.init_param)))?;
     let gate = parse_gate(nl, cell, &INPUTS[..n], spec.output_port, table)?;
     Ok(Some((spec_idx, gate)))
 }
@@ -41,7 +47,7 @@ pub(crate) fn parse_lut(
 /// Like [`parse_lut`], but allows unused/disconnected `I0..I{n-1}` inputs
 /// (such as Gowin fast-pin-promoted `LUT4` cells where `I0`/`I1` are left
 /// unconnected and the truth table is independent of them).
-pub(crate) fn parse_lut_partial(
+pub fn parse_lut_partial(
     nl: &Netlist,
     cell: &Cell,
     lib: &TechLibrary,
@@ -64,7 +70,8 @@ pub(crate) fn parse_lut_partial(
     if cell.params.len() != 1 {
         return Err(err("unsupported LUT parameters"));
     }
-    let table = parse_init(init, n).ok_or_else(|| err(&format!("invalid {}", spec.init_param)))?;
+    let table =
+        parse_lut_init(init, n).ok_or_else(|| err(&format!("invalid {}", spec.init_param)))?;
     let mut inputs = vec![Signal::Const(ConstBit::Zero); n];
     let mut seen = vec![false; n];
     let mut output = None;
@@ -142,39 +149,6 @@ pub(crate) fn parse_gate(
         output: output.ok_or_else(|| err("missing output"))?,
         table,
     })
-}
-
-/// Like Yosys JSON, the rightmost binary digit is INIT[0], indexed when
-/// all LUT inputs are zero. I0 is the least significant address bit.
-fn parse_init(raw: &str, n: usize) -> Option<u16> {
-    let width = 1 << n;
-    let raw = raw.trim();
-    let (digits, radix) = if let Some(s) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
-    {
-        (s, 16)
-    } else if let Some((w, suffix)) = raw.split_once('\'') {
-        if w.parse::<usize>().ok()? != width {
-            return None;
-        }
-        let (radix, s) = suffix.split_at_checked(1)?;
-        match radix {
-            "h" | "H" => (s, 16),
-            "b" | "B" => (s, 2),
-            _ => return None,
-        }
-    } else if raw.bytes().all(|c| matches!(c, b'0' | b'1')) {
-        if raw.len() != width {
-            return None;
-        }
-        (raw, 2)
-    } else {
-        (raw, 16)
-    };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
-        return None;
-    }
-    let value = u16::from_str_radix(digits, radix).ok()?;
-    (value & !truth_mask(n) == 0).then_some(value)
 }
 
 /// All structural dependencies count, even on don't-care pins. In particular

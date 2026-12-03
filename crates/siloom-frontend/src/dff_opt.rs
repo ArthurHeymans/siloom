@@ -220,7 +220,7 @@ pub(crate) fn sweep_dead_cells(nl: &Netlist) -> Netlist {
         for &sig in &tp.bits {
             if let Signal::Net(nid) = sig {
                 live_net[nid.0 as usize] = true;
-                if let Some(drv) = &nl.nets[nid.0 as usize].driver
+                if let Some(drv) = &nl.nets[nid].driver
                     && !live_cell[drv.cell.0 as usize]
                 {
                     live_cell[drv.cell.0 as usize] = true;
@@ -238,11 +238,11 @@ pub(crate) fn sweep_dead_cells(nl: &Netlist) -> Netlist {
     }
 
     while let Some(cid) = q.pop_front() {
-        for p in &nl.cells[cid.0 as usize].ports {
+        for p in &nl.cells[cid].ports {
             if let Signal::Net(nid) = p.signal {
                 live_net[nid.0 as usize] = true;
                 if p.dir != PortDir::Output
-                    && let Some(drv) = &nl.nets[nid.0 as usize].driver
+                    && let Some(drv) = &nl.nets[nid].driver
                     && !live_cell[drv.cell.0 as usize]
                 {
                     live_cell[drv.cell.0 as usize] = true;
@@ -261,7 +261,7 @@ pub(crate) fn sweep_dead_cells(nl: &Netlist) -> Netlist {
     for (ni, net) in nl.nets.iter().enumerate() {
         if live_net[ni] {
             let new_id = out.add_net(net.hier_name.clone());
-            out.nets[new_id.0 as usize].is_clock = net.is_clock;
+            out.nets[new_id].is_clock = net.is_clock;
             net_map[ni] = Some(new_id);
         }
     }
@@ -271,8 +271,8 @@ pub(crate) fn sweep_dead_cells(nl: &Netlist) -> Netlist {
         }
         let kind = nl.interner.resolve(cell.kind);
         let new_cid = out.add_cell(cell.hier_name.clone(), kind);
-        out.cells[new_cid.0 as usize].params = cell.params.clone();
-        out.cells[new_cid.0 as usize].attrs = cell.attrs.clone();
+        out.cells[new_cid].params = cell.params.clone();
+        out.cells[new_cid].attrs = cell.attrs.clone();
         for p in &cell.ports {
             let pname = nl.interner.resolve(p.port);
             let new_sig = match p.signal {

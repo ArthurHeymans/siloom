@@ -11,6 +11,7 @@
 //!   syntax, global single-driver wire uniqueness, and slice endpoint
 //!   consistency, then lowers the validated cell network.
 
+use super::bsram::{PinConn, placed_sdp_x9, sdp_box_params, sdp_box_pins};
 use crate::RoutingCoverage;
 use crate::canon::{CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig};
 use crate::gowin::json::{GowinPnrCell, GowinPnrDoc, JsonBit};
@@ -33,6 +34,50 @@ pub trait GowinWireResolver {
     /// constant root wire (e.g. `"X0Y0/VSS"` or `"X0Y0/VCC"`).
     fn const_wire(&self, _wire_name: &str) -> Option<bool> {
         None
+    }
+}
+
+/// [`GowinWireResolver`] backed by explicit lookup tables, e.g. collected
+/// from a device database for the BELs and PIPs a design actually uses.
+#[derive(Debug, Default, Clone)]
+pub struct MapWireResolver {
+    bel_pins: BTreeMap<(String, String), String>,
+    pips: BTreeMap<String, (String, String)>,
+    const_wires: BTreeMap<String, bool>,
+}
+
+impl MapWireResolver {
+    /// Record that `bel.port` connects to `wire`.
+    pub fn add_bel_pin(&mut self, bel: &str, port: &str, wire: &str) {
+        self.bel_pins
+            .insert((bel.to_owned(), port.to_owned()), wire.to_owned());
+    }
+
+    /// Record the directed endpoints of PIP `name`.
+    pub fn add_pip(&mut self, name: &str, src_wire: &str, dst_wire: &str) {
+        self.pips
+            .insert(name.to_owned(), (src_wire.to_owned(), dst_wire.to_owned()));
+    }
+
+    /// Record that `wire` is a constant root (`false` = GND, `true` = VCC).
+    pub fn add_const_wire(&mut self, wire: &str, value: bool) {
+        self.const_wires.insert(wire.to_owned(), value);
+    }
+}
+
+impl GowinWireResolver for MapWireResolver {
+    fn bel_pin_wire(&self, bel: &str, port: &str) -> Option<String> {
+        self.bel_pins
+            .get(&(bel.to_owned(), port.to_owned()))
+            .cloned()
+    }
+
+    fn pip_endpoints(&self, pip_name: &str) -> Option<(String, String)> {
+        self.pips.get(pip_name).cloned()
+    }
+
+    fn const_wire(&self, wire_name: &str) -> Option<bool> {
+        self.const_wires.get(wire_name).copied()
     }
 }
 
@@ -533,6 +578,38 @@ pub fn decode_gowin_pnr_json(
                 sync_priority: SyncPriority::SrOverridesCe,
                 init_val,
             })?;
+            continue;
+        }
+        if kind == "SDP" {
+            let x9 = placed_sdp_x9(&cell.name, &cell.attrs)?;
+            let params = sdp_box_params(&cell.name, kind, x9, true, &cell.params)?;
+            let width: u32 = params["BIT_WIDTH_1"]
+                .parse()
+                .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;
+            let mut pins = Vec::with_capacity(cell.connections.len());
+            // `gowin_pack` reads `connections`; every one needs a direction.
+            for port in cell.connections.keys() {
+                let dir = *cell.port_dirs.get(port).ok_or_else(|| {
+                    VerifyError::Decode(format!(
+                        "SDP `{}` port `{port}` has no port_directions entry",
+                        cell.name
+                    ))
+                })?;
+                let conn = if dir == PortDir::Output {
+                    match resolve_output(cell, port, &mut builder, &mut bit_to_net)? {
+                        Some(net) => PinConn::Out(net),
+                        None => continue,
+                    }
+                } else {
+                    match resolve_input(cell, port, &mut builder, &mut bit_to_net)? {
+                        Some(sig) => PinConn::In(sig),
+                        None => continue,
+                    }
+                };
+                pins.push((port.clone(), conn));
+            }
+            let (inputs, outputs) = sdp_box_pins(&cell.name, width, true, pins)?;
+            builder.add_box(cell.name.clone(), params, &inputs, &outputs)?;
             continue;
         }
         return Err(VerifyError::Unsupported(format!(

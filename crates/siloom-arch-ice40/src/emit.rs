@@ -292,8 +292,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         .params
                         .get("LUT_INIT")
                         .map(|s| parse_exact_bin_param(s, 16, "LUT_INIT"))
-                        .transpose()
-                        .map_err(|e| EmitError::Failed(e.to_string()))?
+                        .transpose()?
                         .unwrap_or(0);
                     let carry_en = cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1");
                     let dff_en = cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1");
@@ -331,8 +330,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         .params
                         .get("PIN_TYPE")
                         .map(|s| parse_exact_bin_param(s, 6, "PIN_TYPE"))
-                        .transpose()
-                        .map_err(|e| EmitError::Failed(e.to_string()))?
+                        .transpose()?
                         .unwrap_or(0b000001);
                     for i in 0..6 {
                         let val = ((pin_type >> i) & 1) != 0;
@@ -414,15 +412,13 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         .params
                         .get("WRITE_MODE")
                         .map(|s| parse_packed_u32(s, "WRITE_MODE"))
-                        .transpose()
-                        .map_err(|e| EmitError::Failed(e.to_string()))?
+                        .transpose()?
                         .unwrap_or(0);
                     let read_mode = cell
                         .params
                         .get("READ_MODE")
                         .map(|s| parse_packed_u32(s, "READ_MODE"))
-                        .transpose()
-                        .map_err(|e| EmitError::Failed(e.to_string()))?
+                        .transpose()?
                         .unwrap_or(0);
                     let neg_r = cell.params.get("NEG_CLK_R").is_some_and(|v| v == "1");
                     let neg_w = cell.params.get("NEG_CLK_W").is_some_and(|v| v == "1");
@@ -478,8 +474,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                     for (idx, slot) in rows.iter_mut().enumerate() {
                         let key = format!("INIT_{idx:X}");
                         if let Some(raw) = cell.params.get(&key) {
-                            *slot = normalize_ram_init_hex(raw, &key)
-                                .map_err(|e| EmitError::Failed(e.to_string()))?;
+                            *slot = normalize_ram_init_hex(raw, &key)?;
                         }
                     }
                     ram_data_out.push(((bel.coord.x, bel.coord.y), rows));
@@ -513,8 +508,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         .params
                         .get("CLKHF_DIV")
                         .map(|s| parse_packed_u32(s, "CLKHF_DIV"))
-                        .transpose()
-                        .map_err(|e| EmitError::Failed(e.to_string()))?
+                        .transpose()?
                         .unwrap_or(0);
                     for bit_i in 0..2 {
                         let val = ((div >> bit_i) & 1) != 0;
@@ -536,8 +530,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         .params
                         .get("TRIM_EN")
                         .map(|s| parse_packed_u32(s, "TRIM_EN"))
-                        .transpose()
-                        .map_err(|e| EmitError::Failed(e.to_string()))?
+                        .transpose()?
                         .unwrap_or(0);
                     if let Some(&(cx, cy, ref cbit)) = meta.config_bits.get("TRIM_EN") {
                         grid.set_entry_at_tile(
@@ -618,8 +611,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                             .params
                             .get(pname)
                             .map(|s| parse_packed_u32(s, pname))
-                            .transpose()
-                            .map_err(|e| EmitError::Failed(e.to_string()))?
+                            .transpose()?
                             .unwrap_or(0);
                         for bit_i in 0..width {
                             let bit_val = ((val >> bit_i) & 1) != 0;
@@ -646,8 +638,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         .params
                         .get("NEG_TRIGGER")
                         .map(|s| parse_packed_u32(s, "NEG_TRIGGER"))
-                        .transpose()
-                        .map_err(|e| EmitError::Failed(e.to_string()))?
+                        .transpose()?
                         .unwrap_or(0)
                         != 0;
                     if neg_trig {
@@ -693,8 +684,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                             .params
                             .get(pname)
                             .map(|s| parse_packed_u32(s, pname))
-                            .transpose()
-                            .map_err(|e| EmitError::Failed(e.to_string()))?
+                            .transpose()?
                             .unwrap_or(0);
                         for bit_i in 0..width {
                             let bit_val = ((val >> bit_i) & 1) != 0;
@@ -721,8 +711,7 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
                         .params
                         .get("PLLTYPE")
                         .map(|s| parse_packed_u32(s, "PLLTYPE"))
-                        .transpose()
-                        .map_err(|e| EmitError::Failed(e.to_string()))?
+                        .transpose()?
                         .unwrap_or(3);
                     let icegate_a = cell
                         .params

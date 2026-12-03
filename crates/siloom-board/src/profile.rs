@@ -29,6 +29,8 @@ pub enum ProfileError {
     UnsupportedSchema(u32),
     #[error("board profile validation failed: {0}")]
     Invalid(String),
+    #[error("unknown board profile `{0}` (built-ins: {builtins:?}, or pass a .toml file path)", builtins = BoardProfile::builtin_names())]
+    Unknown(String),
 }
 
 /// Metadata identifying the physical board and FPGA device.

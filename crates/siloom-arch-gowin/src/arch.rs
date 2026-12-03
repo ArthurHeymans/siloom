@@ -4,36 +4,15 @@ use crate::device::GowinDb;
 use crate::legality::{
     check_gowin_move_legality, check_gowin_placement_legality, is_registered_dsp,
 };
-use crate::pack::parse_int_param;
 use crate::timing::GowinTiming;
 use siloom_ir::{CellId, Netlist};
 use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileBelIndex};
 use std::collections::BTreeMap;
 
+/// Whether `kind` is one of Gowin's flip-flop primitives, which are exactly
+/// the generic flip-flops of [`siloom_synth::generic::GenericDff`].
 pub fn is_gowin_dff(kind: &str) -> bool {
-    matches!(
-        kind,
-        "DFF"
-            | "DFFE"
-            | "DFFR"
-            | "DFFRE"
-            | "DFFS"
-            | "DFFSE"
-            | "DFFC"
-            | "DFFCE"
-            | "DFFP"
-            | "DFFPE"
-            | "DFFN"
-            | "DFFNE"
-            | "DFFNR"
-            | "DFFNRE"
-            | "DFFNS"
-            | "DFFNSE"
-            | "DFFNC"
-            | "DFFNCE"
-            | "DFFNP"
-            | "DFFNPE"
-    )
+    siloom_synth::generic::GenericDff::parse(kind).is_some()
 }
 
 /// `z` of `ALU0` (ALUs occupy `z = 30..=35`, one per slice `0..6`).
@@ -185,7 +164,7 @@ impl Arch for GowinArch {
             }
             let parse_or_default = |k: &str, def: u64| -> Option<u64> {
                 match params.get(k) {
-                    Some(v) => parse_int_param(v),
+                    Some(v) => siloom_ir::param::parse_int(v),
                     None => Some(def),
                 }
             };
@@ -247,7 +226,7 @@ impl Arch for GowinArch {
         }
         let parse_or_default = |k: &str, def: u64| -> Option<u64> {
             match params.get(k) {
-                Some(v) => parse_int_param(v),
+                Some(v) => siloom_ir::param::parse_int(v),
                 None => Some(def),
             }
         };

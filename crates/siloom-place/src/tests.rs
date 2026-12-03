@@ -329,7 +329,7 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         RelocCtx::new(
             &ctx,
             &nets,
-            siloom_physdb::DelayTable::build_for_arch(ctx.db, ctx.arch),
+            siloom_physdb::DelayTable::build(ctx.db, ctx.arch),
         )
         .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
         .unwrap();
@@ -391,7 +391,7 @@ fn steering_excludes_globals_and_preserves_fractional_criticality() {
     let constant = nl.add_net("constant");
     let clock = nl.add_net("implicit_clock");
     let explicit_clock = nl.add_net("explicit_clock");
-    nl.nets[explicit_clock.0 as usize].is_clock = true;
+    nl.nets[explicit_clock].is_clock = true;
     let source = nl.add_cell("source", "LUT4");
     let vcc = nl.add_cell("vcc", "VCC");
     for (net, driver, port) in [

@@ -1,24 +1,16 @@
 use siloom_ir::{ConstBit, Netlist, PortDir, Signal, TopPort};
 use siloom_synth::EquivalenceResult;
+use siloom_testkit::devices::repo_root;
 use siloom_verify::ice40::decode::decode_lc_bits;
 use siloom_verify::{
     AscFile, BoundaryMap, Ice40BitDb, Ice40Pcf, RoutingCoverage, verify_ice40_asc,
 };
 use std::fmt::Write as _;
-use std::path::PathBuf;
 
 /// Independent IceStorm LC bit positions (from IceStorm documentation, NOT
 /// imported from `siloom-verify` internals) so test fixtures independently
 /// validate the decoder's permutation table.
 const ICESTORM_LC_LUT_BITS: [usize; 16] = [4, 14, 15, 5, 6, 16, 17, 7, 3, 13, 12, 2, 1, 11, 10, 0];
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("crate sits under crates/siloom-verify")
-        .to_path_buf()
-}
 
 /// Self-contained IceStorm-format mini chipdb with:
 /// - IO tiles `(0,0)`, `(1,0)`, `(2,0)` (6 pins `P1..P6`)
@@ -451,7 +443,7 @@ fn ice40_inv_and_verifies_including_pintype_011001_and_symmetric_pin_swap() {
         bits: vec![Signal::Net(y)],
     });
     let lut = ref_nl.add_cell("u_nand", "SB_LUT4");
-    ref_nl.cells[lut.0 as usize]
+    ref_nl.cells[lut]
         .params
         .insert("LUT_INIT".into(), "0000111111111111".into());
     ref_nl
@@ -512,7 +504,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
         bits: vec![Signal::Net(y)],
     });
     let lut = ref_nl.add_cell("u_andnot", "SB_LUT4");
-    ref_nl.cells[lut.0 as usize]
+    ref_nl.cells[lut]
         .params
         .insert("LUT_INIT".into(), "0000000000000010".into());
     ref_nl.connect(lut, "I0", PortDir::Input, a).unwrap();
@@ -894,7 +886,7 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
                 tt |= 1 << a;
             }
         }
-        ref_nl.cells[lut.0 as usize]
+        ref_nl.cells[lut]
             .params
             .insert("LUT_INIT".into(), format!("{tt:016b}"));
         ref_nl

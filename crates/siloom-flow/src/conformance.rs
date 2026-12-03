@@ -77,8 +77,8 @@ pub fn assert_arch_conformance(
     };
     let mut pr_1t = base_pr.clone();
     let mut pr_4t = base_pr;
-    let mut ctx_1t = RouterCtx::new(db, 1);
-    let mut ctx_4t = RouterCtx::new(db, 4);
+    let mut ctx_1t = RouterCtx::new(db, arch, 1);
+    let mut ctx_4t = RouterCtx::new(db, arch, 4);
     ctx_1t
         .route_with_sink_criticality(
             db,

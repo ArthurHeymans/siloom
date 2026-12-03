@@ -1,9 +1,7 @@
 //! Lowering of pre-PnR Lattice iCE40 reference netlists (`SB_LUT4`,
 //! `SB_CARRY`, `SB_DFF*`, `SB_GB`, `SB_IO`, `VCC`, `GND`) into canonical form.
 
-use crate::canon::{
-    CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig, parse_flex_init,
-};
+use crate::canon::{CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig};
 use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 
@@ -92,25 +90,25 @@ fn check_allowed_ports(nl: &Netlist, cell: &Cell, allowed: &[&str]) -> Result<()
     Ok(())
 }
 
+/// iCE40 flip-flop semantics of a generic frontend flip-flop (see
+/// [`siloom_synth::generic`]) with its `(clk, ce, sr)` port names. Clock enable
+/// combined with reset/set is unsupported, as in the iCE40 packer.
 fn classify_generic_dff_for_ice40(
     kind: &str,
 ) -> Option<(SbDffInfo, &'static str, &'static str, &'static str)> {
-    let (sb_kind, sr_pin) = match kind {
-        "DFF" => ("SB_DFF", "R"),
-        "DFFN" => ("SB_DFFN", "R"),
-        "DFFE" => ("SB_DFFE", "R"),
-        "DFFNE" => ("SB_DFFNE", "R"),
-        "DFFC" => ("SB_DFFR", "CLEAR"),
-        "DFFP" => ("SB_DFFS", "PRESET"),
-        "DFFNC" => ("SB_DFFNR", "CLEAR"),
-        "DFFNP" => ("SB_DFFNS", "PRESET"),
-        "DFFR" => ("SB_DFFSR", "RESET"),
-        "DFFS" => ("SB_DFFSS", "SET"),
-        "DFFNR" => ("SB_DFFNSR", "RESET"),
-        "DFFNS" => ("SB_DFFNSS", "SET"),
-        _ => return None,
+    let dff = siloom_synth::generic::GenericDff::parse(kind)?;
+    if dff.enable && dff.reset.port().is_some() {
+        return None;
+    }
+    let info = SbDffInfo {
+        has_en: dff.enable,
+        has_sr: dff.reset.port().is_some(),
+        sr_pin: dff.reset.port().unwrap_or(""),
+        sr_val: dff.reset.value().unwrap_or(false),
+        async_sr: dff.reset.is_async(),
+        neg_clk: dff.negedge,
     };
-    Some((classify_sb_dff(sb_kind)?, "CLK", "CE", sr_pin))
+    Some((info, "CLK", "CE", info.sr_pin))
 }
 
 /// Lower a pre-PnR iCE40 [`Netlist`] into canonical form (`LUT1..4` + `CANON_DFF`).
@@ -218,7 +216,7 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     )));
                 }
                 let raw_init = &cell.params["INIT"];
-                let table = parse_flex_init(raw_init, arity).ok_or_else(|| {
+                let table = siloom_ir::param::parse_lut_init(raw_init, arity).ok_or_else(|| {
                     VerifyError::Decode(format!(
                         "{kind} `{}` has invalid INIT `{raw_init}`",
                         cell.hier_name
@@ -245,7 +243,7 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     )));
                 }
                 let raw_init = &cell.params["LUT_INIT"];
-                let table = parse_flex_init(raw_init, 4).ok_or_else(|| {
+                let table = siloom_ir::param::parse_lut_init(raw_init, 4).ok_or_else(|| {
                     VerifyError::Decode(format!(
                         "SB_LUT4 `{}` has invalid LUT_INIT `{raw_init}`",
                         cell.hier_name

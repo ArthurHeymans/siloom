@@ -42,7 +42,11 @@ impl AigLutMapper {
         Ok(())
     }
 
-    pub(crate) fn map_with_arrivals_masked(
+    /// Like [`Self::map_with_arrivals`], but only cells with
+    /// `remappable[cell] == true` may be re-covered (all others stay fixed),
+    /// and the result is returned instead of written back. `Ok(None)` means
+    /// nothing changed.
+    pub fn map_with_arrivals_masked(
         &self,
         netlist: &Netlist,
         arrivals_ps: &BTreeMap<NetId, i32>,
@@ -63,7 +67,8 @@ impl AigLutMapper {
     }
 }
 
-pub(crate) fn is_keep_attr(cell: &siloom_ir::Cell) -> bool {
+/// Whether `cell` carries a truthy Yosys `keep` attribute.
+pub fn is_keep_attr(cell: &siloom_ir::Cell) -> bool {
     cell.attrs.get("keep").is_some_and(|v| {
         let t = v.trim();
         t.eq_ignore_ascii_case("true")
@@ -578,10 +583,10 @@ impl<'a> Emitter<'a> {
 
     fn add_cell(&mut self, source: Option<CellId>, kind: &str) -> CellId {
         if let Some(source) = source {
-            let old = &self.source.cells[source.0 as usize];
+            let old = &self.source.cells[source];
             let new = self.nl.add_cell(&old.hier_name, kind);
-            self.nl.cells[new.0 as usize].attrs = old.attrs.clone();
-            self.nl.cells[new.0 as usize].params = old.params.clone();
+            self.nl.cells[new].attrs = old.attrs.clone();
+            self.nl.cells[new].params = old.params.clone();
             for &span in self.source.provenance.cell_spans(source) {
                 let span = self.copy_span(span);
                 self.nl.provenance.attach_cell_span(new, span);
@@ -635,7 +640,7 @@ impl<'a> Emitter<'a> {
             let row = i & ((1 << leaves.len()) - 1);
             init |= ((table >> row) & 1) << i;
         }
-        self.nl.cells[id.0 as usize]
+        self.nl.cells[id]
             .params
             .insert(spec.init_param.into(), format!("{init:0width$b}"));
         for (i, pin) in INPUTS[..pin_count].iter().enumerate() {

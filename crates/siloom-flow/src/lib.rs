@@ -1,6 +1,9 @@
 //! Reusable PnR + STA flow orchestration shared by CLI, benchmarks, and embedding callers.
 
 pub mod conformance;
+mod physopt;
+
+pub use physopt::{PhysicalLutRemapper, PhysicalPinSwapper};
 
 use siloom_ir::{NetId, Netlist};
 use siloom_pack::Packer;
@@ -12,8 +15,7 @@ use siloom_place::{
 use siloom_route::{RouteStats, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
-    PhysicalLutRemapper, PhysicalPinSwapper, TechLibrary,
+    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass, TechLibrary,
 };
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -114,10 +116,6 @@ pub struct PnrOutcome {
     pub timings: StageTimings,
     pub route_stats: RouteStats,
     pub diagnostics: Vec<String>,
-}
-
-pub fn total_pips(pr: &PlacedRouted) -> usize {
-    pr.net_pips.values().map(Vec::len).sum()
 }
 
 /// Primary setup WNS for optimization: uses `fixable_wns_ps` when clock domains
@@ -225,7 +223,7 @@ fn incremental_timing_repair(
             .net_criticality
             .iter()
             .filter_map(|(&nid, &c)| {
-                let fanout = packed.netlist.nets[nid.0 as usize].users.len();
+                let fanout = packed.netlist.nets[nid].users.len();
                 (c >= CRIT_THRESHOLD && fanout <= MAX_REPAIR_FANOUT).then_some((c, nid))
             })
             .collect();
@@ -254,10 +252,10 @@ fn incremental_timing_repair(
             && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &cand, sdc)
             && td_candidate_better(
                 &cand_report,
-                total_pips(&cand),
+                cand.total_pips(),
                 0,
                 &report,
-                total_pips(pr),
+                pr.total_pips(),
                 0,
             )
         {
@@ -291,10 +289,10 @@ fn incremental_timing_repair(
                 && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &single, sdc)
                 && td_candidate_better(
                     &cand_report,
-                    total_pips(&single),
+                    single.total_pips(),
                     0,
                     &report,
-                    total_pips(pr),
+                    pr.total_pips(),
                     0,
                 )
             {
@@ -352,10 +350,10 @@ fn incremental_timing_repair(
             && let Ok(cand_report) = sta.full_analyze(view, arch, packed, &single, sdc)
             && td_candidate_better(
                 &cand_report,
-                total_pips(&single),
+                single.total_pips(),
                 0,
                 &report,
-                total_pips(pr),
+                pr.total_pips(),
                 0,
             )
         {
@@ -436,9 +434,8 @@ pub fn place_route_and_refine(
 ) -> FlowResult<PnrOutcome> {
     let placer = AnalyticalPlacer::default();
     let parallel = threads > 1;
-    let delay_table = DelayTable::build_for_arch(view, arch);
-    let mut router_ctx =
-        RouterCtx::new_for_arch_with_delay(view, arch, delay_table.clone(), threads);
+    let delay_table = DelayTable::build(view, arch);
+    let mut router_ctx = RouterCtx::with_delay_table(view, arch, delay_table.clone(), threads);
     let mut sta = StaEngine::default();
     let mut timings = StageTimings::default();
 
@@ -623,10 +620,10 @@ pub fn place_route_and_refine(
                     post_sta.full_analyze(view, arch, &post_packed, &post_pr, sdc)
                 && td_candidate_better(
                     &post_report,
-                    total_pips(&post_pr),
+                    post_pr.total_pips(),
                     best_hpwl,
                     &report,
-                    total_pips(&best_pr),
+                    best_pr.total_pips(),
                     best_hpwl,
                 )
             {
@@ -816,10 +813,10 @@ pub fn place_route_and_refine(
                 let cand_hpwl = cand_state.hpwl(view, &cand_packed.netlist);
                 if td_candidate_better(
                     &cand_report,
-                    total_pips(&cand_pr),
+                    cand_pr.total_pips(),
                     cand_hpwl,
                     &report,
-                    total_pips(&best_pr),
+                    best_pr.total_pips(),
                     best_hpwl,
                 ) {
                     best_state = cand_state;
@@ -854,10 +851,10 @@ pub fn place_route_and_refine(
                     post_sta.full_analyze(view, arch, &post_packed, &post_pr, sdc)
                 && td_candidate_better(
                     &post_report,
-                    total_pips(&post_pr),
+                    post_pr.total_pips(),
                     best_hpwl,
                     &report,
-                    total_pips(&best_pr),
+                    best_pr.total_pips(),
                     best_hpwl,
                 )
             {
@@ -975,8 +972,8 @@ pub fn place_route_and_refine(
                                                 cand_report = rep;
                                                 td_passes += extra;
                                             }
-                                            let cand_pips = total_pips(&cand_pr);
-                                            let best_pips = total_pips(&best_pr);
+                                            let cand_pips = cand_pr.total_pips();
+                                            let best_pips = best_pr.total_pips();
                                             let cand_hpwl =
                                                 cand_state.hpwl(view, &cand_packed.netlist);
                                             if td_candidate_better(
@@ -1062,8 +1059,8 @@ pub fn place_route_and_refine(
             } else if let Ok(post_report) =
                 post_sta.full_analyze(view, arch, &post_packed, &post_pr, sdc)
             {
-                let post_pips = total_pips(&post_pr);
-                let best_pips = total_pips(&best_pr);
+                let post_pips = post_pr.total_pips();
+                let best_pips = best_pr.total_pips();
                 if td_candidate_better(
                     &post_report,
                     post_pips,
@@ -1118,7 +1115,7 @@ fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &Tec
         .map(|p| i64::from(arch.cell_delay(spec.kind, p, spec.output_port).max.0))
         .sum::<i64>()
         / (n as i64);
-    let dt = siloom_physdb::DelayTable::build_for_arch(view, arch);
+    let dt = siloom_physdb::DelayTable::build(view, arch);
     let hop_ps = i64::from(dt.est_delay_ps(
         siloom_physdb::TileCoord { x: 0, y: 0 },
         siloom_physdb::TileCoord { x: 1, y: 1 },
@@ -1202,10 +1199,10 @@ pub fn maybe_phys_remap(
     }
     if td_candidate_better(
         &cand_outcome.report,
-        total_pips(&cand_outcome.pr),
+        cand_outcome.pr.total_pips(),
         cand_outcome.hpwl,
         &outcome.report,
-        total_pips(&outcome.pr),
+        outcome.pr.total_pips(),
         outcome.hpwl,
     ) {
         let mut prior_diag = std::mem::take(&mut outcome.diagnostics);

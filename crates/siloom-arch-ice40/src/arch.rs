@@ -3,7 +3,7 @@
 use crate::device::Ice40Device;
 use crate::timing::{Ice40SpeedGrade, Ice40Timing};
 use rustc_hash::FxHashMap;
-use siloom_ir::{CellId, NetId, Netlist, Signal};
+use siloom_ir::{CellId, NetId, Netlist, Signal, param};
 use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileCoord, WireId};
 use std::collections::BTreeMap;
 
@@ -62,11 +62,6 @@ pub struct Ice40Arch {
     pub speed: Ice40SpeedGrade,
 }
 
-/// Default `Ice40Arch` value (`Up5k` timing profile) preserving unit-struct
-/// construction (`let arch = Ice40Arch;`) for existing callers.
-#[allow(non_upper_case_globals)]
-pub const Ice40Arch: Ice40Arch = Ice40Arch::new(Ice40SpeedGrade::Up5k);
-
 impl Ice40Arch {
     /// Construct an `Ice40Arch` with an explicit speed grade (`Hx`, `Lp`, `Up5k`).
     pub const fn new(speed: Ice40SpeedGrade) -> Self {
@@ -91,23 +86,6 @@ impl Ice40Arch {
     }
 }
 
-fn param_is_one(params: &BTreeMap<String, String>, key: &str) -> bool {
-    params.get(key).is_some_and(|v| {
-        let t = v.trim();
-        t == "1" || t == "1'b1" || t == "0b1"
-    })
-}
-
-/// Parse a canonical packed integer parameter (plain decimal, or explicit `0b` prefix).
-fn parse_packed_u64(params: &BTreeMap<String, String>, key: &str) -> Option<u64> {
-    let raw = params.get(key)?.trim().trim_matches('"');
-    if let Some(bin) = raw.strip_prefix("0b").or_else(|| raw.strip_prefix("0B")) {
-        u64::from_str_radix(bin, 2).ok()
-    } else {
-        raw.parse::<u64>().ok()
-    }
-}
-
 fn is_registered_mac16(cell: &siloom_ir::Cell) -> bool {
     let p = &cell.params;
     [
@@ -121,9 +99,9 @@ fn is_registered_mac16(cell: &siloom_ir::Cell) -> bool {
         "PIPELINE_16x16_MULT_REG2",
     ]
     .into_iter()
-    .any(|k| param_is_one(p, k))
-        || parse_packed_u64(p, "TOPOUTPUT_SELECT").is_some_and(|v| (v & 1) != 0)
-        || parse_packed_u64(p, "BOTOUTPUT_SELECT").is_some_and(|v| (v & 1) != 0)
+    .any(|k| param::get_flag(p, k))
+        || param::get_packed_int(p, "TOPOUTPUT_SELECT").is_some_and(|v| (v & 1) != 0)
+        || param::get_packed_int(p, "BOTOUTPUT_SELECT").is_some_and(|v| (v & 1) != 0)
 }
 
 fn pll_output_div(sel: u64, shiftreg_div_mode: u64) -> Option<u64> {
@@ -219,20 +197,20 @@ impl Arch for Ice40Arch {
         cell_kind: &str,
         params: &BTreeMap<String, String>,
     ) -> Vec<(&'static str, &'static str, u64, u64)> {
-        if cell_kind == "SB_GB" && param_is_one(params, "FOR_PAD_IN") {
+        if cell_kind == "SB_GB" && param::get_flag(params, "FOR_PAD_IN") {
             return vec![("PACKAGE_PIN", "GLOBAL_BUFFER_OUTPUT", 1, 1)];
         }
         if cell_kind != "ICESTORM_PLL" {
             return Vec::new();
         }
-        let fb = parse_packed_u64(params, "FEEDBACK_PATH").unwrap_or(1);
-        let divr = parse_packed_u64(params, "DIVR").unwrap_or(0) + 1;
-        let divf = parse_packed_u64(params, "DIVF").unwrap_or(0) + 1;
-        let divq = parse_packed_u64(params, "DIVQ").unwrap_or(0);
-        let plltype = parse_packed_u64(params, "PLLTYPE").unwrap_or(3);
-        let shiftreg = parse_packed_u64(params, "SHIFTREG_DIV_MODE").unwrap_or(0);
-        let sel_a = parse_packed_u64(params, "PLLOUT_SELECT_A").unwrap_or(0);
-        let sel_b = parse_packed_u64(params, "PLLOUT_SELECT_B").unwrap_or(0);
+        let fb = param::get_packed_int(params, "FEEDBACK_PATH").unwrap_or(1);
+        let divr = param::get_packed_int(params, "DIVR").unwrap_or(0) + 1;
+        let divf = param::get_packed_int(params, "DIVF").unwrap_or(0) + 1;
+        let divq = param::get_packed_int(params, "DIVQ").unwrap_or(0);
+        let plltype = param::get_packed_int(params, "PLLTYPE").unwrap_or(3);
+        let shiftreg = param::get_packed_int(params, "SHIFTREG_DIV_MODE").unwrap_or(0);
+        let sel_a = param::get_packed_int(params, "PLLOUT_SELECT_A").unwrap_or(0);
+        let sel_b = param::get_packed_int(params, "PLLOUT_SELECT_B").unwrap_or(0);
 
         // PAD variants (2, 4, 6) propagate from PACKAGEPIN; CORE variants (3, 7) from REFERENCECLK.
         let in_port = if matches!(plltype, 2 | 4 | 6) {
@@ -430,7 +408,7 @@ impl Arch for Ice40Arch {
         let mut pll_reserved_din_wires: Vec<(CellId, WireId, &'static str)> = Vec::new();
 
         for (&cid, &bid) in cell_to_bel {
-            let cell = &netlist.cells[cid.0 as usize];
+            let cell = &netlist.cells[cid];
             let kind = netlist.interner.resolve(cell.kind);
 
             match kind {
@@ -504,7 +482,7 @@ impl Arch for Ice40Arch {
                         let coord = db
                             .bel_coord(bid)
                             .ok_or_else(|| format!("out-of-range BEL {bid:?}"))?;
-                        let neg_trigger = param_is_one(&cell.params, "NEG_TRIGGER");
+                        let neg_trigger = param::get_flag(&cell.params, "NEG_TRIGGER");
                         let ctrl = IoTileControlSet {
                             inclk,
                             outclk,
@@ -528,7 +506,7 @@ impl Arch for Ice40Arch {
                         if let Some(w_a) = db.bel_pin_wire(bid, "PLLOUT_A") {
                             pll_reserved_din_wires.push((cid, w_a, "PLLOUT_A"));
                         }
-                        let plltype = parse_packed_u64(&cell.params, "PLLTYPE").unwrap_or(3);
+                        let plltype = param::get_packed_int(&cell.params, "PLLTYPE").unwrap_or(3);
                         let uses_b = matches!(plltype, 4 | 6 | 7)
                             || cell.ports.iter().any(|p| {
                                 matches!(
@@ -627,7 +605,7 @@ impl Arch for Ice40Arch {
             let Some(bid) = cell_to_bel.get(cid.0 as usize).copied().flatten() else {
                 continue;
             };
-            let cell = &netlist.cells[cid.0 as usize];
+            let cell = &netlist.cells[cid];
             if cell.params.get("CIN_CONST").is_some_and(|v| v == "1") {
                 let z = db
                     .bel_z(bid)
@@ -654,7 +632,7 @@ impl Arch for Ice40Arch {
                 let Some(occ) = bel_to_cell.get(tb.0 as usize).copied().flatten() else {
                     continue;
                 };
-                let occ_cell = &netlist.cells[occ.0 as usize];
+                let occ_cell = &netlist.cells[occ];
                 if netlist.interner.resolve(occ_cell.kind) != "ICESTORM_LC" {
                     continue;
                 }

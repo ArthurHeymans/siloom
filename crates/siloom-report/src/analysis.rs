@@ -11,45 +11,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Maximum number of provenance spans attached to a single timing path step.
 const MAX_SPANS_PER_STEP: usize = 4;
 
-/// Compute total half-perimeter wirelength (HPWL) directly from `pr.cell_to_bel`.
-///
-/// Matches `PhysState::hpwl` without requiring a `PhysState` allocation.
-pub fn compute_hpwl(db: &dyn DeviceView, netlist: &Netlist, pr: &PlacedRouted) -> u64 {
-    netlist
-        .nets
-        .iter()
-        .map(|net| {
-            let mut min_x = u16::MAX;
-            let mut max_x = 0u16;
-            let mut min_y = u16::MAX;
-            let mut max_y = 0u16;
-            let mut count = 0usize;
-
-            let mut visit = |cell: CellId| {
-                if let Some(c) = pr.cell_to_bel.get(&cell).and_then(|&b| db.bel_coord(b)) {
-                    min_x = min_x.min(c.x);
-                    max_x = max_x.max(c.x);
-                    min_y = min_y.min(c.y);
-                    max_y = max_y.max(c.y);
-                    count += 1;
-                }
-            };
-
-            if let Some(drv) = &net.driver {
-                visit(drv.cell);
-            }
-            for u in &net.users {
-                visit(u.cell);
-            }
-            if count >= 2 {
-                u64::from(max_x - min_x) + u64::from(max_y - min_y)
-            } else {
-                0
-            }
-        })
-        .sum()
-}
-
 /// Device metadata summary.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DeviceSummary {
@@ -160,7 +121,7 @@ pub fn design_summary(design: &Design) -> DesignSummary {
         })
         .collect();
 
-    let total_pips: usize = design.pr.net_pips.values().map(Vec::len).sum();
+    let total_pips = design.pr.total_pips();
     let routed = design
         .pr
         .net_pips
@@ -195,7 +156,7 @@ pub fn design_summary(design: &Design) -> DesignSummary {
             total_pips,
         },
         bels,
-        hpwl: compute_hpwl(db, nl, &design.pr),
+        hpwl: design.pr.hpwl(db, nl),
         timing: TimingHeadline {
             wns_ps: design.report.wns_ps,
             tns_ps,
@@ -327,7 +288,7 @@ fn propagate_arrivals(
 ) -> Vec<Option<NetArrival>> {
     let mut arrs: Vec<Option<NetArrival>> = vec![None; nl.nets.len()];
     for &nid in topo_nets {
-        let net = &nl.nets[nid.0 as usize];
+        let net = &nl.nets[nid];
         let Some(drv) = &net.driver else {
             if !reg_only {
                 arrs[nid.0 as usize] = Some(NetArrival {
@@ -337,7 +298,7 @@ fn propagate_arrivals(
             }
             continue;
         };
-        let dcell = &nl.cells[drv.cell.0 as usize];
+        let dcell = &nl.cells[drv.cell];
         let dkind = nl.interner.resolve(dcell.kind);
         let out_port = nl.interner.resolve(drv.port);
         if arch.is_timing_endpoint(nl, dcell) {
@@ -442,7 +403,7 @@ fn analyze_constrained_endpoints(
     let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
     for net in &nl.nets {
         for u in &net.users {
-            let ucell = &nl.cells[u.cell.0 as usize];
+            let ucell = &nl.cells[u.cell];
             if arch.is_timing_endpoint(nl, ucell) {
                 continue;
             }
@@ -614,7 +575,7 @@ fn backtrace_path(
     let nl = &design.packed.netlist;
     let arrivals = &state.selected_arrivals;
 
-    let end_cell = &nl.cells[ep.cell_id.0 as usize];
+    let end_cell = &nl.cells[ep.cell_id];
     let endpoint = PinEndpoint {
         cell_id: ep.cell_id.0,
         cell: end_cell.hier_name.clone(),
@@ -639,7 +600,7 @@ fn backtrace_path(
     let max_hops = nl.cells.len().max(1);
 
     for _ in 0..max_hops {
-        let net = &nl.nets[cur_net_id.0 as usize];
+        let net = &nl.nets[cur_net_id];
         let Some(net_info) = &arrivals[cur_net_id.0 as usize] else {
             break;
         };
@@ -664,7 +625,7 @@ fn backtrace_path(
             break;
         };
         let drv_cell_id = drv.cell;
-        let drv_cell = &nl.cells[drv_cell_id.0 as usize];
+        let drv_cell = &nl.cells[drv_cell_id];
         let drv_kind = nl.interner.resolve(drv_cell.kind);
         let drv_out_port = nl.interner.resolve(drv.port).to_owned();
 

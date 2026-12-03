@@ -3,143 +3,37 @@
 //! Modeled after nextpnr's `ice40/tests/hx1k.cc` graph integrity checks and
 //! `ice40/smoketest/attosoc/smoketest.sh` post-PnR tool verification.
 //!
-//! Device databases are auto-discovered from environment variables:
-//! - iCE40: `SILOOM_ICE40_CHIPDB` or `$ICESTORM_INSTALL_PREFIX/share/icebox/chipdb-5k.txt`
-//! - Gowin: `SILOOM_GOWIN_DB`, `$APYCULA_DIR/GW1N-9C.msgpack.xz`, or `python3 -c 'import apycula...'`
-//!
-//! When `SILOOM_REQUIRE_REAL_DB=1` is set (as in the CI `real-device-e2e` job),
-//! missing databases or external verification tools fail the test instead of skipping.
+//! Device databases are discovered by [`siloom_testkit::devices`] (see its docs
+//! for the `SILOOM_*` environment variables). Tests skip when a database or
+//! tool is missing, unless `SILOOM_REQUIRE_REAL_DB=1` (as in the CI
+//! `real-device-e2e` job).
 
 use siloom_arch_gowin::{
     GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
-    GowinNamesArchive, GowinPacker, LoadedGowinNames, gowin_primitive_stub_list,
-    gowin_tech_library, promote_global_clocks,
+    GowinNamesArchive, GowinPacker, LoadedGowinNames, gowin_tech_library, promote_global_clocks,
 };
 use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
 };
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
 use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst};
+use siloom_cli::targets::{
+    gowin_frontend_options, gowin_wire_resolver, ice40_boundary_map, ice40_frontend_options,
+};
 use siloom_flow::{Effort, OptFlags, place_route_and_refine};
-use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_args};
+use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
 use siloom_route::RouterCtx;
 use siloom_sta::SdcConstraints;
-use siloom_verify::{GowinWireResolver, Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
-use std::collections::BTreeMap;
+use siloom_testkit::devices::{
+    find_apycula_db, find_attosoc_dir, find_ice40_chipdb, repo_root, require_real_db, tool_in_path,
+};
+use siloom_verify::{Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("siloom-cli lives under crates/siloom-cli")
-        .to_path_buf()
-}
-
-fn require_real_db() -> bool {
-    std::env::var("SILOOM_REQUIRE_REAL_DB")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-fn find_ice40_chipdb(code: &str, env_var: &str) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var(env_var) {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    let file = format!("chipdb-{code}.txt");
-    if let Ok(prefix) = std::env::var("ICESTORM_INSTALL_PREFIX") {
-        let base = PathBuf::from(prefix);
-        for rel in ["share/icebox", "share/fpga-icestorm/chipdb"] {
-            let pb = base.join(rel).join(&file);
-            if pb.is_file() {
-                return Some(pb);
-            }
-        }
-    }
-    for dir in ["/usr/share/icebox", "/usr/share/fpga-icestorm/chipdb"] {
-        let pb = PathBuf::from(dir).join(&file);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    None
-}
-
-fn find_ice40_chipdb_5k() -> Option<PathBuf> {
-    find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB")
-}
-
-fn find_ice40_chipdb_8k() -> Option<PathBuf> {
-    find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K")
-}
-
-fn find_attosoc_dir() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_ATTOSOC_DIR") {
-        let pb = PathBuf::from(p);
-        if pb.join("attosoc.v").is_file() {
-            return Some(pb);
-        }
-    }
-    let sibling = repo_root()
-        .parent()
-        .map(|p| p.join("nextpnr/ice40/smoketest/attosoc"))?;
-    if sibling.join("attosoc.v").is_file() {
-        return Some(sibling);
-    }
-    // Also handle running from inside `.jj-worktrees/<name>/`.
-    let jj_sibling = repo_root()
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .map(|p| p.join("nextpnr/ice40/smoketest/attosoc"))?;
-    jj_sibling.join("attosoc.v").is_file().then_some(jj_sibling)
-}
-
-fn find_gowin_db_9c() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_GOWIN_DB") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(dir) = std::env::var("APYCULA_DIR") {
-        let pb = PathBuf::from(dir).join("GW1N-9C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(out) = Command::new("python3")
-        .args([
-            "-c",
-            "import apycula, os; print(os.path.dirname(apycula.__file__))",
-        ])
-        .output()
-        && out.status.success()
-    {
-        let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let pb = PathBuf::from(dir).join("GW1N-9C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    None
-}
-
-fn tool_in_path(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
 
 /// Exhaustively verify graph integrity on any `DeviceView` (mirroring nextpnr's `hx1k.cc`).
 fn assert_device_graph_integrity(view: &dyn DeviceView) {
@@ -184,7 +78,7 @@ fn assert_device_graph_integrity(view: &dyn DeviceView) {
 
 #[test]
 fn ice40_real_chipdb_graph_integrity_and_archive_roundtrip() {
-    let Some(chipdb_path) = find_ice40_chipdb_5k() else {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
         if require_real_db() {
             panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
         }
@@ -231,7 +125,7 @@ fn ice40_real_chipdb_graph_integrity_and_archive_roundtrip() {
 
 #[test]
 fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
-    let Some(db_path) = find_gowin_db_9c() else {
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
         if require_real_db() {
             panic!("SILOOM_REQUIRE_REAL_DB=1 but GW1N-9C.msgpack.xz not found");
         }
@@ -280,9 +174,71 @@ fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
     }
 }
 
+/// Registers that do not drive outputs directly cannot be matched by the
+/// verifier on its own; `siloom ice40 --verify` must supply a correct map.
+#[test]
+fn ice40_real_verify_internal_registers_with_boundary_map() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        if require_real_db() {
+            panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
+        }
+        return;
+    };
+    let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48").expect("parse chipdb-5k");
+    let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
+    let arch = Ice40Arch::for_device(&device);
+    let lib = ice40_tech_library();
+
+    let sv = "module top(input wire clk, input wire en, output wire y);\n\
+              reg [7:0] c;\n\
+              always @(posedge clk) if (en) c <= c + 8'd1;\n\
+              assign y = ^c;\n\
+              endmodule\n";
+    let raw = elaborate_sv_source("parity_counter.v", sv, &ice40_frontend_options())
+        .expect("elaborate parity counter");
+    let nl = OptFlags {
+        enabled: true,
+        verify: false,
+        phys_remap: false,
+    }
+    .optimize(raw, &lib)
+    .expect("optimize parity counter")
+    .netlist;
+    let pcf_txt = "set_io clk 35\nset_io en 6\nset_io y 9\n";
+    let pcf = Ice40Pcf::parse(pcf_txt).unwrap();
+    let packed = Ice40Packer {
+        device: &device,
+        pcf: &pcf,
+    }
+    .pack(&nl, &device)
+    .expect("pack parity counter");
+    let out = place_route_and_refine(
+        &device,
+        &arch,
+        packed,
+        lib,
+        &SdcConstraints::default(),
+        Effort::Fast,
+        1,
+    )
+    .expect("PnR parity counter");
+    let asc = Ice40Emitter { device: &device }
+        .emit_config(&device, &out.packed, &out.pr)
+        .expect("emit parity counter");
+
+    let bmap = ice40_boundary_map(&nl, &out.packed, &out.pr, &device);
+    assert_eq!(bmap.ref_flop_to_site.len(), 8, "{bmap:?}");
+    let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "sg48", Some(&bmap));
+    assert!(
+        verdict.is_fully_verified(),
+        "parity counter failed ASC verification: {verdict:?}"
+    );
+}
+
 #[test]
 fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
-    let Some(chipdb_path) = find_ice40_chipdb_5k() else {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
         if require_real_db() {
             panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
         }
@@ -328,7 +284,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     };
     let mut pr_1t = base_pr.clone();
     let mut pr_4t = base_pr;
-    RouterCtx::new(&device, 1)
+    RouterCtx::new(&device, &arch, 1)
         .route_with_sink_criticality(
             &device,
             &arch,
@@ -340,7 +296,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
             true,
         )
         .expect("1T route inv_and");
-    RouterCtx::new(&device, 4)
+    RouterCtx::new(&device, &arch, 4)
         .route_with_sink_criticality(
             &device,
             &arch,
@@ -401,15 +357,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     }
 
     // 2. Pure-Rust SV frontend -> iCE40 UP5K counter12.v -> PnR -> archcheck -> Full ASC verify!
-    let c12_sv_opts = FrontendOptions {
-        lib: lib.clone(),
-        target: TargetCapabilities {
-            alu_carry_chains: true,
-            ..TargetCapabilities::default()
-        },
-        single_unit: true,
-        ..FrontendOptions::default()
-    };
+    let c12_sv_opts = ice40_frontend_options();
     let c12_sv_raw = elaborate_sv_args(
         &[smoke_dir.join("counter12.v").to_string_lossy().into_owned()],
         &c12_sv_opts,
@@ -453,6 +401,22 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     assert!(
         c12_sv_verdict.is_fully_verified(),
         "SV counter12 failed independent ASC verification: {c12_sv_verdict:?}"
+    );
+    // Same check with the register map `siloom ice40 --verify` passes (the
+    // counter's flops share LCs with its carry chain).
+    let c12_bmap = ice40_boundary_map(&c12_sv_nl, &c12_sv_out.packed, &c12_sv_out.pr, &device);
+    assert_eq!(c12_bmap.ref_flop_to_site.len(), 12, "{c12_bmap:?}");
+    let c12_sv_verdict = verify_ice40_asc(
+        &c12_sv_nl,
+        &c12_sv_asc,
+        &bit_db,
+        &c12_pcf_txt,
+        "sg48",
+        Some(&c12_bmap),
+    );
+    assert!(
+        c12_sv_verdict.is_fully_verified(),
+        "SV counter12 failed ASC verification with boundary map: {c12_sv_verdict:?}"
     );
 
     // 3. If Yosys is available, also synthesize & verify counter12.v end-to-end on real UP5K!
@@ -520,80 +484,9 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
-struct DeviceGowinResolver {
-    bel_pins: BTreeMap<(String, String), String>,
-    pips: BTreeMap<String, (String, String)>,
-}
-
-impl DeviceGowinResolver {
-    fn from_placed_routed(dev: &GowinDevice, pr: &PlacedRouted) -> Self {
-        let mut bel_pins = BTreeMap::new();
-        for &bel in pr.cell_to_bel.values() {
-            let Some(t) = dev.bel_coord(bel) else {
-                continue;
-            };
-            let bel_full = format!("X{}Y{}/{}", t.x, t.y, dev.bel_name(bel));
-            for (pin_name, wire) in dev.bel_pins(bel) {
-                bel_pins.insert((bel_full.clone(), pin_name.to_owned()), dev.wire_name(wire));
-            }
-        }
-        let mut pips = BTreeMap::new();
-        for pip_list in pr.net_pips.values() {
-            for &pip in pip_list {
-                if let (Some(src), Some(dst)) = (dev.pip_src(pip), dev.pip_dst(pip)) {
-                    pips.insert(dev.pip_name(pip), (dev.wire_name(src), dev.wire_name(dst)));
-                }
-            }
-        }
-        Self { bel_pins, pips }
-    }
-}
-
-impl GowinWireResolver for DeviceGowinResolver {
-    fn bel_pin_wire(&self, bel: &str, port: &str) -> Option<String> {
-        self.bel_pins
-            .get(&(bel.to_owned(), port.to_owned()))
-            .cloned()
-    }
-    fn pip_endpoints(&self, pip_name: &str) -> Option<(String, String)> {
-        self.pips.get(pip_name).cloned()
-    }
-    fn const_wire(&self, wire_name: &str) -> Option<bool> {
-        if wire_name.ends_with("/VSS") {
-            Some(false)
-        } else if wire_name.ends_with("/VCC") {
-            Some(true)
-        } else {
-            None
-        }
-    }
-}
-
 fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
     let view: &dyn DeviceView = device;
-    let count_bel = |kind: &str| {
-        (0..view.num_bels())
-            .filter(|&i| view.bel_kind(BelId(i as u32)) == Some(kind))
-            .count()
-    };
-    let opts = FrontendOptions {
-        lib: gowin_tech_library(),
-        io_buffers: Some(("IBUF".into(), "OBUF".into())),
-        iobuf_kind: Some("IOBUF".into()),
-        blast_memories_up_to: 256,
-        target: TargetCapabilities {
-            max_dsp_mult9x9: count_bel("MULT9X9"),
-            max_dsp_mult18x18: count_bel("MULT18X18"),
-            infer_ram16: count_bel("RAM16SDP4") > 0,
-            ..TargetCapabilities::all()
-        },
-        black_box_stubs: gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        single_unit: true,
-        ..FrontendOptions::default()
-    };
+    let opts = gowin_frontend_options(Some(view));
     let raw = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate SV for Gowin");
     OptFlags {
@@ -608,7 +501,7 @@ fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
 
 #[test]
 fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
-    let Some(db_path) = find_gowin_db_9c() else {
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
         if require_real_db() {
             panic!("SILOOM_REQUIRE_REAL_DB=1 but GW1N-9C.msgpack.xz not found");
         }
@@ -646,7 +539,7 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let inv_pnr_json = GowinEmitter { device: &device }
         .emit_config(&device, &inv_out.packed, &inv_out.pr)
         .expect("emit gowin inv_and PNR JSON");
-    let resolver = DeviceGowinResolver::from_placed_routed(&device, &inv_out.pr);
+    let resolver = gowin_wire_resolver(&device, &inv_out.pr);
     let verdict = verify_gowin_pnr_json(&inv_nl, &inv_pnr_json, None, Some(&resolver));
     assert!(
         verdict.is_fully_verified(),
@@ -689,6 +582,13 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let st_pnr_json = GowinEmitter { device: &device }
         .emit_config(&device, &st_out.packed, &st_out.pr)
         .expect("emit tangnano9k_selftest PNR JSON");
+    // Full post-emit verification, with the block RAM checked as an opaque box.
+    let st_resolver = gowin_wire_resolver(&device, &st_out.pr);
+    let st_verdict = verify_gowin_pnr_json(&st_nl, &st_pnr_json, None, Some(&st_resolver));
+    assert!(
+        st_verdict.is_fully_verified(),
+        "tangnano9k_selftest failed full ROUTING verification: {st_verdict:?}"
+    );
 
     if tool_in_path("gowin_pack") {
         let tmp_dir = std::env::temp_dir().join(format!("siloom_gowin_e2e_{}", std::process::id()));
@@ -718,14 +618,17 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
             "gowin_pack produced empty bitstream"
         );
         let _ = fs::remove_dir_all(&tmp_dir);
-    } else if require_ddr3_db() || require_real_db() {
-        panic!("gowin_pack not in PATH for GW2A-18C DDR3 bitstream check");
+    } else if require_real_db() {
+        panic!("gowin_pack not in PATH for the Tang Nano 9K self-test bitstream check");
     }
 }
 
 #[test]
 fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
-    let (Some(chipdb_8k), Some(attosoc_dir)) = (find_ice40_chipdb_8k(), find_attosoc_dir()) else {
+    let (Some(chipdb_8k), Some(attosoc_dir)) = (
+        find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K"),
+        find_attosoc_dir(),
+    ) else {
         return;
     };
     if !tool_in_path("yosys")
@@ -868,36 +771,6 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
-fn find_gowin_db_2a18c() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_GOWIN_DB_2A18C") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(dir) = std::env::var("APYCULA_DIR") {
-        let pb = PathBuf::from(dir).join("GW2A-18C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(out) = Command::new("python3")
-        .args([
-            "-c",
-            "import apycula, os; print(os.path.dirname(apycula.__file__))",
-        ])
-        .output()
-        && out.status.success()
-    {
-        let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let pb = PathBuf::from(dir).join("GW2A-18C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    None
-}
-
 fn require_ddr3_db() -> bool {
     std::env::var("SILOOM_REQUIRE_DDR3_DB")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -906,7 +779,7 @@ fn require_ddr3_db() -> bool {
 
 #[test]
 fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
-    let Some(db_path) = find_gowin_db_2a18c() else {
+    let Some(db_path) = find_apycula_db("GW2A-18C", "SILOOM_GOWIN_DB_2A18C") else {
         if require_ddr3_db() {
             panic!("SILOOM_REQUIRE_DDR3_DB=1 but GW2A-18C.msgpack.xz not found");
         }
@@ -1053,16 +926,7 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let lib = gowin_tech_library();
     let opts = FrontendOptions {
         top: Some("ddr3_phy_smoke".into()),
-        lib: gowin_tech_library(),
-        io_buffers: Some(("IBUF".into(), "OBUF".into())),
-        iobuf_kind: Some("IOBUF".into()),
-        blast_memories_up_to: 256,
-        black_box_stubs: gowin_primitive_stub_list()
-            .iter()
-            .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-            .collect(),
-        single_unit: true,
-        ..FrontendOptions::default()
+        ..gowin_frontend_options(Some(&device as &dyn DeviceView))
     };
     let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate ddr3_phy_smoke.sv");
@@ -1085,9 +949,8 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     // Verify DLL was automatically locked to bottom-right corner (55, 54) matching lane 7 DQS (46, 54).
     let dll_id = packed
         .netlist
-        .cells
-        .iter()
-        .find(|c| packed.netlist.interner.resolve(c.kind) == "DLL")
+        .cells_of_kind("DLL")
+        .next()
         .expect("DLL cell")
         .id;
     let dll_bel = packed

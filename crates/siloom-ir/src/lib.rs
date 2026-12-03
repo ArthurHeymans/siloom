@@ -6,6 +6,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+mod id_vec;
+pub mod param;
+
+pub use id_vec::{DenseId, IdVec};
+
 /// Interned string symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -31,6 +36,18 @@ pub struct CellId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct NetId(pub u32);
+
+impl DenseId for CellId {
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl DenseId for NetId {
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// Source code span in an HDL file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -159,6 +176,15 @@ impl ProvenanceTable {
         }
     }
 
+    /// Re-key cell spans after cells were renumbered (`map[old] = Some(new)`);
+    /// spans of removed cells (`None`) are dropped.
+    pub fn remap_cells(&mut self, map: &[Option<CellId>]) {
+        self.cell_spans = std::mem::take(&mut self.cell_spans)
+            .into_iter()
+            .filter_map(|(old, spans)| Some((map.get(old.index()).copied().flatten()?, spans)))
+            .collect();
+    }
+
     pub fn cell_spans(&self, cell: CellId) -> &[SpanId] {
         self.cell_spans.get(&cell).map_or(&[], Vec::as_slice)
     }
@@ -276,8 +302,8 @@ pub struct Netlist {
     pub interner: StringInterner,
     pub provenance: ProvenanceTable,
     pub top_ports: Vec<TopPort>,
-    pub cells: Vec<Cell>,
-    pub nets: Vec<Net>,
+    pub cells: IdVec<CellId, Cell>,
+    pub nets: IdVec<NetId, Net>,
 }
 
 #[derive(Debug, Error)]
@@ -367,7 +393,7 @@ impl Netlist {
                 cell,
                 port: port_sym,
             };
-            let n = &mut self.nets[net.0 as usize];
+            let n = &mut self.nets[net];
             match dir {
                 PortDir::Output => {
                     if let Some(existing) = &n.driver {
@@ -382,7 +408,7 @@ impl Netlist {
                 PortDir::Input | PortDir::Inout => n.users.push(pin),
             }
         }
-        self.cells[cell.0 as usize].ports.push(PortConn {
+        self.cells[cell].ports.push(PortConn {
             port: port_sym,
             dir,
             signal,
@@ -398,6 +424,128 @@ impl Netlist {
         net: NetId,
     ) -> Result<(), IrError> {
         self.connect_signal(cell, port, dir, Signal::Net(net))
+    }
+
+    /// Primitive kind name of `cell` (e.g. `"LUT4"`).
+    pub fn cell_kind(&self, cell: CellId) -> &str {
+        self.interner.resolve(self.cells[cell].kind)
+    }
+
+    /// All cells whose primitive kind is exactly `kind`.
+    pub fn cells_of_kind<'a>(&'a self, kind: &str) -> impl Iterator<Item = &'a Cell> + 'a {
+        let sym = self.interner.get(kind);
+        self.cells
+            .iter()
+            .filter(move |c| sym.is_some_and(|s| c.kind == s))
+    }
+
+    /// Signal connected to the first port named `port` on `cell`.
+    pub fn port_signal(&self, cell: CellId, port: &str) -> Option<Signal> {
+        let sym = self.interner.get(port)?;
+        self.cells[cell]
+            .ports
+            .iter()
+            .find(|p| p.port == sym)
+            .map(|p| p.signal)
+    }
+
+    /// Net connected to the first port named `port` on `cell` (`None` for
+    /// constants or a missing port).
+    pub fn port_net(&self, cell: CellId, port: &str) -> Option<NetId> {
+        match self.port_signal(cell, port)? {
+            Signal::Net(n) => Some(n),
+            Signal::Const(_) => None,
+        }
+    }
+
+    /// Remove `cell.port` and detach it from its net's driver or user list.
+    /// Returns the removed connection, if any.
+    pub fn disconnect_port(&mut self, cell: CellId, port: &str) -> Option<PortConn> {
+        let sym = self.interner.get(port)?;
+        let c = &mut self.cells[cell];
+        let pos = c.ports.iter().position(|p| p.port == sym)?;
+        let pc = c.ports.remove(pos);
+        if let Signal::Net(n) = pc.signal {
+            let net = &mut self.nets[n];
+            if net
+                .driver
+                .as_ref()
+                .is_some_and(|d| d.cell == cell && d.port == sym)
+            {
+                net.driver = None;
+            }
+            net.users.retain(|u| !(u.cell == cell && u.port == sym));
+        }
+        Some(pc)
+    }
+
+    /// Rename `cell.old_port` to `new_port`, keeping the net's driver/user
+    /// references in sync. Returns `false` if `old_port` does not exist.
+    pub fn rename_port(&mut self, cell: CellId, old_port: &str, new_port: &str) -> bool {
+        let Some(old_sym) = self.interner.get(old_port) else {
+            return false;
+        };
+        let Some(pos) = self.cells[cell]
+            .ports
+            .iter()
+            .position(|p| p.port == old_sym)
+        else {
+            return false;
+        };
+        let new_sym = self.interner.intern(new_port);
+        if old_sym == new_sym {
+            return true;
+        }
+        let pc = &mut self.cells[cell].ports[pos];
+        pc.port = new_sym;
+        if let Signal::Net(n) = pc.signal {
+            let net = &mut self.nets[n];
+            if let Some(d) = net.driver.as_mut()
+                && d.cell == cell
+                && d.port == old_sym
+            {
+                d.port = new_sym;
+            }
+            for u in &mut net.users {
+                if u.cell == cell && u.port == old_sym {
+                    u.port = new_sym;
+                }
+            }
+        }
+        true
+    }
+
+    /// Remove every cell for which `remove` returns `true`, densely renumbering
+    /// the remaining cells and updating net pin references and provenance.
+    ///
+    /// Returns the old-`CellId` -> new-`CellId` map (`None` for removed cells).
+    pub fn remove_cells(&mut self, mut remove: impl FnMut(&Cell) -> bool) -> Vec<Option<CellId>> {
+        let old_cells = std::mem::take(&mut self.cells);
+        let mut map: Vec<Option<CellId>> = vec![None; old_cells.len()];
+        for mut c in old_cells {
+            if remove(&c) {
+                continue;
+            }
+            let new_id = CellId(self.cells.len() as u32);
+            map[c.id.index()] = Some(new_id);
+            c.id = new_id;
+            self.cells.push(c);
+        }
+        for net in &mut self.nets {
+            net.driver = net.driver.take().and_then(|mut d| {
+                d.cell = map[d.cell.index()]?;
+                Some(d)
+            });
+            net.users.retain_mut(|u| match map[u.cell.index()] {
+                Some(nc) => {
+                    u.cell = nc;
+                    true
+                }
+                None => false,
+            });
+        }
+        self.provenance.remap_cells(&map);
+        map
     }
 
     /// Import a flat/top-level Yosys JSON netlist, preserving top ports,
@@ -551,12 +699,12 @@ impl Netlist {
                 }
             }
             for (k, v) in &ycell.parameters {
-                nl.cells[cid.0 as usize]
+                nl.cells[cid]
                     .params
                     .insert(k.clone(), json_scalar_to_string(v));
             }
             for (k, v) in &ycell.attributes {
-                nl.cells[cid.0 as usize]
+                nl.cells[cid]
                     .attrs
                     .insert(k.clone(), json_scalar_to_string(v));
             }

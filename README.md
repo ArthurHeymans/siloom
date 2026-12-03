@@ -11,6 +11,9 @@ Siloom is designed for deterministic, parallel, architecture-neutral FPGA place-
 | Synthetic Mock Grid | `siloom-physdb` | Active (CI oracle) | Synthetic netlist -> `archcheck` + STA |
 | Lattice iCE40 (HX/LP/UP5K) | `siloom-arch-ice40` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + IceStorm `chipdb-*.txt` (optional `.slmar` cache) + `.pcf` + `.sdc` -> `.asc` (hard primitives: `SB_GB*`, `SB_RAM40_4K*`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_PLL40_*`, `SB_HFOSC`/`LFOSC`) |
 | Gowin (GW1N / GW2A / GW5A) | `siloom-arch-gowin` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + Apycula `.msgpack.xz` / `.gwdb` + `.cst` + `.sdc` -> `gowin_pack` PNR JSON |
+| FPGA Interchange (Xilinx) | `siloom-arch-interchange` | Experimental (library only, synthetic devices; not in the CLI) | Cap'n Proto device resources + `.xdc` -> PhysicalNetlist JSON |
+
+Long-term goals and the original design rationale are in [docs/vision.md](docs/vision.md).
 
 ## Architecture & Crate Map
 
@@ -21,17 +24,18 @@ Siloom is designed for deterministic, parallel, architecture-neutral FPGA place-
 | `siloom-physdb` | Core | Storage-neutral `DeviceView` & `Arch` traits, `ChipDb`, `TileBelIndex`, independent `archcheck` legality validator |
 | `siloom-archive` | Core | Zero-copy `rkyv` + `memmap2` `.slmar` binary device archive (sole crate allowed `unsafe_code`) |
 | `siloom-sta` | Core | Incremental setup + hold STA, expanded SDC subset (`create_clock`, `create_generated_clock`, `set_input/output_delay`, `set_clock_groups`, `set_false_path`, `set_multicycle_path`), and HDL `file:line:col` provenance |
-| `siloom-synth` | Core | AIG LUT mapper, combinational equivalence oracle, physical LUT pin swapper & remapper |
-| `siloom-frontend` | Core | Vendor-neutral pure-Rust SystemVerilog/Verilog frontend (`svlang`) |
+| `siloom-synth` | Core | `TechLibrary`, AIG LUT mapper, combinational equivalence oracle, and the generic primitive cell set (`siloom_synth::generic`); depends only on `siloom-ir` |
+| `siloom-frontend` | Core | Pure-Rust SystemVerilog/Verilog frontend (`svlang`) lowering to generic cells; optional block-RAM/DSP inference emits Gowin primitives |
 | `siloom-pack` | Core | `Packer` & `BitstreamEmitter` traits plus mock packer |
 | `siloom-place` | Core | Dense `PhysState`, transactional moves, analytical + timing-driven placement |
 | `siloom-route` | Core | Deterministic negotiated-congestion A* router (`RouterCtx`), parallel disjoint-batch routing |
-| `siloom-flow` | Core | Reusable PnR + STA orchestration (`Effort::Fast` / `Default` / `High`) and arch conformance harness |
+| `siloom-flow` | Core | Reusable PnR + STA orchestration (`Effort::Fast` / `Default` / `High`), physical synthesis (LUT pin swapping, critical-cone remapping), and arch conformance harness |
 | `siloom-verify` | Core | Independent post-emit functional equivalence verifier (decodes iCE40 `.asc` & Gowin PNR JSON back to canonical netlists and checks with `ConeEquivOracle`) |
 | `siloom-report` | Core | Structured design/timing/congestion analysis, transactional what-if moves, and offline single-file HTML report generator |
-| `siloom-arch-*` | Arch | Family-specific device DB, timing/legality `Arch`, packer, and emitter (`ice40`, `gowin`) |
-| `siloom-cli` | Bin | `siloom` CLI wiring core flow, verification, preflight, HTML reports, and all architecture crates |
-| `xtask` | Tooling | Workspace hygiene (`check-workspace`), QoR/determinism benchmarks (`bench`), full CI gate (`ci`) |
+| `siloom-arch-*` | Arch | Family-specific device DB, timing/legality `Arch`, packer, and emitter (`ice40`, `gowin`, experimental `interchange`) |
+| `siloom-cli` | App | `siloom` binary, plus a small library (`siloom_cli::targets`) with the per-architecture frontend presets shared by tests and `xtask` |
+| `siloom-testkit` | Dev | Helpers shared by tests, benches and `xtask` (device-database discovery, netlist builders, bench timing) |
+| `xtask` | Tooling | Workspace hygiene (`check-workspace`), QoR/determinism benchmarks (`bench`), hardware self-test host (`hw-selftest`), full CI gate (`ci`) |
 
 ## Quickstart
 
@@ -65,12 +69,22 @@ cargo run -p siloom-cli -- gowin \
   --html-report report.html \
   --pnr-json out_pnr.json
 
-# Standalone board electrical preflight and post-emit verification
+# Standalone board electrical preflight
 cargo run -p siloom-cli -- preflight --board tangnano9k --cst benchmarks/gowin_smoke/tangnano9k.cst
-cargo run -p siloom-cli -- verify gowin --json benchmarks/gowin_smoke/inv_and.json --pnr-json benchmarks/gowin_smoke/inv_and_siloom_pnr.json
+
+# Standalone post-emit verification against a pre-PnR Yosys JSON netlist
+cargo run -p siloom-cli -- verify ice40 --json design.json --asc out.asc --chipdb path/to/chipdb-5k.txt --pcf pins.pcf
+cargo run -p siloom-cli -- verify gowin --json design.json --pnr-json out_pnr.json
 ```
 
-Common optimization flags on `ice40` and `gowin`: `--opt`, `--verify-opt`, `--phys-remap`, `--effort fast|default|high`, `--threads <N>`, `--report-timing <N>`, `--html-report <path>`.
+Options shared by `ice40` and `gowin`: `--json` or `--sv`/`-f`/`-F` (+ `--top`), `--sdc`, `--archive <cache.slmar>`, `--board`, `--report-timing <N>`, `--html-report <path>`, `--verify`, `--opt`, `--verify-opt`, `--phys-remap`, `--effort fast|default|high`, `--threads <N>`. Run `siloom <command> --help` for the full list.
+
+### Device databases
+
+- **iCE40**: IceStorm `chipdb-*.txt` (e.g. `share/icebox/chipdb-5k.txt` from an IceStorm install).
+- **Gowin**: an Apycula `<family>.msgpack.xz` (shipped inside the `apycula` Python package) or a `.gwdb` text DB.
+
+`nix-shell` (see `shell.nix`) provides IceStorm, Apycula, Yosys, nextpnr and Icarus Verilog. The real-device tests and `cargo xtask bench --real` find the databases automatically; see [benchmarks/README.md](benchmarks/README.md) for the lookup order and the `SILOOM_*` environment variables.
 
 ### Hardware Release Gate
 
@@ -83,18 +97,21 @@ Common optimization flags on `ice40` and `gowin`: `--opt`, `--verify-opt`, `--ph
 ## Development & CI
 
 ```bash
-cargo xtask ci                       # Full gate: fmt, clippy (-D warnings), test, doc, check-workspace, bench --fast
-cargo xtask check-workspace          # Verify manifest inheritance, core/arch layering, and unsafe_code quarantine
+cargo xtask ci                       # Full gate: fmt, clippy (-D warnings), test, doc, check-workspace, bench --fast, hw-selftest --dry-run
+cargo xtask check-workspace          # Verify manifest inheritance, crate layering, and unsafe_code quarantine
 cargo xtask bench                    # Synthetic stress QoR, archcheck, 1T vs 4T determinism, and incremental-STA oracle
 cargo xtask bench --fast             # Fast synthetic subset (used by CI)
 cargo xtask bench --real             # Real iCE40 UP5K + Gowin GW1N-9C QoR & stage-timing suite (add --compare-nextpnr)
 cargo bench --workspace              # Hot-loop microbenchmarks (router A*, placer, incremental STA, AIG mapper)
+
+# Real-device end-to-end tests (skip without device databases; CI requires them)
+nix-shell --run 'SILOOM_REQUIRE_REAL_DB=1 cargo test --release -p siloom-cli --test real_device_e2e'
 ```
 
 ### Workspace Invariants
 
 - **Determinism**: `std::collections::HashMap` and `HashSet` are denied via `clippy.toml`; use `BTreeMap`/`BTreeSet` or `rustc_hash::FxHashMap`/`FxHashSet`.
-- **Layering**: Core crates (everything except `siloom-cli`, `xtask`, and `siloom-arch-*`) must never depend on `siloom-arch-*`.
+- **Layering**: Core crates (everything except `siloom-cli`, `xtask`, and `siloom-arch-*`) must never depend on `siloom-arch-*`; architecture crates must not depend on each other or on the frontend; `siloom-physdb`, `siloom-synth` and `siloom-testkit` depend only on `siloom-ir`.
 - **Safety**: `unsafe_code = "deny"` workspace-wide; only `crates/siloom-archive/src/lib.rs` is permitted to allow `unsafe_code`.
 - **Library cleanliness**: `print_stdout`, `print_stderr`, and `dbg_macro` are denied workspace-wide.
 

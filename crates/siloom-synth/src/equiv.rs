@@ -8,7 +8,13 @@ const TABLE_INPUT_LIMIT: usize = 14;
 
 /// An exact combinational oracle. Known flip-flops cut the graph at Q; every
 /// input pin (including D, clock, enable and reset) is an observable sink.
+/// Opaque boxes ([`TechLibrary::boxes`]) are cut the same way at every output.
 /// This does not claim sequential equivalence for changes to state elements.
+///
+/// Internally the two netlists are first SAT-swept (simulation-guided merging
+/// of proven-equivalent internal nodes), so differently structured adders and
+/// re-encoded LUT networks reduce to small proofs; remaining output pairs are
+/// decided by exhaustive simulation (up to 14 inputs) or a CDCL SAT solver.
 #[derive(Clone, Debug)]
 pub struct ConeEquivOracle {
     sat_step_budget: u64,
@@ -22,8 +28,9 @@ impl Default for ConeEquivOracle {
 }
 
 impl ConeEquivOracle {
-    /// Maximum SAT literal inspections and branching steps per verification,
-    /// shared by all large cones. Exact small-cone simulation is not charged.
+    /// Maximum SAT clause visits and decisions per verification, shared by
+    /// the internal-equivalence sweep and all large output cones. Exact
+    /// small-cone simulation is not charged.
     pub fn new(sat_step_budget: u64) -> Self {
         Self {
             sat_step_budget,
@@ -155,6 +162,34 @@ impl Circuit {
                     ));
                 }
                 continue;
+            } else if lib.is_box_kind(kind) {
+                let spec = FlopSpec {
+                    kind: kind.into(),
+                    params: cell.params.clone(),
+                    attrs: cell.attrs.clone(),
+                };
+                if model.flops.insert(cell.hier_name.clone(), spec).is_some() {
+                    return Err(format!("duplicate boundary cell `{}`", cell.hier_name));
+                }
+                let mut names = BTreeSet::new();
+                for port in &cell.ports {
+                    let name = nl.interner.resolve(port.port);
+                    let pin = Pin::Flop(cell.hier_name.clone(), name.into());
+                    if !names.insert(name) {
+                        return Err(format!("duplicate box pin `{pin}`"));
+                    }
+                    match (port.dir, port.signal) {
+                        (PortDir::Output, Signal::Net(net)) => {
+                            add_driver(&mut drivers, net)?;
+                            model.inputs.insert(pin, net);
+                        }
+                        (PortDir::Input, sig) => {
+                            model.outputs.insert(pin, sig);
+                        }
+                        _ => return Err(format!("unsupported box pin `{pin}`")),
+                    }
+                }
+                continue;
             } else if cell.params.is_empty() {
                 if let Some(comb) = lib.match_comb_cell(kind) {
                     parse_gate(nl, cell, comb.inputs, comb.output, comb.table)?
@@ -216,13 +251,24 @@ fn check(
     {
         return Err("primary or sequential boundaries do not match".into());
     }
-    let mut aig = Aig::default();
+    let mut raw = Aig::default();
     let left = lhs
-        .lower(&mut aig, reference.nets.len())
+        .lower(&mut raw, reference.nets.len())
         .map_err(|e| format!("reference: {e}"))?;
     let right = rhs
-        .lower(&mut aig, candidate.nets.len())
+        .lower(&mut raw, candidate.nets.len())
         .map_err(|e| format!("candidate: {e}"))?;
+    // Merge provably equivalent internal nodes first, so differently
+    // structured but equivalent logic (adders, re-encoded LUTs) collapses
+    // into shared nodes and the per-output checks below become trivial.
+    // The sweep may spend at most half of the budget, so the per-output
+    // checks below can still find counterexamples.
+    let mut sweep_budget = budget / 2;
+    let sweep_start = sweep_budget;
+    let (aig, map) = sat_sweep(&raw, &mut sweep_budget);
+    budget -= sweep_start - sweep_budget;
+    let left: Vec<AigLit> = left.into_iter().map(|l| map_lit(&map, l)).collect();
+    let right: Vec<AigLit> = right.into_iter().map(|l| map_lit(&map, l)).collect();
     let pin_names: Vec<_> = lhs.inputs.keys().collect();
     let aliases = lhs.aliases();
     for ((a, b), pin) in left.into_iter().zip(right).zip(lhs.outputs.keys()) {
@@ -261,6 +307,313 @@ fn check(
         }
     }
     Ok(None)
+}
+
+/// Random 64-bit simulation words per node used to find candidate
+/// equivalences (512 patterns), before counterexample patterns are added.
+const SIM_WORDS: usize = 8;
+/// Step budget of a single local equivalence proof in [`sat_sweep`].
+const SWEEP_PROOF_BUDGET: u64 = 50_000;
+/// Sweep rounds; each round re-simulates with the counterexamples found by
+/// the previous one, splitting candidate classes that random patterns missed
+/// (e.g. comparators against constants that are almost never true).
+const SWEEP_ROUNDS: usize = 8;
+/// Counterexample patterns kept per round.
+const SWEEP_MAX_CEX: usize = 512;
+
+fn map_lit(map: &[AigLit], lit: AigLit) -> AigLit {
+    AigLit(map[lit.node_index()].0 ^ (lit.0 & 1))
+}
+
+/// SAT sweeping: rebuild `aig` bottom-up, replacing every node that is
+/// *proven* equivalent (or complementary) to an earlier node by that node.
+/// Returns the new graph and the old-node -> new-literal map.
+///
+/// Candidates come from simulation; only proven pairs are merged, so the
+/// result is always functionally identical to `aig`. Pairs not proven within
+/// [`SWEEP_PROOF_BUDGET`] stay separate.
+fn sat_sweep(aig: &Aig, budget: &mut u64) -> (Aig, Vec<AigLit>) {
+    let nodes = aig.nodes();
+    let mut patterns: Vec<BTreeMap<u32, bool>> = Vec::new();
+    let mut seen: BTreeSet<BTreeMap<u32, bool>> = BTreeSet::new();
+    for round in 0.. {
+        let sims = simulate(nodes, &patterns);
+        let (out, map, fresh) = sweep_once(nodes, &sims, budget, &mut seen);
+        if fresh.is_empty() || round + 1 == SWEEP_ROUNDS || *budget == 0 {
+            return (out, map);
+        }
+        patterns.extend(fresh);
+    }
+    unreachable!("the loop returns on its last round")
+}
+
+/// One sweep pass over `nodes` with simulation signatures `sims`. Also returns
+/// new input patterns (not yet in `seen`) that distinguished candidate pairs
+/// which turned out different.
+fn sweep_once(
+    nodes: &[AigNode],
+    sims: &[Vec<u64>],
+    budget: &mut u64,
+    seen: &mut BTreeSet<BTreeMap<u32, bool>>,
+) -> (Aig, Vec<AigLit>, Vec<BTreeMap<u32, bool>>) {
+    let mut out = Aig::default();
+    let mut map = vec![AigLit::FALSE; nodes.len()];
+    let mut cex = Vec::new();
+    // Simulation signature (normalized so pattern 0 is 0) -> representative.
+    let mut classes: rustc_hash::FxHashMap<Vec<u64>, AigLit> = rustc_hash::FxHashMap::default();
+    classes.insert(vec![0; sims[0].len()], AigLit::FALSE);
+    for (i, node) in nodes.iter().enumerate() {
+        let lit = match *node {
+            AigNode::Const0 => AigLit::FALSE,
+            AigNode::Pi(id) => out.add_pi(id),
+            AigNode::And(a, b) => out.add_and(map_lit(&map, a), map_lit(&map, b)),
+        };
+        map[i] = lit;
+        if lit.node_index() == 0 {
+            continue;
+        }
+        let flip = sims[i][0] & 1 != 0;
+        let key: Vec<u64> = sims[i].iter().map(|&w| if flip { !w } else { w }).collect();
+        let normalized = AigLit(lit.0 ^ u32::from(flip));
+        // Inputs only seed classes, so logic equal to an input can merge into it.
+        if matches!(node, AigNode::Pi(_)) {
+            classes.entry(key).or_insert(normalized);
+            continue;
+        }
+        match classes.get(&key) {
+            Some(&rep) if rep.node_index() == normalized.node_index() => {}
+            Some(_) if *budget == 0 => {}
+            Some(&rep) => match prove_equal(out.nodes(), normalized, rep, budget) {
+                Proof::Equal => map[i] = AigLit(rep.0 ^ u32::from(flip)),
+                Proof::Differs(pattern)
+                    if cex.len() < SWEEP_MAX_CEX && seen.insert(pattern.clone()) =>
+                {
+                    cex.push(pattern);
+                }
+                Proof::Differs(_) | Proof::Unknown => {}
+            },
+            None => {
+                classes.insert(key, normalized);
+            }
+        }
+    }
+    (out, map, cex)
+}
+
+/// Simulate every node on [`SIM_WORDS`] words of random patterns followed by
+/// `patterns` (unassigned inputs read 0).
+fn simulate(nodes: &[AigNode], patterns: &[BTreeMap<u32, bool>]) -> Vec<Vec<u64>> {
+    let words = SIM_WORDS + patterns.len().div_ceil(64);
+    let mut sims: Vec<Vec<u64>> = Vec::with_capacity(nodes.len());
+    let read = |sims: &[Vec<u64>], lit: AigLit, w: usize| {
+        let v = sims[lit.node_index()][w];
+        if lit.is_inverted() { !v } else { v }
+    };
+    for node in nodes {
+        let sim = match *node {
+            AigNode::Const0 => vec![0; words],
+            AigNode::Pi(id) => {
+                // splitmix64 keyed by PI id, so a PI gets the same patterns
+                // regardless of where it sits in the graph.
+                let mut state = u64::from(id).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut sim: Vec<u64> = (0..SIM_WORDS)
+                    .map(|_| {
+                        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                        let mut z = state;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        z ^ (z >> 31)
+                    })
+                    .collect();
+                sim.resize(words, 0);
+                for (k, pattern) in patterns.iter().enumerate() {
+                    if pattern.get(&id).copied().unwrap_or(false) {
+                        sim[SIM_WORDS + k / 64] |= 1 << (k % 64);
+                    }
+                }
+                sim
+            }
+            AigNode::And(a, b) => (0..words)
+                .map(|w| read(&sims, a, w) & read(&sims, b, w))
+                .collect(),
+        };
+        sims.push(sim);
+    }
+    sims
+}
+
+/// Largest input support decided by exhaustive simulation instead of SAT,
+/// like the per-output check ([`TABLE_INPUT_LIMIT`]; not charged to the budget).
+const EXHAUSTIVE_INPUT_LIMIT: usize = TABLE_INPUT_LIMIT;
+
+/// Compare `x` and `y` on every assignment of the primary inputs in their
+/// cones (`local` maps each cone node to a dense index, in topological order).
+fn exhaustive_check(
+    nodes: &[AigNode],
+    local: &BTreeMap<usize, usize>,
+    x: AigLit,
+    y: AigLit,
+) -> Proof {
+    const PATTERNS: [u64; 6] = [
+        0xaaaa_aaaa_aaaa_aaaa,
+        0xcccc_cccc_cccc_cccc,
+        0xf0f0_f0f0_f0f0_f0f0,
+        0xff00_ff00_ff00_ff00,
+        0xffff_0000_ffff_0000,
+        0xffff_ffff_0000_0000,
+    ];
+    let pis: Vec<(usize, u32)> = local
+        .keys()
+        .filter_map(|&id| match nodes[id] {
+            AigNode::Pi(pi) => Some((id, pi)),
+            _ => None,
+        })
+        .collect();
+    let n = pis.len();
+    let mut values = vec![0u64; local.len()];
+    let read = |values: &[u64], l: AigLit| {
+        let v = values[local[&l.node_index()]];
+        if l.is_inverted() { !v } else { v }
+    };
+    for base in (0..1usize << n).step_by(64) {
+        for (k, &(id, _)) in pis.iter().enumerate() {
+            values[local[&id]] = if k < 6 {
+                PATTERNS[k]
+            } else if base & (1 << k) != 0 {
+                u64::MAX
+            } else {
+                0
+            };
+        }
+        for (&id, &i) in local {
+            match nodes[id] {
+                AigNode::And(a, b) => values[i] = read(&values, a) & read(&values, b),
+                AigNode::Const0 => values[i] = 0,
+                AigNode::Pi(_) => {}
+            }
+        }
+        let diff = read(&values, x) ^ read(&values, y);
+        let row = base + diff.trailing_zeros() as usize;
+        if diff != 0 && row < 1 << n {
+            return Proof::Differs(
+                pis.iter()
+                    .enumerate()
+                    .map(|(k, &(_, pi))| (pi, row & (1 << k) != 0))
+                    .collect(),
+            );
+        }
+    }
+    Proof::Equal
+}
+
+enum Proof {
+    Equal,
+    /// Input pattern (by PI id) on which the two nodes differ.
+    Differs(BTreeMap<u32, bool>),
+    Unknown,
+}
+
+/// Prove `x == y`: first with every node shared by both cones as a free
+/// variable (cheap, but may fail on reconvergent logic), then exactly.
+fn prove_equal(nodes: &[AigNode], x: AigLit, y: AigLit, budget: &mut u64) -> Proof {
+    match prove_equal_cut(nodes, x, y, true, budget) {
+        Proof::Equal => Proof::Equal,
+        _ => prove_equal_cut(nodes, x, y, false, budget),
+    }
+}
+
+/// Check `x == y` on the union of their cones. With `cut_shared`, nodes in
+/// both cones are unconstrained: still sound for `Equal` (equal for every
+/// value of the shared nodes implies equal for the values they take), but a
+/// difference found that way may be spurious and is reported as `Unknown`.
+fn prove_equal_cut(
+    nodes: &[AigNode],
+    x: AigLit,
+    y: AigLit,
+    cut_shared: bool,
+    budget: &mut u64,
+) -> Proof {
+    let cone = |root: AigLit| {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![root.node_index()];
+        while let Some(id) = stack.pop() {
+            if seen.insert(id)
+                && let AigNode::And(a, b) = nodes[id]
+            {
+                stack.extend([a.node_index(), b.node_index()]);
+            }
+        }
+        seen
+    };
+    let (cx, cy) = (cone(x), cone(y));
+    let is_shared = |id: usize| {
+        cut_shared
+            && cx.contains(&id)
+            && cy.contains(&id)
+            && id != x.node_index()
+            && id != y.node_index()
+    };
+    // With the cut, shared nodes are leaves: nothing below them is encoded.
+    let mut reach = BTreeSet::new();
+    let mut stack = vec![x.node_index(), y.node_index()];
+    while let Some(id) = stack.pop() {
+        if reach.insert(id)
+            && !is_shared(id)
+            && let AigNode::And(a, b) = nodes[id]
+        {
+            stack.extend([a.node_index(), b.node_index()]);
+        }
+    }
+    let local: BTreeMap<usize, usize> = reach.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let lit = |l: AigLit| {
+        let var = (local[&l.node_index()] + 1) as i32;
+        if l.is_inverted() { -var } else { var }
+    };
+    if !cut_shared {
+        let support = local
+            .keys()
+            .filter(|&&id| matches!(nodes[id], AigNode::Pi(_)))
+            .count();
+        if support <= EXHAUSTIVE_INPUT_LIMIT {
+            return exhaustive_check(nodes, &local, x, y);
+        }
+    }
+    let (a, b) = (lit(x), lit(y));
+    let mut clauses = vec![[a, b, 0], [-a, -b, 0]];
+    for (&id, &i) in &local {
+        let out = (i + 1) as i32;
+        match nodes[id] {
+            AigNode::Const0 => clauses.push([-out, 0, 0]),
+            AigNode::And(l, r) if !is_shared(id) => {
+                let (l, r) = (lit(l), lit(r));
+                clauses.extend([[-out, l, 0], [-out, r, 0], [out, -l, -r]]);
+            }
+            // Shared nodes and PIs are unconstrained.
+            _ => {}
+        }
+    }
+    let refs: Vec<&[i32]> = clauses
+        .iter()
+        .map(|c| &c[..c.iter().position(|&l| l == 0).unwrap_or(3)])
+        .collect();
+    // Each proof may use at most SWEEP_PROOF_BUDGET of the caller's budget.
+    let allowed = (*budget).min(SWEEP_PROOF_BUDGET);
+    let mut left = allowed;
+    let result = crate::sat::solve(local.len(), &refs, &mut left);
+    *budget -= allowed - left;
+    match result {
+        Ok(None) => Proof::Equal,
+        Ok(Some(model)) if !cut_shared => Proof::Differs(
+            local
+                .iter()
+                .filter_map(|(&id, &i)| match nodes[id] {
+                    AigNode::Pi(pi) => Some((pi, model[i + 1] > 0)),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Ok(Some(_)) | Err(()) => Proof::Unknown,
+    }
 }
 
 // A compact topological union of the two output cones. PI slots are sorted
@@ -379,79 +732,12 @@ impl Miter {
                 AigNode::Pi(_) => {}
             }
         }
-        dpll(&clauses, self.nodes.len(), budget).map(|model| {
+        let refs: Vec<&[i32]> = clauses
+            .iter()
+            .map(|c| &c[..c.iter().position(|&l| l == 0).unwrap_or(3)])
+            .collect();
+        crate::sat::solve(self.nodes.len(), &refs, budget).map(|model| {
             model.map(|assign| self.pis.values().map(|&i| assign[i + 1] > 0).collect())
         })
-    }
-}
-
-// Bounded iterative DPLL. Frames record the trail length before a decision;
-// conflicts undo exactly that suffix and try the other polarity once.
-fn dpll(clauses: &[[i32; 3]], vars: usize, budget: &mut u64) -> Result<Option<Vec<i8>>, ()> {
-    let mut values = vec![0; vars + 1];
-    let mut trail = Vec::new();
-    let mut frames: Vec<(usize, i32, bool)> = Vec::new();
-    let assign = |values: &mut [i8], trail: &mut Vec<usize>, lit: i32| {
-        let var = lit.unsigned_abs() as usize;
-        values[var] = if lit > 0 { 1 } else { -1 };
-        trail.push(var);
-    };
-    loop {
-        let mut choice = None;
-        let mut changed = false;
-        let mut conflict = false;
-        for clause in clauses {
-            let mut open = 0;
-            let mut next = 0;
-            let mut satisfied = false;
-            for &lit in clause.iter().take_while(|&&lit| lit != 0) {
-                *budget = budget.checked_sub(1).ok_or(())?;
-                let val = values[lit.unsigned_abs() as usize];
-                if (val > 0 && lit > 0) || (val < 0 && lit < 0) {
-                    satisfied = true;
-                    break;
-                }
-                if val == 0 {
-                    open += 1;
-                    next = lit;
-                }
-            }
-            if satisfied {
-                continue;
-            }
-            if open == 0 {
-                conflict = true;
-                break;
-            }
-            if open == 1 {
-                assign(&mut values, &mut trail, next);
-                changed = true;
-            } else if choice.is_none_or(|(size, _)| open < size) {
-                choice = Some((open, next));
-            }
-        }
-        if conflict {
-            loop {
-                let Some((len, lit, tried_both)) = frames.pop() else {
-                    return Ok(None);
-                };
-                for var in trail.drain(len..) {
-                    values[var] = 0;
-                }
-                if !tried_both {
-                    *budget = budget.checked_sub(1).ok_or(())?;
-                    frames.push((len, lit, true));
-                    assign(&mut values, &mut trail, -lit);
-                    break;
-                }
-            }
-        } else if !changed {
-            let Some((_, lit)) = choice else {
-                return Ok(Some(values));
-            };
-            *budget = budget.checked_sub(1).ok_or(())?;
-            frames.push((trail.len(), lit, false));
-            assign(&mut values, &mut trail, lit);
-        }
     }
 }

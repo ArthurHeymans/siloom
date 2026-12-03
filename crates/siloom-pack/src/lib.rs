@@ -1,7 +1,7 @@
 //! Per-family packing traits (`Packer`), configuration/bitstream emission
-//! (`BitstreamEmitter`), and a mock packer for the Gate-0 synthetic grid.
+//! (`BitstreamEmitter`), and a mock packer for the synthetic mock grid.
 
-use siloom_ir::Netlist;
+use siloom_ir::{IrError, Netlist};
 use siloom_physdb::{DeviceView, PackedDesign, PlacedRouted};
 use thiserror::Error;
 
@@ -17,6 +17,26 @@ pub enum PackError {
 pub enum EmitError {
     #[error("bitstream/config emission failed: {0}")]
     Failed(String),
+}
+
+/// Netlist edits during packing/emission fail with the IR error text.
+impl From<IrError> for PackError {
+    fn from(e: IrError) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
+/// Emitters reuse packer parameter helpers; keep their message.
+impl From<PackError> for EmitError {
+    fn from(e: PackError) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
+impl From<IrError> for EmitError {
+    fn from(e: IrError) -> Self {
+        Self::Failed(e.to_string())
+    }
 }
 
 /// Family-specific packer transforming a techmapped [`Netlist`] into a typed

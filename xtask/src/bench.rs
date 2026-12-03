@@ -8,21 +8,24 @@
 
 use serde::Serialize;
 use siloom_arch_gowin::{
-    GowinArch, GowinCst, GowinDevice, GowinEmitter, GowinPacker, gowin_primitive_stub_list,
-    gowin_tech_library, promote_global_clocks,
+    GowinArch, GowinCst, GowinDevice, GowinEmitter, GowinPacker, gowin_tech_library,
+    promote_global_clocks,
 };
 use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, Ice40SpeedGrade,
     ice40_tech_library,
 };
-use siloom_flow::{Effort, OptFlags, place_route_and_refine, total_pips};
-use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_args};
+use siloom_cli::targets::{gowin_frontend_options, ice40_frontend_options};
+use siloom_flow::{Effort, OptFlags, place_route_and_refine};
+use siloom_frontend::elaborate_sv_args;
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
-use siloom_physdb::{BelId, ChipDb, DeviceView, MockArch, PlacedRouted, archcheck};
+use siloom_physdb::{ChipDb, DeviceView, MockArch, PlacedRouted, archcheck};
 use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
 use siloom_route::RouterCtx;
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_testkit::devices::{find_apycula_db, find_attosoc_dir, find_ice40_chipdb, tool_in_path};
+use siloom_testkit::netlist::count_cells;
 use siloom_verify::{Ice40BitDb, verify_ice40_asc};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -88,30 +91,17 @@ struct RealBenchRow {
 
 /// Canonical, version-stable FNV-1a 64-bit hash of placement & routing state.
 fn fnv1a_placed_routed(pr: &PlacedRouted) -> u64 {
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
-    let mut h = OFFSET;
-    let mut mix_u32 = |v: u32| {
-        for b in v.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(PRIME);
-        }
-    };
-    mix_u32(1); // schema version tag
-    mix_u32(pr.cell_to_bel.len() as u32);
+    let mut words: Vec<u32> = vec![1, pr.cell_to_bel.len() as u32]; // schema version tag, count
     for (&c, &b) in &pr.cell_to_bel {
-        mix_u32(c.0);
-        mix_u32(b.0);
+        words.extend([c.0, b.0]);
     }
-    mix_u32(pr.net_pips.len() as u32);
+    words.push(pr.net_pips.len() as u32);
     for (&n, pips) in &pr.net_pips {
-        mix_u32(n.0);
-        mix_u32(pips.len() as u32);
-        for &p in pips {
-            mix_u32(p.0);
-        }
+        words.extend([n.0, pips.len() as u32]);
+        words.extend(pips.iter().map(|p| p.0));
     }
-    h
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    siloom_archive::fnv1a_bytes(&bytes)
 }
 
 fn synthetic_chain(name: &str, depth: usize) -> Result<Netlist, Box<dyn std::error::Error>> {
@@ -273,7 +263,7 @@ fn run_synthetic_case(
 
     let t_route = Instant::now();
     let mut pr_1t = state.to_placed_routed();
-    let mut router_1t = RouterCtx::new(db, 1);
+    let mut router_1t = RouterCtx::new(db, &arch, 1);
     router_1t.route_with_sink_criticality(
         db,
         &arch,
@@ -302,7 +292,7 @@ fn run_synthetic_case(
         BaselinePlacer.place(db, &arch, &packed, 42)?
     };
     let mut pr_4t = state2.to_placed_routed();
-    let mut router_4t = RouterCtx::new(db, 4);
+    let mut router_4t = RouterCtx::new(db, &arch, 4);
     router_4t.route_with_sink_criticality(
         db,
         &arch,
@@ -333,7 +323,7 @@ fn run_synthetic_case(
         cells: packed.netlist.cells.len(),
         nets: packed.netlist.nets.len(),
         hpwl: state.hpwl(db, &packed.netlist),
-        total_pips: total_pips(&pr_1t),
+        total_pips: pr_1t.total_pips(),
         wns_ps: full.wns_ps,
         fmax_mhz: full.fmax_mhz,
         archcheck_ok,
@@ -416,64 +406,6 @@ pub fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>>
         );
     }
     Ok(())
-}
-
-fn find_ice40_chipdb(code: &str, env_var: &str) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var(env_var) {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    let file = format!("chipdb-{code}.txt");
-    if let Ok(prefix) = std::env::var("ICESTORM_INSTALL_PREFIX") {
-        let base = PathBuf::from(prefix);
-        for rel in ["share/icebox", "share/fpga-icestorm/chipdb"] {
-            let pb = base.join(rel).join(&file);
-            if pb.is_file() {
-                return Some(pb);
-            }
-        }
-    }
-    for dir in ["/usr/share/icebox", "/usr/share/fpga-icestorm/chipdb"] {
-        let pb = PathBuf::from(dir).join(&file);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    None
-}
-
-fn find_attosoc_dir(root: &Path) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_ATTOSOC_DIR") {
-        let pb = PathBuf::from(p);
-        if pb.join("attosoc.v").is_file() {
-            return Some(pb);
-        }
-    }
-    for candidate in [
-        root.parent()
-            .map(|p| p.join("nextpnr/ice40/smoketest/attosoc")),
-        root.parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .map(|p| p.join("nextpnr/ice40/smoketest/attosoc")),
-    ] {
-        if let Some(dir) = candidate
-            && dir.join("attosoc.v").is_file()
-        {
-            return Some(dir);
-        }
-    }
-    None
-}
-
-fn tool_in_path(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn parse_icetime_mhz(stdout: &str) -> Option<f64> {
@@ -683,40 +615,10 @@ fn print_scorecard(rows: &[RealBenchRow]) {
     }
 }
 
-fn find_gowin_db_9c() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SILOOM_GOWIN_DB") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(dir) = std::env::var("APYCULA_DIR") {
-        let pb = PathBuf::from(dir).join("GW1N-9C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(out) = Command::new("python3")
-        .args([
-            "-c",
-            "import apycula, os; print(os.path.dirname(apycula.__file__))",
-        ])
-        .output()
-        && out.status.success()
-    {
-        let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let pb = PathBuf::from(dir).join("GW1N-9C.msgpack.xz");
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    None
-}
-
-fn count_cells_by(nl: &Netlist, pred: impl Fn(&str) -> bool) -> usize {
-    nl.cells
-        .iter()
-        .filter(|c| pred(nl.interner.resolve(c.kind)))
+/// Packed iCE40 logic cells with their flip-flop enabled.
+fn ice40_dff_count(nl: &Netlist) -> usize {
+    nl.cells_of_kind("ICESTORM_LC")
+        .filter(|c| siloom_ir::param::get_flag(&c.params, "DFF_ENABLE"))
         .count()
 }
 
@@ -798,13 +700,11 @@ pub fn run_real_bench(
                 design: "inv_and".into(),
                 part: device.meta.part.clone(),
                 cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells_by(&outcome.packed.netlist, |k| {
-                    k == "SB_LUT4" || k == "ICESTORM_LC"
-                }),
-                dffs: count_cells_by(&outcome.packed.netlist, |k| k.starts_with("SB_DFF")),
+                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed.netlist),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: total_pips(&outcome.pr),
+                total_pips: outcome.pr.total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -833,15 +733,7 @@ pub fn run_real_bench(
             let sdc_path = smoke_dir.join("counter12.sdc");
             let t_all = Instant::now();
             let t_fe = Instant::now();
-            let fe_opts = FrontendOptions {
-                lib: lib.clone(),
-                target: TargetCapabilities {
-                    alu_carry_chains: true,
-                    ..TargetCapabilities::default()
-                },
-                single_unit: true,
-                ..FrontendOptions::default()
-            };
+            let fe_opts = ice40_frontend_options();
             let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
             let nl = OptFlags {
                 enabled: true,
@@ -920,11 +812,11 @@ pub fn run_real_bench(
                 design: "counter12_sv".into(),
                 part: device.meta.part.clone(),
                 cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed.netlist),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: total_pips(&outcome.pr),
+                total_pips: outcome.pr.total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -952,7 +844,7 @@ pub fn run_real_bench(
     // 1c. iCE40 HX8K PicoRV32 attosoc (~1726 cells, 4 BRAMs) when chipdb-8k + attosoc + yosys exist.
     if let (Some(chipdb_8k), Some(att_dir)) = (
         find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K"),
-        find_attosoc_dir(root),
+        find_attosoc_dir(),
     ) && tool_in_path("yosys")
     {
         let att_tmp = tmp_dir.join("attosoc");
@@ -1036,11 +928,11 @@ pub fn run_real_bench(
                 design: "picorv32_attosoc".into(),
                 part: device.meta.part.clone(),
                 cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: count_cells_by(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed.netlist),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: total_pips(&outcome.pr),
+                total_pips: outcome.pr.total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -1064,7 +956,7 @@ pub fn run_real_bench(
     }
 
     // 2. Gowin GW1N-9C real-DB benchmarks
-    if let Some(db_path) = find_gowin_db_9c() {
+    if let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") {
         let t_db = Instant::now();
         let raw = fs::read(&db_path)?;
         let device =
@@ -1073,29 +965,7 @@ pub fn run_real_bench(
         let arch = GowinArch::from_device(&device);
         let lib = gowin_tech_library();
         let view: &dyn DeviceView = &device;
-        let count_bel = |kind: &str| {
-            (0..view.num_bels())
-                .filter(|&i| view.bel_kind(BelId(i as u32)) == Some(kind))
-                .count()
-        };
-        let fe_opts = FrontendOptions {
-            lib: lib.clone(),
-            io_buffers: Some(("IBUF".into(), "OBUF".into())),
-            iobuf_kind: Some("IOBUF".into()),
-            blast_memories_up_to: 256,
-            target: TargetCapabilities {
-                max_dsp_mult9x9: count_bel("MULT9X9"),
-                max_dsp_mult18x18: count_bel("MULT18X18"),
-                infer_ram16: count_bel("RAM16SDP4") > 0,
-                ..TargetCapabilities::all()
-            },
-            black_box_stubs: gowin_primitive_stub_list()
-                .iter()
-                .map(|&(n, s)| (n.to_owned(), s.to_owned()))
-                .collect(),
-            single_unit: true,
-            ..FrontendOptions::default()
-        };
+        let fe_opts = gowin_frontend_options(Some(view));
 
         let cases: [(&str, PathBuf, PathBuf, Option<PathBuf>); 2] = [
             (
@@ -1175,11 +1045,11 @@ pub fn run_real_bench(
                 design: name.into(),
                 part: device.meta().part.clone(),
                 cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells_by(&outcome.packed.netlist, |k| k.starts_with("LUT")),
-                dffs: count_cells_by(&outcome.packed.netlist, |k| k.starts_with("DFF")),
+                luts: count_cells(&outcome.packed.netlist, |k| k.starts_with("LUT")),
+                dffs: count_cells(&outcome.packed.netlist, |k| k.starts_with("DFF")),
                 nets: outcome.packed.netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: total_pips(&outcome.pr),
+                total_pips: outcome.pr.total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,

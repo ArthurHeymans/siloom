@@ -1,12 +1,16 @@
 //! `cargo xtask` — Workspace hygiene, CI, and QoR oracle harness.
 //!
 //! Subcommands:
-//! - `cargo xtask ci`: run the full local/CI gate (fmt, clippy, test, doc, workspace checks, bench).
+//! - `cargo xtask ci`: run the full local/CI gate (fmt, clippy, test, doc, workspace checks,
+//!   `bench --fast`, `hw-selftest --dry-run`).
 //! - `cargo xtask check-workspace`: structurally verify manifest inheritance, crate dependency
-//!   layering, uniform `siloom-arch-*` module skeletons, frontend vendor-neutrality, and
+//!   layering, uniform `siloom-arch-*` module skeletons, no vendor-named frontend modules, and
 //!   `unsafe_code` quarantine.
 //! - `cargo xtask bench [--fast]`: run the synthetic QoR, `archcheck`, equal-budget worker-count
 //!   determinism (1T vs 4T), and incremental-STA oracle suite.
+//! - `cargo xtask bench --real [--compare-nextpnr]`: QoR and stage timing on real iCE40/Gowin
+//!   device databases (see `benchmarks/README.md`).
+//! - `cargo xtask hw-selftest`: Tang Nano 9K self-test host verifier (`--dry-run` or `--port`).
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod bench;
@@ -210,12 +214,13 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
                 "siloom-ir must be the leaf IR crate, but depends on: {normal_internal_deps:?}"
             ));
         }
-        if name == "siloom-physdb" {
+        // Leaf-adjacent crates: the device model and the logic-synthesis core
+        // (AIG, LUT mapping, equivalence) only build on the IR, so the
+        // frontend, verifier and arch crates do not pull in PnR machinery.
+        if matches!(name, "siloom-physdb" | "siloom-synth" | "siloom-testkit") {
             for dep in &normal_internal_deps {
                 if *dep != "siloom-ir" {
-                    violations.push(format!(
-                        "siloom-physdb may only depend on siloom-ir, not `{dep}`"
-                    ));
+                    violations.push(format!("{name} may only depend on siloom-ir, not `{dep}`"));
                 }
             }
         }
@@ -223,12 +228,19 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         let is_core = name != "siloom-cli" && name != "xtask" && !name.starts_with("siloom-arch-");
         if is_core {
             for dep in &normal_internal_deps {
-                if dep.starts_with("siloom-arch-") {
+                // `siloom-cli`'s library pulls in every architecture crate.
+                if dep.starts_with("siloom-arch-") || *dep == "siloom-cli" {
                     violations.push(format!(
-                        "core crate `{name}` must not depend on architecture crate `{dep}`"
+                        "core crate `{name}` must not depend on `{dep}` (architecture code)"
                     ));
                 }
             }
+        }
+        // Test helpers are dev-only (xtask is tooling, so it may use them).
+        if name != "xtask" && normal_internal_deps.contains(&"siloom-testkit") {
+            violations.push(format!(
+                "`{name}` may only use siloom-testkit as a dev-dependency"
+            ));
         }
         if name.starts_with("siloom-arch-") {
             for dep in &normal_internal_deps {
@@ -265,7 +277,8 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 2. Frontend must stay free of vendor-specific stub files.
+    // 2. No vendor-named modules in the frontend (vendor primitive stubs live in
+    //    the arch crates; see `siloom_synth::generic` for the shared cell set).
     let mut frontend_files = Vec::new();
     collect_rs_files(
         &root.join("crates/siloom-frontend/src"),
@@ -367,7 +380,11 @@ fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let cmd = args.next().unwrap_or_else(|| "bench".into());
+    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
+    let Some(cmd) = args.next() else {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    };
     match cmd.as_str() {
         "bench" => {
             let mut fast = false;
@@ -396,9 +413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ci" => run_ci(),
         "hw-selftest" => hw_selftest::run_hw_selftest(args),
         other => {
-            eprintln!(
-                "Usage: cargo xtask <ci | check-workspace | bench [--fast | --real [--compare-nextpnr]] | hw-selftest --dry-run | --port <dev>> (got `{other}`)"
-            );
+            eprintln!("{USAGE} (got `{other}`)");
             std::process::exit(2);
         }
     }

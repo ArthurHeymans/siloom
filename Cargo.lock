@@ -628,6 +628,7 @@ dependencies = [
  "siloom-route",
  "siloom-sta",
  "siloom-synth",
+ "siloom-testkit",
  "siloom-verify",
 ]
 
@@ -642,6 +643,7 @@ dependencies = [
  "siloom-route",
  "siloom-sta",
  "siloom-synth",
+ "siloom-testkit",
 ]
 
 [[package]]
@@ -691,6 +693,7 @@ dependencies = [
  "rustc-hash",
  "siloom-ir",
  "siloom-physdb",
+ "siloom-testkit",
  "thiserror",
 ]
 
@@ -716,6 +719,7 @@ dependencies = [
  "rayon",
  "siloom-ir",
  "siloom-physdb",
+ "siloom-testkit",
  "thiserror",
 ]
 
@@ -727,6 +731,7 @@ dependencies = [
  "serde",
  "siloom-ir",
  "siloom-physdb",
+ "siloom-testkit",
  "thiserror",
 ]
 
@@ -736,10 +741,15 @@ version = "0.1.0"
 dependencies = [
  "rustc-hash",
  "siloom-ir",
- "siloom-physdb",
- "siloom-route",
- "siloom-sta",
+ "siloom-testkit",
  "thiserror",
+]
+
+[[package]]
+name = "siloom-testkit"
+version = "0.1.0"
+dependencies = [
+ "siloom-ir",
 ]
 
 [[package]]
@@ -750,6 +760,7 @@ dependencies = [
  "serde_json",
  "siloom-ir",
  "siloom-synth",
+ "siloom-testkit",
  "thiserror",
 ]
 
@@ -1132,6 +1143,8 @@ dependencies = [
  "serde_json",
  "siloom-arch-gowin",
  "siloom-arch-ice40",
+ "siloom-archive",
+ "siloom-cli",
  "siloom-flow",
  "siloom-frontend",
  "siloom-ir",
@@ -1141,6 +1154,7 @@ dependencies = [
  "siloom-route",
  "siloom-sta",
  "siloom-synth",
+ "siloom-testkit",
  "siloom-verify",
  "syn 2.0.119",
  "toml",

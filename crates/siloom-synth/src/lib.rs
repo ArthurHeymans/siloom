@@ -7,14 +7,16 @@ use thiserror::Error;
 
 mod cone;
 mod equiv;
+pub mod generic;
 mod mapper;
-mod phys;
 mod rewrite;
+mod sat;
 pub mod tech;
 
+pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};
 pub use equiv::ConeEquivOracle;
 pub use mapper::AigLutMapper;
-pub use phys::{PhysicalLutRemapper, PhysicalPinSwapper};
+pub use mapper::is_keep_attr;
 pub use tech::{CombCellSpec, FlopSchema, LutSpec, TechLibrary};
 
 #[cfg(test)]
@@ -417,9 +419,7 @@ fn translate(remap: &[Option<AigLit>], lit: AigLit) -> AigLit {
     AigLit(remap[lit.node_index()].unwrap().0 ^ (lit.0 & 1))
 }
 
-fn truth_mask(n: usize) -> u16 {
-    ((1_u32 << (1 << n)) - 1) as u16
-}
+use siloom_ir::param::lut_mask as truth_mask;
 
 #[derive(Debug, Error)]
 pub enum SynthError {

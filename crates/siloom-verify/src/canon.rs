@@ -22,12 +22,17 @@
 //! clock-edge inversions, reset-value flips, sync-vs-async changes, and
 //! enable/reset priority bugs all surface as concrete counterexamples.
 
-use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
+use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort, param};
 use siloom_synth::{FlopSchema, LutSpec, TechLibrary};
 use thiserror::Error;
 
 /// Canonical flip-flop cell kind understood by [`canonical_library`].
 pub const CANON_DFF_KIND: &str = "CANON_DFF";
+
+/// Canonical opaque hard block (e.g. block RAM). Reference and candidate boxes
+/// must have the same name and parameters; every input pin is checked as a
+/// combinational cone and every output is a free variable.
+pub const CANON_BOX_KIND: &str = "CANON_BOX";
 
 /// Errors produced while decoding, lowering, or aligning netlists.
 #[derive(Debug, Error)]
@@ -82,6 +87,7 @@ pub fn canonical_library() -> TechLibrary {
             clk_port: "CLK",
         }],
         comb_cells: Vec::new(),
+        boxes: vec![CANON_BOX_KIND],
     }
 }
 
@@ -173,15 +179,9 @@ impl CanonicalBuilder {
                 )));
             }
         };
-        let width = 1usize << arity;
-        let mask = if width == 16 {
-            u16::MAX
-        } else {
-            (1u16 << width) - 1
-        };
-        let init_bits = format_bin_init(table & mask, arity);
+        let init_bits = param::format_lut_init(table & param::lut_mask(arity), arity);
         let cid = self.nl.add_cell(name, kind);
-        self.nl.cells[cid.0 as usize]
+        self.nl.cells[cid]
             .params
             .insert("INIT".to_owned(), init_bits);
         const PINS: [&str; 4] = ["I0", "I1", "I2", "I3"];
@@ -275,6 +275,26 @@ impl CanonicalBuilder {
         self.add_lut_to(name, &[a, b, c], 0x0096, out_net)
     }
 
+    /// Add an opaque [`CANON_BOX_KIND`] cell with canonical `params`, logical
+    /// input pins, and logical output pins.
+    pub fn add_box(
+        &mut self,
+        name: impl Into<String>,
+        params: std::collections::BTreeMap<String, String>,
+        inputs: &[(String, Signal)],
+        outputs: &[(String, NetId)],
+    ) -> Result<(), VerifyError> {
+        let cid = self.nl.add_cell(name, CANON_BOX_KIND);
+        self.nl.cells[cid].params = params;
+        for (pin, sig) in inputs {
+            self.nl.connect_signal(cid, pin, PortDir::Input, *sig)?;
+        }
+        for (pin, net) in outputs {
+            self.nl.connect(cid, pin, PortDir::Output, *net)?;
+        }
+        Ok(())
+    }
+
     /// Lower a flip-flop specification into a canonical [`CANON_DFF_KIND`] cell.
     pub fn add_canon_dff(&mut self, spec: CanonDffSpec) -> Result<(), VerifyError> {
         let q_sig = Signal::Net(spec.q_net);
@@ -334,65 +354,6 @@ pub const fn const_sig(val: bool) -> Signal {
     } else {
         Signal::Const(ConstBit::Zero)
     }
-}
-
-/// Format an LSB-first truth table `table` for an `arity`-input LUT as an
-/// exact-width MSB-first binary string (rightmost character is `INIT[0]`).
-pub fn format_bin_init(table: u16, arity: usize) -> String {
-    let width = 1usize << arity;
-    let mut s = String::with_capacity(width);
-    for bit in (0..width).rev() {
-        s.push(if ((table >> bit) & 1) != 0 { '1' } else { '0' });
-    }
-    s
-}
-
-/// Parse an exact-width binary `INIT` / `LUT_INIT` string (rightmost character
-/// is bit 0).
-pub fn parse_exact_bin_init(raw: &str, arity: usize) -> Option<u16> {
-    let width = 1usize << arity;
-    let s = raw.trim();
-    if s.len() != width || !s.bytes().all(|b| matches!(b, b'0' | b'1')) {
-        return None;
-    }
-    u16::from_str_radix(s, 2).ok()
-}
-
-/// Parse a flexible `INIT` / `LUT_INIT` string as emitted by Yosys/reference
-/// netlists: exact-width binary, `0x...`, or Verilog `W'h...` / `W'b...`.
-pub fn parse_flex_init(raw: &str, arity: usize) -> Option<u16> {
-    let width = 1usize << arity;
-    let s = raw.trim();
-    let (digits, radix) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        (hex, 16)
-    } else if let Some((w, rest)) = s.split_once('\'') {
-        if w.parse::<usize>().ok()? != width {
-            return None;
-        }
-        let (r, d) = rest.split_at_checked(1)?;
-        match r {
-            "h" | "H" => (d, 16),
-            "b" | "B" => (d, 2),
-            _ => return None,
-        }
-    } else if s.bytes().all(|b| matches!(b, b'0' | b'1')) {
-        if s.len() != width {
-            return None;
-        }
-        (s, 2)
-    } else {
-        (s, 16)
-    };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
-        return None;
-    }
-    let val = u16::from_str_radix(digits, radix).ok()?;
-    let mask = if width == 16 {
-        u16::MAX
-    } else {
-        (1u16 << width) - 1
-    };
-    (val & !mask == 0).then_some(val)
 }
 
 /// Return `true` iff the `arity`-input truth table `table` functionally

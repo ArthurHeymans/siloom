@@ -1,0 +1,204 @@
+//! `siloom gowin`: Gowin flow emitting `gowin_pack`-compatible PNR JSON.
+
+use crate::args::{OptArgs, RunArgs, SourceArgs};
+use crate::preflight::{Constraints, check_board};
+use crate::run::{self, ArchiveUse, Target};
+use clap::Args;
+use siloom_arch_gowin::{
+    GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter, GowinPacker,
+    apycula_archive_digest, promote_global_clocks,
+};
+use siloom_archive::fnv1a_bytes;
+use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver};
+use siloom_flow::FlowResult;
+use siloom_physdb::DeviceView;
+use siloom_verify::verify_gowin_pnr_json;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+const APYCULA_SUFFIX: &str = ".msgpack.xz";
+
+#[derive(Debug, Args)]
+pub(crate) struct GowinArgs {
+    /// Path to Gowin device DB (`.msgpack.xz` Apycula DB or `.gwdb`).
+    #[arg(long)]
+    db: String,
+    /// Exact Gowin part number.
+    #[arg(long, default_value = "GW1NR-LV9QN88PC6/I5")]
+    part: String,
+    /// Optional family code override (inferred from `.msgpack.xz` filename when omitted).
+    #[arg(long)]
+    family: Option<String>,
+    /// Path to `.cst` pin constraint file.
+    #[arg(long)]
+    cst: String,
+    /// Output `gowin_pack`-compatible PNR JSON path.
+    #[arg(long)]
+    pnr_json: String,
+    /// Auto-promote high-fanout clock nets onto dedicated `BUFG` global spines.
+    #[arg(long)]
+    auto_bufg: bool,
+    /// Release GW5A dual-purpose I2C pins as GPIO (`PINCFG.I2C`).
+    #[arg(long)]
+    i2c_as_gpio: bool,
+    /// Release GW5A dual-purpose SSPI pins as GPIO (`PINCFG.SSPI`).
+    #[arg(long)]
+    sspi_as_gpio: bool,
+    /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` instead of passthrough `LUT1`s.
+    #[arg(long)]
+    ff_d_from_sel: bool,
+    #[command(flatten)]
+    pub(crate) source: SourceArgs,
+    #[command(flatten)]
+    run: RunArgs,
+    #[command(flatten)]
+    pub(crate) opt: OptArgs,
+}
+
+/// Where the device database came from: parsed text or a `.slmar` cache.
+enum LoadedDevice {
+    Text(GowinDevice),
+    Archived(GowinArchivedDevice),
+}
+
+impl LoadedDevice {
+    fn db(&self) -> &dyn GowinDb {
+        match self {
+            Self::Text(d) => d,
+            Self::Archived(d) => d,
+        }
+    }
+
+    fn into_view(self) -> Arc<dyn DeviceView> {
+        match self {
+            Self::Text(d) => Arc::new(d),
+            Self::Archived(d) => Arc::new(d),
+        }
+    }
+}
+
+impl GowinArgs {
+    /// Family code: `--family`, else the Apycula DB file name, else `GW1N-9C`.
+    fn family_code(&self) -> FlowResult<String> {
+        let inferred = Path::new(&self.db)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(APYCULA_SUFFIX));
+        match (&self.family, inferred) {
+            (Some(explicit), Some(inferred)) if explicit != inferred => Err(format!(
+                "--family `{explicit}` conflicts with Apycula DB filename family `{inferred}`"
+            )
+            .into()),
+            (Some(explicit), _) => Ok(explicit.clone()),
+            (None, Some(inferred)) => Ok(inferred.to_owned()),
+            (None, None) => Ok("GW1N-9C".to_owned()),
+        }
+    }
+
+    /// Load the device from `--db`, going through the `--archive` cache if given.
+    fn load_device(&self) -> FlowResult<(LoadedDevice, ArchiveUse)> {
+        let is_apycula = self.db.ends_with(APYCULA_SUFFIX);
+        let family = self.family_code()?;
+        let raw = fs::read(&self.db)?;
+        let parse = || -> FlowResult<GowinDevice> {
+            Ok(if is_apycula {
+                GowinDevice::from_apycula_msgpack_xz(&raw, &family, &self.part, None)?
+            } else {
+                GowinDevice::from_gwdb(std::str::from_utf8(&raw)?)?
+            })
+        };
+        let Some(path) = self.run.archive.as_deref() else {
+            return Ok((LoadedDevice::Text(parse()?), ArchiveUse::TextOnly));
+        };
+        let digest = if is_apycula {
+            apycula_archive_digest(&raw, &family, &self.part)
+        } else {
+            fnv1a_bytes(&raw)
+        };
+        match GowinArchivedDevice::open(path, digest) {
+            Ok(dev) => Ok((LoadedDevice::Archived(dev), ArchiveUse::Hit)),
+            Err(reason) => {
+                eprintln!("siloom gowin: rebuilding archive `{path}` ({reason})");
+                let dev = GowinArchivedDevice::write_cache(&parse()?, digest, path)?;
+                Ok((LoadedDevice::Archived(dev), ArchiveUse::Rebuilt))
+            }
+        }
+    }
+}
+
+pub(crate) fn run(args: GowinArgs) -> FlowResult<()> {
+    args.source.validate()?;
+    if let Some(board) = &args.run.board {
+        check_board(board, &args.cst, Constraints::Cst, false)?;
+    }
+
+    let t0 = Instant::now();
+    let (loaded, archive_use) = args.load_device()?;
+    let device = loaded.db();
+    let view: &dyn DeviceView = device;
+    let t_db = t0.elapsed();
+
+    let frontend = gowin_frontend_options(Some(view));
+    let lib = frontend.lib.clone();
+    let mut netlist = run::load_design(&args.source, &args.opt, frontend)?;
+    if args.auto_bufg {
+        promote_global_clocks(device, &mut netlist)?;
+    }
+    let mut cst = GowinCst::parse(&fs::read_to_string(&args.cst)?)?;
+    cst.i2c_as_gpio = args.i2c_as_gpio;
+    cst.sspi_as_gpio = args.sspi_as_gpio;
+    cst.ff_d_from_sel = args.ff_d_from_sel;
+    let sdc = run::load_sdc(args.run.sdc.as_deref())?;
+
+    let arch = GowinArch::from_device(device);
+    let target = Target {
+        view,
+        arch: &arch,
+        lib: &lib,
+        packer: &GowinPacker { device, cst: &cst },
+        emitter: &GowinEmitter { device },
+    };
+    let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.pnr_json)?;
+    let meta = view.meta();
+    run::print_summary(
+        "gowin",
+        &format!(
+            "part={} pkg={} speed={}",
+            meta.part, meta.package, meta.speed_grade
+        ),
+        &format!("db_load={}ms", t_db.as_millis()),
+        &done,
+        archive_use,
+        t0,
+    );
+    let (packed, pr) = (&done.outcome.packed, &done.outcome.pr);
+    if args.run.report_timing > 0 {
+        crate::report::print_timing_paths(
+            "gowin",
+            view,
+            &arch,
+            packed,
+            pr,
+            &sdc,
+            args.run.report_timing,
+        )?;
+    }
+    if args.run.verify {
+        let resolver = gowin_wire_resolver(device, pr);
+        let verdict = verify_gowin_pnr_json(&netlist, &done.config, None, Some(&resolver));
+        crate::verify::report_verdict("gowin", &verdict)?;
+    }
+    if let Some(html_path) = &args.run.html_report {
+        crate::report::write_html_report(
+            html_path,
+            loaded.into_view(),
+            Arc::new(arch),
+            packed,
+            pr,
+            &sdc,
+        )?;
+    }
+    Ok(())
+}

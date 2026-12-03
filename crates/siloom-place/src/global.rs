@@ -48,18 +48,12 @@ impl SteeringNets {
                     .is_some_and(|(in_p, _)| nl.interner.resolve(n.users[0].port) == in_p);
             if !(2..=MAX_NET_PINS).contains(&pin_count)
                 || (n.is_clock && !is_clk_buf_feed)
-                || n.driver.as_ref().is_some_and(|p| {
-                    matches!(
-                        nl.interner.resolve(nl.cells[p.cell.0 as usize].kind),
-                        "VCC" | "GND"
-                    )
-                })
+                || n.driver
+                    .as_ref()
+                    .is_some_and(|p| matches!(nl.cell_kind(p.cell), "VCC" | "GND"))
                 || (!is_clk_buf_feed
                     && n.users.iter().any(|p| {
-                        arch.is_clock_port(
-                            nl.interner.resolve(nl.cells[p.cell.0 as usize].kind),
-                            nl.interner.resolve(p.port),
-                        )
+                        arch.is_clock_port(nl.cell_kind(p.cell), nl.interner.resolve(p.port))
                     }))
             {
                 continue;

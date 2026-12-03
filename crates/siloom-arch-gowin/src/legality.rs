@@ -5,7 +5,7 @@
 //! [`check_gowin_dsp_legality`] and incremental [`check_gowin_move_legality`] share
 //! the same per-tile validation core so they can never drift apart.
 
-use crate::pack::{net_driven_by, parse_int_param, port_net};
+use crate::pack::net_driven_by;
 use crate::{ALU0_Z, DSP_BASE_Z};
 use siloom_ir::{Cell, CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, TileBelIndex};
@@ -85,7 +85,7 @@ pub(crate) fn is_registered_dsp(cell: &Cell) -> bool {
     .any(|k| {
         cell.params
             .get(*k)
-            .and_then(|v| parse_int_param(v))
+            .and_then(|v| siloom_ir::param::parse_int(v))
             .unwrap_or(0)
             != 0
     })
@@ -115,7 +115,7 @@ fn check_single_tile(
             if (dsp_mask & dm) != 0 {
                 return Err(format!(
                     "overlapping DSP primitive `{}` ({kind}) on tile X{x}Y{y}",
-                    nl.cells[cid.0 as usize].hier_name
+                    nl.cells[cid].hier_name
                 ));
             }
             dsp_mask |= dm;
@@ -133,20 +133,20 @@ fn check_single_tile(
                 let local = (z - DSP_BASE_Z) % 32;
                 let pair = mac * 2 + (local / 4) as usize;
                 let sig = [
-                    port_net(nl, cid, "CLK0"),
-                    port_net(nl, cid, "CE0"),
-                    port_net(nl, cid, "RESET0"),
-                    port_net(nl, cid, "ASIGN"),
-                    port_net(nl, cid, "BSIGN"),
-                    port_net(nl, cid, "ASEL"),
-                    port_net(nl, cid, "BSEL"),
+                    nl.port_net(cid, "CLK0"),
+                    nl.port_net(cid, "CE0"),
+                    nl.port_net(cid, "RESET0"),
+                    nl.port_net(cid, "ASIGN"),
+                    nl.port_net(cid, "BSIGN"),
+                    nl.port_net(cid, "ASEL"),
+                    nl.port_net(cid, "BSEL"),
                 ];
                 if let Some(prev) = pair9_sig[pair]
                     && prev != sig
                 {
                     return Err(format!(
                         "paired MULT9X9 `{}` on tile X{x}Y{y} has incompatible CLK/CE/RESET/SIGN/SEL nets",
-                        nl.cells[cid.0 as usize].hier_name
+                        nl.cells[cid].hier_name
                     ));
                 }
                 pair9_sig[pair] = Some(sig);
@@ -158,7 +158,7 @@ fn check_single_tile(
                 if let Some(prev) = ram16_cell {
                     return Err(format!(
                         "multiple RAM16SDP4 cells (`{}` and `{}`) on tile X{x}Y{y}",
-                        nl.cells[prev.0 as usize].hier_name, nl.cells[cid.0 as usize].hier_name
+                        nl.cells[prev].hier_name, nl.cells[cid].hier_name
                     ));
                 }
                 ram16_cell = Some(cid);
@@ -180,9 +180,7 @@ fn check_single_tile(
                 let cls_idx = ((z / 2) / 2).min(2) as usize;
                 if cls_idx < 4 {
                     if let Some(prev_cid) = cls_dffs[cls_idx] {
-                        if dff_sig(nl, &nl.cells[prev_cid.0 as usize])
-                            != dff_sig(nl, &nl.cells[cid.0 as usize])
-                        {
+                        if dff_sig(nl, &nl.cells[prev_cid]) != dff_sig(nl, &nl.cells[cid]) {
                             return Err(format!(
                                 "incompatible DFFs in Gowin CLS X{x}Y{y}/CLS{cls_idx}"
                             ));
@@ -211,11 +209,11 @@ fn check_single_tile(
     {
         return Err(format!(
             "RAM16SDP4 `{}` cannot share logic tile X{x}Y{y} with LUT/DFF/ALU/MUX cells",
-            nl.cells[rc.0 as usize].hier_name
+            nl.cells[rc].hier_name
         ));
     }
 
-    let name = |c: CellId| nl.cells[c.0 as usize].hier_name.as_str();
+    let name = |c: CellId| nl.cells[c].hier_name.as_str();
     for i in 0..8 {
         let occ = slices[i];
         if let (Some(alu), Some(lut)) = (occ.alu, occ.lut) {
@@ -244,13 +242,13 @@ fn check_single_tile(
             }
         }
         if let Some(ff) = occ.ff {
-            let d = port_net(nl, ff, "D");
+            let d = nl.port_net(ff, "D");
             let (src, src_port) = match (occ.alu, occ.lut) {
                 (Some(alu), _) => (alu, "SUM"),
                 (None, Some(lut)) => (lut, "F"),
                 (None, None) => continue,
             };
-            if d.is_none() || d != port_net(nl, src, src_port) {
+            if d.is_none() || d != nl.port_net(src, src_port) {
                 return Err(format!(
                     "DFF `{}` at X{x}Y{y}/DFF{i} is not fed by `{}`.{src_port}",
                     name(ff),
@@ -273,7 +271,7 @@ fn check_alu_carry(
     if db.bel_kind(bid) != Some("ALU") {
         return Ok(());
     }
-    if let Some(cin) = port_net(nl, cid, "CIN")
+    if let Some(cin) = nl.port_net(cid, "CIN")
         && let Some(drv) = net_driven_by(nl, cin, "ALU", "COUT")
         && let Some(drv_bel) = bel_of(drv)
     {
@@ -281,13 +279,13 @@ fn check_alu_carry(
         if w_cin.is_none() || w_cin != db.bel_pin_wire(drv_bel, "COUT") {
             return Err(format!(
                 "ALU `{}` CIN is not on the dedicated carry wire of `{}`.COUT",
-                nl.cells[cid.0 as usize].hier_name, nl.cells[drv.0 as usize].hier_name
+                nl.cells[cid].hier_name, nl.cells[drv].hier_name
             ));
         }
     }
-    if let Some(cout) = port_net(nl, cid, "COUT") {
-        for u in &nl.nets[cout.0 as usize].users {
-            if nl.interner.resolve(nl.cells[u.cell.0 as usize].kind) == "ALU"
+    if let Some(cout) = nl.port_net(cid, "COUT") {
+        for u in &nl.nets[cout].users {
+            if nl.cell_kind(u.cell) == "ALU"
                 && nl.interner.resolve(u.port) == "CIN"
                 && let Some(u_bel) = bel_of(u.cell)
             {

@@ -1,0 +1,159 @@
+//! Per-architecture configuration that combines architecture crates with the
+//! vendor-neutral frontend and verifier.
+
+use siloom_arch_gowin::{
+    GowinDb, gowin_explicit_io_pad_ports, gowin_primitive_stub_list, gowin_tech_library,
+};
+use siloom_arch_ice40::{ice40_primitive_stub_list, ice40_tech_library};
+use siloom_frontend::{FrontendOptions, TargetCapabilities};
+use siloom_ir::{NetId, Netlist, PortDir, Signal};
+use siloom_physdb::{BelId, DeviceView, PackedDesign, PlacedRouted};
+use siloom_synth::generic::GenericDff;
+use siloom_verify::{BoundaryMap, MapWireResolver};
+use std::collections::BTreeMap;
+
+fn owned_stubs(stubs: &[(&str, &str)]) -> Vec<(String, String)> {
+    stubs
+        .iter()
+        .map(|&(name, src)| (name.to_owned(), src.to_owned()))
+        .collect()
+}
+
+/// Frontend options used by `siloom ice40 --sv`: iCE40 tech library, carry
+/// chains, and `SB_*` primitive stubs.
+pub fn ice40_frontend_options() -> FrontendOptions {
+    FrontendOptions {
+        lib: ice40_tech_library(),
+        single_unit: true,
+        target: TargetCapabilities {
+            alu_carry_chains: true,
+            ..TargetCapabilities::default()
+        },
+        black_box_stubs: owned_stubs(ice40_primitive_stub_list()),
+        ..FrontendOptions::default()
+    }
+}
+
+/// Frontend options used by `siloom gowin --sv`: Gowin tech library, explicit
+/// IO buffers, all target-assisted lowering, and Gowin primitive stubs.
+///
+/// With `device`, DSP and `RAM16SDP4` inference is limited to the hard blocks
+/// that device has; with `None`, it is unlimited.
+pub fn gowin_frontend_options(device: Option<&dyn DeviceView>) -> FrontendOptions {
+    let bel_count = |kind: &str| {
+        device.map_or(usize::MAX, |view| {
+            (0..view.num_bels())
+                .filter(|&i| view.bel_kind(BelId(i as u32)) == Some(kind))
+                .count()
+        })
+    };
+    FrontendOptions {
+        lib: gowin_tech_library(),
+        single_unit: true,
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        iobuf_kind: Some("IOBUF".into()),
+        blast_memories_up_to: 256,
+        target: TargetCapabilities {
+            max_dsp_mult9x9: bel_count("MULT9X9"),
+            max_dsp_mult18x18: bel_count("MULT18X18"),
+            infer_ram16: bel_count("RAM16SDP4") > 0,
+            ..TargetCapabilities::all()
+        },
+        black_box_stubs: owned_stubs(gowin_primitive_stub_list()),
+        explicit_io_pad_ports: gowin_explicit_io_pad_ports(),
+        ..FrontendOptions::default()
+    }
+}
+
+/// Wire/PIP tables for full `ROUTING` verification of Gowin PNR JSON, taken
+/// from `device` for the BELs and PIPs used by `pr`. Gowin's dedicated
+/// constant roots are the wires named `*/VSS` (GND) and `*/VCC`.
+pub fn gowin_wire_resolver(device: &dyn GowinDb, pr: &PlacedRouted) -> MapWireResolver {
+    let mut resolver = MapWireResolver::default();
+    let note_const = |resolver: &mut MapWireResolver, wire: &str| {
+        if wire.ends_with("/VSS") {
+            resolver.add_const_wire(wire, false);
+        } else if wire.ends_with("/VCC") {
+            resolver.add_const_wire(wire, true);
+        }
+    };
+    for &bel in pr.cell_to_bel.values() {
+        let Some(t) = device.bel_coord(bel) else {
+            continue;
+        };
+        let bel_full = format!("X{}Y{}/{}", t.x, t.y, device.bel_name(bel));
+        for (pin_name, wire) in device.bel_pins(bel) {
+            let wire = device.wire_name(wire);
+            note_const(&mut resolver, &wire);
+            resolver.add_bel_pin(&bel_full, pin_name, &wire);
+        }
+    }
+    for &pip in pr.net_pips.values().flatten() {
+        if let (Some(src), Some(dst)) = (device.pip_src(pip), device.pip_dst(pip)) {
+            let (src, dst) = (device.wire_name(src), device.wire_name(dst));
+            note_const(&mut resolver, &src);
+            note_const(&mut resolver, &dst);
+            resolver.add_pip(&device.pip_name(pip), &src, &dst);
+        }
+    }
+    resolver
+}
+
+/// Register-correspondence hint for iCE40 `.asc` verification: maps each
+/// flip-flop of `reference` (the netlist handed to the packer) to the
+/// `(x, y, z)` logic cell that implements it.
+///
+/// Flip-flops are matched through their `Q` net, which the packer keeps:
+/// a registered `ICESTORM_LC` drives the absorbed flip-flop's `Q` net on
+/// `O`. (Its name cannot be used: an LC that also holds a carry is named
+/// after the carry cell.) The map is only a hint; a wrong entry makes
+/// verification fail, never pass.
+pub fn ice40_boundary_map(
+    reference: &Netlist,
+    packed: &PackedDesign,
+    pr: &PlacedRouted,
+    view: &dyn DeviceView,
+) -> BoundaryMap {
+    let output_net = |nl: &Netlist, cell: &siloom_ir::Cell, port: &str| {
+        cell.ports.iter().find_map(|p| match p.signal {
+            Signal::Net(n) if p.dir == PortDir::Output && nl.interner.resolve(p.port) == port => {
+                Some(n)
+            }
+            _ => None,
+        })
+    };
+    let flop_by_q: BTreeMap<NetId, &str> = reference
+        .cells
+        .iter()
+        .filter(|c| {
+            let kind = reference.interner.resolve(c.kind);
+            kind.starts_with("SB_DFF") || GenericDff::parse(kind).is_some()
+        })
+        .filter_map(|c| Some((output_net(reference, c, "Q")?, c.hier_name.as_str())))
+        .collect();
+
+    let nl = &packed.netlist;
+    let mut map = BoundaryMap::new();
+    for lc in nl.cells_of_kind("ICESTORM_LC") {
+        if !siloom_ir::param::get_flag(&lc.params, "DFF_ENABLE") {
+            continue;
+        }
+        let Some(q) = output_net(nl, lc, "O") else {
+            continue;
+        };
+        let Some(&flop) = flop_by_q.get(&q) else {
+            continue;
+        };
+        // The packer keeps net identities; double-check by name.
+        if reference.nets.get(q.0 as usize).map(|n| &n.hier_name) != Some(&nl.nets[q].hier_name) {
+            continue;
+        }
+        if let Some(&bel) = pr.cell_to_bel.get(&lc.id)
+            && let (Some(coord), Some(z)) = (view.bel_coord(bel), view.bel_z(bel))
+            && let Ok(z) = u8::try_from(z)
+        {
+            map.insert(flop, (coord.x, coord.y, z));
+        }
+    }
+    map
+}

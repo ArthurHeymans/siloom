@@ -98,8 +98,9 @@ pub struct FastRouterGraph<'a> {
 
 /// Storage-neutral device query API.
 ///
-/// Both the flat Gate-0 [`ChipDb`] and future tile-deduplicated `rkyv` archives
-/// implement this trait without leaking owned `Vec` layouts downstream.
+/// Implemented by the in-memory [`ChipDb`], the zero-copy `rkyv` archive in
+/// `siloom-archive`, and the architecture crates' device databases, so
+/// placement, routing and STA never see a concrete storage layout.
 pub trait DeviceView: Send + Sync {
     fn meta(&self) -> &DeviceMeta;
     fn num_bels(&self) -> usize;
@@ -225,7 +226,7 @@ impl DeviceView for ChipDb {
 
 impl ChipDb {
     /// Build a deterministic `width x height` synthetic FPGA grid with 8
-    /// routing tracks per tile for Gate-0 tests & parallel crate development.
+    /// routing tracks per tile, for tests, benches and `siloom mock`.
     pub fn mock_grid(width: u16, height: u16) -> Self {
         let mut db = ChipDb {
             meta: DeviceMeta {
@@ -513,6 +514,7 @@ pub trait Arch: Send + Sync {
     }
     /// Whether the connection `(drv_kind -> sink_kind.sink_port)` traverses a
     /// dedicated zero-fabric-hop intra-slice/carry wire for placement timing estimation.
+    /// The default treats the generic `ALU` carry input (`CIN`) as dedicated.
     fn is_dedicated_wire(
         &self,
         _drv_kind: Option<&str>,
@@ -523,6 +525,7 @@ pub trait Arch: Send + Sync {
     }
     /// If `bel_kind` is a representative interior logic BEL suitable for calibrating
     /// [`DelayTable`], return the output pin name whose wire enters the fabric switchbox.
+    /// The default accepts generic `LUT*` BELs with output `F` (as on [`ChipDb::mock_grid`]).
     fn delay_seed_pin(&self, bel_kind: &str) -> Option<&'static str> {
         matches!(bel_kind, "LUT4" | "LUT" | "LUT1" | "LUT2" | "LUT3").then_some("F")
     }
@@ -652,6 +655,51 @@ impl PackedDesign {
 pub struct PlacedRouted {
     pub cell_to_bel: BTreeMap<CellId, BelId>,
     pub net_pips: BTreeMap<NetId, Vec<PipId>>,
+}
+
+impl PlacedRouted {
+    /// Total number of routing PIPs used by all nets.
+    pub fn total_pips(&self) -> usize {
+        self.net_pips.values().map(Vec::len).sum()
+    }
+
+    /// Half-perimeter wirelength of the current placement (see [`hpwl`]).
+    pub fn hpwl(&self, db: &dyn DeviceView, netlist: &Netlist) -> u64 {
+        hpwl(db, netlist, |cell| self.cell_to_bel.get(&cell).copied())
+    }
+}
+
+/// Total half-perimeter wirelength (HPWL) over all nets with at least two
+/// placed pins, using `bel_of` to look up each cell's BEL.
+pub fn hpwl(
+    db: &dyn DeviceView,
+    netlist: &Netlist,
+    bel_of: impl Fn(CellId) -> Option<BelId>,
+) -> u64 {
+    netlist
+        .nets
+        .iter()
+        .map(|net| {
+            let mut min_x = u16::MAX;
+            let mut max_x = 0u16;
+            let mut min_y = u16::MAX;
+            let mut max_y = 0u16;
+            let mut count = 0usize;
+            let pins = net.driver.iter().chain(&net.users);
+            for c in pins.filter_map(|p| bel_of(p.cell).and_then(|b| db.bel_coord(b))) {
+                min_x = min_x.min(c.x);
+                max_x = max_x.max(c.x);
+                min_y = min_y.min(c.y);
+                max_y = max_y.max(c.y);
+                count += 1;
+            }
+            if count >= 2 {
+                u64::from(max_x - min_x) + u64::from(max_y - min_y)
+            } else {
+                0
+            }
+        })
+        .sum()
 }
 
 #[derive(Debug, Error)]
@@ -937,18 +985,10 @@ impl DelayTable {
     }
 
     /// Calibrate a `(dx, dy)` delay table from `db` via one bounded Dijkstra
-    /// from an interior logic BEL output pin (~5–15 ms on a 25k-LUT FPGA).
-    pub fn build(db: &dyn DeviceView) -> Self {
-        Self::build_with(db, None, 8)
-    }
-
-    /// Calibrate a `(dx, dy)` delay table using `arch`'s logic-BEL seed pin and
-    /// maximum fabric PIP span.
-    pub fn build_for_arch(db: &dyn DeviceView, arch: &dyn Arch) -> Self {
-        Self::build_with(db, Some(arch), u32::from(arch.max_fabric_pip_span().max(1)))
-    }
-
-    fn build_with(db: &dyn DeviceView, arch: Option<&dyn Arch>, fabric_max_hop: u32) -> Self {
+    /// from an interior logic BEL output pin (~5–15 ms on a 25k-LUT FPGA),
+    /// using `arch`'s [`Arch::delay_seed_pin`] and maximum fabric PIP span.
+    pub fn build(db: &dyn DeviceView, arch: &dyn Arch) -> Self {
+        let fabric_max_hop = u32::from(arch.max_fabric_pip_span().max(1));
         const MAX_SPAN: usize = 48;
         const MAX_DIST_PS: i32 = 20_000;
 
@@ -962,37 +1002,11 @@ impl DelayTable {
             let Some(kind) = db.bel_kind(bel) else {
                 continue;
             };
-            let w = if let Some(a) = arch {
-                let Some(pin) = a.delay_seed_pin(kind) else {
-                    continue;
-                };
-                match db.bel_pin_wire(bel, pin) {
-                    Some(w) => w,
-                    None => continue,
-                }
-            } else {
-                if !matches!(
-                    kind,
-                    "LUT4"
-                        | "LUT6"
-                        | "LUT"
-                        | "LUT1"
-                        | "LUT2"
-                        | "LUT3"
-                        | "ICESTORM_LC"
-                        | "TRELLIS_SLICE"
-                ) {
-                    continue;
-                }
-                match db
-                    .bel_pin_wire(bel, "F")
-                    .or_else(|| db.bel_pin_wire(bel, "O"))
-                    .or_else(|| db.bel_pin_wire(bel, "O6"))
-                    .or_else(|| db.bel_pin_wire(bel, "F0"))
-                {
-                    Some(w) => w,
-                    None => continue,
-                }
+            let Some(w) = arch
+                .delay_seed_pin(kind)
+                .and_then(|pin| db.bel_pin_wire(bel, pin))
+            else {
+                continue;
             };
             let Some(coord) = db.bel_coord(bel) else {
                 continue;
@@ -1036,21 +1050,7 @@ impl DelayTable {
             let Some(kind) = db.bel_kind(bel) else {
                 continue;
             };
-            let is_logic = if let Some(a) = arch {
-                a.delay_seed_pin(kind).is_some()
-            } else {
-                matches!(
-                    kind,
-                    "LUT4"
-                        | "LUT6"
-                        | "LUT"
-                        | "LUT1"
-                        | "LUT2"
-                        | "LUT3"
-                        | "ICESTORM_LC"
-                        | "TRELLIS_SLICE"
-                )
-            };
+            let is_logic = arch.delay_seed_pin(kind).is_some();
             if !is_logic {
                 continue;
             }
@@ -1312,7 +1312,7 @@ mod tests {
     #[test]
     fn delay_table_calibrates_monotonically_on_mock_grid() {
         let db = ChipDb::mock_grid(6, 6);
-        let dt = DelayTable::build(&db);
+        let dt = DelayTable::build(&db, &MockArch);
         assert!(dt.is_calibrated());
         assert_eq!(dt.lookahead_delay_ps(0, 0), 0);
         let d1 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 3, y: 2 });

@@ -93,7 +93,7 @@ impl AnalyticalPlacer {
         net_weights: &BTreeMap<NetId, u32>,
         clock_periods: &BTreeMap<NetId, i32>,
     ) -> Result<PhysState, PlaceError> {
-        let delay_table = DelayTable::build_for_arch(db, arch);
+        let delay_table = DelayTable::build(db, arch);
         self.place_with_options_and_delay(
             db,
             arch,
@@ -173,7 +173,7 @@ impl AnalyticalPlacer {
         sink_crits: &BTreeMap<(CellId, String), u32>,
         clock_periods: &BTreeMap<NetId, i32>,
     ) -> Result<PhysState, PlaceError> {
-        let delay_table = DelayTable::build_for_arch(db, arch);
+        let delay_table = DelayTable::build(db, arch);
         self.refine_timing_with_delay(
             db,
             arch,
@@ -265,7 +265,7 @@ pub fn placement_net_criticality_with_clocks(
     let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
         .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
         .collect();
-    let delay_table = DelayTable::build_for_arch(db, arch);
+    let delay_table = DelayTable::build(db, arch);
     timing::PlacementTiming::with_clock_periods_and_delay(
         arch,
         &packed.netlist,
@@ -289,7 +289,7 @@ pub fn placement_sink_criticality_with_clocks(
     BTreeMap<NetId, u32>,
     BTreeMap<(siloom_ir::CellId, String), u32>,
 ) {
-    let delay_table = DelayTable::build_for_arch(db, arch);
+    let delay_table = DelayTable::build(db, arch);
     placement_sink_criticality_with_clocks_and_delay(
         db,
         arch,

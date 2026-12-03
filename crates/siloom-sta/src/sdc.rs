@@ -99,8 +99,6 @@ pub struct PathException {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdcConstraints {
     pub clocks: BTreeMap<String, ClockConstraint>,
-    pub input_delays_ps: BTreeMap<String, DelayPair>,
-    pub output_delays_ps: BTreeMap<String, DelayPair>,
     #[serde(default)]
     pub clock_target_kinds: BTreeMap<String, TargetKind>,
     #[serde(default)]
@@ -748,10 +746,10 @@ impl SdcConstraints {
         let set_min = flag_min || !flag_max;
         let set_max = flag_max || !flag_min;
 
-        let (delays_map, entries_vec) = if is_input {
-            (&mut self.input_delays_ps, &mut self.input_delay_entries)
+        let entries_vec = if is_input {
+            &mut self.input_delay_entries
         } else {
-            (&mut self.output_delays_ps, &mut self.output_delay_entries)
+            &mut self.output_delay_entries
         };
 
         for tgt in tgts {
@@ -763,20 +761,13 @@ impl SdcConstraints {
                 pair.max = DelayPs(val);
             }
             entries_vec.push(IoDelayEntry {
-                target: tgt.clone(),
+                target: tgt,
                 target_kind: tgt_kind,
                 clock: clk.clone(),
                 delay: pair,
                 has_min: set_min,
                 has_max: set_max,
             });
-            let map_entry = delays_map.entry(tgt).or_default();
-            if set_min {
-                map_entry.min = DelayPs(val);
-            }
-            if set_max {
-                map_entry.max = DelayPs(val);
-            }
         }
         Ok(())
     }

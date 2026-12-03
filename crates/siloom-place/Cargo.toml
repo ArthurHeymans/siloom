@@ -13,6 +13,9 @@ siloom-physdb.workspace = true
 [lints]
 workspace = true
 
+[dev-dependencies]
+siloom-testkit.workspace = true
+
 [[bench]]
 name = "placer_hotloop"
 harness = false

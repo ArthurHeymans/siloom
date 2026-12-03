@@ -1,11 +1,13 @@
 //! Gowin primitive semantics and pre-PnR reference netlist lowering
-//! (`LUT1..4`, `DFF*`, `ALU`, `MUX2_LUT5..8`, `IBUF`, `OBUF`, `VCC`, `GND`, `GSR`).
+//! (`LUT1..4`, `DFF*`, `ALU`, `MUX2_LUT5..8`, `IBUF`, `OBUF`, `VCC`, `GND`, `GSR`,
+//! and `SDPB`/`SDPX9B` block RAM as an opaque `CANON_BOX`).
 
+use super::bsram::{PinConn, is_sdp_kind, sdp_box_params, sdp_box_pins};
 use crate::canon::{
     CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig, lut_depends_on,
-    parse_exact_bin_init, parse_flex_init,
 };
 use rustc_hash::FxHashMap;
+use siloom_ir::param::{parse_exact_lut_init, parse_lut_init};
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 use std::collections::BTreeMap;
 
@@ -153,13 +155,8 @@ pub fn lower_gowin_alu(
         .unwrap_or("0")
         .trim();
 
-    let parse_mode_num = |s: &str| -> Option<u32> {
-        if s.len() > 1 && s.bytes().all(|b| matches!(b, b'0' | b'1')) {
-            u32::from_str_radix(s, 2).ok()
-        } else {
-            s.parse::<u32>().ok()
-        }
-    };
+    let parse_mode_num =
+        |s: &str| siloom_ir::param::parse_int(s).and_then(|v| u32::try_from(v).ok());
 
     // `gowin_pack` gives `RAW_ALU_LUT` in attributes precedence over parameters.
     let raw_lut_opt = attrs
@@ -307,9 +304,9 @@ pub fn emit_gowin_lut(
     out_net: NetId,
 ) -> Result<(), VerifyError> {
     let table = if strict_binary_init {
-        parse_exact_bin_init(raw_init, arity)
+        parse_exact_lut_init(raw_init, arity)
     } else {
-        parse_flex_init(raw_init, arity)
+        parse_lut_init(raw_init, arity)
     }
     .ok_or_else(|| {
         VerifyError::Decode(format!(
@@ -605,6 +602,31 @@ pub fn lower_gowin_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                 sync_priority: SyncPriority::SrOverridesCe,
                 init_val,
             })?;
+            continue;
+        }
+        if is_sdp_kind(kind) {
+            let params =
+                sdp_box_params(&cell.hier_name, kind, kind == "SDPX9B", false, &cell.params)?;
+            let width: u32 = params["BIT_WIDTH_1"]
+                .parse()
+                .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;
+            let mut pins = Vec::with_capacity(cell.ports.len());
+            for p in &cell.ports {
+                let conn = match p.dir {
+                    PortDir::Output => PinConn::Out(map_out(p.signal, &cell.hier_name)?),
+                    PortDir::Input => PinConn::In(map_sig(p.signal)?),
+                    PortDir::Inout => {
+                        return Err(VerifyError::Unsupported(format!(
+                            "{kind} `{}` has inout pin `{}`",
+                            cell.hier_name,
+                            reference.interner.resolve(p.port)
+                        )));
+                    }
+                };
+                pins.push((reference.interner.resolve(p.port).to_owned(), conn));
+            }
+            let (inputs, outputs) = sdp_box_pins(&cell.hier_name, width, false, pins)?;
+            builder.add_box(cell.hier_name.clone(), params, &inputs, &outputs)?;
             continue;
         }
         return Err(VerifyError::Unsupported(format!(

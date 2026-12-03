@@ -5,6 +5,12 @@
 //! bit-blasts the resulting word-level netlist into a technology-mapped [`siloom_ir::Netlist`]
 //! targeting any [`siloom_synth::TechLibrary`] (ready for [`siloom_synth::AigLutMapper`] and
 //! [`siloom_synth::ConeEquivOracle`]).
+//!
+//! The output uses the generic cell set documented in [`siloom_synth::generic`]
+//! (LUTs, `DFF*`, `ALU`, IO buffers), which every packer accepts. The optional
+//! [`TargetCapabilities`] block-RAM, distributed-RAM and DSP inference passes
+//! emit Gowin hard-block primitives directly and are only meant for the Gowin
+//! flow; other targets get those memories and multipliers as logic.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 mod bsram;
@@ -15,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
 use siloom_synth::TechLibrary;
+use siloom_synth::generic::{DffReset, GenericDff};
 use svlang::netlist::{
     Edge, LowerConfig, LowerOutcome, NetOp, Netlist as SvNetlist, ValueId, ValueKind,
 };
@@ -38,17 +45,23 @@ pub enum FrontendError {
 }
 
 /// Target-architecture lowering capabilities opted into by the caller.
+///
+/// `alu_carry_chains` and `extended_dffs` only use generic cells (see
+/// [`siloom_synth::generic`]); `infer_block_ram`, `infer_ram16` and the DSP
+/// budgets emit Gowin primitives (`SDPB`/`SDPX9B`, `RAM16SDP4`,
+/// `MULT9X9`/`MULT18X18`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TargetCapabilities {
     /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry chains.
     pub alu_carry_chains: bool,
-    /// Emit extended flip-flop primitives (`DFFN`/`DFFC`/`DFFP`/`DFFE`/`DFFR`/`DFFS`…).
+    /// Emit the full generic flip-flop set (negative edge, clock enable,
+    /// synchronous and asynchronous reset/set; see [`siloom_synth::generic::GenericDff`]).
     pub extended_dffs: bool,
-    /// Infer synchronous 18Kbit SDP block RAMs (`SDPB`/`SDPX9B`) before memory blasting.
+    /// Infer Gowin synchronous 18Kbit SDP block RAMs (`SDPB`/`SDPX9B`) before memory blasting.
     pub infer_block_ram: bool,
-    /// Maximum number of `MULT9X9` DSP blocks to infer (`0` disables `MULT9X9`).
+    /// Maximum number of Gowin `MULT9X9` DSP blocks to infer (`0` disables `MULT9X9`).
     pub max_dsp_mult9x9: usize,
-    /// Maximum number of `MULT18X18` DSP blocks to infer (`0` disables `MULT18X18`).
+    /// Maximum number of Gowin `MULT18X18` DSP blocks to infer (`0` disables `MULT18X18`).
     pub max_dsp_mult18x18: usize,
     /// Infer Gowin `RAM16SDP4` distributed SSRAMs for small (`4..=16`-deep) memories.
     pub infer_ram16: bool,
@@ -337,10 +350,6 @@ fn collect_bb_input_roots(
     roots
 }
 
-/// Bit-blast a word-level [`svlang::Netlist`] into a technology-mapped [`siloom_ir::Netlist`].
-pub fn lower_sv_netlist(sv: &SvNetlist, opts: &FrontendOptions) -> Result<Netlist, FrontendError> {
-    lower_sv_netlist_with_elab(sv, None, &[], opts)
-}
 /// Format an elaborated `svlang` parameter [`CVal`] as either a printable ASCII
 /// string (matching Verilog string literals like `"27"`, `"false"`, `"0000"`) or
 /// a binary bit-string (matching Yosys/Gowin parameter encoding).
@@ -543,7 +552,7 @@ fn lower_sv_netlist_with_elab(
                         if matches!(inst.definition.as_str(), "rPLL" | "PLLVR" | "PLLA")
                             && sym.name.starts_with("CLKOUT")
                         {
-                            b.nl.nets[nid.0 as usize].is_clock = true;
+                            b.nl.nets[nid].is_clock = true;
                         }
                         nets.push(Signal::Net(nid));
                     }
@@ -880,7 +889,7 @@ fn lower_sv_netlist_with_elab(
         let clk_spec = st.clock.expect("validated above");
         let clk_sig = val_bits[clk_spec.signal.0 as usize][0];
         if let Signal::Net(cn) = clk_sig {
-            b.nl.nets[cn.0 as usize].is_clock = true;
+            b.nl.nets[cn].is_clock = true;
         }
         let negedge = clk_spec.edge == Edge::Negedge;
         let ctrl = dff_ctrls[si].as_ref();
@@ -1044,17 +1053,17 @@ fn lower_sv_netlist_with_elab(
                         )));
                     }
                 };
-                let (kind, rst_port) = match (negedge, is_one, bit_ce_opt.is_some()) {
-                    (false, false, false) => ("DFFC", "CLEAR"),
-                    (false, false, true) => ("DFFCE", "CLEAR"),
-                    (false, true, false) => ("DFFP", "PRESET"),
-                    (false, true, true) => ("DFFPE", "PRESET"),
-                    (true, false, false) => ("DFFNC", "CLEAR"),
-                    (true, false, true) => ("DFFNCE", "CLEAR"),
-                    (true, true, false) => ("DFFNP", "PRESET"),
-                    (true, true, true) => ("DFFNPE", "PRESET"),
+                let dff = GenericDff {
+                    negedge,
+                    enable: bit_ce_opt.is_some(),
+                    reset: if is_one {
+                        DffReset::AsyncPreset
+                    } else {
+                        DffReset::AsyncClear
+                    },
                 };
-                let cid = b.nl.add_cell(&cell_name, kind);
+                let rst_port = dff.reset.port().expect("async reset has a port");
+                let cid = b.nl.add_cell(&cell_name, dff.kind());
                 let d_net = b.ensure_net(d_sig)?;
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
@@ -1065,17 +1074,17 @@ fn lower_sv_netlist_with_elab(
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
             } else if let Some((rst_sig, cv)) = sync_rst {
                 let is_one = cv.bit_state(i as u32) == BitState::One;
-                let (kind, rst_port) = match (negedge, is_one, bit_ce_opt.is_some()) {
-                    (false, false, false) => ("DFFR", "RESET"),
-                    (false, false, true) => ("DFFRE", "RESET"),
-                    (false, true, false) => ("DFFS", "SET"),
-                    (false, true, true) => ("DFFSE", "SET"),
-                    (true, false, false) => ("DFFNR", "RESET"),
-                    (true, false, true) => ("DFFNRE", "RESET"),
-                    (true, true, false) => ("DFFNS", "SET"),
-                    (true, true, true) => ("DFFNSE", "SET"),
+                let dff = GenericDff {
+                    negedge,
+                    enable: bit_ce_opt.is_some(),
+                    reset: if is_one {
+                        DffReset::SyncSet
+                    } else {
+                        DffReset::SyncReset
+                    },
                 };
-                let cid = b.nl.add_cell(&cell_name, kind);
+                let rst_port = dff.reset.port().expect("sync reset has a port");
+                let cid = b.nl.add_cell(&cell_name, dff.kind());
                 let d_net = b.ensure_net(d_sig)?;
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
@@ -1085,8 +1094,12 @@ fn lower_sv_netlist_with_elab(
                 }
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
             } else if let Some(ce_sig) = bit_ce_opt {
-                let kind = if negedge { "DFFNE" } else { "DFFE" };
-                let cid = b.nl.add_cell(&cell_name, kind);
+                let dff = GenericDff {
+                    negedge,
+                    enable: true,
+                    reset: DffReset::None,
+                };
+                let cid = b.nl.add_cell(&cell_name, dff.kind());
                 let d_net = b.ensure_net(d_sig)?;
                 b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
                 b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
@@ -1110,7 +1123,7 @@ fn lower_sv_netlist_with_elab(
             let cid = b.nl.add_cell(inst.path.clone(), &inst.definition);
             for (pname, cval_opt) in &inst.params {
                 if let Some(cv) = cval_opt {
-                    b.nl.cells[cid.0 as usize]
+                    b.nl.cells[cid]
                         .params
                         .insert(pname.clone(), format_sv_param(cv));
                 }
@@ -1148,7 +1161,7 @@ fn lower_sv_netlist_with_elab(
         let write_sigs = plan.write.map(|wp| {
             let wr_clk = val_bits[wp.wr_clk.0 as usize][0];
             if let Signal::Net(cn) = wr_clk {
-                b.nl.nets[cn.0 as usize].is_clock = true;
+                b.nl.nets[cn].is_clock = true;
             }
             (
                 wr_clk,
@@ -1160,7 +1173,7 @@ fn lower_sv_netlist_with_elab(
         for (ri, rp) in plan.reads.iter().enumerate() {
             let rd_clk = val_bits[rp.rd_clk.0 as usize][0];
             if let Signal::Net(cn) = rd_clk {
-                b.nl.nets[cn.0 as usize].is_clock = true;
+                b.nl.nets[cn].is_clock = true;
             }
             let rd_en = match rp.rd_en {
                 None => Signal::Const(ConstBit::One),
@@ -1181,7 +1194,7 @@ fn lower_sv_netlist_with_elab(
                 };
                 let cid = b.nl.add_cell(cname, slice.prim_kind);
                 {
-                    let params = &mut b.nl.cells[cid.0 as usize].params;
+                    let params = &mut b.nl.cells[cid].params;
                     params.insert("BIT_WIDTH_0".into(), slice.bit_width.to_string());
                     params.insert("BIT_WIDTH_1".into(), slice.bit_width.to_string());
                     params.insert("READ_MODE".into(), "0".into());
@@ -1306,7 +1319,7 @@ fn lower_sv_netlist_with_elab(
         let mem = &sv.memories[plan.mem_id.0 as usize];
         let wr_clk = val_bits[plan.write.wr_clk.0 as usize][0];
         if let Signal::Net(cn) = wr_clk {
-            b.nl.nets[cn.0 as usize].is_clock = true;
+            b.nl.nets[cn].is_clock = true;
         }
         let wr_en = val_bits[plan.write.wr_en.0 as usize][0];
         let wr_addr = &val_bits[plan.write.wr_addr.0 as usize];
@@ -1330,7 +1343,7 @@ fn lower_sv_netlist_with_elab(
                 };
                 let cid = b.nl.add_cell(cname, "RAM16SDP4");
                 {
-                    let params = &mut b.nl.cells[cid.0 as usize].params;
+                    let params = &mut b.nl.cells[cid].params;
                     let mut init_rows = [[b'0'; 16]; 4];
                     if plan.has_init {
                         for &(word_idx, ref cval) in &mem.init {
@@ -1521,19 +1534,17 @@ fn unwrap_explicit_io_wrappers(
                 continue;
             }
             if is_input {
-                let Some(drv) = nl.nets[cur_net.0 as usize].driver.as_ref() else {
+                let Some(drv) = nl.nets[cur_net].driver.as_ref() else {
                     continue;
                 };
-                if nl.nets[cur_net.0 as usize].users.len() != 1 {
+                if nl.nets[cur_net].users.len() != 1 {
                     continue;
                 }
                 let w_cid = drv.cell;
-                if nl.interner.resolve(nl.cells[w_cid.0 as usize].kind) != ibuf_kind
-                    || nl.interner.resolve(drv.port) != "O"
-                {
+                if nl.cell_kind(w_cid) != ibuf_kind || nl.interner.resolve(drv.port) != "O" {
                     continue;
                 }
-                let pad_net = nl.cells[w_cid.0 as usize]
+                let pad_net = nl.cells[w_cid]
                     .ports
                     .iter()
                     .find(|p| nl.interner.resolve(p.port) == "I")
@@ -1543,23 +1554,21 @@ fn unwrap_explicit_io_wrappers(
                     });
                 if let Some(pad_net) = pad_net
                     && top_port_nets.contains(&pad_net)
-                    && nl.nets[pad_net.0 as usize].driver.is_none()
-                    && nl.nets[pad_net.0 as usize].users.len() == 1
+                    && nl.nets[pad_net].driver.is_none()
+                    && nl.nets[pad_net].users.len() == 1
                 {
                     rewires.push((cid, port_name.to_owned(), w_cid, pad_net, true));
                 }
             } else {
-                let users = &nl.nets[cur_net.0 as usize].users;
+                let users = &nl.nets[cur_net].users;
                 if users.len() != 1 {
                     continue;
                 }
                 let w_cid = users[0].cell;
-                if nl.interner.resolve(nl.cells[w_cid.0 as usize].kind) != obuf_kind
-                    || nl.interner.resolve(users[0].port) != "I"
-                {
+                if nl.cell_kind(w_cid) != obuf_kind || nl.interner.resolve(users[0].port) != "I" {
                     continue;
                 }
-                let pad_net = nl.cells[w_cid.0 as usize]
+                let pad_net = nl.cells[w_cid]
                     .ports
                     .iter()
                     .find(|p| nl.interner.resolve(p.port) == "O")
@@ -1569,8 +1578,8 @@ fn unwrap_explicit_io_wrappers(
                     });
                 if let Some(pad_net) = pad_net
                     && top_port_nets.contains(&pad_net)
-                    && nl.nets[pad_net.0 as usize].users.is_empty()
-                    && nl.nets[pad_net.0 as usize]
+                    && nl.nets[pad_net].users.is_empty()
+                    && nl.nets[pad_net]
                         .driver
                         .as_ref()
                         .is_some_and(|d| d.cell == w_cid)
@@ -1588,7 +1597,7 @@ fn unwrap_explicit_io_wrappers(
     for (cid, port_name, w_cid, pad_net, is_input) in rewires {
         removed_wrappers.insert(w_cid);
         let p_sym = nl.interner.intern(&port_name);
-        let old_net = nl.cells[cid.0 as usize]
+        let old_net = nl.cells[cid]
             .ports
             .iter()
             .find(|p| p.port == p_sym)
@@ -1597,7 +1606,7 @@ fn unwrap_explicit_io_wrappers(
                 _ => None,
             });
         if let Some(old_net) = old_net {
-            let net = &mut nl.nets[old_net.0 as usize];
+            let net = &mut nl.nets[old_net];
             if net
                 .driver
                 .as_ref()
@@ -1607,20 +1616,20 @@ fn unwrap_explicit_io_wrappers(
             }
             net.users.retain(|u| u.cell != cid && u.cell != w_cid);
         }
-        nl.cells[w_cid.0 as usize].ports.clear();
-        for p in &mut nl.cells[cid.0 as usize].ports {
+        nl.cells[w_cid].ports.clear();
+        for p in &mut nl.cells[cid].ports {
             if p.port == p_sym {
                 p.signal = Signal::Net(pad_net);
             }
         }
         if is_input {
-            nl.nets[pad_net.0 as usize].users.clear();
-            nl.nets[pad_net.0 as usize].users.push(siloom_ir::PinRef {
+            nl.nets[pad_net].users.clear();
+            nl.nets[pad_net].users.push(siloom_ir::PinRef {
                 cell: cid,
                 port: p_sym,
             });
         } else {
-            nl.nets[pad_net.0 as usize].driver = Some(siloom_ir::PinRef {
+            nl.nets[pad_net].driver = Some(siloom_ir::PinRef {
                 cell: cid,
                 port: p_sym,
             });
@@ -1628,30 +1637,7 @@ fn unwrap_explicit_io_wrappers(
     }
 
     // Compact out the bypassed wrapper cells and renumber remaining cell references.
-    let old_cells = std::mem::take(&mut nl.cells);
-    let mut remap: Vec<Option<siloom_ir::CellId>> = vec![None; old_cells.len()];
-    for mut c in old_cells {
-        if removed_wrappers.contains(&c.id) {
-            continue;
-        }
-        let new_id = siloom_ir::CellId(nl.cells.len() as u32);
-        remap[c.id.0 as usize] = Some(new_id);
-        c.id = new_id;
-        nl.cells.push(c);
-    }
-    for net in &mut nl.nets {
-        net.driver = net.driver.take().and_then(|mut d| {
-            d.cell = remap[d.cell.0 as usize]?;
-            Some(d)
-        });
-        net.users.retain_mut(|u| match remap[u.cell.0 as usize] {
-            Some(nc) => {
-                u.cell = nc;
-                true
-            }
-            None => false,
-        });
-    }
+    nl.remove_cells(|c| removed_wrappers.contains(&c.id));
 }
 
 type FlattenedBitDff = (Signal, Option<Signal>);
@@ -1950,8 +1936,8 @@ impl<'a> Blaster<'a> {
         let Signal::Net(d_net) = d_sig else {
             return None;
         };
-        let drv = self.nl.nets[d_net.0 as usize].driver.as_ref()?;
-        let cell = &self.nl.cells[drv.cell.0 as usize];
+        let drv = self.nl.nets[d_net].driver.as_ref()?;
+        let cell = &self.nl.cells[drv.cell];
         let kind = self.nl.interner.resolve(cell.kind);
         let init = cell.params.get("INIT").map(String::as_str);
         let is_mux2 = matches!(
@@ -2035,7 +2021,7 @@ impl<'a> Blaster<'a> {
         let nname = self.fresh_name("n");
         let out_net = self.nl.add_net(nname);
         let cid = self.nl.add_cell(cname, spec.kind);
-        self.nl.cells[cid.0 as usize]
+        self.nl.cells[cid]
             .params
             .insert(spec.init_param.to_owned(), init);
         const LUT_PORTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
@@ -2157,7 +2143,7 @@ impl<'a> Blaster<'a> {
             let sum_net = self.nl.add_net(sum_name);
             let cout_net = self.nl.add_net(cout_name);
             let cid = self.nl.add_cell(cname, "ALU");
-            self.nl.cells[cid.0 as usize]
+            self.nl.cells[cid]
                 .params
                 .insert("ALU_MODE".into(), alu_mode.to_owned());
             self.connect(cid, "I0", PortDir::Input, ab)?;
@@ -2697,7 +2683,7 @@ impl<'a> Blaster<'a> {
                     let cname = self.fresh_name("dsp_mul");
                     let cid = self.nl.add_cell(cname, kind);
                     {
-                        let params = &mut self.nl.cells[cid.0 as usize].params;
+                        let params = &mut self.nl.cells[cid].params;
                         for reg_p in [
                             "AREG",
                             "BREG",

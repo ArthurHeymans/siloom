@@ -18,6 +18,12 @@ pub enum Ice40Error {
     UnknownPin { pin: String, pkg: String },
 }
 
+impl From<Ice40Error> for siloom_pack::PackError {
+    fn from(e: Ice40Error) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TileKind {
     Empty,

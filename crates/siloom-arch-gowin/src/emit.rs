@@ -2,7 +2,6 @@
 
 use crate::device::GowinDb;
 use crate::legality::check_gowin_placement_legality;
-use crate::pack::port_sig;
 use serde_json::{Map, Value, json};
 use siloom_ir::{PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, EmitError};
@@ -84,7 +83,7 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                         cell.hier_name
                     ))
                 })?;
-                let fclk_net = crate::pack::port_net(nl, cell.id, "FCLK").ok_or_else(|| {
+                let fclk_net = nl.port_net(cell.id, "FCLK").ok_or_else(|| {
                     EmitError::Failed(format!(
                         "IOLOGIC cell `{}` at {bel_str} has unconnected FCLK port",
                         cell.hier_name
@@ -152,14 +151,10 @@ impl BitstreamEmitter for GowinEmitter<'_> {
             }
             if matches!(kind, "IBUF" | "OBUF" | "IOBUF" | "TBUF") {
                 for port in ["I", "O", "OEN"] {
-                    if let Some(sig) = port_sig(nl, cell.id, port) {
+                    if let Some(sig) = nl.port_signal(cell.id, port) {
                         let net_kind = match sig {
-                            Signal::Net(n) if nl.nets[n.0 as usize].hier_name == "$PACKER_VCC" => {
-                                "VCC"
-                            }
-                            Signal::Net(n) if nl.nets[n.0 as usize].hier_name == "$PACKER_GND" => {
-                                "GND"
-                            }
+                            Signal::Net(n) if nl.nets[n].hier_name == "$PACKER_VCC" => "VCC",
+                            Signal::Net(n) if nl.nets[n].hier_name == "$PACKER_GND" => "GND",
                             _ => "NET",
                         };
                         params.insert(format!("NET_{port}"), json!(net_kind));
