@@ -313,9 +313,11 @@ impl Packer for GowinPacker<'_> {
         let mut clusters: Vec<RelativeCluster> = Vec::new();
         let mut matched_cst: FxHashSet<String> = FxHashSet::default();
 
+        let use_ff_d_from_sel = self.cst.ff_d_from_sel || self.device.family_code() == "GW5A-25A";
+
         // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs and Shannon-decomposable
         // cones BEFORE collecting CellIds so dead-cell compaction preserves indices.
-        infer_gowin_wide_muxes(&mut packed_nl, &fixed_bels)?;
+        infer_gowin_wide_muxes(&mut packed_nl, &fixed_bels, use_ff_d_from_sel)?;
         promote_small_luts_to_fast_pins(&mut packed_nl)?;
 
         // Map top-port net -> (top-port name, direction) for matching IBUF/OBUF to CST IO_LOC.
@@ -1113,8 +1115,10 @@ impl Packer for GowinPacker<'_> {
             let root_lut = if let Some(lut_id) = direct_lut {
                 paired_luts.insert(lut_id);
                 lut_id
-            } else if self.cst.ff_d_from_sel {
+            } else if use_ff_d_from_sel && Some(d_net) != consts.gnd {
                 // Leave DFF unpaired so the router uses the tile-local `SEL{i} -> XD{i}` bypass.
+                // (`SEL{i}` has a `VCC` tie-off in GW5A silicon but no `GND` tie-off, so GND
+                // still uses a passthrough LUT.)
                 continue;
             } else if let Some((clone_kind, clone_init, clone_inputs)) =
                 packed_nl.nets[d_net].driver.as_ref().and_then(|drv| {

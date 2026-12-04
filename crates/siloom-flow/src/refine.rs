@@ -9,7 +9,7 @@ use siloom_ir::NetId;
 use siloom_physdb::{Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck};
 use siloom_place::{
     AnalyticalPlacer, PhysState, placement_sink_criticality_with_clocks_and_delay,
-    placement_worst_reg_period_with_delay,
+    placement_wns_and_period_with_delay,
 };
 use siloom_route::RouterCtx;
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
@@ -273,8 +273,8 @@ pub fn place_route_and_refine(
     } else {
         1
     };
-    let best_state = if num_seeds == 1 {
-        placer.place_with_options_and_delay(
+    let mut ranked_seeds: Vec<siloom_place::PhysState> = if num_seeds == 1 {
+        vec![placer.place_with_options_and_delay(
             view,
             arch,
             &best_packed,
@@ -282,100 +282,123 @@ pub fn place_route_and_refine(
             &BTreeMap::new(),
             &clock_periods,
             &delay_table,
-        )?
+        )?]
     } else {
+        type SeedPlacement = (u64, siloom_place::PhysState, i32, i32, u64);
         let empty_weights = BTreeMap::new();
-        let results: Vec<
-            Result<(u64, siloom_place::PhysState, i32, u64), siloom_place::PlaceError>,
-        > = std::thread::scope(|s| {
-            let handles: Vec<_> = (1..=num_seeds as u64)
-                .map(|seed| {
-                    let placer = &placer;
-                    let packed_ref = &best_packed;
-                    let cp_ref = &clock_periods;
-                    let dt_ref = &delay_table;
-                    let ew_ref = &empty_weights;
-                    s.spawn(move || {
-                        let st = placer.place_with_options_and_delay(
-                            view, arch, packed_ref, seed, ew_ref, cp_ref, dt_ref,
-                        )?;
-                        let worst_reg = placement_worst_reg_period_with_delay(
-                            view, arch, packed_ref, &st, cp_ref, dt_ref,
-                        );
-                        let hpwl = st.hpwl(view, &packed_ref.netlist);
-                        Ok((seed, st, worst_reg, hpwl))
+        let has_clocks = !clock_periods.is_empty();
+        let results: Vec<Result<SeedPlacement, siloom_place::PlaceError>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (1..=num_seeds as u64)
+                    .map(|seed| {
+                        let placer = &placer;
+                        let packed_ref = &best_packed;
+                        let cp_ref = &clock_periods;
+                        let dt_ref = &delay_table;
+                        let ew_ref = &empty_weights;
+                        s.spawn(move || {
+                            let st = placer.place_with_options_and_delay(
+                                view, arch, packed_ref, seed, ew_ref, cp_ref, dt_ref,
+                            )?;
+                            let (wns, worst_reg) = placement_wns_and_period_with_delay(
+                                view, arch, packed_ref, &st, cp_ref, dt_ref,
+                            );
+                            let hpwl = st.hpwl(view, &packed_ref.netlist);
+                            Ok((seed, st, wns, worst_reg, hpwl))
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("placement seed worker panicked"))
-                .collect()
-        });
-        let mut ok_seeds: Vec<(u64, siloom_place::PhysState, i32, u64)> =
-            Vec::with_capacity(results.len());
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("placement seed worker panicked"))
+                    .collect()
+            });
+        let mut ok_seeds: Vec<SeedPlacement> = Vec::with_capacity(results.len());
         for res in results {
             ok_seeds.push(res?);
         }
-        let min_hpwl = ok_seeds.iter().map(|s| s.3).min().unwrap_or(0);
+        let min_hpwl = ok_seeds.iter().map(|s| s.4).min().unwrap_or(0);
         let hpwl_cap = min_hpwl.saturating_add(min_hpwl / 20);
-        let best_idx = ok_seeds
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, &(seed, _, worst_reg, hpwl))| {
-                let over_cap = hpwl > hpwl_cap;
-                (
-                    over_cap,
-                    if worst_reg > 0 { worst_reg } else { i32::MAX },
-                    hpwl,
-                    seed,
-                )
-            })
-            .map(|(i, _)| i)
-            .expect("at least one seed");
-        ok_seeds.swap_remove(best_idx).1
+        ok_seeds.sort_by_key(|&(seed, _, wns, worst_reg, hpwl)| {
+            let over_cap = hpwl > hpwl_cap;
+            let primary = if has_clocks && wns < i32::MAX {
+                -wns
+            } else if worst_reg > 0 {
+                worst_reg
+            } else {
+                i32::MAX
+            };
+            (over_cap, primary, hpwl, seed)
+        });
+        ok_seeds.into_iter().map(|(_, st, _, _, _)| st).collect()
     };
-    let mut best_pr = best_state.to_placed_routed();
-    let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
-    let mut preroute_swaps = pre_swapper.assign_pins_preroute_with_delay(
-        view,
-        arch,
-        &mut best_packed,
-        &best_pr,
-        &delay_table,
-    );
-    let best_hpwl = best_state.hpwl(view, &best_packed.netlist);
     timings.place_ms = t_place.elapsed().as_millis();
 
     let t_route = Instant::now();
-    let (raw_net_crit, raw_sink_crit) = placement_sink_criticality_with_clocks_and_delay(
-        view,
-        arch,
-        &best_packed,
-        &best_state,
-        &clock_periods,
-        &delay_table,
-    );
-    let init_net_crit: BTreeMap<NetId, u32> = raw_net_crit
-        .into_iter()
-        .filter(|&(_, c)| c >= 600)
-        .collect();
-    let init_free_pins =
-        pre_swapper.collect_free_lut_pins(view, arch, &best_packed, &best_pr, &init_net_crit, 700);
-    router_ctx.route_with_sink_criticality_and_free_pins(
-        view,
-        arch,
-        &best_packed,
-        &mut best_pr,
-        &init_net_crit,
-        &raw_sink_crit,
-        &init_free_pins,
-        32,
-        parallel,
-    )?;
-    let init_pin_moves = router_ctx.take_pin_moves();
-    preroute_swaps += pre_swapper.apply_chosen_pin_moves(&mut best_packed, &init_pin_moves);
-    archcheck(view, arch, &best_packed, &best_pr)?;
+    let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
+    let mut best_state = ranked_seeds.remove(0);
+    let best_pr;
+    let preroute_swaps;
+    let best_hpwl;
+    loop {
+        let mut cand_packed = best_packed.clone();
+        let mut cand_pr = best_state.to_placed_routed();
+        let mut swaps = pre_swapper.assign_pins_preroute_with_delay(
+            view,
+            arch,
+            &mut cand_packed,
+            &cand_pr,
+            &delay_table,
+        );
+        let (raw_net_crit, raw_sink_crit) = placement_sink_criticality_with_clocks_and_delay(
+            view,
+            arch,
+            &cand_packed,
+            &best_state,
+            &clock_periods,
+            &delay_table,
+        );
+        let init_net_crit: BTreeMap<NetId, u32> = raw_net_crit
+            .into_iter()
+            .filter(|&(_, c)| c >= 600)
+            .collect();
+        let init_free_pins = pre_swapper.collect_free_lut_pins(
+            view,
+            arch,
+            &cand_packed,
+            &cand_pr,
+            &init_net_crit,
+            700,
+        );
+        match router_ctx.route_with_sink_criticality_and_free_pins(
+            view,
+            arch,
+            &cand_packed,
+            &mut cand_pr,
+            &init_net_crit,
+            &raw_sink_crit,
+            &init_free_pins,
+            32,
+            parallel,
+        ) {
+            Ok(()) => {
+                let init_pin_moves = router_ctx.take_pin_moves();
+                swaps += pre_swapper.apply_chosen_pin_moves(&mut cand_packed, &init_pin_moves);
+                archcheck(view, arch, &cand_packed, &cand_pr)?;
+                best_hpwl = best_state.hpwl(view, &cand_packed.netlist);
+                best_packed = cand_packed;
+                best_pr = cand_pr;
+                preroute_swaps = swaps;
+                break;
+            }
+            Err(err) => {
+                if ranked_seeds.is_empty() {
+                    return Err(err.into());
+                }
+                best_state = ranked_seeds.remove(0);
+            }
+        }
+    }
     timings.route_ms = t_route.elapsed().as_millis();
     let route_stats = router_ctx.last_stats();
 
@@ -501,7 +524,13 @@ fn refine_default_effort(
     let auto_tighten = report.worst_reg_period_ps > 0
         && !report.net_criticality.is_empty()
         && best_packed.netlist.cells.len() <= 4000;
-    if primary_wns(&report) < 0 || auto_tighten {
+    // Also run fast post-route LUT pin swapping when setup slack is tight
+    // (`< 600 ps`), capturing ~300-700 ps of free LUT input-pin margin without
+    // incurring a full re-placement pass.
+    let tight_margin = report.worst_reg_period_ps > 0
+        && !report.net_criticality.is_empty()
+        && primary_wns(&report) < 600;
+    if primary_wns(&report) < 0 || auto_tighten || tight_margin {
         let mut post_packed = best_packed.clone();
         let mut post_pr = best_pr.clone();
         let mut post_sta = StaEngine::default();
@@ -529,7 +558,7 @@ fn refine_default_effort(
             best_pr = post_pr;
             report = post_report;
             best_pin_swaps += routed_swaps;
-            if primary_wns(&report) < 0 || auto_tighten {
+            if primary_wns(&report) < 600 || auto_tighten {
                 let (rep, extra) = incremental_timing_repair(
                     view,
                     arch,
@@ -546,12 +575,17 @@ fn refine_default_effort(
         }
     }
     // Run up to 2 closed-loop routed-timing placement refinement + TD reroute
-    // passes when failing timing or auto-tightening Fmax, accepting only on
-    // strict gain and stopping as soon as a pass stops improving.
-    for refine_round in 0..2u64 {
-        if !((primary_wns(&report) < 0 || auto_tighten)
-            && report.worst_reg_period_ps > 0
-            && !report.net_criticality.is_empty())
+    // passes when failing timing, auto-tightening, or tight-margin (`< 250 ps`),
+    // accepting only on strict gain and stopping as soon as a pass stops improving.
+    let max_td_rounds: u64 = if primary_wns(&report) < 250 || auto_tighten {
+        2
+    } else {
+        0
+    };
+    for refine_round in 0..max_td_rounds {
+        if !(report.worst_reg_period_ps > 0
+            && !report.net_criticality.is_empty()
+            && (primary_wns(&report) < 250 || auto_tighten))
         {
             break;
         }
@@ -570,23 +604,12 @@ fn refine_default_effort(
         };
         let mut cand_packed = best_packed.clone();
         let mut cand_pr = cand_state.to_placed_routed();
-        let cand_pre_swaps = pin_swapper.assign_pins_preroute_with_delay(
-            view,
-            arch,
-            &mut cand_packed,
-            &cand_pr,
-            delay_table,
-        );
-        // `assign_pins_preroute` permutes `(cell, I0..I3)` pins, which would
-        // invalidate `report.sink_criticality` keys; fall back to real routed
-        // `report.net_criticality` when pins changed so no critical sink gets
-        // a stale 0 or an optimistic ideal-placement estimate.
-        let empty_sink_crit = BTreeMap::new();
-        let route_sink_crit = if cand_pre_swaps > 0 {
-            &empty_sink_crit
-        } else {
-            &report.sink_criticality
-        };
+        // Preserve existing pin assignments during incremental TD placement
+        // refinement so `dirty_cells` stays restricted to cells that actually
+        // moved (keeping incremental `reroute_nets` fast and preserving routed
+        // `report.sink_criticality` keys).
+        let cand_pre_swaps = 0usize;
+        let route_sink_crit = &report.sink_criticality;
         let cand_free_pins = pin_swapper.collect_free_lut_pins(
             view,
             arch,
@@ -596,23 +619,13 @@ fn refine_default_effort(
             700,
         );
         // Try incremental routing first when TD placement moved only a small subset of cells:
-        // retain unaffected trees from `best_pr` and reroute only nets incident to moved cells
-        // or remapped physical pins, falling back to a full route if needed.
+        // retain unaffected trees from `best_pr` and reroute only nets incident to moved cells,
+        // falling back to a full route if needed.
         let mut dirty_cells: std::collections::BTreeSet<siloom_ir::CellId> =
             std::collections::BTreeSet::new();
         for (&cid, &bel) in &cand_pr.cell_to_bel {
             if best_pr.cell_to_bel.get(&cid) != Some(&bel) {
                 dirty_cells.insert(cid);
-            }
-        }
-        for ((cid, port), phys) in &cand_packed.pin_map {
-            if best_packed.pin_map.get(&(*cid, port.clone())) != Some(phys) {
-                dirty_cells.insert(*cid);
-            }
-        }
-        for ((cid, port), phys) in &best_packed.pin_map {
-            if cand_packed.pin_map.get(&(*cid, port.clone())) != Some(phys) {
-                dirty_cells.insert(*cid);
             }
         }
         let dirty_nets: Vec<NetId> = cand_packed
@@ -629,7 +642,7 @@ fn refine_default_effort(
             .collect();
         let mut routed_ok = false;
         if !dirty_nets.is_empty()
-            && dirty_nets.len() <= 256
+            && dirty_nets.len() <= 2048
             && dirty_nets.len() * 4 < cand_packed.netlist.nets.len()
         {
             let dirty_set: std::collections::BTreeSet<NetId> = dirty_nets.iter().copied().collect();
@@ -729,7 +742,7 @@ fn refine_default_effort(
             break;
         }
     }
-    if td_place && (primary_wns(&report) < 0 || auto_tighten) {
+    if td_place && (primary_wns(&report) < 600 || auto_tighten) {
         let mut post_packed = best_packed.clone();
         let mut post_pr = best_pr.clone();
         let mut post_sta = StaEngine::default();

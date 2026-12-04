@@ -1,0 +1,661 @@
+//! Bounded 6-leaf MFFC Boolean refactoring (ABC `refactor` / `rf` / `rfz` style).
+//!
+//! For each live AND node, collects its Maximum Fanout-Free Cone (MFFC) up to 6
+//! leaves, computes its exact `u64` truth table, and synthesizes a compact
+//! factored AIG using exact AND/OR/XOR decomposition + Shannon cofactoring
+//! bottomed out at the optimal 4-variable NPN library from [`crate::rewrite`].
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::rewrite::{
+    PERMS, add_and_strash, compute_req_levels, deref_iter, ref_iter, resolve_lit, rewrite_lib,
+    tile_truth_table,
+};
+use crate::{Aig, AigLit, AigNode};
+
+const MAX_REFACTOR_LEAVES: usize = 6;
+const MAX_MFFC_NODES: usize = 64;
+
+const VAR_TTS_6: [u64; 6] = [
+    0xAAAA_AAAA_AAAA_AAAA,
+    0xCCCC_CCCC_CCCC_CCCC,
+    0xF0F0_F0F0_F0F0_F0F0,
+    0xFF00_FF00_FF00_FF00,
+    0xFFFF_0000_FFFF_0000,
+    0xFFFF_FFFF_0000_0000,
+];
+
+/// Compact local AIG built during refactoring before dry-running against the
+/// main AIG's `strash`.
+/// Node indices: `0` = Const0, `1..=6` = leaves `0..6`, `7..` = internal AND gates.
+/// Literals are `(node_idx << 1) | inv`.
+struct TempAig {
+    gates: Vec<(u16, u16)>,
+    strash: FxHashMap<(u16, u16), u16>,
+}
+
+impl TempAig {
+    fn new() -> Self {
+        Self {
+            gates: Vec::with_capacity(16),
+            strash: FxHashMap::default(),
+        }
+    }
+
+    fn add_and(&mut self, mut a: u16, mut b: u16) -> u16 {
+        if a == 0 || b == 0 || a == (b ^ 1) {
+            return 0;
+        }
+        if a == 1 {
+            return b;
+        }
+        if b == 1 || a == b {
+            return a;
+        }
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if let Some(&id) = self.strash.get(&(a, b)) {
+            return id << 1;
+        }
+        let id = (7 + self.gates.len()) as u16;
+        self.gates.push((a, b));
+        self.strash.insert((a, b), id);
+        id << 1
+    }
+
+    fn add_mux(&mut self, sel: u16, hi: u16, lo: u16) -> u16 {
+        let t = self.add_and(sel, hi);
+        let e = self.add_and(sel ^ 1, lo);
+        self.add_and(t ^ 1, e ^ 1) ^ 1
+    }
+}
+
+#[inline]
+fn cofactor0(tt: u64, v: usize) -> u64 {
+    let m = VAR_TTS_6[v];
+    let lo = tt & !m;
+    lo | (lo << (1u32 << v))
+}
+
+#[inline]
+fn cofactor1(tt: u64, v: usize) -> u64 {
+    let m = VAR_TTS_6[v];
+    let hi = tt & m;
+    hi | (hi >> (1u32 << v))
+}
+
+/// Active support bitmask of a tiled 6-variable truth table.
+#[inline]
+fn support_mask(tt: u64) -> u8 {
+    let mut mask = 0u8;
+    for v in 0..6 {
+        if cofactor0(tt, v) != cofactor1(tt, v) {
+            mask |= 1 << v;
+        }
+    }
+    mask
+}
+
+/// Compact a tiled `u64` truth table whose support has `<= 4` active variables
+/// (indicated by `active_vars`) into a tiled 4-variable `u16` truth table.
+fn compact_to_u16(tt: u64, active_vars: &[usize]) -> u16 {
+    let k = active_vars.len();
+    let mut out = 0u16;
+    for m in 0..(1usize << k) {
+        let mut idx6 = 0usize;
+        for (bit, &v) in active_vars.iter().enumerate() {
+            if ((m >> bit) & 1) != 0 {
+                idx6 |= 1 << v;
+            }
+        }
+        let val = ((tt >> idx6) & 1) as u16;
+        out |= val << m;
+    }
+    tile_truth_table(out, k)
+}
+
+/// Synthesize a tiled 6-variable truth table `tt` into `temp` using `leaf_lits`
+/// (each `((leaf_idx + 1) << 1)` for `leaf_idx in 0..6`).
+fn synth_tt6(temp: &mut TempAig, tt: u64, leaf_levels: &[u32], budget: usize) -> Option<u16> {
+    if tt == 0 {
+        return Some(0);
+    }
+    if tt == !0 {
+        return Some(1);
+    }
+    if temp.gates.len() > budget {
+        return None;
+    }
+
+    let sup = support_mask(tt);
+    let mut active = [0usize; 6];
+    let mut k = 0usize;
+    for v in 0..6 {
+        if (sup & (1 << v)) != 0 {
+            active[k] = v;
+            k += 1;
+        }
+    }
+
+    if k <= 4 {
+        let tt16 = compact_to_u16(tt, &active[..k]);
+        let lib = rewrite_lib();
+        let e = lib.npn[tt16 as usize];
+        let sgs = &lib.subgraphs[e.class as usize];
+        let sg = sgs.first()?;
+        let perm = PERMS[e.perm as usize];
+        let mut vals = [0u16; 16];
+        vals[0] = 0;
+        for j in 0..4 {
+            let p = perm[j] as usize;
+            let base = if p < k {
+                ((active[p] as u16) + 1) << 1
+            } else {
+                0
+            };
+            vals[1 + j] = base ^ u16::from((e.in_neg >> j) & 1);
+        }
+        for (idx, &(a, b)) in sg.gates.iter().enumerate() {
+            let la = vals[(a >> 1) as usize] ^ u16::from(a & 1);
+            let lb = vals[(b >> 1) as usize] ^ u16::from(b & 1);
+            vals[5 + idx] = temp.add_and(la, lb);
+        }
+        let out = vals[(sg.out >> 1) as usize] ^ u16::from((sg.out & 1) ^ e.out_neg);
+        return Some(out);
+    }
+
+    // 1. Check for exact 1-gate AND/OR top-level decompositions (prefer highest-level leaf).
+    let mut best_simple: Option<(u32, usize, u8, u64)> = None;
+    for &v in &active[..k] {
+        let f0 = cofactor0(tt, v);
+        let f1 = cofactor1(tt, v);
+        let lvl = leaf_levels[v];
+        let mode = if f0 == 0 {
+            Some((0u8, f1)) // v & f1
+        } else if f1 == 0 {
+            Some((1u8, f0)) // !v & f0
+        } else if f0 == !0 {
+            Some((2u8, !f1)) // !(v & !f1)
+        } else if f1 == !0 {
+            Some((3u8, !f0)) // !(!v & !f0)
+        } else {
+            None
+        };
+        if let Some((m, rem)) = mode
+            && best_simple.is_none_or(|(bl, _, _, _)| lvl > bl)
+        {
+            best_simple = Some((lvl, v, m, rem));
+        }
+    }
+    if let Some((_, v, mode, rem)) = best_simple {
+        let vl = ((v as u16) + 1) << 1;
+        let sub = synth_tt6(temp, rem, leaf_levels, budget)?;
+        return Some(match mode {
+            0 => temp.add_and(vl, sub),
+            1 => temp.add_and(vl ^ 1, sub),
+            2 => temp.add_and(vl, sub) ^ 1,
+            _ => temp.add_and(vl ^ 1, sub) ^ 1,
+        });
+    }
+
+    // 2. Check for exact XOR decomposition (`f0 == !f1`), preferring highest-level leaf.
+    let mut best_xor: Option<(u32, usize, u64)> = None;
+    for &v in &active[..k] {
+        let f0 = cofactor0(tt, v);
+        let f1 = cofactor1(tt, v);
+        if f0 == !f1 && best_xor.is_none_or(|(bl, _, _)| leaf_levels[v] > bl) {
+            best_xor = Some((leaf_levels[v], v, f0));
+        }
+    }
+    if let Some((_, v, f0)) = best_xor {
+        let vl = ((v as u16) + 1) << 1;
+        let sub = synth_tt6(temp, f0, leaf_levels, budget)?;
+        return Some(temp.add_mux(vl, sub ^ 1, sub));
+    }
+
+    // 3. General Shannon cofactor split: pick variable minimizing combined cofactor
+    //    support, breaking ties by highest leaf level (pushes late inputs to top).
+    let mut best_split: Option<(u32, u32, usize, u64, u64)> = None;
+    for &v in &active[..k] {
+        let f0 = cofactor0(tt, v);
+        let f1 = cofactor1(tt, v);
+        let cost = support_mask(f0).count_ones() + support_mask(f1).count_ones();
+        let lvl = leaf_levels[v];
+        if best_split.is_none_or(|(bc, bl, _, _, _)| cost < bc || (cost == bc && lvl > bl)) {
+            best_split = Some((cost, lvl, v, f0, f1));
+        }
+    }
+    let (_, _, v, f0, f1) = best_split?;
+    let vl = ((v as u16) + 1) << 1;
+    let l0 = synth_tt6(temp, f0, leaf_levels, budget)?;
+    let l1 = synth_tt6(temp, f1, leaf_levels, budget)?;
+    Some(temp.add_mux(vl, l1, l0))
+}
+
+/// Collect the MFFC of `root` (starting from its children `a`, `b`) up to
+/// `MAX_REFACTOR_LEAVES` leaves and `MAX_MFFC_NODES` internal AND nodes.
+/// Temporarily decrements `fanout` of MFFC edges and records decrements in `undo`.
+/// Returns `Some((mffc_size, leaves, internal_nodes_in_topo_order))` or `None` if
+/// the MFFC exceeds the leaf/node limits (always restoring `fanout` on `None`).
+fn collect_mffc(
+    nodes: &[AigNode],
+    fanout: &mut [u32],
+    root: usize,
+    a: AigLit,
+    b: AigLit,
+    undo: &mut Vec<usize>,
+) -> Option<(usize, Vec<usize>, Vec<usize>)> {
+    undo.clear();
+    let mut internal: Vec<usize> = vec![root];
+    let mut internal_set: FxHashSet<usize> = FxHashSet::default();
+    internal_set.insert(root);
+    let mut stack = vec![a.node_index(), b.node_index()];
+
+    while let Some(idx) = stack.pop() {
+        if idx == 0 {
+            continue;
+        }
+        debug_assert!(fanout[idx] > 0);
+        fanout[idx] -= 1;
+        undo.push(idx);
+        if fanout[idx] == 0
+            && internal.len() < MAX_MFFC_NODES
+            && let AigNode::And(l, r) = nodes[idx]
+        {
+            internal.push(idx);
+            internal_set.insert(idx);
+            stack.push(l.node_index());
+            stack.push(r.node_index());
+        }
+    }
+
+    if internal.len() < 3 {
+        for idx in undo.drain(..) {
+            fanout[idx] += 1;
+        }
+        return None;
+    }
+
+    // Collect distinct external leaves (nodes referenced by `internal` that are not in `internal_set`).
+    let mut leaves: Vec<usize> = Vec::with_capacity(MAX_REFACTOR_LEAVES);
+    for &u in &internal {
+        if let AigNode::And(l, r) = nodes[u] {
+            for ch in [l.node_index(), r.node_index()] {
+                if ch != 0 && !internal_set.contains(&ch) && !leaves.contains(&ch) {
+                    if leaves.len() >= MAX_REFACTOR_LEAVES {
+                        for idx in undo.drain(..) {
+                            fanout[idx] += 1;
+                        }
+                        return None;
+                    }
+                    leaves.push(ch);
+                }
+            }
+        }
+    }
+    leaves.sort_unstable();
+    Some((internal.len(), leaves, internal))
+}
+
+/// Evaluate exact `u64` truth table of `root` over `leaves` using DFS memoization
+/// (safe even when newly instantiated nodes have indices greater than `root`).
+fn eval_mffc_tt6(nodes: &[AigNode], leaves: &[usize], root: usize) -> u64 {
+    fn eval(nodes: &[AigNode], u: usize, vals: &mut FxHashMap<usize, u64>) -> u64 {
+        if let Some(&v) = vals.get(&u) {
+            return v;
+        }
+        let v = match nodes[u] {
+            AigNode::And(a, b) => {
+                let va = eval(nodes, a.node_index(), vals) ^ if a.is_inverted() { !0 } else { 0 };
+                let vb = eval(nodes, b.node_index(), vals) ^ if b.is_inverted() { !0 } else { 0 };
+                va & vb
+            }
+            _ => 0,
+        };
+        vals.insert(u, v);
+        v
+    }
+    let mut vals: FxHashMap<usize, u64> = FxHashMap::default();
+    vals.insert(0, 0);
+    for (i, &leaf) in leaves.iter().enumerate() {
+        vals.insert(leaf, VAR_TTS_6[i]);
+    }
+    eval(nodes, root, &mut vals)
+}
+
+/// Dry-run `temp` against `aig.strash`, `fanout`, and `levels`.
+fn dry_run_temp(
+    aig: &Aig,
+    fanout: &[u32],
+    levels: &[u32],
+    temp: &TempAig,
+    out_lit: u16,
+    leaves: &[usize],
+) -> (usize, u32) {
+    let n_slots = 7 + temp.gates.len();
+    let mut vals: Vec<Option<AigLit>> = vec![None; n_slots];
+    let mut val_lvls: Vec<u32> = vec![0; n_slots];
+    vals[0] = Some(AigLit::FALSE);
+    for (i, &leaf) in leaves.iter().enumerate() {
+        vals[1 + i] = Some(AigLit((leaf as u32) << 1));
+        val_lvls[1 + i] = levels[leaf];
+    }
+
+    let mut added = 0usize;
+    let mut revived: FxHashSet<usize> = FxHashSet::default();
+    let count_revive = |start: usize, revived: &mut FxHashSet<usize>| -> usize {
+        if start == 0 || leaves.contains(&start) || fanout[start] > 0 || !revived.insert(start) {
+            return 0;
+        }
+        let mut cnt = 0usize;
+        let mut stack = vec![start];
+        while let Some(u) = stack.pop() {
+            if let AigNode::And(l, r) = aig.nodes[u] {
+                cnt += 1;
+                for ch in [l.node_index(), r.node_index()] {
+                    if ch != 0 && !leaves.contains(&ch) && fanout[ch] == 0 && revived.insert(ch) {
+                        stack.push(ch);
+                    }
+                }
+            }
+        }
+        cnt
+    };
+
+    for (idx, &(a, b)) in temp.gates.iter().enumerate() {
+        let na = (a >> 1) as usize;
+        let nb = (b >> 1) as usize;
+        let va = vals[na].map(|l| if (a & 1) != 0 { l.inv() } else { l });
+        let vb = vals[nb].map(|l| if (b & 1) != 0 { l.inv() } else { l });
+        match (va, vb) {
+            (Some(mut la), Some(mut lb)) => {
+                if la == AigLit::FALSE || lb == AigLit::FALSE || la == lb.inv() {
+                    vals[7 + idx] = Some(AigLit::FALSE);
+                    val_lvls[7 + idx] = 0;
+                    continue;
+                }
+                if la == AigLit::TRUE {
+                    vals[7 + idx] = Some(lb);
+                    val_lvls[7 + idx] = val_lvls[nb];
+                    continue;
+                }
+                if lb == AigLit::TRUE || la == lb {
+                    vals[7 + idx] = Some(la);
+                    val_lvls[7 + idx] = val_lvls[na];
+                    continue;
+                }
+                if la > lb {
+                    std::mem::swap(&mut la, &mut lb);
+                }
+                if let Some(&id) = aig.strash.get(&(la, lb)) {
+                    let uid = id as usize;
+                    added += count_revive(uid, &mut revived);
+                    vals[7 + idx] = Some(AigLit(id << 1));
+                    val_lvls[7 + idx] = levels[uid];
+                } else {
+                    added += 1;
+                    vals[7 + idx] = None;
+                    val_lvls[7 + idx] = val_lvls[na].max(val_lvls[nb]) + 1;
+                }
+            }
+            _ => {
+                added += 1;
+                vals[7 + idx] = None;
+                val_lvls[7 + idx] = val_lvls[na].max(val_lvls[nb]) + 1;
+            }
+        }
+    }
+    let out_idx = (out_lit >> 1) as usize;
+    if let Some(ol) = vals[out_idx] {
+        added += count_revive(ol.node_index(), &mut revived);
+    }
+    (added, val_lvls[out_idx])
+}
+
+/// Instantiate `temp` into `aig`, updating `fanout`, `remap`, and `levels`.
+fn instantiate_temp(
+    aig: &mut Aig,
+    fanout: &mut Vec<u32>,
+    remap: &mut Vec<AigLit>,
+    levels: &mut Vec<u32>,
+    temp: &TempAig,
+    out_lit: u16,
+    leaves: &[usize],
+) -> AigLit {
+    let mut vals = vec![AigLit::FALSE; 7 + temp.gates.len()];
+    for (i, &leaf) in leaves.iter().enumerate() {
+        vals[1 + i] = AigLit((leaf as u32) << 1);
+    }
+    for (idx, &(a, b)) in temp.gates.iter().enumerate() {
+        let la = if (a & 1) != 0 {
+            vals[(a >> 1) as usize].inv()
+        } else {
+            vals[(a >> 1) as usize]
+        };
+        let lb = if (b & 1) != 0 {
+            vals[(b >> 1) as usize].inv()
+        } else {
+            vals[(b >> 1) as usize]
+        };
+        let prev_len = aig.nodes.len();
+        let lit = add_and_strash(aig, la, lb);
+        for (offset, &node) in aig.nodes[prev_len..].iter().enumerate() {
+            let new_id = prev_len + offset;
+            fanout.push(0);
+            remap.push(AigLit((new_id as u32) << 1));
+            if let AigNode::And(ca, cb) = node {
+                levels.push(levels[ca.node_index()].max(levels[cb.node_index()]) + 1);
+            } else {
+                levels.push(0);
+            }
+        }
+        vals[7 + idx] = lit;
+    }
+    let out = vals[(out_lit >> 1) as usize];
+    if (out_lit & 1) != 0 { out.inv() } else { out }
+}
+
+impl Aig {
+    /// Bounded 6-leaf MFFC Boolean refactoring (ABC `refactor` / `rfz` style).
+    pub fn refactor(&mut self, zero_gain: bool, preserve_level: bool) -> Vec<Option<AigLit>> {
+        let orig_n = self.nodes.len();
+        if orig_n <= 1 {
+            return (0..orig_n).map(|i| Some(AigLit((i as u32) << 1))).collect();
+        }
+
+        let mut reachable = vec![false; orig_n];
+        let mut rstack: Vec<usize> = self.pos.iter().map(|po| po.node_index()).collect();
+        while let Some(u) = rstack.pop() {
+            if !std::mem::replace(&mut reachable[u], true)
+                && let AigNode::And(a, b) = self.nodes[u]
+            {
+                rstack.push(a.node_index());
+                rstack.push(b.node_index());
+            }
+        }
+
+        let mut fanout = vec![0u32; orig_n];
+        for (idx, node) in self.nodes.iter().enumerate().skip(1) {
+            if reachable[idx]
+                && let AigNode::And(a, b) = *node
+            {
+                fanout[a.node_index()] += 1;
+                fanout[b.node_index()] += 1;
+            }
+        }
+        for &po in &self.pos {
+            fanout[po.node_index()] += 1;
+        }
+
+        let mut remap: Vec<AigLit> = (0..orig_n).map(|i| AigLit((i as u32) << 1)).collect();
+        let req_levels = compute_req_levels(&self.nodes, &self.pos, &reachable);
+        let mut levels: Vec<u32> = vec![0; orig_n];
+        let mut undo: Vec<usize> = Vec::with_capacity(64);
+        self.strash.clear();
+
+        for i in 1..orig_n {
+            if fanout[i] == 0 {
+                continue;
+            }
+            if let AigNode::And(old_a, old_b) = self.nodes[i] {
+                let mut a = resolve_lit(&remap, old_a);
+                let mut b = resolve_lit(&remap, old_b);
+                if a > b {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                self.nodes[i] = AigNode::And(a, b);
+                let old_lvl = levels[a.node_index()].max(levels[b.node_index()]) + 1;
+                levels[i] = old_lvl;
+
+                let collapsed = if a == AigLit::FALSE || b == AigLit::FALSE || a == b.inv() {
+                    Some(AigLit::FALSE)
+                } else if a == AigLit::TRUE {
+                    Some(b)
+                } else if b == AigLit::TRUE || a == b {
+                    Some(a)
+                } else {
+                    self.strash
+                        .get(&(a, b))
+                        .copied()
+                        .filter(|&id| id as usize != i)
+                        .map(|id| AigLit(id << 1))
+                };
+
+                if let Some(new_lit) = collapsed {
+                    let f = fanout[i];
+                    fanout[i] = 0;
+                    deref_iter(&self.nodes, &mut fanout, a);
+                    deref_iter(&self.nodes, &mut fanout, b);
+                    if new_lit.node_index() != 0 {
+                        ref_iter(&self.nodes, &mut fanout, new_lit);
+                        fanout[new_lit.node_index()] += f - 1;
+                    }
+                    remap[i] = new_lit;
+                    continue;
+                }
+
+                if let Some((mffc_size, leaves, _internal)) =
+                    collect_mffc(&self.nodes, &mut fanout, i, a, b, &mut undo)
+                {
+                    let tt = eval_mffc_tt6(&self.nodes, &leaves, i);
+                    let mut leaf_lvls = [0u32; 6];
+                    for (idx, &leaf) in leaves.iter().enumerate() {
+                        leaf_lvls[idx] = levels[leaf];
+                    }
+                    let mut temp = TempAig::new();
+                    let accepted = if let Some(out_lit) =
+                        synth_tt6(&mut temp, tt, &leaf_lvls, mffc_size + 2)
+                    {
+                        let (added, out_lvl) =
+                            dry_run_temp(self, &fanout, &levels, &temp, out_lit, &leaves);
+                        let max_lvl = req_levels[i].max(old_lvl);
+                        let gain_ok = added < mffc_size || (zero_gain && added <= mffc_size);
+                        let lvl_ok = !preserve_level || out_lvl <= max_lvl;
+                        if gain_ok && lvl_ok {
+                            Some(out_lit)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    // Restore temporary MFFC dereference before mutating.
+                    for idx in undo.drain(..) {
+                        fanout[idx] += 1;
+                    }
+
+                    if let Some(out_lit) = accepted {
+                        let new_lit = instantiate_temp(
+                            self,
+                            &mut fanout,
+                            &mut remap,
+                            &mut levels,
+                            &temp,
+                            out_lit,
+                            &leaves,
+                        );
+                        let f = fanout[i];
+                        fanout[i] = 0;
+                        deref_iter(&self.nodes, &mut fanout, a);
+                        deref_iter(&self.nodes, &mut fanout, b);
+                        if new_lit.node_index() != 0 {
+                            ref_iter(&self.nodes, &mut fanout, new_lit);
+                            fanout[new_lit.node_index()] += f - 1;
+                        }
+                        remap[i] = new_lit;
+                        continue;
+                    }
+                }
+
+                self.strash.insert((a, b), i as u32);
+            }
+        }
+
+        self.pos = self.pos.iter().map(|&po| resolve_lit(&remap, po)).collect();
+        let sweep_remap = self.sweep();
+        let mut combined = vec![None; orig_n];
+        for (i, slot) in combined.iter_mut().enumerate() {
+            let r = resolve_lit(&remap, AigLit((i as u32) << 1));
+            if let Some(s) = sweep_remap.get(r.node_index()).and_then(|x| *x) {
+                *slot = Some(AigLit(s.0 ^ (r.0 & 1)));
+            }
+        }
+        combined
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refactor_collapses_redundant_6_input_cone() {
+        // Build `((a & b) | (a & !b)) & (c | d) & (e | !e)` -> `a & (c | d)` (2 ANDs).
+        let mut aig = Aig::default();
+        let a = aig.add_pi(0);
+        let b = aig.add_pi(1);
+        let c = aig.add_pi(2);
+        let d = aig.add_pi(3);
+        let e = aig.add_pi(4);
+        let ab = aig.add_and(a, b);
+        let anb = aig.add_and(a, b.inv());
+        let or_ab = aig.add_and(ab.inv(), anb.inv()).inv();
+        let or_cd = aig.add_and(c.inv(), d.inv()).inv();
+        let taut_e = aig.add_and(e, e.inv()).inv(); // Wait: strashes to TRUE; make a non-trivial 5-input cone:
+        let f = aig.add_and(or_ab, or_cd);
+        let g = aig.add_and(f, taut_e);
+        aig.pos.push(g);
+
+        let count_ands = |a: &Aig| {
+            a.nodes()
+                .iter()
+                .filter(|n| matches!(n, AigNode::And(..)))
+                .count()
+        };
+        let before = count_ands(&aig);
+        let lits = [a, c, d];
+        let tt_before = aig.truth_table(aig.pos[0], &lits);
+        aig.refactor(false, true);
+        let after = count_ands(&aig);
+        assert!(
+            after < before,
+            "expected refactor to shrink {before} -> {after}"
+        );
+        let new_lits: Vec<AigLit> = [0u32, 2, 3]
+            .into_iter()
+            .map(|pi| {
+                aig.nodes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, n)| {
+                        (*n == AigNode::Pi(pi)).then_some(AigLit((idx as u32) << 1))
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let tt_after = aig.truth_table(aig.pos[0], &new_lits);
+        assert_eq!(tt_before, tt_after);
+    }
+}

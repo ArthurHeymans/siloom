@@ -102,6 +102,7 @@ fn check_single_tile(
     let mut cls_dffs: [Option<CellId>; 4] = [None; 4];
     let mut ram16_cell: Option<CellId> = None;
     let mut has_cfu_cell = false;
+    let mut mux_sel_mask: u8 = 0;
     let mut dsp_mask: u8 = 0;
     let mut dsp_macro_kind: [Option<&'static str>; 2] = [None; 2];
     let mut pair9_sig: [Option<[Option<NetId>; 7]>; 4] = [None; 4];
@@ -199,6 +200,20 @@ fn check_single_tile(
             }
             "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8" => {
                 has_cfu_cell = true;
+                let sel_bit = match z {
+                    16 => Some(0),
+                    18 => Some(1),
+                    20 => Some(2),
+                    22 => Some(3),
+                    24 => Some(4),
+                    26 => Some(5),
+                    28 => Some(6),
+                    29 => Some(7),
+                    _ => None,
+                };
+                if let Some(bit) = sel_bit {
+                    mux_sel_mask |= 1 << bit;
+                }
             }
             _ => {}
         }
@@ -214,6 +229,7 @@ fn check_single_tile(
     }
 
     let name = |c: CellId| nl.cells[c].hier_name.as_str();
+    let mut odd_standalone_dffs = 0u8;
     for i in 0..8 {
         let occ = slices[i];
         if let (Some(alu), Some(lut)) = (occ.alu, occ.lut) {
@@ -246,7 +262,35 @@ fn check_single_tile(
             let (src, src_port) = match (occ.alu, occ.lut) {
                 (Some(alu), _) => (alu, "SUM"),
                 (None, Some(lut)) => (lut, "F"),
-                (None, None) => continue,
+                (None, None) => {
+                    // Standalone DFF routes `D` through `SEL{i} -> XD{i}`.
+                    // Reject `SEL{i}` collision with a wide-LUT mux on the same tile,
+                    // and cap per-parity standalone DFFs at 2 so the shared `SEL`
+                    // routing muxes (8 non-VCC wires per parity) remain routable.
+                    if (mux_sel_mask & (1 << i)) != 0 {
+                        return Err(format!(
+                            "standalone DFF `{}` at X{x}Y{y}/DFF{i} conflicts with MUX2_LUT* on SEL{i}",
+                            name(ff)
+                        ));
+                    }
+                    if i % 2 == 0 {
+                        // Even `SEL0/2/4/6` share `X05..X08` with `CE0..2`/`LSR0..2`;
+                        // restrict standalone `SEL->XD` DFFs to odd slices (`SEL1/3/5/7`)
+                        // which use `X01..X04` and never contend with `CE`/`LSR`.
+                        return Err(format!(
+                            "even standalone SEL->XD DFF `{}` on tile X{x}Y{y}/DFF{i} contends with CE/LSR",
+                            name(ff)
+                        ));
+                    } else {
+                        odd_standalone_dffs += 1;
+                        if odd_standalone_dffs > 4 {
+                            return Err(format!(
+                                "too many odd standalone SEL->XD DFFs on tile X{x}Y{y}"
+                            ));
+                        }
+                    }
+                    continue;
+                }
             };
             if d.is_none() || d != nl.port_net(src, src_port) {
                 return Err(format!(

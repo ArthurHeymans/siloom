@@ -1,0 +1,488 @@
+//! Fast simulation-guided 0- and 1-resubstitution for AIGs (ABC `resub` style).
+//!
+//! Uses 64-bit parallel random simulation to filter candidate divisors in O(1)
+//! bit-operations, then verifies exact equivalence over a common `<= 6`-leaf
+//! cut before committing any replacement. Unlike `rewrite` and `refactor`,
+//! `resub` reuses existing live nodes outside the target's MFFC, uncovering
+//! cross-cone sharing without increasing critical-path AIG depth.
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::rewrite::{add_and_strash, compute_req_levels, deref_iter, ref_iter, resolve_lit};
+use crate::{Aig, AigLit, AigNode};
+
+const MAX_DIVISORS: usize = 32;
+const MAX_MFFC_NODES: usize = 24;
+const MAX_VERIFY_LEAVES: usize = 6;
+
+const VAR_TTS_6: [u64; 6] = [
+    0xAAAA_AAAA_AAAA_AAAA,
+    0xCCCC_CCCC_CCCC_CCCC,
+    0xF0F0_F0F0_F0F0_F0F0,
+    0xFF00_FF00_FF00_FF00,
+    0xFFFF_0000_FFFF_0000,
+    0xFFFF_FFFF_0000_0000,
+];
+
+/// Deterministic splitmix64 PRNG for repeatable 64-bit simulation patterns.
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Collect the MFFC of `root` (starting from `a`, `b`) and return `(mffc_set, boundary_leaves)`.
+/// Restores `fanout` before returning.
+fn collect_mffc_and_leaves(
+    nodes: &[AigNode],
+    fanout: &mut [u32],
+    root: usize,
+    a: AigLit,
+    b: AigLit,
+    undo: &mut Vec<usize>,
+) -> Option<(FxHashSet<usize>, Vec<usize>)> {
+    undo.clear();
+    let mut mffc: FxHashSet<usize> = FxHashSet::default();
+    mffc.insert(root);
+    let mut stack = vec![a.node_index(), b.node_index()];
+    while let Some(idx) = stack.pop() {
+        if idx == 0 {
+            continue;
+        }
+        debug_assert!(fanout[idx] > 0);
+        fanout[idx] -= 1;
+        undo.push(idx);
+        if fanout[idx] == 0
+            && mffc.len() < MAX_MFFC_NODES
+            && let AigNode::And(l, r) = nodes[idx]
+            && mffc.insert(idx)
+        {
+            stack.push(l.node_index());
+            stack.push(r.node_index());
+        }
+    }
+    for idx in undo.drain(..) {
+        fanout[idx] += 1;
+    }
+
+    let mut leaves: Vec<usize> = Vec::with_capacity(MAX_VERIFY_LEAVES);
+    for &u in &mffc {
+        if let AigNode::And(l, r) = nodes[u] {
+            for ch in [l.node_index(), r.node_index()] {
+                if ch != 0 && !mffc.contains(&ch) && !leaves.contains(&ch) {
+                    if leaves.len() >= MAX_VERIFY_LEAVES {
+                        return None;
+                    }
+                    leaves.push(ch);
+                }
+            }
+        }
+    }
+    Some((mffc, leaves))
+}
+
+/// Collect candidate divisors supported ONLY on `leaves` (up to `MAX_DIVISORS`),
+/// walking fanouts of `leaves` (via `fanout_list`) in topological order so every
+/// divisor is guaranteed to be expressible over `leaves` with zero extra support!
+#[allow(clippy::too_many_arguments)]
+fn collect_supported_divisors(
+    nodes: &[AigNode],
+    fanout: &[u32],
+    levels: &[u32],
+    fanout_list: &[Vec<usize>],
+    mffc: &FxHashSet<usize>,
+    leaves: &[usize],
+    root: usize,
+    max_div_lvl: u32,
+) -> Vec<usize> {
+    let mut in_support: FxHashSet<usize> = leaves.iter().copied().collect();
+    in_support.insert(0);
+    let mut divs: Vec<usize> = leaves
+        .iter()
+        .copied()
+        .filter(|&l| levels[l] <= max_div_lvl)
+        .collect();
+    let mut queue: Vec<usize> = leaves.to_vec();
+    let mut head = 0usize;
+    while head < queue.len() && divs.len() < MAX_DIVISORS {
+        let u = queue[head];
+        head += 1;
+        for &fo in &fanout_list[u] {
+            if fo >= root
+                || fo == 0
+                || fanout[fo] == 0
+                || mffc.contains(&fo)
+                || in_support.contains(&fo)
+            {
+                continue;
+            }
+            if levels[fo] > max_div_lvl {
+                continue;
+            }
+            if let AigNode::And(ca, cb) = nodes[fo]
+                && in_support.contains(&ca.node_index())
+                && in_support.contains(&cb.node_index())
+            {
+                in_support.insert(fo);
+                divs.push(fo);
+                queue.push(fo);
+                if divs.len() >= MAX_DIVISORS {
+                    break;
+                }
+            }
+        }
+    }
+    divs
+}
+
+/// Evaluate exact `u64` truth tables over `leaves` (`<= 6`) for `root` and all `divs`.
+fn eval_tt6(nodes: &[AigNode], u: usize, cache: &mut FxHashMap<usize, u64>) -> u64 {
+    if let Some(&v) = cache.get(&u) {
+        return v;
+    }
+    let v = match nodes[u] {
+        AigNode::And(a, b) => {
+            let va = eval_tt6(nodes, a.node_index(), cache) ^ if a.is_inverted() { !0 } else { 0 };
+            let vb = eval_tt6(nodes, b.node_index(), cache) ^ if b.is_inverted() { !0 } else { 0 };
+            va & vb
+        }
+        _ => 0,
+    };
+    cache.insert(u, v);
+    v
+}
+
+impl Aig {
+    /// Simulation-guided 0- and 1-resubstitution over `<= 6`-leaf MFFC support.
+    /// Reuses existing live divisors outside each node's MFFC while respecting
+    /// `req_levels` so no PO's AIG depth increases.
+    pub fn resub(&mut self, preserve_level: bool) -> Vec<Option<AigLit>> {
+        let orig_n = self.nodes.len();
+        if orig_n <= 1 {
+            return (0..orig_n).map(|i| Some(AigLit((i as u32) << 1))).collect();
+        }
+
+        let mut reachable = vec![false; orig_n];
+        let mut rstack: Vec<usize> = self.pos.iter().map(|po| po.node_index()).collect();
+        while let Some(u) = rstack.pop() {
+            if !std::mem::replace(&mut reachable[u], true)
+                && let AigNode::And(a, b) = self.nodes[u]
+            {
+                rstack.push(a.node_index());
+                rstack.push(b.node_index());
+            }
+        }
+
+        let mut fanout = vec![0u32; orig_n];
+        for (idx, node) in self.nodes.iter().enumerate().skip(1) {
+            if reachable[idx]
+                && let AigNode::And(a, b) = *node
+            {
+                fanout[a.node_index()] += 1;
+                fanout[b.node_index()] += 1;
+            }
+        }
+        for &po in &self.pos {
+            fanout[po.node_index()] += 1;
+        }
+
+        let req_levels = compute_req_levels(&self.nodes, &self.pos, &reachable);
+        let mut remap: Vec<AigLit> = (0..orig_n).map(|i| AigLit((i as u32) << 1)).collect();
+        let mut levels: Vec<u32> = vec![0; orig_n];
+        let mut sim: Vec<u64> = vec![0; orig_n];
+        let mut fanout_list: Vec<Vec<usize>> = vec![Vec::new(); orig_n];
+        let mut undo: Vec<usize> = Vec::with_capacity(64);
+        self.strash.clear();
+
+        let mut pi_seed = 0x1234_5678_9ABC_DEF0u64;
+        for i in 1..orig_n {
+            if fanout[i] == 0 {
+                continue;
+            }
+            match self.nodes[i] {
+                AigNode::Const0 => {}
+                AigNode::Pi(_) => {
+                    pi_seed = splitmix64(pi_seed ^ (i as u64));
+                    sim[i] = pi_seed;
+                }
+                AigNode::And(old_a, old_b) => {
+                    let mut a = resolve_lit(&remap, old_a);
+                    let mut b = resolve_lit(&remap, old_b);
+                    if a > b {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    self.nodes[i] = AigNode::And(a, b);
+                    let old_lvl = levels[a.node_index()].max(levels[b.node_index()]) + 1;
+                    levels[i] = old_lvl;
+                    let sa = sim[a.node_index()] ^ if a.is_inverted() { !0 } else { 0 };
+                    let sb = sim[b.node_index()] ^ if b.is_inverted() { !0 } else { 0 };
+                    let si = sa & sb;
+                    sim[i] = si;
+
+                    let collapsed = if a == AigLit::FALSE || b == AigLit::FALSE || a == b.inv() {
+                        Some(AigLit::FALSE)
+                    } else if a == AigLit::TRUE {
+                        Some(b)
+                    } else if b == AigLit::TRUE || a == b {
+                        Some(a)
+                    } else {
+                        self.strash
+                            .get(&(a, b))
+                            .copied()
+                            .filter(|&id| id as usize != i)
+                            .map(|id| AigLit(id << 1))
+                    };
+
+                    if let Some(new_lit) = collapsed {
+                        let f = fanout[i];
+                        fanout[i] = 0;
+                        deref_iter(&self.nodes, &mut fanout, a);
+                        deref_iter(&self.nodes, &mut fanout, b);
+                        if new_lit.node_index() != 0 {
+                            ref_iter(&self.nodes, &mut fanout, new_lit);
+                            fanout[new_lit.node_index()] += f - 1;
+                        }
+                        remap[i] = new_lit;
+                        continue;
+                    }
+
+                    let max_lvl = if preserve_level {
+                        req_levels[i].max(old_lvl)
+                    } else {
+                        u32::MAX
+                    };
+
+                    let mut replacement: Option<AigLit> = None;
+                    if let Some((mffc, leaves)) =
+                        collect_mffc_and_leaves(&self.nodes, &mut fanout, i, a, b, &mut undo)
+                    {
+                        let divs = collect_supported_divisors(
+                            &self.nodes,
+                            &fanout,
+                            &levels,
+                            &fanout_list,
+                            &mffc,
+                            &leaves,
+                            i,
+                            max_lvl,
+                        );
+                        if !divs.is_empty() {
+                            // Lazy exact truth-table cache (built only on a 64-bit sim hit!).
+                            let mut tt_cache: Option<(u64, FxHashMap<usize, u64>)> = None;
+                            let get_tt = |nodes: &[AigNode],
+                                          node_u: usize,
+                                          cache_opt: &mut Option<(u64, FxHashMap<usize, u64>)>|
+                             -> (u64, u64) {
+                                let (root_tt, map) = cache_opt.get_or_insert_with(|| {
+                                    let mut m: FxHashMap<usize, u64> = FxHashMap::default();
+                                    m.insert(0, 0);
+                                    for (li, &leaf) in leaves.iter().enumerate() {
+                                        m.insert(leaf, VAR_TTS_6[li]);
+                                    }
+                                    let r = eval_tt6(nodes, i, &mut m);
+                                    (r, m)
+                                });
+                                let du = eval_tt6(nodes, node_u, map);
+                                (*root_tt, du)
+                            };
+
+                            // 0-resub: check constant or single divisor.
+                            if si == 0 || si == !0 {
+                                let (root_tt, _) = get_tt(&self.nodes, 0, &mut tt_cache);
+                                if root_tt == 0 {
+                                    replacement = Some(AigLit::FALSE);
+                                } else if root_tt == !0 {
+                                    replacement = Some(AigLit::TRUE);
+                                }
+                            }
+                            if replacement.is_none() {
+                                for &d in &divs {
+                                    if sim[d] == si || sim[d] == !si {
+                                        let (root_tt, dt) = get_tt(&self.nodes, d, &mut tt_cache);
+                                        if dt == root_tt {
+                                            replacement = Some(AigLit((d as u32) << 1));
+                                            break;
+                                        } else if dt == !root_tt {
+                                            replacement = Some(AigLit(((d as u32) << 1) | 1));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 1-resub (when MFFC >= 2 AND gates): find `d1 & d2 == i` or `!(d1 & d2) == i`.
+                            if replacement.is_none() && mffc.len() >= 2 && max_lvl >= 1 {
+                                let max_and_lvl = max_lvl - 1;
+                                // Collect unate divisors for `i` (`si => lit(d)`) and `!i` (`!si => lit(d)`).
+                                let mut pos_unate: Vec<(usize, bool, u64)> = Vec::new();
+                                let mut neg_unate: Vec<(usize, bool, u64)> = Vec::new();
+                                for &d in &divs {
+                                    if levels[d] > max_and_lvl {
+                                        continue;
+                                    }
+                                    let sd = sim[d];
+                                    if (si & !sd) == 0 {
+                                        pos_unate.push((d, false, sd));
+                                    } else if (si & sd) == 0 {
+                                        pos_unate.push((d, true, !sd));
+                                    }
+                                    if (!si & !sd) == 0 {
+                                        neg_unate.push((d, false, sd));
+                                    } else if (!si & sd) == 0 {
+                                        neg_unate.push((d, true, !sd));
+                                    }
+                                }
+                                // Check `pos_unate` pairs for `lit(d1) & lit(d2) == i`.
+                                'outer_pos: for idx1 in 0..pos_unate.len() {
+                                    let (d1, inv1, s1) = pos_unate[idx1];
+                                    for &(d2, inv2, s2) in &pos_unate[(idx1 + 1)..] {
+                                        if (s1 & s2) == si {
+                                            let (root_tt, t1_raw) =
+                                                get_tt(&self.nodes, d1, &mut tt_cache);
+                                            let (_, t2_raw) =
+                                                get_tt(&self.nodes, d2, &mut tt_cache);
+                                            let t1 = if inv1 { !t1_raw } else { t1_raw };
+                                            let t2 = if inv2 { !t2_raw } else { t2_raw };
+                                            if (t1 & t2) == root_tt {
+                                                let l1 =
+                                                    AigLit(((d1 as u32) << 1) | u32::from(inv1));
+                                                let l2 =
+                                                    AigLit(((d2 as u32) << 1) | u32::from(inv2));
+                                                let prev_len = self.nodes.len();
+                                                let lit = add_and_strash(self, l1, l2);
+                                                if self.nodes.len() > prev_len {
+                                                    fanout.push(0);
+                                                    remap.push(lit);
+                                                    levels.push(levels[d1].max(levels[d2]) + 1);
+                                                    sim.push(si);
+                                                    fanout_list.push(Vec::new());
+                                                }
+                                                replacement = Some(lit);
+                                                break 'outer_pos;
+                                            }
+                                        }
+                                    }
+                                }
+                                // Check `neg_unate` pairs for `!(lit(d1) & lit(d2)) == i`.
+                                if replacement.is_none() {
+                                    'outer_neg: for idx1 in 0..neg_unate.len() {
+                                        let (d1, inv1, s1) = neg_unate[idx1];
+                                        for &(d2, inv2, s2) in &neg_unate[(idx1 + 1)..] {
+                                            if (s1 & s2) == !si {
+                                                let (root_tt, t1_raw) =
+                                                    get_tt(&self.nodes, d1, &mut tt_cache);
+                                                let (_, t2_raw) =
+                                                    get_tt(&self.nodes, d2, &mut tt_cache);
+                                                let t1 = if inv1 { !t1_raw } else { t1_raw };
+                                                let t2 = if inv2 { !t2_raw } else { t2_raw };
+                                                if (t1 & t2) == !root_tt {
+                                                    let l1 = AigLit(
+                                                        ((d1 as u32) << 1) | u32::from(inv1),
+                                                    );
+                                                    let l2 = AigLit(
+                                                        ((d2 as u32) << 1) | u32::from(inv2),
+                                                    );
+                                                    let prev_len = self.nodes.len();
+                                                    let lit = add_and_strash(self, l1, l2);
+                                                    if self.nodes.len() > prev_len {
+                                                        fanout.push(0);
+                                                        remap.push(lit);
+                                                        levels.push(levels[d1].max(levels[d2]) + 1);
+                                                        sim.push(!si);
+                                                        fanout_list.push(Vec::new());
+                                                    }
+                                                    replacement = Some(lit.inv());
+                                                    break 'outer_neg;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(new_lit) = replacement {
+                        let f = fanout[i];
+                        fanout[i] = 0;
+                        deref_iter(&self.nodes, &mut fanout, a);
+                        deref_iter(&self.nodes, &mut fanout, b);
+                        if new_lit.node_index() != 0 {
+                            ref_iter(&self.nodes, &mut fanout, new_lit);
+                            fanout[new_lit.node_index()] += f - 1;
+                        }
+                        remap[i] = new_lit;
+                        continue;
+                    }
+
+                    self.strash.insert((a, b), i as u32);
+                    fanout_list[a.node_index()].push(i);
+                    fanout_list[b.node_index()].push(i);
+                }
+            }
+        }
+
+        self.pos = self.pos.iter().map(|&po| resolve_lit(&remap, po)).collect();
+        let sweep_remap = self.sweep();
+        let mut combined = vec![None; orig_n];
+        for (i, slot) in combined.iter_mut().enumerate() {
+            let r = resolve_lit(&remap, AigLit((i as u32) << 1));
+            if let Some(s) = sweep_remap.get(r.node_index()).and_then(|x| *x) {
+                *slot = Some(AigLit(s.0 ^ (r.0 & 1)));
+            }
+        }
+        combined
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resub_reuses_external_divisor_across_cones() {
+        // Cone 1: d = a & b (PO 0)
+        // Cone 2: x = (a & c) & (b & c) (PO 1) — shares `d` outside MFFC -> `d & c`!
+        let mut aig = Aig::default();
+        let a = aig.add_pi(0);
+        let b = aig.add_pi(1);
+        let c = aig.add_pi(2);
+        let d = aig.add_and(a, b);
+        let ac = aig.add_and(a, c);
+        let bc = aig.add_and(b, c);
+        let x = aig.add_and(ac, bc);
+        aig.pos.push(d);
+        aig.pos.push(x);
+
+        let count_ands = |g: &Aig| {
+            g.nodes()
+                .iter()
+                .filter(|n| matches!(n, AigNode::And(..)))
+                .count()
+        };
+        let before = count_ands(&aig);
+        let tt0 = aig.truth_table(aig.pos[0], &[a, b, c]);
+        let tt1 = aig.truth_table(aig.pos[1], &[a, b, c]);
+        aig.resub(true);
+        let after = count_ands(&aig);
+        assert!(
+            after < before,
+            "expected resub to shrink {before} -> {after}"
+        );
+        let pis: Vec<AigLit> = (0..3)
+            .map(|pi| {
+                aig.nodes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, n)| {
+                        (*n == AigNode::Pi(pi)).then_some(AigLit((idx as u32) << 1))
+                    })
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(aig.truth_table(aig.pos[0], &pis), tt0);
+        assert_eq!(aig.truth_table(aig.pos[1], &pis), tt1);
+    }
+}

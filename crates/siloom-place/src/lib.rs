@@ -222,7 +222,7 @@ impl AnalyticalPlacer {
                 }
                 let port = packed.netlist.interner.resolve(u.port);
                 if let Some(&c) = sink_crits.get(&(u.cell, port.to_owned()))
-                    && c >= 700
+                    && c >= 850
                 {
                     ext_edges.push((drv.cell, u.cell, c));
                 }
@@ -327,6 +327,36 @@ pub fn placement_sink_criticality_with_clocks_and_delay(
 
 /// Fast O(V + E) placement-estimated worst register-to-register path delay (ps)
 /// for ranking multi-seed placements before routing.
+/// Estimate `(wns_ps, worst_reg_period_ps)` directly from a placed design using
+/// per-clock required times and `(dx, dy)` wire delays.
+pub fn placement_wns_and_period_with_delay(
+    db: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: &PackedDesign,
+    state: &PhysState,
+    clock_periods: &BTreeMap<NetId, i32>,
+    delay_table: &DelayTable,
+) -> (i32, i32) {
+    let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
+        .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
+        .collect();
+    let pt = timing::PlacementTiming::with_clock_periods_and_delay(
+        arch,
+        &packed.netlist,
+        clock_periods,
+        delay_table.clone(),
+    );
+    let (_, _, snap) = pt.placement_critical_edges_with_snapshot(state, &coords, 1000);
+    let wns = snap
+        .arr
+        .iter()
+        .zip(&snap.req)
+        .filter_map(|(&a, &r)| (r < i32::MAX / 2).then_some(a.map(|av| r - av)).flatten())
+        .min()
+        .unwrap_or(i32::MAX);
+    (wns, snap.worst_reg)
+}
+
 pub fn placement_worst_reg_period_with_delay(
     db: &dyn DeviceView,
     arch: &dyn Arch,

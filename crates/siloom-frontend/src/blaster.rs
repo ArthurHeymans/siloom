@@ -592,7 +592,7 @@ impl<'a> Blaster<'a> {
     }
 
     pub(crate) fn use_alu_for(&self, a: &[Signal], b: &[Signal]) -> bool {
-        if !self.alu_carry_chains || !(5..=48).contains(&a.len()) {
+        if !self.alu_carry_chains || !(7..=48).contains(&a.len()) {
             return false;
         }
         let non_const = a
@@ -600,7 +600,7 @@ impl<'a> Blaster<'a> {
             .zip(b.iter())
             .filter(|(ab, bb)| !matches!(ab, Signal::Const(_)) || !matches!(bb, Signal::Const(_)))
             .count();
-        non_const >= 5
+        non_const >= 7
     }
 
     /// Carry-chain threshold for COUT-only magnitude comparators (`<`, `<=`).

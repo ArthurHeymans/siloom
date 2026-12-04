@@ -9,6 +9,8 @@ mod cone;
 mod equiv;
 pub mod generic;
 mod mapper;
+mod refactor;
+mod resub;
 mod rewrite;
 mod sat;
 pub mod tech;

@@ -3774,7 +3774,7 @@ fn shannon_infers_mux2_lut5_from_and_or_cone() {
     nl.connect(c_or, "F", PortDir::Output, y).unwrap();
 
     let mut claimed = rustc_hash::FxHashSet::default();
-    crate::shannon::infer_shannon_wide_muxes(&mut nl, &mut claimed).unwrap();
+    crate::shannon::infer_shannon_wide_muxes(&mut nl, &mut claimed, false).unwrap();
 
     let mux5 = nl.cells_of_kind("MUX2_LUT5").count();
     let luts = nl.cells_of_kind("LUT4").count();

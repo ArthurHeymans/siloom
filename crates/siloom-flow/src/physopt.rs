@@ -214,9 +214,46 @@ pub struct PhysicalPinSwapper {
 /// Cells participating in hardwired `RelativeCluster`s (e.g. carry chains or
 /// wide-MUX trees) have dedicated inter-BEL pins (like `I3 <- COUT`) that must
 /// never be permuted by LUT pin swapping.
-fn clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
+/// Mask of all cells belonging to any relative cluster (used by
+/// `collect_free_lut_pins` to keep multi-target router A* search compact).
+fn all_clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
     let mut mask = vec![false; packed.netlist.cells.len()];
     for cl in &packed.clusters {
+        if let Some(slot) = mask.get_mut(cl.root.0 as usize) {
+            *slot = true;
+        }
+        for &(cid, _, _, _) in &cl.members {
+            if let Some(slot) = mask.get_mut(cid.0 as usize) {
+                *slot = true;
+            }
+        }
+    }
+    mask
+}
+
+/// Mask of cells whose LUT input pins (`I0..I3`) cannot be freely permuted
+/// because they belong to a carry-sharing cluster (e.g., iCE40 `SB_CARRY`
+/// sharing `I0`/`I1` with `SB_LUT4`). Gowin `LUT4 + DFF` and `LUT4 + MUX2_LUT*`
+/// clusters only hardwire the LUT output `F`, so their `I0..I3` inputs remain
+/// freely permutable.
+fn clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
+    let mut mask = vec![false; packed.netlist.cells.len()];
+    let is_carry = |cid: CellId| {
+        let kind = packed
+            .netlist
+            .interner
+            .resolve(packed.netlist.cells[cid].kind);
+        matches!(kind, "SB_CARRY" | "CARRY" | "ALU")
+            || packed.netlist.cells[cid]
+                .params
+                .get("CARRY_ENABLE")
+                .is_some_and(|v| v == "1")
+    };
+    for cl in &packed.clusters {
+        let has_carry = is_carry(cl.root) || cl.members.iter().any(|&(cid, _, _, _)| is_carry(cid));
+        if !has_carry {
+            continue;
+        }
         if let Some(slot) = mask.get_mut(cl.root.0 as usize) {
             *slot = true;
         }
@@ -821,7 +858,7 @@ impl PhysicalPinSwapper {
         net_crit: &BTreeMap<NetId, u32>,
         full_perm_crit: u32,
     ) -> FreePinAlts {
-        let clustered = clustered_cells_mask(packed);
+        let clustered = all_clustered_cells_mask(packed);
         let mut out = FreePinAlts::new();
         for cell in &packed.netlist.cells {
             let id = cell.id;

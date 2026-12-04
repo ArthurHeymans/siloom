@@ -169,14 +169,32 @@ fn map(
     };
     let remap1 = aig.sweep();
     let fam = remap_families(&origins, remap1, aig.nodes().len());
-    let remap2 = aig.rewrite();
+    let remap2 = aig.rewrite_ex(false, true);
     let fam = remap_families(&fam, remap2, aig.nodes().len());
-    let remap3 = aig.balance();
+    let remap3 = aig.refactor(false, true);
     let fam = remap_families(&fam, remap3, aig.nodes().len());
-    let remap4 = aig.rewrite();
+    let remap4 = aig.balance();
     let fam = remap_families(&fam, remap4, aig.nodes().len());
-    let remap5 = aig.balance();
-    let families = remap_families(&fam, remap5, aig.nodes().len());
+    let remap4b = aig.resub(true);
+    let fam = remap_families(&fam, remap4b, aig.nodes().len());
+    let remap5 = aig.rewrite_ex(false, true);
+    let fam = remap_families(&fam, remap5, aig.nodes().len());
+    let remap6 = aig.refactor(false, true);
+    let fam = remap_families(&fam, remap6, aig.nodes().len());
+    let remap7 = aig.balance();
+    let fam = remap_families(&fam, remap7, aig.nodes().len());
+    let remap8 = aig.rewrite_ex(true, true);
+    let fam = remap_families(&fam, remap8, aig.nodes().len());
+    let remap9 = aig.refactor(true, true);
+    let fam = remap_families(&fam, remap9, aig.nodes().len());
+    let remap10 = aig.balance();
+    let fam = remap_families(&fam, remap10, aig.nodes().len());
+    let remap11 = aig.resub(true);
+    let fam = remap_families(&fam, remap11, aig.nodes().len());
+    let remap12 = aig.rewrite_ex(false, true);
+    let fam = remap_families(&fam, remap12, aig.nodes().len());
+    let remap13 = aig.refactor(false, true);
+    let families = remap_families(&fam, remap13, aig.nodes().len());
     let cover = best_cuts(&aig, arrivals_ps, lut_delay_ps);
     emit_cover(&mut out, &aig, &roots, &families, &cover)?;
     Ok(Some(out.nl))
@@ -250,6 +268,35 @@ fn emit_cover(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CutLeaves {
+    len: u8,
+    leaves: [u32; 4],
+}
+
+impl CutLeaves {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            len: 0,
+            leaves: [0; 4],
+        }
+    }
+
+    #[inline]
+    fn unit(i: usize) -> Self {
+        Self {
+            len: 1,
+            leaves: [i as u32, 0, 0, 0],
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        &self.leaves[..self.len as usize]
+    }
+}
+
 struct Cut {
     leaves: Vec<usize>,
     table: u16,
@@ -257,11 +304,12 @@ struct Cut {
     area_flow: f64,
 }
 
-const MAX_STORED_CUTS: usize = 8;
+const MAX_STORED_CUTS: usize = 24;
 
 fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -> Vec<Option<Cut>> {
     let mut arrivals = vec![0i64; aig.nodes().len()];
-    let mut cuts: Vec<Vec<Vec<usize>>> = Vec::with_capacity(aig.nodes().len());
+    let mut min_area_flows = vec![0.0f64; aig.nodes().len()];
+    let mut cuts: Vec<Vec<CutLeaves>> = Vec::with_capacity(aig.nodes().len());
     let mut choices: Vec<Vec<Cut>> = Vec::with_capacity(aig.nodes().len());
     let mut fanout = vec![0; aig.nodes().len()];
     for node in aig.nodes() {
@@ -273,36 +321,45 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
     for &lit in &aig.pos {
         fanout[lit.node_index()] += 1;
     }
+    let mut merged: Vec<CutLeaves> = Vec::with_capacity(512);
     for (i, node) in aig.nodes().iter().enumerate() {
         if let AigNode::And(a, b) = *node {
-            let mut merged = BTreeSet::new();
-            for a in &cuts[a.node_index()] {
-                for b in &cuts[b.node_index()] {
-                    if let Some(cut) = merge_cut(a, b) {
-                        merged.insert(cut);
+            merged.clear();
+            for &ca in &cuts[a.node_index()] {
+                for &cb in &cuts[b.node_index()] {
+                    if let Some(cut) = merge_cut(ca, cb) {
+                        merged.push(cut);
                     }
                 }
             }
+            merged.sort_unstable();
+            merged.dedup();
             let mut min_arrival = i64::MAX;
-            let mut candidates: Vec<(Cut, Vec<usize>)> = Vec::with_capacity(merged.len());
-            for raw_leaves in merged {
-                let lits: Vec<_> = raw_leaves
-                    .iter()
-                    .map(|&j| AigLit((j as u32) << 1))
-                    .collect();
-                let table = aig.truth_table(AigLit((i as u32) << 1), &lits).unwrap();
-                let (leaves, table) = reduce_support(raw_leaves.clone(), table);
+            let mut min_af = f64::INFINITY;
+            let mut candidates: Vec<(Cut, CutLeaves)> = Vec::with_capacity(merged.len());
+            for &raw_leaves in &merged {
+                let raw_slice = raw_leaves.as_slice();
+                let mut lits = [AigLit::FALSE; 4];
+                for (k, &j) in raw_slice.iter().enumerate() {
+                    lits[k] = AigLit(j << 1);
+                }
+                let table = aig
+                    .truth_table(AigLit((i as u32) << 1), &lits[..raw_slice.len()])
+                    .unwrap();
+                let raw_vec: Vec<usize> = raw_slice.iter().map(|&j| j as usize).collect();
+                let (leaves, table) = reduce_support(raw_vec, table);
                 let arrival = leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0)
                     + i64::from(lut_delay_ps);
                 // Fractional area counts a mapped LUT once across an estimate
-                // of its fanouts, rather than charging for a whole copy per sink.
+                // of its fanouts, using each leaf's best area-flow cut.
                 let mut area_flow = 1.0;
                 for &j in &leaves {
-                    if let Some(cut) = choices[j].first() {
-                        area_flow += cut.area_flow / f64::from(fanout[j].max(1));
+                    if !choices[j].is_empty() {
+                        area_flow += min_area_flows[j] / f64::from(fanout[j].max(1));
                     }
                 }
                 min_arrival = min_arrival.min(arrival);
+                min_af = min_af.min(area_flow);
                 candidates.push((
                     Cut {
                         leaves,
@@ -314,6 +371,7 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
                 ));
             }
             arrivals[i] = min_arrival;
+            min_area_flows[i] = if min_af.is_finite() { min_af } else { 0.0 };
             // Keep priority cuts sorted by arrival first, then area flow, while
             // also retaining the best area-flow cuts for slack-aware recovery.
             candidates.sort_by(|(a, _), (b, _)| {
@@ -340,7 +398,7 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
                         .then_with(|| candidates[a].0.arrival.cmp(&candidates[b].0.arrival))
                 });
                 let mut keep = BTreeSet::new();
-                for idx in 0..(MAX_STORED_CUTS / 2).min(candidates.len()) {
+                for idx in 0..(MAX_STORED_CUTS / 3).min(candidates.len()) {
                     keep.insert(idx);
                 }
                 for idx in by_area {
@@ -357,20 +415,24 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
                 }
                 candidates = pruned;
             }
-            let mut stored_cuts: Vec<Vec<usize>> = Vec::with_capacity(candidates.len() + 1);
+            let mut stored_cuts: Vec<CutLeaves> = Vec::with_capacity(candidates.len() + 1);
             let mut node_choices: Vec<Cut> = Vec::with_capacity(candidates.len());
             for (cut, raw_leaves) in candidates {
                 stored_cuts.push(raw_leaves);
                 node_choices.push(cut);
             }
-            stored_cuts.push(vec![i]); // Unit cut for fanouts, never for this LUT.
+            stored_cuts.push(CutLeaves::unit(i)); // Unit cut for fanouts, never for this LUT.
             cuts.push(stored_cuts);
             choices.push(node_choices);
         } else {
             if let AigNode::Pi(net) = *node {
                 arrivals[i] = i64::from(arrivals_ps.get(&NetId(net)).copied().unwrap_or(0));
             }
-            cuts.push(vec![if i == 0 { vec![] } else { vec![i] }]);
+            cuts.push(vec![if i == 0 {
+                CutLeaves::empty()
+            } else {
+                CutLeaves::unit(i)
+            }]);
             choices.push(Vec::new());
         }
     }
@@ -435,13 +497,101 @@ fn recover_area(
         area
     };
     let delay = i64::from(lut_delay_ps);
-    for _pass in 0..2 {
+    // Passes 0..2 (ABC `if` area-flow passes): iteratively blend estimated
+    // mapped fanouts `(2 * est + actual) / 3` and re-pick the lowest area-flow
+    // cut within required time in forward topological order.
+    let mut est_refs: Vec<f64> = refs
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| (r + usize::from(roots[i])).max(1) as f64)
+        .collect();
+    for af_pass in 0..2 {
+        let mut required = vec![i64::MAX; choices.len()];
+        for &lit in &aig.pos {
+            let idx = lit.node_index();
+            let po_req = (arrivals[idx] + delay).min(max_po_arrival);
+            required[idx] = required[idx].min(po_req);
+        }
+        for i in (0..choices.len()).rev() {
+            if (!roots[i] && refs[i] == 0) || choices[i].is_empty() {
+                continue;
+            }
+            let leaf_req = required[i].saturating_sub(delay);
+            for &leaf in &choices[i][selected[i]].leaves {
+                required[leaf] = required[leaf].min(leaf_req);
+            }
+        }
+        if af_pass > 0 {
+            for i in 0..choices.len() {
+                let actual = (refs[i] + usize::from(roots[i])).max(1) as f64;
+                est_refs[i] = (2.0 * est_refs[i] + actual) / 3.0;
+            }
+        }
+        let mut dyn_af = vec![0.0f64; choices.len()];
+        let mut dyn_arr = arrivals.to_vec();
+        for i in 0..choices.len() {
+            if choices[i].is_empty() {
+                continue;
+            }
+            let req_i = required[i];
+            let mut best_j = selected[i];
+            let mut best_af = f64::INFINITY;
+            let mut best_arr = i64::MAX;
+            let mut best_len = usize::MAX;
+            for (j, cut) in choices[i].iter().enumerate() {
+                let arr = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0) + delay;
+                if arr > req_i {
+                    continue;
+                }
+                let mut af = 1.0;
+                for &l in &cut.leaves {
+                    if !choices[l].is_empty() {
+                        af += dyn_af[l] / est_refs[l];
+                    }
+                }
+                if af < best_af - 1e-6
+                    || ((af - best_af).abs() <= 1e-6
+                        && (arr, cut.leaves.len()) < (best_arr, best_len))
+                {
+                    best_j = j;
+                    best_af = af;
+                    best_arr = arr;
+                    best_len = cut.leaves.len();
+                }
+            }
+            if best_af.is_finite() {
+                selected[i] = best_j;
+                dyn_af[i] = best_af;
+                dyn_arr[i] = best_arr;
+            } else {
+                let cut = &choices[i][selected[i]];
+                dyn_arr[i] = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0) + delay;
+                let mut af = 1.0;
+                for &l in &cut.leaves {
+                    if !choices[l].is_empty() {
+                        af += dyn_af[l] / est_refs[l];
+                    }
+                }
+                dyn_af[i] = af;
+            }
+        }
+        refs.fill(0);
+        for i in (0..choices.len()).rev() {
+            if (roots[i] || refs[i] != 0)
+                && let Some(cut) = choices[i].get(selected[i])
+            {
+                for &leaf in &cut.leaves {
+                    refs[leaf] += 1;
+                }
+            }
+        }
+    }
+
+    for _pass in 0..3 {
         // Compute required times from POs for the current cover.
         let mut required = vec![i64::MAX; choices.len()];
         for &lit in &aig.pos {
             let idx = lit.node_index();
-            // Cap each PO's required time at +1 LUT level past its own minimum
-            // arrival so one deep path does not leak fake slack to faster domains.
             let po_req = (arrivals[idx] + delay).min(max_po_arrival);
             required[idx] = required[idx].min(po_req);
         }
@@ -484,28 +634,51 @@ fn recover_area(
             }
         }
     }
+    let _ = &mut est_refs;
     selected
 }
 
-fn merge_cut(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
-    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
-    let mut cut = Vec::with_capacity(4);
-    while a.peek().is_some() || b.peek().is_some() {
-        if cut.len() == 4 {
+fn merge_cut(a: CutLeaves, b: CutLeaves) -> Option<CutLeaves> {
+    let sa = a.as_slice();
+    let sb = b.as_slice();
+    let (mut ia, mut ib) = (0usize, 0usize);
+    let mut leaves = [0u32; 4];
+    let mut len = 0usize;
+    while ia < sa.len() || ib < sb.len() {
+        if len == 4 {
             return None;
         }
-        let next = match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) if x == y => {
-                b.next();
-                a.next()
+        let next = if ia < sa.len() && ib < sb.len() {
+            if sa[ia] == sb[ib] {
+                let v = sa[ia];
+                ia += 1;
+                ib += 1;
+                v
+            } else if sa[ia] < sb[ib] {
+                let v = sa[ia];
+                ia += 1;
+                v
+            } else {
+                let v = sb[ib];
+                ib += 1;
+                v
             }
-            (Some(x), Some(y)) if x < y => a.next(),
-            (_, Some(_)) => b.next(),
-            _ => a.next(),
+        } else if ia < sa.len() {
+            let v = sa[ia];
+            ia += 1;
+            v
+        } else {
+            let v = sb[ib];
+            ib += 1;
+            v
         };
-        cut.push(*next.unwrap());
+        leaves[len] = next;
+        len += 1;
     }
-    Some(cut)
+    Some(CutLeaves {
+        len: len as u8,
+        leaves,
+    })
 }
 
 fn reduce_support(mut leaves: Vec<usize>, mut table: u16) -> (Vec<usize>, u16) {

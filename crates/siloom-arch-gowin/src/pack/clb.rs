@@ -164,6 +164,7 @@ fn invert_mux_subtree(nl: &mut Netlist, cid: CellId) {
 pub(super) fn infer_gowin_wide_muxes(
     nl: &mut Netlist,
     fixed_bels: &BTreeMap<CellId, BelId>,
+    ff_d_from_sel: bool,
 ) -> Result<(), PackError> {
     // Never promote or absorb `INS_LOC`-locked cells into hardwired `MUX2_LUT*` clusters.
     let mut claimed: FxHashSet<CellId> = fixed_bels.keys().copied().collect();
@@ -252,7 +253,7 @@ pub(super) fn infer_gowin_wide_muxes(
             nl.connect(cid, "O", PortDir::Output, nf)?;
         }
     }
-    crate::shannon::infer_shannon_wide_muxes(nl, &mut claimed)?;
+    crate::shannon::infer_shannon_wide_muxes(nl, &mut claimed, ff_d_from_sel)?;
     Ok(())
 }
 

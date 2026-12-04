@@ -266,6 +266,7 @@ fn connect_leaf_lut(
 pub(crate) fn infer_shannon_wide_muxes(
     nl: &mut Netlist,
     claimed: &mut FxHashSet<CellId>,
+    ff_d_from_sel: bool,
 ) -> Result<(), PackError> {
     // Nets that directly feed a DFF `D` port: on GW2A a MUX2_LUT* output cannot
     // drive DFF.D without a `$pass_lut`, so account for that +1 LUT cost.
@@ -401,7 +402,7 @@ pub(crate) fn infer_shannon_wide_muxes(
             continue;
         };
         let feeds_dff = dff_d_nets.contains(&out_net);
-        let pass_penalty = usize::from(feeds_dff);
+        let pass_penalty = usize::from(feeds_dff && !ff_d_from_sel);
 
         // Topologically evaluate cone truth tables (reverse BFS order is leaves -> root).
         let n_leaves = leaves.len();
