@@ -284,9 +284,8 @@ pub fn place_route_and_refine(
             &delay_table,
         )?]
     } else {
-        type SeedPlacement = (u64, siloom_place::PhysState, i32, i32, u64);
+        type SeedPlacement = (u64, siloom_place::PhysState, Option<i32>, i32, u64);
         let empty_weights = BTreeMap::new();
-        let has_clocks = !clock_periods.is_empty();
         let results: Vec<Result<SeedPlacement, siloom_place::PlaceError>> =
             std::thread::scope(|s| {
                 let handles: Vec<_> = (1..=num_seeds as u64)
@@ -314,15 +313,27 @@ pub fn place_route_and_refine(
                     .collect()
             });
         let mut ok_seeds: Vec<SeedPlacement> = Vec::with_capacity(results.len());
+        let mut first_place_err = None;
         for res in results {
-            ok_seeds.push(res?);
+            match res {
+                Ok(s) => ok_seeds.push(s),
+                Err(e) => {
+                    if first_place_err.is_none() {
+                        first_place_err = Some(e);
+                    }
+                }
+            }
+        }
+        if ok_seeds.is_empty() {
+            return Err(first_place_err.unwrap().into());
         }
         let min_hpwl = ok_seeds.iter().map(|s| s.4).min().unwrap_or(0);
         let hpwl_cap = min_hpwl.saturating_add(min_hpwl / 20);
+        let all_have_wns = ok_seeds.iter().all(|s| s.2.is_some());
         ok_seeds.sort_by_key(|&(seed, _, wns, worst_reg, hpwl)| {
             let over_cap = hpwl > hpwl_cap;
-            let primary = if has_clocks && wns < i32::MAX {
-                -wns
+            let primary = if all_have_wns {
+                -wns.unwrap()
             } else if worst_reg > 0 {
                 worst_reg
             } else {
@@ -384,12 +395,21 @@ pub fn place_route_and_refine(
             Ok(()) => {
                 let init_pin_moves = router_ctx.take_pin_moves();
                 swaps += pre_swapper.apply_chosen_pin_moves(&mut cand_packed, &init_pin_moves);
-                archcheck(view, arch, &cand_packed, &cand_pr)?;
-                best_hpwl = best_state.hpwl(view, &cand_packed.netlist);
-                best_packed = cand_packed;
-                best_pr = cand_pr;
-                preroute_swaps = swaps;
-                break;
+                match archcheck(view, arch, &cand_packed, &cand_pr) {
+                    Ok(()) => {
+                        best_hpwl = best_state.hpwl(view, &cand_packed.netlist);
+                        best_packed = cand_packed;
+                        best_pr = cand_pr;
+                        preroute_swaps = swaps;
+                        break;
+                    }
+                    Err(err) => {
+                        if ranked_seeds.is_empty() {
+                            return Err(err.into());
+                        }
+                        best_state = ranked_seeds.remove(0);
+                    }
+                }
             }
             Err(err) => {
                 if ranked_seeds.is_empty() {

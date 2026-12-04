@@ -2021,6 +2021,24 @@ fn ff_d_from_sel_leaves_unpaired_dff_standalone_without_pass_lut() {
         .count();
     assert_eq!(sel_pass_luts, 0);
     assert!(sel_packed.clusters.is_empty());
+
+    // Even-slice `INS_LOC`-locked DFF must retain its `$pass_lut` under
+    // `ff_d_from_sel` so it remains legal on GW5A even slices (Sol H2).
+    let mut locked_cst = GowinCst::parse("INS_LOC \"ff1\" R2C2[0][A];\n").unwrap();
+    locked_cst.ff_d_from_sel = true;
+    let locked_packed = GowinPacker {
+        device: &db,
+        cst: &locked_cst,
+    }
+    .pack(&nl, &db)
+    .unwrap();
+    let locked_pass_luts = locked_packed
+        .netlist
+        .cells
+        .iter()
+        .filter(|c| c.hier_name.contains("$pass_lut"))
+        .count();
+    assert_eq!(locked_pass_luts, 1);
 }
 
 #[test]
@@ -3772,6 +3790,12 @@ fn shannon_infers_mux2_lut5_from_and_or_cone() {
     nl.connect(c_or, "I0", PortDir::Input, lo).unwrap();
     nl.connect(c_or, "I1", PortDir::Input, hi).unwrap();
     nl.connect(c_or, "F", PortDir::Output, y).unwrap();
+
+    // An `INS_LOC`-locked internal LUT (`u_lo`) must block Shannon rewriting of its cone.
+    let mut nl_locked = nl.clone();
+    let mut locked_claimed = rustc_hash::FxHashSet::from_iter([c_lo]);
+    crate::shannon::infer_shannon_wide_muxes(&mut nl_locked, &mut locked_claimed, false).unwrap();
+    assert_eq!(nl_locked.cells_of_kind("MUX2_LUT5").count(), 0);
 
     let mut claimed = rustc_hash::FxHashSet::default();
     crate::shannon::infer_shannon_wide_muxes(&mut nl, &mut claimed, false).unwrap();

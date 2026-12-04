@@ -350,14 +350,26 @@ impl Aig {
                                                     AigLit(((d1 as u32) << 1) | u32::from(inv1));
                                                 let l2 =
                                                     AigLit(((d2 as u32) << 1) | u32::from(inv2));
+                                                // Skip if `strash` would hit a dead node whose
+                                                // revived cone would not strictly shrink MFFC.
+                                                let (ka, kb) =
+                                                    if l1 <= l2 { (l1, l2) } else { (l2, l1) };
+                                                if let Some(&hit) = self.strash.get(&(ka, kb))
+                                                    && fanout[hit as usize] == 0
+                                                {
+                                                    continue;
+                                                }
                                                 let prev_len = self.nodes.len();
                                                 let lit = add_and_strash(self, l1, l2);
                                                 if self.nodes.len() > prev_len {
+                                                    let nid = prev_len;
                                                     fanout.push(0);
                                                     remap.push(lit);
                                                     levels.push(levels[d1].max(levels[d2]) + 1);
                                                     sim.push(si);
                                                     fanout_list.push(Vec::new());
+                                                    fanout_list[d1].push(nid);
+                                                    fanout_list[d2].push(nid);
                                                 }
                                                 replacement = Some(lit);
                                                 break 'outer_pos;
@@ -384,14 +396,24 @@ impl Aig {
                                                     let l2 = AigLit(
                                                         ((d2 as u32) << 1) | u32::from(inv2),
                                                     );
+                                                    let (ka, kb) =
+                                                        if l1 <= l2 { (l1, l2) } else { (l2, l1) };
+                                                    if let Some(&hit) = self.strash.get(&(ka, kb))
+                                                        && fanout[hit as usize] == 0
+                                                    {
+                                                        continue;
+                                                    }
                                                     let prev_len = self.nodes.len();
                                                     let lit = add_and_strash(self, l1, l2);
                                                     if self.nodes.len() > prev_len {
+                                                        let nid = prev_len;
                                                         fanout.push(0);
                                                         remap.push(lit);
                                                         levels.push(levels[d1].max(levels[d2]) + 1);
                                                         sim.push(!si);
                                                         fanout_list.push(Vec::new());
+                                                        fanout_list[d1].push(nid);
+                                                        fanout_list[d2].push(nid);
                                                     }
                                                     replacement = Some(lit.inv());
                                                     break 'outer_neg;

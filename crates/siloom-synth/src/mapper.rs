@@ -505,6 +505,14 @@ fn recover_area(
         .enumerate()
         .map(|(i, &r)| (r + usize::from(roots[i])).max(1) as f64)
         .collect();
+    let count_active_luts = |refs: &[usize]| -> usize {
+        (0..choices.len())
+            .filter(|&i| (roots[i] || refs[i] != 0) && !choices[i].is_empty())
+            .count()
+    };
+    let mut best_selected = selected.clone();
+    let mut best_refs = refs.clone();
+    let mut best_luts = count_active_luts(&refs);
     for af_pass in 0..2 {
         let mut required = vec![i64::MAX; choices.len()];
         for &lit in &aig.pos {
@@ -585,7 +593,15 @@ fn recover_area(
                 }
             }
         }
+        let cur_luts = count_active_luts(&refs);
+        if cur_luts <= best_luts {
+            best_luts = cur_luts;
+            best_selected = selected.clone();
+            best_refs = refs.clone();
+        }
     }
+    selected = best_selected;
+    refs = best_refs;
 
     for _pass in 0..3 {
         // Compute required times from POs for the current cover.

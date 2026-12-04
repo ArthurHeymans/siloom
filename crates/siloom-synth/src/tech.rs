@@ -55,6 +55,11 @@ pub struct TechLibrary {
     /// oracle treats like flip-flops: matched by name and configuration, with
     /// every output a free input and every input an observed sink.
     pub boxes: Vec<&'static str>,
+    /// Whether the target fabric supports combined `CE` + sync/async reset
+    /// flip-flop variants (`DFFRE`/`DFFSE`/`DFFCE`/`DFFPE`) with reset
+    /// overriding `CE` (e.g. Gowin). Must remain `false` for targets like iCE40
+    /// where `CE` gates synchronous reset or combined variants are unsupported.
+    pub supports_dff_control_factoring: bool,
 }
 
 impl Default for TechLibrary {
@@ -160,6 +165,7 @@ impl TechLibrary {
                 },
             ],
             boxes: Vec::new(),
+            supports_dff_control_factoring: false,
         }
     }
 

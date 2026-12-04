@@ -78,7 +78,9 @@ pub fn gowin_mux_level(kind: &str) -> Option<u8> {
 /// Technology library descriptor for Gowin primitives (`LUT1..4`, `DFF*`,
 /// `IBUF`/`OBUF`, `VCC`/`GND`) so `siloom-synth` stays architecture-agnostic.
 pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
-    siloom_synth::TechLibrary::generic()
+    let mut lib = siloom_synth::TechLibrary::generic();
+    lib.supports_dff_control_factoring = true;
+    lib
 }
 
 #[derive(Debug, Clone, Default)]

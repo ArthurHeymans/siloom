@@ -143,26 +143,29 @@ fn synth_tt6(temp: &mut TempAig, tt: u64, leaf_levels: &[u32], budget: usize) ->
         let lib = rewrite_lib();
         let e = lib.npn[tt16 as usize];
         let sgs = &lib.subgraphs[e.class as usize];
-        let sg = sgs.first()?;
-        let perm = PERMS[e.perm as usize];
-        let mut vals = [0u16; 16];
-        vals[0] = 0;
-        for j in 0..4 {
-            let p = perm[j] as usize;
-            let base = if p < k {
-                ((active[p] as u16) + 1) << 1
-            } else {
-                0
-            };
-            vals[1 + j] = base ^ u16::from((e.in_neg >> j) & 1);
+        if let Some(sg) = sgs.first() {
+            let perm = PERMS[e.perm as usize];
+            let mut vals = [0u16; 16];
+            vals[0] = 0;
+            for j in 0..4 {
+                let p = perm[j] as usize;
+                let base = if p < k {
+                    ((active[p] as u16) + 1) << 1
+                } else {
+                    0
+                };
+                vals[1 + j] = base ^ u16::from((e.in_neg >> j) & 1);
+            }
+            for (idx, &(a, b)) in sg.gates.iter().enumerate() {
+                let la = vals[(a >> 1) as usize] ^ u16::from(a & 1);
+                let lb = vals[(b >> 1) as usize] ^ u16::from(b & 1);
+                vals[5 + idx] = temp.add_and(la, lb);
+            }
+            let out = vals[(sg.out >> 1) as usize] ^ u16::from((sg.out & 1) ^ e.out_neg);
+            return Some(out);
         }
-        for (idx, &(a, b)) in sg.gates.iter().enumerate() {
-            let la = vals[(a >> 1) as usize] ^ u16::from(a & 1);
-            let lb = vals[(b >> 1) as usize] ^ u16::from(b & 1);
-            vals[5 + idx] = temp.add_and(la, lb);
-        }
-        let out = vals[(sg.out >> 1) as usize] ^ u16::from((sg.out & 1) ^ e.out_neg);
-        return Some(out);
+        // Fall through to AND/OR/XOR/Shannon decomposition for the 201 NPN-4
+        // classes whose minimal AIG exceeds 4 AND gates.
     }
 
     // 1. Check for exact 1-gate AND/OR top-level decompositions (prefer highest-level leaf).
@@ -657,5 +660,59 @@ mod tests {
             .collect();
         let tt_after = aig.truth_table(aig.pos[0], &new_lits);
         assert_eq!(tt_before, tt_after);
+    }
+
+    #[test]
+    fn refactor_decomposes_4var_class_beyond_4_and_table() {
+        // 4-input parity `a ^ b ^ c ^ d` requires > 4 AND gates (absent from the
+        // <=4-AND NPN-4 table). Wrapping it with a redundant copy ensures
+        // `synthesize_into` falls through to decomposition instead of returning None.
+        let mut aig = Aig::default();
+        let a = aig.add_pi(0);
+        let b = aig.add_pi(1);
+        let c = aig.add_pi(2);
+        let d = aig.add_pi(3);
+        let xor = |aig: &mut Aig, x: AigLit, y: AigLit| {
+            let t1 = aig.add_and(x, y.inv());
+            let t2 = aig.add_and(x.inv(), y);
+            aig.add_and(t1.inv(), t2.inv()).inv()
+        };
+        let xab = xor(&mut aig, a, b);
+        let xcd = xor(&mut aig, c, d);
+        let par1 = xor(&mut aig, xab, xcd);
+        // Redundant duplicate `(par1 | (a & !a)) & (par1 | (b & c & d & !b))` plus extra ANDs
+        // Build `par1` again via different association so MFFC has > 12 ANDs.
+        let xac = xor(&mut aig, a, c);
+        let xbd = xor(&mut aig, b, d);
+        let par2 = xor(&mut aig, xac, xbd);
+        let redundant = aig.add_and(par1, par2);
+        aig.pos.push(redundant);
+
+        let count_ands = |a: &Aig| {
+            a.nodes()
+                .iter()
+                .filter(|n| matches!(n, AigNode::And(..)))
+                .count()
+        };
+        let before = count_ands(&aig);
+        let tt_before = aig.truth_table(aig.pos[0], &[a, b, c, d]);
+        aig.refactor(false, false);
+        let after = count_ands(&aig);
+        assert!(
+            after < before,
+            "expected refactor to shrink 4-var parity cone ({before} -> {after})"
+        );
+        let new_lits: Vec<AigLit> = (0u32..4)
+            .map(|pi| {
+                aig.nodes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, n)| {
+                        (*n == AigNode::Pi(pi)).then_some(AigLit((idx as u32) << 1))
+                    })
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(tt_before, aig.truth_table(aig.pos[0], &new_lits));
     }
 }

@@ -48,6 +48,7 @@ pub(crate) struct TimingSnapshot {
     pub arr: Vec<Option<i32>>,
     pub req: Vec<i32>,
     pub worst_reg: i32,
+    pub min_constrained_slack: Option<i32>,
 }
 
 pub(crate) struct PlacementTiming {
@@ -256,11 +257,17 @@ impl PlacementTiming {
 
     #[inline]
     fn est_wire_ps(&self, a: Option<TileCoord>, b: Option<TileCoord>, dedicated: bool) -> i32 {
-        if dedicated {
-            return 0;
-        }
         match (a, b) {
-            (Some(ca), Some(cb)) => self.delay_table.est_delay_ps(ca, cb),
+            (Some(ca), Some(cb)) => {
+                // Dedicated wires (`F -> XD`, `CIN -> COUT`, `F -> MUX`) only
+                // have zero fabric delay within the same tile (or adjacent
+                // horizontal tile for carry chains); inter-tile bypass routes
+                // must pay normal Manhattan wire delay.
+                if dedicated && ca.y == cb.y && ca.x.abs_diff(cb.x) <= 1 {
+                    return 0;
+                }
+                self.delay_table.est_delay_ps(ca, cb)
+            }
             _ => 0,
         }
     }
@@ -470,6 +477,7 @@ impl PlacementTiming {
             arr: Vec::new(),
             req: Vec::new(),
             worst_reg: 0,
+            min_constrained_slack: None,
         };
         if self.topo_nets.is_empty() {
             return (BTreeMap::new(), BTreeMap::new(), Vec::new(), empty_snap());
@@ -631,6 +639,8 @@ impl PlacementTiming {
                 arr,
                 req,
                 worst_reg,
+                min_constrained_slack: (min_constrained_slack < i32::MAX)
+                    .then_some(min_constrained_slack),
             },
         )
     }

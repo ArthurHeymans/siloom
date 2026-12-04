@@ -325,10 +325,9 @@ pub fn placement_sink_criticality_with_clocks_and_delay(
     .placement_criticality_with_sinks(state, &coords)
 }
 
-/// Fast O(V + E) placement-estimated worst register-to-register path delay (ps)
-/// for ranking multi-seed placements before routing.
-/// Estimate `(wns_ps, worst_reg_period_ps)` directly from a placed design using
-/// per-clock required times and `(dx, dy)` wire delays.
+/// Estimate `(min_constrained_slack_ps, worst_reg_period_ps)` directly from a
+/// placed design using per-clock required times and `(dx, dy)` wire delays.
+/// Returns `None` for slack when no register endpoint has a clock period.
 pub fn placement_wns_and_period_with_delay(
     db: &dyn DeviceView,
     arch: &dyn Arch,
@@ -336,7 +335,7 @@ pub fn placement_wns_and_period_with_delay(
     state: &PhysState,
     clock_periods: &BTreeMap<NetId, i32>,
     delay_table: &DelayTable,
-) -> (i32, i32) {
+) -> (Option<i32>, i32) {
     let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
         .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
         .collect();
@@ -347,16 +346,11 @@ pub fn placement_wns_and_period_with_delay(
         delay_table.clone(),
     );
     let (_, _, snap) = pt.placement_critical_edges_with_snapshot(state, &coords, 1000);
-    let wns = snap
-        .arr
-        .iter()
-        .zip(&snap.req)
-        .filter_map(|(&a, &r)| (r < i32::MAX / 2).then_some(a.map(|av| r - av)).flatten())
-        .min()
-        .unwrap_or(i32::MAX);
-    (wns, snap.worst_reg)
+    (snap.min_constrained_slack, snap.worst_reg)
 }
 
+/// Fast O(V + E) placement-estimated worst register-to-register path delay (ps)
+/// for ranking multi-seed placements before routing.
 pub fn placement_worst_reg_period_with_delay(
     db: &dyn DeviceView,
     arch: &dyn Arch,
