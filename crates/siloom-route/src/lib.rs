@@ -1586,12 +1586,15 @@ fn route_net<P: RoutePolicy>(
         };
         let fallback_h = base_h.saturating_mul(2);
         let fallback_h_scale_q8 = 256;
-        // On iter 0 (`allow_clock_restricted`), try a dedicated global-clock-only
-        // search using architecture-tagged clock PIPs (`edge.is_clock()`) with full
-        // tree seeding so global clocks stay completely off general fabric. On
-        // conflict retries (`iter > 0`) or unreachable sinks (e.g. LUT-driven clocks
-        // or two-clock bottlenecks), fall back to the full graph with A* heuristic
-        // guidance so routability is never lost without full-chip Dijkstra floods.
+        // During the first conflict-resolution passes (`allow_clock_restricted`,
+        // `iter < 8`), try a dedicated global-clock-only search using
+        // architecture-tagged clock PIPs (`edge.is_clock()`) with full tree
+        // seeding so global clocks resolve `GB`/branch conflicts on alternate
+        // clock branches instead of spilling onto general fabric. On later
+        // retries (`iter >= 8`) or unreachable sinks (e.g. LUT-driven clocks
+        // or two-clock bottlenecks with no alternate clock wire), fall back to
+        // the full graph with A* heuristic guidance so routability is never
+        // lost without full-chip Dijkstra floods.
         let alts = spec.alt_targets[idx].as_slice();
         let found = if spec.is_clock {
             if allow_clock_restricted {
@@ -1970,7 +1973,7 @@ impl RouteState {
             &self.cost(graph, delay_table, class_lookahead, pres_fac_fp, crit_cap),
             scratch,
             bb_margin,
-            iter == 0,
+            iter < 8,
         )
         .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
         self.commit(graph, spec, pips);
@@ -2471,7 +2474,7 @@ impl RouterCtx {
                                     &cost,
                                     local_scratch,
                                     bb_margin,
-                                    iter == 0,
+                                    iter < 8,
                                 )
                                 .ok_or(RouteError::Unroutable(spec.id, iter + 1))
                             })
