@@ -388,6 +388,13 @@ impl GowinDevice {
         let mut gsr_bel: Option<(usize, usize, String)> = None;
         let mut osc_bel: Option<(usize, usize, String)> = None;
         let mut bufg_bels: FxHashMap<(usize, usize), Vec<String>> = FxHashMap::default();
+        struct DhcenEntry {
+            ce_w: String,
+            hclk_r: usize,
+            hclk_c: usize,
+            hclk_w: String,
+        }
+        let mut dhcen_bels: FxHashMap<(usize, usize), Vec<DhcenEntry>> = FxHashMap::default();
         let mut plla_bels: FxHashMap<(usize, usize), BTreeMap<String, String>> =
             FxHashMap::default();
         let mut pincfg_bels: FxHashMap<(usize, usize), BTreeMap<String, String>> =
@@ -438,6 +445,43 @@ impl GowinDevice {
                         .collect();
                     if !wires.is_empty() {
                         bufg_bels.insert((ru, cu), wires);
+                    }
+                }
+                if let Some(dhcen_arr) = map_get(v, "dhcen").and_then(Value::as_array) {
+                    let mut entries = Vec::new();
+                    for item in dhcen_arr {
+                        let Some(ce_w) = map_get(item, "ce").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(pip_arr) = map_get(item, "pip").and_then(Value::as_array) else {
+                            continue;
+                        };
+                        if pip_arr.len() < 2 {
+                            continue;
+                        }
+                        let (Some(tile_s), Some(hclk_w)) =
+                            (pip_arr[0].as_str(), pip_arr[1].as_str())
+                        else {
+                            continue;
+                        };
+                        let Some((hx, hy)) = tile_s
+                            .strip_prefix('X')
+                            .and_then(|s| s.split_once('Y'))
+                            .and_then(|(xs, ys)| {
+                                Some((xs.parse::<usize>().ok()?, ys.parse::<usize>().ok()?))
+                            })
+                        else {
+                            continue;
+                        };
+                        entries.push(DhcenEntry {
+                            ce_w: ce_w.to_owned(),
+                            hclk_r: hy,
+                            hclk_c: hx,
+                            hclk_w: hclk_w.to_owned(),
+                        });
+                    }
+                    if !entries.is_empty() {
+                        dhcen_bels.insert((ru, cu), entries);
                     }
                 }
                 if let Some(pll_v) = map_get(v, "pll") {
@@ -1129,6 +1173,62 @@ impl GowinDevice {
                                             is_clock: is_clock_pip_for(src_w, is_clk),
                                         });
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // HCLK dynamic enable (`DHCEN`) BELs from `extra_func[(r, c)]["dhcen"]`.
+                // Like `BUFG`, `CLKIN` uses a virtual `DHCEN{i}_CLKIN` wire fed by parallel
+                // copies of the real `hclk_pips` into `hclk_wire`, while `CLKOUT` sits on
+                // the real `hclk_wire` (`HCLK_IN0..3` / `HCLK_BANK_OUT0..1`) and `CE` sits
+                // on the control wire in tile `(r, c)`.
+                if let Some(entries) = dhcen_bels.get(&(r, c)) {
+                    for (
+                        i,
+                        DhcenEntry {
+                            ce_w,
+                            hclk_r,
+                            hclk_c,
+                            hclk_w,
+                        },
+                    ) in entries.iter().enumerate()
+                    {
+                        let w_ce = get_wire(r, c, ce_w);
+                        let w_in = get_wire(*hclk_r, *hclk_c, &format!("DHCEN{i}_CLKIN"));
+                        let w_out = get_wire(*hclk_r, *hclk_c, hclk_w);
+                        let mut pins = BTreeMap::new();
+                        pins.insert("CE".into(), w_ce);
+                        pins.insert("CLKIN".into(), w_in);
+                        pins.insert("CLKOUT".into(), w_out);
+                        push_bel(
+                            c as u16,
+                            r as u16,
+                            crate::DHCEN_Z + i as u16,
+                            "DHCEN",
+                            &format!("DHCEN{i}"),
+                            pins,
+                        );
+                        if let Some(srcs) = hclk_pips
+                            .get(&(*hclk_r, *hclk_c))
+                            .and_then(|m| m.get(hclk_w))
+                        {
+                            for src_w in srcs {
+                                let src_id = get_wire(*hclk_r, *hclk_c, src_w);
+                                if src_id != w_in && seen_pips.insert((src_id, w_in)) {
+                                    pips.push(GowinPip {
+                                        src: src_id,
+                                        dst: w_in,
+                                        tile: TileCoord {
+                                            x: *hclk_c as u16,
+                                            y: *hclk_r as u16,
+                                        },
+                                        dst_local: hclk_w.clone(),
+                                        src_local: src_w.clone(),
+                                        delay: pip_delay_for(src_w, true),
+                                        is_clock: is_clock_pip_for(src_w, true),
+                                    });
                                 }
                             }
                         }

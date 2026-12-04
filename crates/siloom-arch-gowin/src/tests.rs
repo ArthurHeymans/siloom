@@ -4022,3 +4022,81 @@ fn ddr3_phy_bottom_edge_dll_iobb_direction_and_shared_wire_checks() {
         );
     }
 }
+
+#[test]
+fn dhcen_pack_ce_invert_and_emit() {
+    let db = GowinDevice::from_gwdb(
+        "DEVICE GW2A-18C P QFN88 C8/I7 3 2 12 8 6\n\
+         W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\n\
+         W 0 0 X0Y0/PLL_OUT\n\
+         W 1 0 X1Y0/DHCEN0_CLKIN\nW 1 0 X1Y0/HCLK_IN0\nW 1 0 X1Y0/A2\n\
+         W 2 0 X2Y0/FCLKA\nW 2 0 X2Y0/PCLK\nW 2 0 X2Y0/Q0\nW 2 0 X2Y0/PAD\n\
+         W 1 1 X1Y1/I0\nW 1 1 X1Y1/F0\n\
+         B 0 0 900 VCC VCC V=0\n\
+         B 0 0 901 GND GND G=1\n\
+         B 0 0 275 rPLL PLL CLKOUT=2\n\
+         B 1 0 294 DHCEN DHCEN0 CLKIN=3 CLKOUT=4 CE=5\n\
+         B 2 0 288 IOLOGICO IOLOGICAO FCLK=6 PCLK=7 Q0=8\n\
+         B 2 0 290 IOLOGICO IOLOGICBO PCLK=7\n\
+         B 2 0 0 IOB IOBA I=8 O=9\n\
+         B 1 1 0 LUT4 LUT0 I0=10 F=11\n\
+         P 2 3 0 1 HCLK_IN0 PLL_OUT\n\
+         P 4 6 0 1 FCLKA HCLK_IN0\n\
+         P 11 5 0 0 A2 F0\n\
+         P 0 10 0 0 I0 VCC\n\
+         P 1 5 0 0 A2 VSS\n\
+         P 0 7 0 0 PCLK VCC\n\
+         PIN DQ_A 2 0 IOBA\n",
+    )
+    .unwrap();
+    let arch = GowinArch::default();
+    assert_eq!(arch.clock_buffer_ports("DHCEN"), Some(("CLKIN", "CLKOUT")));
+    assert!(arch.bel_accepts_cell("DHCEN", "DHCEN"));
+    assert!(arch.setup_time("OSER8", "D0").0 > 0);
+    assert!(arch.setup_time("DQS", "RESET").0 > 0);
+
+    let mut nl = Netlist::new("dhcen_test");
+    let n_fclk = nl.add_net("fclk");
+    let n_fclk_g = nl.add_net("fclk_g");
+    let n_pclk = nl.add_net("pclk");
+    let n_q0 = nl.add_net("q0");
+    let n_pad = nl.add_net("pad_a");
+    nl.top_ports.push(siloom_ir::TopPort {
+        name: "pad_a".into(),
+        dir: PortDir::Output,
+        bits: vec![siloom_ir::Signal::Net(n_pad)],
+    });
+    let pll = nl.add_cell("u_pll", "rPLL");
+    nl.connect(pll, "CLKOUT", PortDir::Output, n_fclk).unwrap();
+    let vcc = nl.add_cell("u_vcc", "VCC");
+    let n_ce = nl.add_net("ce_hi");
+    nl.connect(vcc, "V", PortDir::Output, n_ce).unwrap();
+    let dhcen = nl.add_cell("u_dhcen", "DHCEN");
+    nl.connect(dhcen, "CLKIN", PortDir::Input, n_fclk).unwrap();
+    nl.connect(dhcen, "CE", PortDir::Input, n_ce).unwrap();
+    nl.connect(dhcen, "CLKOUT", PortDir::Output, n_fclk_g)
+        .unwrap();
+    let oser = nl.add_cell("u_oser", "OSER8");
+    nl.connect(oser, "FCLK", PortDir::Input, n_fclk_g).unwrap();
+    nl.connect(oser, "PCLK", PortDir::Input, n_pclk).unwrap();
+    nl.connect(oser, "Q0", PortDir::Output, n_q0).unwrap();
+    let obuf = nl.add_cell("u_obuf", "OBUF");
+    nl.connect(obuf, "I", PortDir::Input, n_q0).unwrap();
+    nl.connect(obuf, "O", PortDir::Output, n_pad).unwrap();
+    let pclk_v = nl.add_cell("u_pclk", "VCC");
+    nl.connect(pclk_v, "V", PortDir::Output, n_pclk).unwrap();
+
+    let cst = GowinCst::parse("IO_LOC \"pad_a\" DQ_A;\n").unwrap();
+    let packed = GowinPacker {
+        device: &db,
+        cst: &cst,
+    }
+    .pack(&nl, &db)
+    .unwrap();
+    let dhcen_id = cell_named(&packed.netlist, "u_dhcen");
+    let dhcen_bel = packed.fixed_bels[&dhcen_id];
+    assert_eq!(db.bel_name(dhcen_bel), "DHCEN0");
+    // Constant CE=1 (active-high enable) must be inverted to $PACKER_GND (active-high STOP=0).
+    let ce_net = packed.netlist.port_net(dhcen_id, "CE").unwrap();
+    assert_eq!(packed.netlist.nets[ce_net].hier_name, "$PACKER_GND");
+}

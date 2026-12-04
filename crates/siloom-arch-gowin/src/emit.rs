@@ -131,6 +131,9 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                 }
                 attrs.insert("IOLOGIC_FCLK".into(), json!(fclk_src));
             }
+            if kind == "DHCEN" {
+                attrs.insert("DHCEN_USED".into(), json!("1"));
+            }
             if kind == "DLL" {
                 let clksel = attrs
                     .get("DLL_CLKSEL")
