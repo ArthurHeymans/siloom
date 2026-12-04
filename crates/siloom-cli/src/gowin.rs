@@ -140,7 +140,8 @@ pub(crate) fn run(args: GowinArgs) -> FlowResult<()> {
     let view: &dyn DeviceView = device;
     let t_db = t0.elapsed();
 
-    let frontend = gowin_frontend_options(Some(view));
+    let mut frontend = gowin_frontend_options(Some(view));
+    frontend.lib.ff_d_direct_from_routing = args.ff_d_from_sel;
     let lib = frontend.lib.clone();
     let mut netlist = run::load_design(&args.source, &args.opt, frontend)?;
     if args.auto_bufg {

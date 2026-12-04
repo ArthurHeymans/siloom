@@ -249,6 +249,43 @@ fn rewrite_or_bypass_d_lut(
     false
 }
 
+/// Whether bypassing the D-LUT with `(rem_inputs, rem_table)` would connect
+/// `DFF.D` directly to a non-pairable driver (requiring a passthrough LUT on
+/// fabrics where `!lib.ff_d_direct_from_routing`).
+///
+/// Ordinary LUT drivers and target-declared [`TechLibrary::ff_d_pairable_drivers`]
+/// pair directly into the DFF's slice without a passthrough LUT, so they return
+/// `false`. Constant cofactors (`red_in.is_empty()`) return `true` because the
+/// follow-up re-map turns them into constant drivers that need a passthrough LUT.
+fn bypasses_to_non_pairable(
+    nl: &Netlist,
+    lib: &TechLibrary,
+    rem_inputs: &[Signal],
+    rem_table: u16,
+) -> bool {
+    let (red_in, red_tt) = reduce_inputs(rem_inputs.to_vec(), rem_table);
+    if red_in.is_empty() {
+        return true;
+    }
+    if red_in.len() == 1 && red_tt == 0b10 {
+        match red_in[0] {
+            Signal::Net(src_net) => {
+                let Some(drv) = nl.nets[src_net].driver.as_ref() else {
+                    return true;
+                };
+                let drv_kind = nl.interner.resolve(nl.cells[drv.cell].kind);
+                let drv_port = nl.interner.resolve(drv.port);
+                let is_pairable_lut = lib.is_lut_kind(drv_kind);
+                let is_pairable_hard = lib.is_ff_d_pairable_driver(drv_kind, drv_port);
+                !(is_pairable_lut || is_pairable_hard)
+            }
+            _ => true,
+        }
+    } else {
+        false
+    }
+}
+
 fn collect_top_port_nets(nl: &Netlist) -> FxHashSet<NetId> {
     let mut out = FxHashSet::default();
     for tp in &nl.top_ports {
@@ -381,6 +418,11 @@ fn factor_nested_ce(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) ->
                 if hold_tt == q_tt {
                     let mut rem_inputs = gate.inputs.clone();
                     rem_inputs.remove(k);
+                    if !lib.ff_d_direct_from_routing
+                        && bypasses_to_non_pairable(nl, lib, &rem_inputs, active_tt)
+                    {
+                        continue;
+                    }
                     groups
                         .entry(CeGroupKey {
                             clk,
@@ -574,6 +616,11 @@ fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usiz
                 }
                 let mut rem_inputs = gate.inputs.clone();
                 rem_inputs.remove(k);
+                if !lib.ff_d_direct_from_routing
+                    && bypasses_to_non_pairable(nl, lib, &rem_inputs, rem_tt)
+                {
+                    continue;
+                }
                 groups
                     .entry(RstGroupKey {
                         clk,
@@ -1081,6 +1128,8 @@ mod tests {
     fn gowin_like_lib() -> TechLibrary {
         let mut lib = TechLibrary::generic();
         lib.supports_dff_control_factoring = true;
+        lib.ff_d_direct_from_routing = true;
+        lib.ff_d_pairable_drivers = vec![("ALU", "SUM")];
         lib
     }
 
@@ -1406,5 +1455,43 @@ mod tests {
             nl_set.connect(f, "Q", PortDir::Output, q).unwrap();
         }
         assert_eq!(factor_dff_controls(&mut nl_set, &gowin), 0);
+
+        // 5. Without `ff_d_direct_from_routing`, bypassing a D-LUT into a
+        // non-pairable driver is skipped, while positive control (`ff_d_direct_from_routing = true`)
+        // factors all 4, and pairable LUT / declared pairable drivers still factor when `false`.
+        let mut gowin_no_sel = gowin.clone();
+        gowin_no_sel.ff_d_direct_from_routing = false;
+        let mut nl_no_sel = nl.clone();
+        assert_eq!(factor_dff_controls(&mut nl_no_sel, &gowin_no_sel), 0);
+        let mut nl_with_sel = nl.clone();
+        assert_eq!(factor_dff_controls(&mut nl_with_sel, &gowin), 4);
+
+        // Pairable `ALU.SUM` driver (enabled counter `cnt <= en ? sum : q`) must still
+        // factor its shared CE even when `has_ff_d_from_sel = false`.
+        let mut nl_alu = Netlist::new("alu_ce");
+        let clk = nl_alu.add_net("clk");
+        let en = nl_alu.add_net("en");
+        let a = nl_alu.add_net("a");
+        for i in 0..4 {
+            let sum = nl_alu.add_net(format!("sum{i}"));
+            let d = nl_alu.add_net(format!("d{i}"));
+            let q = nl_alu.add_net(format!("q{i}"));
+            let alu = nl_alu.add_cell(format!("alu{i}"), "ALU");
+            nl_alu.connect(alu, "I0", PortDir::Input, a).unwrap();
+            nl_alu.connect(alu, "SUM", PortDir::Output, sum).unwrap();
+            let l = nl_alu.add_cell(format!("l{i}"), "LUT3");
+            nl_alu.cells[l]
+                .params
+                .insert("INIT".into(), "11011000".into()); // en ? sum : q
+            nl_alu.connect(l, "I0", PortDir::Input, en).unwrap();
+            nl_alu.connect(l, "I1", PortDir::Input, sum).unwrap();
+            nl_alu.connect(l, "I2", PortDir::Input, q).unwrap();
+            nl_alu.connect(l, "F", PortDir::Output, d).unwrap();
+            let f = nl_alu.add_cell(format!("f{i}"), "DFF");
+            nl_alu.connect(f, "CLK", PortDir::Input, clk).unwrap();
+            nl_alu.connect(f, "D", PortDir::Input, d).unwrap();
+            nl_alu.connect(f, "Q", PortDir::Output, q).unwrap();
+        }
+        assert_eq!(factor_dff_controls(&mut nl_alu, &gowin_no_sel), 4);
     }
 }

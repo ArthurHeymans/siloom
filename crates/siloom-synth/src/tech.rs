@@ -74,6 +74,15 @@ pub struct TechLibrary {
     /// overriding `CE` (e.g. Gowin). Must remain `false` for targets like iCE40
     /// where `CE` gates synchronous reset or combined variants are unsupported.
     pub supports_dff_control_factoring: bool,
+    /// Whether unpaired flip-flops can route `D` directly from general routing
+    /// without a passthrough LUT. Only consulted when
+    /// [`Self::supports_dff_control_factoring`] is set: when `false`, bypassing
+    /// a D-LUT into a non-pairable driver would re-spawn a passthrough LUT
+    /// during packing, so `dff_factor` avoids it.
+    pub ff_d_direct_from_routing: bool,
+    /// Non-LUT `(cell_kind, output_port)` drivers that can pair directly with a
+    /// flip-flop's `D` input in the same slice without a passthrough LUT.
+    pub ff_d_pairable_drivers: Vec<(&'static str, &'static str)>,
     /// Representative single-LUT delay (ps) for arrival-guided technology mapping.
     pub lut_delay_ps: i32,
     /// Estimated clock-to-output arrival times (ps) for slow synchronous hard
@@ -187,10 +196,20 @@ impl TechLibrary {
             ],
             boxes: Vec::new(),
             supports_dff_control_factoring: false,
+            ff_d_direct_from_routing: false,
+            ff_d_pairable_drivers: Vec::new(),
             lut_delay_ps: 600,
             boundary_output_arrivals_ps: Vec::new(),
             carry_chain_timing: None,
         }
+    }
+
+    /// Whether `(kind, port)` is a non-LUT driver that pairs directly into a
+    /// flip-flop's slice without requiring a passthrough LUT.
+    pub fn is_ff_d_pairable_driver(&self, kind: &str, port: &str) -> bool {
+        self.ff_d_pairable_drivers
+            .iter()
+            .any(|&(k, p)| k == kind && p == port)
     }
 
     /// Find the index of the [`LutSpec`] matching a cell's kind and output port.
