@@ -1488,6 +1488,8 @@ pub struct RouterCtx {
     num_threads: usize,
     last_stats: RouteStats,
     last_pin_moves: BTreeMap<SinkCritKey, String>,
+    last_changed_nets: Vec<NetId>,
+    last_prev_pips: Option<BTreeMap<NetId, Vec<PipId>>>,
 }
 
 impl RouterCtx {
@@ -1555,6 +1557,8 @@ impl RouterCtx {
             num_threads: threads,
             last_stats: RouteStats::default(),
             last_pin_moves: BTreeMap::new(),
+            last_changed_nets: Vec::new(),
+            last_prev_pips: None,
         }
     }
 
@@ -1584,6 +1588,17 @@ impl RouterCtx {
     /// multi-target free-pin A* during the most recent routing call.
     pub fn take_pin_moves(&mut self) -> BTreeMap<SinkCritKey, String> {
         std::mem::take(&mut self.last_pin_moves)
+    }
+
+    /// Take the `(changed_nets, previous_net_pips)` delta captured by the most
+    /// recent `reroute_nets` or `reroute_sink_branch` call. `changed_nets`
+    /// includes both the requested dirty nets and any neighboring nets displaced
+    /// by congestion, and `previous_net_pips` allows O(1) exact rollback.
+    pub fn take_last_reroute_delta(&mut self) -> (Vec<NetId>, Option<BTreeMap<NetId, Vec<PipId>>>) {
+        (
+            std::mem::take(&mut self.last_changed_nets),
+            self.last_prev_pips.take(),
+        )
     }
 
     /// Full timing-driven PathFinder route (serial when `num_threads == 1`,
@@ -2063,8 +2078,12 @@ impl RouterCtx {
         max_iters: usize,
     ) -> Result<(), RouteError> {
         if dirty_nets.is_empty() {
+            self.last_changed_nets.clear();
+            self.last_prev_pips = None;
             return Ok(());
         }
+        self.last_changed_nets.clear();
+        self.last_prev_pips = None;
         let owned = self.owned_graph.take();
         let fallback;
         let graph = if let Some(fg) = db.fast_router_graph() {
@@ -2115,6 +2134,7 @@ impl RouterCtx {
             // vacate contested wires and critical nets keep their direct paths.
             let mut pres_fac_fp: i64 = COST_SCALE * 4;
             let mut routed_count = 0usize;
+            let mut changed_nets: BTreeSet<NetId> = dirty_set.clone();
             let mut conflict_order: Vec<usize> = (0..nets.len()).collect();
             conflict_order.sort_by_key(|&idx| (nets[idx].crit, nets[idx].id));
             for iter in 0..max_iters {
@@ -2122,6 +2142,7 @@ impl RouterCtx {
                 if iter == 0 {
                     for spec in &nets {
                         if self.state.needs_reroute(spec.id) {
+                            changed_nets.insert(spec.id);
                             self.state.reroute(
                                 &graph,
                                 self.uphill_graph.as_ref(),
@@ -2141,6 +2162,7 @@ impl RouterCtx {
                     for &idx in &conflict_order {
                         let spec = &nets[idx];
                         if self.state.needs_reroute(spec.id) {
+                            changed_nets.insert(spec.id);
                             self.state.reroute(
                                 &graph,
                                 self.uphill_graph.as_ref(),
@@ -2158,7 +2180,15 @@ impl RouterCtx {
                     }
                 }
                 if self.state.update_history() == 0 {
-                    pr.net_pips = self.state.take_staged_pips();
+                    let new_pips = self.state.take_staged_pips();
+                    for &old_nid in pr.net_pips.keys() {
+                        if !new_pips.contains_key(&old_nid) {
+                            changed_nets.insert(old_nid);
+                        }
+                    }
+                    let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
+                    self.last_changed_nets = changed_nets.into_iter().collect();
+                    self.last_prev_pips = Some(prev_pips);
                     self.last_stats = RouteStats {
                         iterations: iter + 1,
                         heap_pops: self.scratch.heap_pops,
@@ -2200,6 +2230,8 @@ impl RouterCtx {
         sink_criticality: &BTreeMap<SinkCritKey, u32>,
         max_iters: usize,
     ) -> Result<(), RouteError> {
+        self.last_changed_nets.clear();
+        self.last_prev_pips = None;
         let Some(existing_pips) = pr.net_pips.get(&net_id).cloned() else {
             return Ok(());
         };
@@ -2369,8 +2401,19 @@ impl RouterCtx {
             self.state.rip_up(net_id);
             self.state.commit(&graph, target_spec, kept_pips);
 
+            let mut changed_nets: BTreeSet<NetId> = BTreeSet::new();
+            changed_nets.insert(net_id);
+
             if self.state.update_history() == 0 {
-                pr.net_pips = self.state.take_staged_pips();
+                let new_pips = self.state.take_staged_pips();
+                for &old_nid in pr.net_pips.keys() {
+                    if !new_pips.contains_key(&old_nid) {
+                        changed_nets.insert(old_nid);
+                    }
+                }
+                let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
+                self.last_changed_nets = changed_nets.into_iter().collect();
+                self.last_prev_pips = Some(prev_pips);
                 return Ok(());
             }
 
@@ -2384,6 +2427,7 @@ impl RouterCtx {
                 for &idx in &conflict_order {
                     let spec = &nets[idx];
                     if self.state.needs_reroute(spec.id) {
+                        changed_nets.insert(spec.id);
                         self.state.reroute(
                             &graph,
                             self.uphill_graph.as_ref(),
@@ -2399,7 +2443,15 @@ impl RouterCtx {
                     }
                 }
                 if self.state.update_history() == 0 {
-                    pr.net_pips = self.state.take_staged_pips();
+                    let new_pips = self.state.take_staged_pips();
+                    for &old_nid in pr.net_pips.keys() {
+                        if !new_pips.contains_key(&old_nid) {
+                            changed_nets.insert(old_nid);
+                        }
+                    }
+                    let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
+                    self.last_changed_nets = changed_nets.into_iter().collect();
+                    self.last_prev_pips = Some(prev_pips);
                     return Ok(());
                 }
                 pf = pf.saturating_mul(2);

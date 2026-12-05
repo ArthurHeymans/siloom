@@ -127,7 +127,11 @@ impl Arch for InterchangeArch {
         }
         if pin_name.starts_with("ADDRA")
             || pin_name.starts_with("DOA")
+            || pin_name.starts_with("DOUTA")
+            || pin_name.starts_with("DOPA")
             || pin_name.starts_with("DIA")
+            || pin_name.starts_with("DINA")
+            || pin_name.starts_with("DIPA")
             || pin_name.starts_with("WEA")
             || matches!(
                 pin_name,
@@ -137,7 +141,11 @@ impl Arch for InterchangeArch {
             Some("CLKARDCLK")
         } else if pin_name.starts_with("ADDRB")
             || pin_name.starts_with("DOB")
+            || pin_name.starts_with("DOUTB")
+            || pin_name.starts_with("DOPB")
             || pin_name.starts_with("DIB")
+            || pin_name.starts_with("DINB")
+            || pin_name.starts_with("DIPB")
             || pin_name.starts_with("WEB")
             || matches!(pin_name, "ENBWREN" | "REGCEB" | "RSTRAMB" | "RSTREGB")
         {

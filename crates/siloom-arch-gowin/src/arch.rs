@@ -182,6 +182,7 @@ impl Arch for GowinArch {
 
     fn pin_clock_port(&self, _cell_kind: &str, pin_name: &str) -> Option<&'static str> {
         if pin_name.starts_with("ADB")
+            || pin_name.starts_with("DIB")
             || pin_name.starts_with("DOB")
             || pin_name.starts_with("DO[")
             || pin_name == "DO"

@@ -1407,3 +1407,50 @@ pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<u
     }
     Ok(promoted)
 }
+
+#[cfg(test)]
+mod generic_lowering_tests {
+    use super::*;
+    use siloom_synth::generic::{GENERIC_DIST_RAM, GENERIC_MUL, GENERIC_SDP_RAM};
+
+    #[test]
+    fn lowers_siloom_macros_and_leaves_yosys_mul_untouched() {
+        let mut nl = Netlist::new("macro_lower");
+        let sdp = nl.add_cell("u_sdp", GENERIC_SDP_RAM);
+        nl.cells[sdp].params.insert("BIT_WIDTH".into(), "9".into());
+        nl.cells[sdp].params.insert("IS_X9".into(), "1".into());
+
+        let dist = nl.add_cell("u_dist", GENERIC_DIST_RAM);
+
+        let mul = nl.add_cell("u_mul", GENERIC_MUL);
+        nl.cells[mul].params.insert("A_WIDTH".into(), "9".into());
+        nl.cells[mul].params.insert("B_WIDTH".into(), "9".into());
+        nl.cells[mul].params.insert("OUT_WIDTH".into(), "18".into());
+
+        let yosys_mul = nl.add_cell("u_ymul", "$mul");
+        nl.cells[yosys_mul]
+            .params
+            .insert("A_SIGNED".into(), "1".into());
+
+        lower_generic_hard_blocks(&mut nl).unwrap();
+
+        assert_eq!(nl.interner.resolve(nl.cells[sdp].kind), "SDPX9B");
+        assert_eq!(nl.cells[sdp].params["BIT_WIDTH_0"], "9");
+        assert_eq!(nl.cells[sdp].params["BIT_WIDTH_1"], "9");
+        assert_eq!(nl.cells[sdp].params["RESET_MODE"], "SYNC");
+
+        assert_eq!(nl.interner.resolve(nl.cells[dist].kind), "RAM16SDP4");
+
+        assert_eq!(nl.interner.resolve(nl.cells[mul].kind), "MULT9X9");
+        assert_eq!(nl.cells[mul].params["MULT_RESET_MODE"], "SYNC");
+        assert!(
+            nl.cells[mul]
+                .ports
+                .iter()
+                .any(|p| nl.interner.resolve(p.port) == "ASIGN")
+        );
+
+        // Coarse Yosys `$mul` must NOT be silently rewritten into a Gowin DSP.
+        assert_eq!(nl.interner.resolve(nl.cells[yosys_mul].kind), "$mul");
+    }
+}

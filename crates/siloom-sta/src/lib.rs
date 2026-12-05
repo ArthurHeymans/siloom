@@ -483,9 +483,6 @@ impl StaEngine {
                 let arr_max = DelayPs(drv_d.max.0.saturating_add(route_d.max.0));
                 let arr_min = DelayPs(drv_d.min.0.saturating_add(route_d.min.0));
                 let sym_key = (user.cell, user.port);
-                if let Some(ref mut prep) = self.cached_prep {
-                    prep.update_sink_net(sym_key, nid);
-                }
                 self.sink_route_delay_sym.insert(sym_key, route_d);
                 self.sink_arrival_max_sym.insert(sym_key, arr_max);
                 self.sink_arrival_min_sym.insert(sym_key, arr_min);

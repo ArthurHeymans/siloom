@@ -6,7 +6,7 @@ use crate::{
     timing_not_worse,
 };
 use siloom_ir::{CellId, NetId};
-use siloom_physdb::{Arch, DelayTable, DeviceView, PackedDesign, PipId, PlacedRouted, archcheck};
+use siloom_physdb::{Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck};
 use siloom_place::{
     AnalyticalPlacer, PhysState, placement_sink_criticality_with_clocks_and_delay,
     placement_wns_and_period_with_delay,
@@ -16,36 +16,6 @@ use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use siloom_synth::TechLibrary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
-
-/// Snapshot of `PlacedRouted::net_pips` for a small set of dirty nets so
-/// speculative incremental reroutes can mutate in place and roll back without
-/// cloning the full chip's routing table.
-struct NetPipsUndo {
-    saved: Vec<(NetId, Option<Vec<PipId>>)>,
-}
-
-impl NetPipsUndo {
-    fn capture(pr: &PlacedRouted, dirty: &[NetId]) -> Self {
-        let saved = dirty
-            .iter()
-            .map(|&nid| (nid, pr.net_pips.get(&nid).cloned()))
-            .collect();
-        Self { saved }
-    }
-
-    fn restore(self, pr: &mut PlacedRouted) {
-        for (nid, old) in self.saved {
-            match old {
-                Some(pips) => {
-                    pr.net_pips.insert(nid, pips);
-                }
-                None => {
-                    pr.net_pips.remove(&nid);
-                }
-            }
-        }
-    }
-}
 
 /// Shared state for post-route timing-driven refinement passes.
 struct RefineSession<'a> {
@@ -71,38 +41,49 @@ struct RefineSession<'a> {
 }
 
 impl<'a> RefineSession<'a> {
-    /// Speculatively run `reroute_fn` on `dirty` nets inside `pr` (mutating in
-    /// place with delta rollback on rejection) and verify with incremental STA.
+    /// Speculatively run `reroute_fn` on `pr`, using the router's complete
+    /// changed-net delta (including any neighbouring nets displaced by
+    /// congestion) for both incremental STA and O(1) exact rollback on rejection.
     fn try_dirty_reroute(
         &mut self,
         packed: &PackedDesign,
         pr: &mut PlacedRouted,
         report: &mut TimingReport,
-        dirty: &[NetId],
         reroute_fn: impl FnOnce(
             &mut RouterCtx,
             &mut PlacedRouted,
             &TimingReport,
         ) -> Result<(), siloom_route::RouteError>,
     ) -> bool {
-        let prev_pips = pr.total_pips();
-        let undo = NetPipsUndo::capture(pr, dirty);
-        if reroute_fn(self.router_ctx, pr, report).is_ok()
-            && archcheck(self.view, self.arch, packed, pr).is_ok()
-            && let Ok(cand_report) = self
-                .sta
-                .incremental_update(self.view, self.arch, packed, pr, self.sdc, dirty)
-            && td_candidate_better(&cand_report, pr.total_pips(), 0, report, prev_pips, 0)
+        let prev_pips_count = pr.total_pips();
+        if reroute_fn(self.router_ctx, pr, report).is_err() {
+            return false;
+        }
+        let (changed_nets, prev_pips_map) = self.router_ctx.take_last_reroute_delta();
+        if changed_nets.is_empty() {
+            return false;
+        }
+        if archcheck(self.view, self.arch, packed, pr).is_ok()
+            && let Ok(cand_report) = self.sta.incremental_update(
+                self.view,
+                self.arch,
+                packed,
+                pr,
+                self.sdc,
+                &changed_nets,
+            )
+            && td_candidate_better(&cand_report, pr.total_pips(), 0, report, prev_pips_count, 0)
         {
             *report = cand_report;
             return true;
         }
-        undo.restore(pr);
-        // Restore STA's cached physical cone for the rolled-back nets so
-        // subsequent incremental updates stay exact.
-        let _ = self
-            .sta
-            .incremental_update(self.view, self.arch, packed, pr, self.sdc, dirty);
+        if let Some(prev) = prev_pips_map {
+            pr.net_pips = prev;
+        }
+        // Restore STA's cached physical cone for every net touched by the trial.
+        let _ =
+            self.sta
+                .incremental_update(self.view, self.arch, packed, pr, self.sdc, &changed_nets);
         false
     }
 
@@ -146,7 +127,7 @@ impl<'a> RefineSession<'a> {
             // Tier 1: reroute all critical candidates as a single batch.
             let view = self.view;
             let arch = self.arch;
-            if self.try_dirty_reroute(packed, pr, report, &dirty, |rctx, pr_mut, rep| {
+            if self.try_dirty_reroute(packed, pr, report, |rctx, pr_mut, rep| {
                 rctx.reroute_nets(
                     view,
                     arch,
@@ -169,7 +150,7 @@ impl<'a> RefineSession<'a> {
             let mut pass_accepted = 0usize;
             for &nid in dirty.iter().take(MAX_FALLBACK_NETS) {
                 let single = [nid];
-                if self.try_dirty_reroute(packed, pr, report, &single, |rctx, pr_mut, rep| {
+                if self.try_dirty_reroute(packed, pr, report, |rctx, pr_mut, rep| {
                     rctx.reroute_nets(
                         view,
                         arch,
@@ -217,8 +198,7 @@ impl<'a> RefineSession<'a> {
         let view = self.view;
         let arch = self.arch;
         for (_, nid, sink_wire) in hf_sinks.into_iter().take(4) {
-            let single = [nid];
-            if self.try_dirty_reroute(packed, pr, report, &single, |rctx, pr_mut, rep| {
+            if self.try_dirty_reroute(packed, pr, report, |rctx, pr_mut, rep| {
                 rctx.reroute_sink_branch(
                     view,
                     arch,
@@ -632,6 +612,13 @@ impl<'a> RefineSession<'a> {
                     Err(err) => {
                         self.diagnostics
                             .push(format!("TD refine STA failed ({err})"));
+                        let _ = self.sta.full_analyze(
+                            self.view,
+                            self.arch,
+                            &self.best_packed,
+                            &self.best_pr,
+                            self.sdc,
+                        );
                         break;
                     }
                 };

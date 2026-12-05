@@ -237,39 +237,46 @@ impl MessageReader {
         }
 
         // Header size in 32-bit words: 1 + seg_count, padded to 64-bit word boundary.
-        let header_u32s = 1 + seg_count;
-        let header_bytes = if header_u32s.is_multiple_of(2) {
-            header_u32s * 4
-        } else {
-            (header_u32s + 1) * 4
-        };
+        let header_u32s = seg_count
+            .checked_add(1)
+            .ok_or_else(|| CapnpError::InvalidFraming("header word count overflow".into()))?;
+        let header_words = header_u32s.div_ceil(2);
+        let header_bytes = header_words
+            .checked_mul(8)
+            .ok_or_else(|| CapnpError::InvalidFraming("header byte length overflow".into()))?;
         if bytes.len() < header_bytes {
             return Err(CapnpError::Truncated("segment sizes table"));
         }
 
         let mut seg_lens = Vec::with_capacity(seg_count);
-        let mut total_words = 0usize;
+        let mut total_payload_words = 0usize;
         for s in 0..seg_count {
             let off = 4 + s * 4;
             let len_words =
                 u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
                     as usize;
-            total_words = total_words
+            total_payload_words = total_payload_words
                 .checked_add(len_words)
                 .ok_or_else(|| CapnpError::InvalidFraming("total segment words overflow".into()))?;
-            if total_words > limits.max_total_words {
+            let total_stream_words = header_words
+                .checked_add(total_payload_words)
+                .ok_or_else(|| CapnpError::InvalidFraming("total stream words overflow".into()))?;
+            if total_stream_words > limits.max_total_words {
                 return Err(CapnpError::InvalidFraming(format!(
-                    "total message size {total_words} words exceeds limit {}",
+                    "total message size {total_stream_words} words exceeds limit {}",
                     limits.max_total_words
                 )));
             }
             seg_lens.push(len_words);
         }
 
-        let payload_bytes = total_words
+        let payload_bytes = total_payload_words
             .checked_mul(8)
             .ok_or_else(|| CapnpError::InvalidFraming("payload byte length overflow".into()))?;
-        if bytes.len() < header_bytes.saturating_add(payload_bytes) {
+        let total_bytes = header_bytes.checked_add(payload_bytes).ok_or_else(|| {
+            CapnpError::InvalidFraming("total message byte length overflow".into())
+        })?;
+        if bytes.len() < total_bytes {
             return Err(CapnpError::Truncated("segment payload words"));
         }
 

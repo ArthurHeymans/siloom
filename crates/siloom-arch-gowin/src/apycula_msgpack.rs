@@ -178,15 +178,18 @@ impl<'a> MpReader<'a> {
                 }
                 0xc7 => {
                     let n = usize::from(self.read_u8()?);
-                    self.read_bytes(1 + n)?;
+                    let total = n.checked_add(1).ok_or_else(|| mp_err("ext8 overflow"))?;
+                    self.read_bytes(total)?;
                 }
                 0xc8 => {
                     let n = usize::from(self.read_u16()?);
-                    self.read_bytes(1 + n)?;
+                    let total = n.checked_add(1).ok_or_else(|| mp_err("ext16 overflow"))?;
+                    self.read_bytes(total)?;
                 }
                 0xc9 => {
                     let n = self.read_u32()? as usize;
-                    self.read_bytes(1 + n)?;
+                    let total = n.checked_add(1).ok_or_else(|| mp_err("ext32 overflow"))?;
+                    self.read_bytes(total)?;
                 }
                 0xca | 0xce | 0xd2 => {
                     self.read_bytes(4)?;
@@ -248,7 +251,8 @@ impl<'a> MpReader<'a> {
         for _ in 0..n_dsts {
             let dst = self.read_str()?.to_owned();
             let n_srcs = self.read_map_len()?;
-            let mut srcs = Vec::with_capacity(n_srcs);
+            // Bound preallocation by remaining bytes (each entry needs at least 2 bytes).
+            let mut srcs = Vec::with_capacity(n_srcs.min(self.remaining() / 2));
             for _ in 0..n_srcs {
                 srcs.push(self.read_str()?.to_owned());
                 // Skip fuse-bit coordinate list without allocating.
@@ -326,8 +330,11 @@ impl<'a> MpReader<'a> {
 
     fn parse_tiles(&mut self) -> Result<FxHashMap<i64, ParsedTile>, GowinError> {
         let n_tiles = self.read_map_len()?;
-        let mut tiles: FxHashMap<i64, ParsedTile> =
-            FxHashMap::with_capacity_and_hasher(n_tiles, Default::default());
+        // Bound preallocation by remaining bytes (each tile entry needs at least 2 bytes).
+        let mut tiles: FxHashMap<i64, ParsedTile> = FxHashMap::with_capacity_and_hasher(
+            n_tiles.min(self.remaining() / 2),
+            Default::default(),
+        );
         for _ in 0..n_tiles {
             let ttyp = self.read_i64()?;
             let n_fields = self.read_map_len()?;
@@ -403,4 +410,26 @@ pub(crate) fn decode_apycula_payload(bytes: &[u8]) -> Result<ApyculaPayload, Gow
     }
     let tiles = tiles.ok_or_else(|| mp_err("missing `tiles`"))?;
     Ok(ApyculaPayload { sections, tiles })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_huge_map_len_and_ext32_fail_closed_without_oom() {
+        // Root map(1) -> "tiles": map32(u32::MAX) truncated immediately.
+        let mut bytes = vec![0x81, 0xa5];
+        bytes.extend_from_slice(b"tiles");
+        bytes.push(0xdf);
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_apycula_payload(&bytes).is_err());
+
+        // Root map(1) -> "unused": ext32(u32::MAX) truncated immediately.
+        let mut ext_bytes = vec![0x81, 0xa6];
+        ext_bytes.extend_from_slice(b"unused");
+        ext_bytes.push(0xc9);
+        ext_bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_apycula_payload(&ext_bytes).is_err());
+    }
 }

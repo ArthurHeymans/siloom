@@ -25,9 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 /// across incremental timing updates on the same netlist and SDC.
 #[derive(Debug)]
 pub(crate) struct PreparedSta {
-    arch_name: String,
-    num_cells: usize,
-    num_nets: usize,
+    topology_sig: u64,
     sdc: SdcConstraints,
     net_to_clock: FxHashMap<NetId, ClockInfo>,
     clock_infos: FxHashMap<String, ClockInfo>,
@@ -39,19 +37,89 @@ pub(crate) struct PreparedSta {
     sink_to_net: FxHashMap<SymPinKey, NetId>,
 }
 
-impl PreparedSta {
-    pub(crate) fn update_sink_net(&mut self, skey: SymPinKey, nid: NetId) {
-        self.sink_to_net.insert(skey, nid);
+/// Zero-allocation 64-bit FNV-1a fingerprint covering netlist connectivity,
+/// cell kinds, timing-endpoint classification, endpoint parameters/setup/clock
+/// metadata, and top-level ports so `PreparedSta` is never reused across any
+/// same-size topological or configuration edit.
+fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut h = FNV_OFFSET;
+    let mix_u64 = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(FNV_PRIME);
+    };
+    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    };
+
+    mix_bytes(&mut h, arch.name().as_bytes());
+    mix_u64(&mut h, netlist.cells.len() as u64);
+    mix_u64(&mut h, netlist.nets.len() as u64);
+    mix_u64(&mut h, netlist.top_ports.len() as u64);
+
+    for cell in &netlist.cells {
+        let kind = netlist.interner.resolve(cell.kind);
+        let is_ep = arch.is_timing_endpoint(netlist, cell);
+        let is_io = arch.is_io_endpoint(netlist, cell);
+        mix_u64(&mut h, u64::from(cell.kind.0));
+        mix_u64(&mut h, (u64::from(is_ep) << 1) | u64::from(is_io));
+        mix_u64(&mut h, cell.ports.len() as u64);
+        for p in &cell.ports {
+            mix_u64(&mut h, u64::from(p.port.0));
+            mix_u64(&mut h, p.dir as u64);
+            match p.signal {
+                Signal::Net(n) => mix_u64(&mut h, (u64::from(n.0) << 1) | 1),
+                Signal::Const(c) => mix_u64(&mut h, (c as u64) << 1),
+            }
+            if is_ep {
+                let pname = netlist.interner.resolve(p.port);
+                mix_u64(&mut h, u64::from(arch.setup_time(kind, pname).0 as u32));
+                mix_u64(
+                    &mut h,
+                    (u64::from(arch.is_clock_port(kind, pname)) << 1)
+                        | u64::from(arch.is_comb_input_on_endpoint(kind, pname)),
+                );
+                if let Some(cp) = arch.pin_clock_port(kind, pname) {
+                    mix_bytes(&mut h, cp.as_bytes());
+                }
+            }
+        }
+        // Hash params for endpoints and clock generators (e.g., PLL dividers, DFF_ENABLE).
+        if is_ep || !arch.generated_clocks(kind, &cell.params).is_empty() {
+            mix_u64(&mut h, cell.params.len() as u64);
+            for (k, v) in &cell.params {
+                mix_bytes(&mut h, k.as_bytes());
+                mix_u64(&mut h, 0xff);
+                mix_bytes(&mut h, v.as_bytes());
+            }
+        }
     }
 
+    for tp in &netlist.top_ports {
+        mix_bytes(&mut h, tp.name.as_bytes());
+        mix_u64(&mut h, tp.dir as u64);
+        mix_u64(&mut h, tp.bits.len() as u64);
+        for &sig in &tp.bits {
+            match sig {
+                Signal::Net(n) => mix_u64(&mut h, (u64::from(n.0) << 1) | 1),
+                Signal::Const(c) => mix_u64(&mut h, (c as u64) << 1),
+            }
+        }
+    }
+    h
+}
+
+impl PreparedSta {
     fn matches(&self, arch: &dyn Arch, netlist: &Netlist, sdc: &SdcConstraints) -> bool {
-        self.arch_name == arch.name()
-            && self.num_cells == netlist.cells.len()
-            && self.num_nets == netlist.nets.len()
-            && self.sdc == *sdc
+        self.sdc == *sdc && self.topology_sig == compute_topology_sig(arch, netlist)
     }
 
     fn build(arch: &dyn Arch, netlist: &Netlist, sdc: &SdcConstraints) -> Result<Self, StaError> {
+        let topology_sig = compute_topology_sig(arch, netlist);
         let idx = NameIndex::build(netlist);
         let clk_res = resolve_clocks_internal(arch, netlist, sdc, &idx);
         if let Some(err) = clk_res.error {
@@ -80,9 +148,7 @@ impl PreparedSta {
         }
 
         Ok(Self {
-            arch_name: arch.name().to_owned(),
-            num_cells: netlist.cells.len(),
-            num_nets: netlist.nets.len(),
+            topology_sig,
             sdc: sdc.clone(),
             net_to_clock,
             clock_infos,

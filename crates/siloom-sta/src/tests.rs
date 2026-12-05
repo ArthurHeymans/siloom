@@ -1821,3 +1821,79 @@ fn deterministic_fuzz_incremental_sta_matches_full_analyze() {
         }
     }
 }
+
+#[test]
+fn incremental_sta_invalidates_cache_on_same_size_data_and_clock_rewire() {
+    let db = ChipDb::mock_grid(4, 4);
+    let arch = MockArch;
+    let mut nl = Netlist::new("rewire");
+    let clk_a = nl.add_net("clk_a");
+    let clk_b = nl.add_net("clk_b");
+    let q0 = nl.add_net("q0");
+    let n_lut = nl.add_net("n_lut");
+
+    let ff0 = nl.add_cell("ff0", "DFF");
+    let lut = nl.add_cell("lut0", "LUT4");
+    let ff1 = nl.add_cell("ff1", "DFF");
+
+    nl.connect(ff0, "CLK", PortDir::Input, clk_a).unwrap();
+    nl.connect(ff0, "Q", PortDir::Output, q0).unwrap();
+    nl.connect(lut, "I0", PortDir::Input, q0).unwrap();
+    nl.connect(lut, "F", PortDir::Output, n_lut).unwrap();
+    nl.connect(ff1, "CLK", PortDir::Input, clk_a).unwrap();
+    nl.connect(ff1, "D", PortDir::Input, q0).unwrap();
+
+    let sdc = SdcConstraints::parse_subset(
+        "create_clock -period 10.0 clk_a\ncreate_clock -period 5.0 clk_b",
+    )
+    .unwrap();
+    let mut packed = PackedDesign::from_netlist(nl);
+    let pr = PlacedRouted::default();
+
+    let mut sta = StaEngine::default();
+    let _ = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+
+    // 1. Same-size data rewire: move ff1.D from q0 to n_lut (same cell/net counts!).
+    let d_sym = packed.netlist.interner.intern("D");
+    packed.netlist.nets[q0]
+        .users
+        .retain(|u| !(u.cell == ff1 && u.port == d_sym));
+    for p in &mut packed.netlist.cells[ff1].ports {
+        if p.port == d_sym {
+            p.signal = siloom_ir::Signal::Net(n_lut);
+        }
+    }
+    packed.netlist.nets[n_lut].users.push(siloom_ir::PinRef {
+        cell: ff1,
+        port: d_sym,
+    });
+
+    let inc_data = sta
+        .incremental_update(&db, &arch, &packed, &pr, &sdc, &[q0, n_lut])
+        .unwrap();
+    let mut fresh = StaEngine::default();
+    let full_data = fresh.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+    assert_eq!(inc_data, full_data);
+
+    // 2. Same-size clock rewire: move ff1.CLK from clk_a to clk_b.
+    let clk_sym = packed.netlist.interner.intern("CLK");
+    packed.netlist.nets[clk_a]
+        .users
+        .retain(|u| !(u.cell == ff1 && u.port == clk_sym));
+    for p in &mut packed.netlist.cells[ff1].ports {
+        if p.port == clk_sym {
+            p.signal = siloom_ir::Signal::Net(clk_b);
+        }
+    }
+    packed.netlist.nets[clk_b].users.push(siloom_ir::PinRef {
+        cell: ff1,
+        port: clk_sym,
+    });
+
+    let inc_clk = sta
+        .incremental_update(&db, &arch, &packed, &pr, &sdc, &[clk_a, clk_b])
+        .unwrap();
+    let mut fresh2 = StaEngine::default();
+    let full_clk = fresh2.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+    assert_eq!(inc_clk, full_clk);
+}
