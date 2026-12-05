@@ -332,12 +332,13 @@ pub fn place_route_and_refine(
         let all_have_wns = ok_seeds.iter().all(|s| s.2.is_some());
         ok_seeds.sort_by_key(|&(seed, _, wns, worst_reg, hpwl)| {
             let over_cap = hpwl > hpwl_cap;
-            let primary = if all_have_wns {
-                -wns.unwrap()
-            } else if worst_reg > 0 {
-                worst_reg
-            } else {
-                i32::MAX
+            let primary = match (all_have_wns, wns) {
+                (true, Some(w)) => (0u8, std::cmp::Reverse(w), 0i32),
+                _ => (
+                    1u8,
+                    std::cmp::Reverse(0i32),
+                    if worst_reg > 0 { worst_reg } else { i32::MAX },
+                ),
             };
             (over_cap, primary, hpwl, seed)
         });
@@ -541,15 +542,19 @@ fn refine_default_effort(
     } else {
         (initial, 0)
     };
+    const TIGHT_MARGIN_PIN_SWAP_PS: i32 = 600;
+    const TIGHT_MARGIN_TD_REFINE_PS: i32 = 250;
+    const MAX_INCREMENTAL_DIRTY_NETS: usize = 2048;
+
     let auto_tighten = report.worst_reg_period_ps > 0
         && !report.net_criticality.is_empty()
         && best_packed.netlist.cells.len() <= 4000;
     // Also run fast post-route LUT pin swapping when setup slack is tight
-    // (`< 600 ps`), capturing ~300-700 ps of free LUT input-pin margin without
-    // incurring a full re-placement pass.
+    // (`< TIGHT_MARGIN_PIN_SWAP_PS`), capturing free LUT input-pin margin
+    // without incurring a full re-placement pass.
     let tight_margin = report.worst_reg_period_ps > 0
         && !report.net_criticality.is_empty()
-        && primary_wns(&report) < 600;
+        && primary_wns(&report) < TIGHT_MARGIN_PIN_SWAP_PS;
     if primary_wns(&report) < 0 || auto_tighten || tight_margin {
         let mut post_packed = best_packed.clone();
         let mut post_pr = best_pr.clone();
@@ -578,7 +583,7 @@ fn refine_default_effort(
             best_pr = post_pr;
             report = post_report;
             best_pin_swaps += routed_swaps;
-            if primary_wns(&report) < 600 || auto_tighten {
+            if primary_wns(&report) < TIGHT_MARGIN_PIN_SWAP_PS || auto_tighten {
                 let (rep, extra) = incremental_timing_repair(
                     view,
                     arch,
@@ -595,9 +600,9 @@ fn refine_default_effort(
         }
     }
     // Run up to 2 closed-loop routed-timing placement refinement + TD reroute
-    // passes when failing timing, auto-tightening, or tight-margin (`< 250 ps`),
-    // accepting only on strict gain and stopping as soon as a pass stops improving.
-    let max_td_rounds: u64 = if primary_wns(&report) < 250 || auto_tighten {
+    // passes when failing timing, auto-tightening, or tight-margin, accepting
+    // only on strict gain and stopping as soon as a pass stops improving.
+    let max_td_rounds: u64 = if primary_wns(&report) < TIGHT_MARGIN_TD_REFINE_PS || auto_tighten {
         2
     } else {
         0
@@ -605,7 +610,7 @@ fn refine_default_effort(
     for refine_round in 0..max_td_rounds {
         if !(report.worst_reg_period_ps > 0
             && !report.net_criticality.is_empty()
-            && (primary_wns(&report) < 250 || auto_tighten))
+            && (primary_wns(&report) < TIGHT_MARGIN_TD_REFINE_PS || auto_tighten))
         {
             break;
         }
@@ -628,7 +633,6 @@ fn refine_default_effort(
         // refinement so `dirty_cells` stays restricted to cells that actually
         // moved (keeping incremental `reroute_nets` fast and preserving routed
         // `report.sink_criticality` keys).
-        let cand_pre_swaps = 0usize;
         let route_sink_crit = &report.sink_criticality;
         let cand_free_pins = pin_swapper.collect_free_lut_pins(
             view,
@@ -662,7 +666,7 @@ fn refine_default_effort(
             .collect();
         let mut routed_ok = false;
         if !dirty_nets.is_empty()
-            && dirty_nets.len() <= 2048
+            && dirty_nets.len() <= MAX_INCREMENTAL_DIRTY_NETS
             && dirty_nets.len() * 4 < cand_packed.netlist.nets.len()
         {
             let dirty_set: std::collections::BTreeSet<NetId> = dirty_nets.iter().copied().collect();
@@ -716,7 +720,7 @@ fn refine_default_effort(
         {
             // Judge `cand` fairly against `best` (which already received
             // post-route LUT pin swaps) when `cand` is already competitive.
-            let mut cand_swaps = cand_pre_swaps;
+            let mut cand_swaps = 0usize;
             let within_strike = report.worst_reg_period_ps > 0
                 && cand_report.worst_reg_period_ps
                     <= report.worst_reg_period_ps + (report.worst_reg_period_ps / 8).max(1_000);
@@ -762,7 +766,7 @@ fn refine_default_effort(
             break;
         }
     }
-    if td_place && (primary_wns(&report) < 600 || auto_tighten) {
+    if td_place && (primary_wns(&report) < TIGHT_MARGIN_PIN_SWAP_PS || auto_tighten) {
         let mut post_packed = best_packed.clone();
         let mut post_pr = best_pr.clone();
         let mut post_sta = StaEngine::default();

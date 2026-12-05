@@ -71,6 +71,8 @@ pub(crate) struct PlacementTiming {
     max_clock_period_ps: i32,
     /// Per-device `(dx, dy)` fabric wire delay table.
     delay_table: DelayTable,
+    /// Architecture-supplied `(max_dx, max_dy)` reach for zero-delay dedicated wires.
+    dedicated_zero_delay_reach: (u16, u16),
 }
 
 impl PlacementTiming {
@@ -252,6 +254,7 @@ impl PlacementTiming {
             cell_reg_inputs,
             max_clock_period_ps,
             delay_table,
+            dedicated_zero_delay_reach: arch.dedicated_wire_zero_delay_reach(),
         }
     }
 
@@ -259,11 +262,13 @@ impl PlacementTiming {
     fn est_wire_ps(&self, a: Option<TileCoord>, b: Option<TileCoord>, dedicated: bool) -> i32 {
         match (a, b) {
             (Some(ca), Some(cb)) => {
-                // Dedicated wires (`F -> XD`, `CIN -> COUT`, `F -> MUX`) only
-                // have zero fabric delay within the same tile (or adjacent
-                // horizontal tile for carry chains); inter-tile bypass routes
-                // must pay normal Manhattan wire delay.
-                if dedicated && ca.y == cb.y && ca.x.abs_diff(cb.x) <= 1 {
+                // Dedicated wires only have zero fabric delay within the
+                // architecture-declared `(max_dx, max_dy)` reach; inter-tile
+                // bypass routes beyond that reach pay normal wire delay.
+                if dedicated
+                    && ca.x.abs_diff(cb.x) <= self.dedicated_zero_delay_reach.0
+                    && ca.y.abs_diff(cb.y) <= self.dedicated_zero_delay_reach.1
+                {
                     return 0;
                 }
                 self.delay_table.est_delay_ps(ca, cb)

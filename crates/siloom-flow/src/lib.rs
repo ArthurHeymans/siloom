@@ -15,7 +15,7 @@ use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass, TechLibrary,
-    factor_dff_controls,
+    factor_dff_controls, verify_dff_factoring,
 };
 
 pub type FlowResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -50,8 +50,8 @@ pub struct OptOutcome {
 }
 
 /// Heuristically estimate structural arrival times (ps) for non-LUT boundary
-/// drivers (synchronous BSRAM outputs and `ALU` carry chains) in topological
-/// order so pre-PnR AIG cut mapping absorbs late-arriving arithmetic outputs
+/// drivers (architecture-supplied slow hard blocks and carry chains) in
+/// topological order so pre-PnR AIG cut mapping absorbs late-arriving outputs
 /// into the top of downstream LUT cones.
 fn estimate_boundary_arrivals_ps(
     nl: &Netlist,
@@ -60,46 +60,50 @@ fn estimate_boundary_arrivals_ps(
     use siloom_ir::{PortDir, Signal};
     let mut arrivals: std::collections::BTreeMap<siloom_ir::NetId, i32> =
         std::collections::BTreeMap::new();
-    // Seed synchronous hard-block read outputs that are slower than DFF.Q.
-    // (Async `RAM16SDP4` is excluded since its delay is `RAD -> DO`, not `CLK -> Q`.)
-    for cell in &nl.cells {
-        let kind = nl.interner.resolve(cell.kind);
-        if matches!(
-            kind,
-            "SDP" | "SDPB" | "SDPX9B" | "SP" | "SPX9" | "DP" | "DPB" | "DPX9B" | "pROM"
-        ) {
-            for p in &cell.ports {
-                if p.dir == PortDir::Output
-                    && let Signal::Net(nid) = p.signal
-                {
-                    arrivals.insert(nid, 800);
+    // Seed synchronous hard-block outputs using target-supplied arrival times.
+    if !lib.boundary_output_arrivals_ps.is_empty() {
+        for cell in &nl.cells {
+            let kind = nl.interner.resolve(cell.kind);
+            if let Some(&(_, arr_ps)) = lib
+                .boundary_output_arrivals_ps
+                .iter()
+                .find(|&&(k, _)| k == kind)
+            {
+                for p in &cell.ports {
+                    if p.dir == PortDir::Output
+                        && let Signal::Net(nid) = p.signal
+                    {
+                        arrivals.insert(nid, arr_ps);
+                    }
                 }
             }
         }
     }
-    // Collect ALU cells and propagate in Kahn topological order so long chains
+    let Some(carry) = lib.carry_chain_timing else {
+        return arrivals;
+    };
+    // Collect carry cells and propagate in Kahn topological order so long chains
     // converge in a single pass regardless of cell numbering.
-    let mut alu_idx_by_cell: Vec<Option<usize>> = vec![None; nl.cells.len()];
-    let mut alu_cells: Vec<usize> = Vec::new();
+    let mut carry_idx_by_cell: Vec<Option<usize>> = vec![None; nl.cells.len()];
+    let mut carry_cells: Vec<usize> = Vec::new();
     for (i, c) in nl.cells.iter().enumerate() {
-        let k = nl.interner.resolve(c.kind);
-        if k == "ALU" && !lib.is_lut_kind(k) {
-            alu_idx_by_cell[i] = Some(alu_cells.len());
-            alu_cells.push(i);
+        if nl.interner.resolve(c.kind) == carry.cell_kind {
+            carry_idx_by_cell[i] = Some(carry_cells.len());
+            carry_cells.push(i);
         }
     }
-    if alu_cells.is_empty() {
+    if carry_cells.is_empty() {
         return arrivals;
     }
-    let n_alu = alu_cells.len();
-    let mut indeg = vec![0u32; n_alu];
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_alu];
-    for (ai, &ci) in alu_cells.iter().enumerate() {
+    let n_carry = carry_cells.len();
+    let mut indeg = vec![0u32; n_carry];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_carry];
+    for (ai, &ci) in carry_cells.iter().enumerate() {
         for p in &nl.cells[ci].ports {
             if p.dir == PortDir::Input
                 && let Signal::Net(nid) = p.signal
                 && let Some(drv) = &nl.nets[nid].driver
-                && let Some(drv_ai) = alu_idx_by_cell[drv.cell.0 as usize]
+                && let Some(drv_ai) = carry_idx_by_cell[drv.cell.0 as usize]
                 && drv_ai != ai
             {
                 indeg[ai] += 1;
@@ -107,9 +111,10 @@ fn estimate_boundary_arrivals_ps(
             }
         }
     }
-    let mut q: std::collections::VecDeque<usize> = (0..n_alu).filter(|&a| indeg[a] == 0).collect();
+    let mut q: std::collections::VecDeque<usize> =
+        (0..n_carry).filter(|&a| indeg[a] == 0).collect();
     while let Some(ai) = q.pop_front() {
-        let cell = &nl.cells[alu_cells[ai]];
+        let cell = &nl.cells[carry_cells[ai]];
         let mut cin_arr: Option<i32> = None;
         let mut data_arr: i32 = 0;
         let mut sum_net = None;
@@ -119,24 +124,26 @@ fn estimate_boundary_arrivals_ps(
             match (p.dir, p.signal) {
                 (PortDir::Input, Signal::Net(nid)) => {
                     let a = arrivals.get(&nid).copied().unwrap_or(0);
-                    if pname == "CIN" {
+                    if pname == carry.cin_port {
                         cin_arr = Some(a);
                     } else {
                         data_arr = data_arr.max(a);
                     }
                 }
                 (PortDir::Output, Signal::Net(nid)) => {
-                    if pname == "SUM" {
+                    if pname == carry.sum_port {
                         sum_net = Some(nid);
-                    } else if pname == "COUT" {
+                    } else if pname == carry.cout_port {
                         cout_net = Some(nid);
                     }
                 }
                 _ => {}
             }
         }
-        let cout_val = (data_arr + 550).max(cin_arr.map_or(0, |c| c + 35));
-        let sum_val = (data_arr + 600).max(cin_arr.map_or(0, |c| c + 470));
+        let cout_val =
+            (data_arr + carry.data_to_cout_ps).max(cin_arr.map_or(0, |c| c + carry.cin_to_cout_ps));
+        let sum_val =
+            (data_arr + carry.data_to_sum_ps).max(cin_arr.map_or(0, |c| c + carry.cin_to_sum_ps));
         if let Some(nid) = cout_net {
             arrivals
                 .entry(nid)
@@ -196,7 +203,11 @@ impl OptFlags {
             if arrivals.is_empty() {
                 AigLutMapper::with_library(lib.clone()).run(nl)?;
             } else {
-                AigLutMapper::with_library(lib.clone()).map_with_arrivals(nl, &arrivals, 600)?;
+                AigLutMapper::with_library(lib.clone()).map_with_arrivals(
+                    nl,
+                    &arrivals,
+                    lib.lut_delay_ps,
+                )?;
             }
             Ok(())
         };
@@ -206,8 +217,13 @@ impl OptFlags {
             verify_comb(&original, &netlist)?;
             verified = true;
         }
+        let pre_factor = self.verify.then(|| netlist.clone());
         let factored = factor_dff_controls(&mut netlist, lib);
         if factored > 0 {
+            if let Some(pre_factor) = pre_factor {
+                verify_dff_factoring(&pre_factor, &netlist, lib)
+                    .map_err(|e| format!("DFF control factoring could not be verified: {e}"))?;
+            }
             // Re-map once so newly simplified 1/2/3-input D-LUTs merge into upstream cones.
             let post_factor = self.verify.then(|| netlist.clone());
             run_map(&mut netlist)?;
@@ -278,9 +294,10 @@ pub fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
         return new.worst_reg_period_ps <= old.worst_reg_period_ps;
     }
     // In multi-clock designs, `worst_reg_period_ps` is dominated by the slowest
-    // clock domain (e.g. 70 MHz `spi_clk` vs 120 MHz `clk`), so once all clocks
-    // pass, optimize the tightest domain's setup margin (`primary_wns`) while
-    // guarding each secondary clock domain against >250 ps slack regression.
+    // clock domain, so once all clocks pass, optimize the tightest domain's
+    // setup margin (`primary_wns`) while guarding each secondary clock domain
+    // against slack regression beyond `SECONDARY_CLOCK_SLACK_GUARD_PS`.
+    const SECONDARY_CLOCK_SLACK_GUARD_PS: i32 = 250;
     if !old.clock_domains.is_empty() {
         if new_wns < old_wns {
             return false;
@@ -289,7 +306,11 @@ pub fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
             let Some(new_dom) = new.clock_domains.get(clk) else {
                 return false;
             };
-            if new_dom.wns_ps < old_dom.wns_ps.saturating_sub(250) {
+            if new_dom.wns_ps
+                < old_dom
+                    .wns_ps
+                    .saturating_sub(SECONDARY_CLOCK_SLACK_GUARD_PS)
+            {
                 return false;
             }
         }

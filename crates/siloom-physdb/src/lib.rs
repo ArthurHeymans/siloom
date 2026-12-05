@@ -523,6 +523,22 @@ pub trait Arch: Send + Sync {
     ) -> bool {
         sink_port == "CIN"
     }
+    /// Tile-delta reach `(max_dx, max_dy)` within which a dedicated wire
+    /// ([`Self::is_dedicated_wire`]) has zero inter-tile fabric routing delay.
+    /// Defaults to `(0, 0)` (same tile only).
+    fn dedicated_wire_zero_delay_reach(&self) -> (u16, u16) {
+        (0, 0)
+    }
+    /// Whether LUT input pins (`I0..I3`) of cells belonging to `cluster` can be
+    /// freely permuted during physical pin swapping. Defaults to `false`
+    /// (conservative: preserves all clustered LUT pin assignments).
+    fn cluster_lut_inputs_permutable(
+        &self,
+        _nl: &siloom_ir::Netlist,
+        _cluster: &RelativeCluster,
+    ) -> bool {
+        false
+    }
     /// If `bel_kind` is a representative interior logic BEL suitable for calibrating
     /// [`DelayTable`], return the output pin name whose wire enters the fabric switchbox.
     /// The default accepts generic `LUT*` BELs with output `F` (as on [`ChipDb::mock_grid`]).

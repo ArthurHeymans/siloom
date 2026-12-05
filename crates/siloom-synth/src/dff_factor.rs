@@ -719,6 +719,360 @@ fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usiz
     factored
 }
 
+/// Exhaustively verify that [`factor_dff_controls`] preserved sequential
+/// next-state semantics, clock polarity, async reset, and power-up init state
+/// for every flip-flop in `after` relative to `before`.
+pub fn verify_dff_factoring(
+    before: &Netlist,
+    after: &Netlist,
+    lib: &TechLibrary,
+) -> Result<(), String> {
+    const MAX_VERIFY_SUPPORT: usize = 12;
+
+    let before_dffs: BTreeMap<&str, CellId> = before
+        .cells
+        .iter()
+        .filter(|c| GenericDff::parse(before.interner.resolve(c.kind)).is_some())
+        .map(|c| (c.hier_name.as_str(), c.id))
+        .collect();
+    let after_dffs: BTreeMap<&str, CellId> = after
+        .cells
+        .iter()
+        .filter(|c| GenericDff::parse(after.interner.resolve(c.kind)).is_some())
+        .map(|c| (c.hier_name.as_str(), c.id))
+        .collect();
+    if before_dffs.len() != after_dffs.len() {
+        return Err(format!(
+            "DFF count mismatch after factoring: before {}, after {}",
+            before_dffs.len(),
+            after_dffs.len()
+        ));
+    }
+
+    let before_net_names: FxHashSet<&str> =
+        before.nets.iter().map(|n| n.hier_name.as_str()).collect();
+
+    fn dff_init_is_one(desc: GenericDff) -> bool {
+        matches!(desc.reset, DffReset::SyncSet | DffReset::AsyncPreset)
+    }
+
+    fn is_async_reset(r: DffReset) -> bool {
+        matches!(r, DffReset::AsyncClear | DffReset::AsyncPreset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_support<'a>(
+        nl: &'a Netlist,
+        lib: &TechLibrary,
+        sig: Signal,
+        stop_nets: &FxHashSet<&str>,
+        expand_nets: &FxHashSet<NetId>,
+        support: &mut Vec<&'a str>,
+        seen: &mut FxHashSet<&'a str>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 8 {
+            return Err("exceeded combinational cone depth during DFF factoring check".into());
+        }
+        let Signal::Net(nid) = sig else {
+            return Ok(());
+        };
+        let name = nl.nets[nid].hier_name.as_str();
+        let should_expand = expand_nets.contains(&nid) || !stop_nets.contains(name);
+        if !should_expand {
+            if seen.insert(name) {
+                support.push(name);
+            }
+            return Ok(());
+        }
+        let Some(drv) = nl.nets[nid].driver.as_ref() else {
+            if seen.insert(name) {
+                support.push(name);
+            }
+            return Ok(());
+        };
+        let Ok(Some((_, gate))) = parse_lut(nl, &nl.cells[drv.cell], lib) else {
+            if seen.insert(name) {
+                support.push(name);
+            }
+            return Ok(());
+        };
+        for &inp in &gate.inputs {
+            collect_support(
+                nl,
+                lib,
+                inp,
+                stop_nets,
+                expand_nets,
+                support,
+                seen,
+                depth + 1,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn eval_sig(
+        nl: &Netlist,
+        lib: &TechLibrary,
+        sig: Signal,
+        stop_nets: &FxHashSet<&str>,
+        expand_nets: &FxHashSet<NetId>,
+        env: &BTreeMap<&str, bool>,
+    ) -> Result<bool, String> {
+        match sig {
+            Signal::Const(ConstBit::One) => Ok(true),
+            Signal::Const(_) => Ok(false),
+            Signal::Net(nid) => {
+                let name = nl.nets[nid].hier_name.as_str();
+                if let Some(&v) = env.get(name) {
+                    return Ok(v);
+                }
+                let should_expand = expand_nets.contains(&nid) || !stop_nets.contains(name);
+                if !should_expand {
+                    return Err(format!(
+                        "missing support net `{name}` in DFF factoring check"
+                    ));
+                }
+                let Some(drv) = nl.nets[nid].driver.as_ref() else {
+                    return Err(format!(
+                        "undriven internal net `{name}` in DFF factoring check"
+                    ));
+                };
+                let Ok(Some((_, gate))) = parse_lut(nl, &nl.cells[drv.cell], lib) else {
+                    return Err(format!(
+                        "non-LUT internal net `{name}` in DFF factoring check"
+                    ));
+                };
+                let mut idx = 0usize;
+                for (bit, &inp) in gate.inputs.iter().enumerate() {
+                    if eval_sig(nl, lib, inp, stop_nets, expand_nets, env)? {
+                        idx |= 1 << bit;
+                    }
+                }
+                Ok(((gate.table >> idx) & 1) != 0)
+            }
+        }
+    }
+
+    fn port_sig(nl: &Netlist, cid: CellId, port: &str) -> Option<Signal> {
+        nl.cells[cid]
+            .ports
+            .iter()
+            .find(|p| nl.interner.resolve(p.port) == port)
+            .map(|p| p.signal)
+    }
+
+    fn eval_next_state(
+        nl: &Netlist,
+        lib: &TechLibrary,
+        cid: CellId,
+        desc: GenericDff,
+        stop_nets: &FxHashSet<&str>,
+        expand_nets: &FxHashSet<NetId>,
+        env: &BTreeMap<&str, bool>,
+    ) -> Result<bool, String> {
+        let q = eval_sig(
+            nl,
+            lib,
+            port_sig(nl, cid, "Q").ok_or("missing Q port")?,
+            stop_nets,
+            expand_nets,
+            env,
+        )?;
+        let d = eval_sig(
+            nl,
+            lib,
+            port_sig(nl, cid, "D").ok_or("missing D port")?,
+            stop_nets,
+            expand_nets,
+            env,
+        )?;
+        let ce = if desc.enable {
+            eval_sig(
+                nl,
+                lib,
+                port_sig(nl, cid, "CE").ok_or("missing CE port")?,
+                stop_nets,
+                expand_nets,
+                env,
+            )?
+        } else {
+            true
+        };
+        let rst = if let Some(p) = desc.reset.port() {
+            eval_sig(
+                nl,
+                lib,
+                port_sig(nl, cid, p).ok_or("missing reset port")?,
+                stop_nets,
+                expand_nets,
+                env,
+            )?
+        } else {
+            false
+        };
+        Ok(match desc.reset {
+            DffReset::None => {
+                if ce {
+                    d
+                } else {
+                    q
+                }
+            }
+            DffReset::SyncReset | DffReset::AsyncClear => {
+                if rst {
+                    false
+                } else if ce {
+                    d
+                } else {
+                    q
+                }
+            }
+            DffReset::SyncSet | DffReset::AsyncPreset => {
+                if rst {
+                    true
+                } else if ce {
+                    d
+                } else {
+                    q
+                }
+            }
+        })
+    }
+
+    for (&name, &b_cid) in &before_dffs {
+        let Some(&a_cid) = after_dffs.get(name) else {
+            return Err(format!("DFF `{name}` missing after factoring"));
+        };
+        let b_kind = before.interner.resolve(before.cells[b_cid].kind);
+        let a_kind = after.interner.resolve(after.cells[a_cid].kind);
+        let b_desc = GenericDff::parse(b_kind).ok_or_else(|| format!("bad DFF `{name}`"))?;
+        let a_desc = GenericDff::parse(a_kind).ok_or_else(|| format!("bad DFF `{name}`"))?;
+
+        if b_desc.negedge != a_desc.negedge {
+            return Err(format!("DFF `{name}` clock polarity changed"));
+        }
+        if dff_init_is_one(b_desc) != dff_init_is_one(a_desc) {
+            return Err(format!("DFF `{name}` power-up init state changed"));
+        }
+        if is_async_reset(b_desc.reset) != is_async_reset(a_desc.reset)
+            || (is_async_reset(b_desc.reset) && b_desc.reset != a_desc.reset)
+        {
+            return Err(format!("DFF `{name}` async reset kind changed"));
+        }
+        fn net_name<'a>(nl: &'a Netlist, cid: CellId, p: &str) -> Option<&'a str> {
+            port_net(nl, cid, p).map(|n| nl.nets[n].hier_name.as_str())
+        }
+        if net_name(before, b_cid, "CLK") != net_name(after, a_cid, "CLK")
+            || net_name(before, b_cid, "Q") != net_name(after, a_cid, "Q")
+        {
+            return Err(format!("DFF `{name}` CLK or Q net changed"));
+        }
+        if is_async_reset(b_desc.reset) {
+            let rp = b_desc.reset.port().unwrap();
+            if net_name(before, b_cid, rp) != net_name(after, a_cid, rp) {
+                return Err(format!("DFF `{name}` async reset net changed"));
+            }
+        }
+
+        // Fast skip if kind, CE, reset, and D net/LUT are completely unchanged.
+        let same_kind = b_kind == a_kind;
+        let same_ce =
+            !b_desc.enable || net_name(before, b_cid, "CE") == net_name(after, a_cid, "CE");
+        let same_rst = b_desc
+            .reset
+            .port()
+            .is_none_or(|rp| net_name(before, b_cid, rp) == net_name(after, a_cid, rp));
+        let same_d_net = net_name(before, b_cid, "D") == net_name(after, a_cid, "D");
+        if same_kind && same_ce && same_rst && same_d_net {
+            continue;
+        }
+
+        let mut b_expand: FxHashSet<NetId> = FxHashSet::default();
+        if let Some(bd) = port_net(before, b_cid, "D") {
+            b_expand.insert(bd);
+        }
+        let mut a_expand: FxHashSet<NetId> = FxHashSet::default();
+        if let Some(ad) = port_net(after, a_cid, "D") {
+            // Only expand `after`'s D net if it was the rewritten D-LUT (same name as `before`'s D).
+            if port_net(before, b_cid, "D")
+                .is_some_and(|bd| before.nets[bd].hier_name == after.nets[ad].hier_name)
+            {
+                a_expand.insert(ad);
+            }
+        }
+
+        let mut support: Vec<&str> = Vec::new();
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        for (nl, cid, desc, exp) in [
+            (before, b_cid, b_desc, &b_expand),
+            (after, a_cid, a_desc, &a_expand),
+        ] {
+            for port in [
+                Some("Q"),
+                Some("D"),
+                desc.enable.then_some("CE"),
+                desc.reset.port(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(sig) = port_sig(nl, cid, port) {
+                    collect_support(
+                        nl,
+                        lib,
+                        sig,
+                        &before_net_names,
+                        exp,
+                        &mut support,
+                        &mut seen,
+                        0,
+                    )?;
+                }
+            }
+        }
+        if support.len() > MAX_VERIFY_SUPPORT {
+            return Err(format!(
+                "DFF `{name}` support size {} exceeds exhaustive verification limit {MAX_VERIFY_SUPPORT}",
+                support.len()
+            ));
+        }
+
+        let mut env: BTreeMap<&str, bool> = BTreeMap::new();
+        for mask in 0..(1usize << support.len()) {
+            env.clear();
+            for (bit, &sname) in support.iter().enumerate() {
+                env.insert(sname, ((mask >> bit) & 1) != 0);
+            }
+            let b_next = eval_next_state(
+                before,
+                lib,
+                b_cid,
+                b_desc,
+                &before_net_names,
+                &b_expand,
+                &env,
+            )?;
+            let a_next = eval_next_state(
+                after,
+                lib,
+                a_cid,
+                a_desc,
+                &before_net_names,
+                &a_expand,
+                &env,
+            )?;
+            if b_next != a_next {
+                return Err(format!(
+                    "DFF `{name}` next-state mismatch after factoring at assignment {mask:#x}: before={b_next}, after={a_next}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

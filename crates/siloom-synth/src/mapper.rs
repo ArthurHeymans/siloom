@@ -650,7 +650,6 @@ fn recover_area(
             }
         }
     }
-    let _ = &mut est_refs;
     selected
 }
 

@@ -190,6 +190,7 @@ mod tests {
         let mut regressed = base.clone();
         regressed.wns_ps = 450;
         regressed.same_clock_wns_ps = 450;
+        regressed.fixable_wns_ps = 450;
         regressed.clock_domains.get_mut("clk").unwrap().wns_ps = 450;
         regressed.clock_domains.get_mut("spi_clk").unwrap().wns_ps = 1500;
         assert!(!crate::timing_not_worse(&regressed, &base));

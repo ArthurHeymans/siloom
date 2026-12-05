@@ -317,11 +317,27 @@ impl Packer for GowinPacker<'_> {
 
         // Collect `INS_LOC`-locked cells BEFORE wide-mux / Shannon inference so
         // locked LUTs (including internal cone cells) are never rewritten or absorbed.
-        let locked_cells: FxHashSet<CellId> = packed_nl
-            .cells
-            .iter()
-            .filter(|c| self.cst.ins_locs.contains_key(&c.hier_name))
-            .map(|c| c.id)
+        // Uses the same hierarchical suffix / slash-to-dot matcher as the strict
+        // `INS_LOC` resolver below.
+        let locked_cells: FxHashSet<CellId> = self
+            .cst
+            .ins_locs
+            .keys()
+            .flat_map(|inst| {
+                let dot_inst = inst.replace('/', ".");
+                let slash_suffix = format!("/{inst}");
+                let dot_suffix = format!(".{dot_inst}");
+                packed_nl
+                    .cells
+                    .iter()
+                    .filter(move |c| {
+                        c.hier_name == *inst
+                            || c.hier_name == dot_inst
+                            || c.hier_name.ends_with(&slash_suffix)
+                            || c.hier_name.ends_with(&dot_suffix)
+                    })
+                    .map(|c| c.id)
+            })
             .collect();
 
         // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs and Shannon-decomposable

@@ -211,9 +211,6 @@ pub struct PhysicalPinSwapper {
     library: TechLibrary,
 }
 
-/// Cells participating in hardwired `RelativeCluster`s (e.g. carry chains or
-/// wide-MUX trees) have dedicated inter-BEL pins (like `I3 <- COUT`) that must
-/// never be permuted by LUT pin swapping.
 /// Mask of all cells belonging to any relative cluster (used by
 /// `collect_free_lut_pins` to keep multi-target router A* search compact).
 fn all_clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
@@ -232,26 +229,11 @@ fn all_clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
 }
 
 /// Mask of cells whose LUT input pins (`I0..I3`) cannot be freely permuted
-/// because they belong to a carry-sharing cluster (e.g., iCE40 `SB_CARRY`
-/// sharing `I0`/`I1` with `SB_LUT4`). Gowin `LUT4 + DFF` and `LUT4 + MUX2_LUT*`
-/// clusters only hardwire the LUT output `F`, so their `I0..I3` inputs remain
-/// freely permutable.
-fn clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
+/// according to [`Arch::cluster_lut_inputs_permutable`].
+fn clustered_cells_mask(arch: &dyn Arch, packed: &PackedDesign) -> Vec<bool> {
     let mut mask = vec![false; packed.netlist.cells.len()];
-    let is_carry = |cid: CellId| {
-        let kind = packed
-            .netlist
-            .interner
-            .resolve(packed.netlist.cells[cid].kind);
-        matches!(kind, "SB_CARRY" | "CARRY" | "ALU")
-            || packed.netlist.cells[cid]
-                .params
-                .get("CARRY_ENABLE")
-                .is_some_and(|v| v == "1")
-    };
     for cl in &packed.clusters {
-        let has_carry = is_carry(cl.root) || cl.members.iter().any(|&(cid, _, _, _)| is_carry(cid));
-        if !has_carry {
+        if arch.cluster_lut_inputs_permutable(&packed.netlist, cl) {
             continue;
         }
         if let Some(slot) = mask.get_mut(cl.root.0 as usize) {
@@ -361,7 +343,7 @@ impl PhysicalPinSwapper {
             return 0;
         }
 
-        let clustered = clustered_cells_mask(packed);
+        let clustered = clustered_cells_mask(arch, packed);
         let mut total_swaps = 0usize;
         for nid in topo {
             let ni = nid.0 as usize;
@@ -693,7 +675,7 @@ impl PhysicalPinSwapper {
             .map_err(sta_error)?;
         let stop_when_met = report.wns_ps < 0;
 
-        let clustered = clustered_cells_mask(packed);
+        let clustered = clustered_cells_mask(arch, packed);
         let mut total_accepted = 0usize;
         for _pass in 0..MAX_PASSES {
             let mut candidates = Vec::new();
