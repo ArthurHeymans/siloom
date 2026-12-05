@@ -25,7 +25,7 @@ use crate::legality::{DffSig, dff_sig};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{PackError, Packer};
-use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, RelativeCluster};
+use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, RelativeCluster, WireId};
 use std::collections::BTreeMap;
 
 /// Is `net` driven by `kind.port`?
@@ -207,6 +207,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "IOBUF"
                 | "TBUF"
                 | "BUFG"
+                | "DHCEN"
                 | "SP"
                 | "SPX9"
                 | "SDP"
@@ -341,6 +342,7 @@ impl Packer for GowinPacker<'_> {
         let mut ram16_cells: Vec<CellId> = Vec::new();
         let mut dll_cells: Vec<CellId> = Vec::new();
         let mut dqs_cells: Vec<CellId> = Vec::new();
+        let mut dhcen_cells: Vec<CellId> = Vec::new();
         let mut iologic_cells: Vec<CellId> = Vec::new();
         let mut dqs_pad_bel: FxHashMap<CellId, BelId> = FxHashMap::default();
         let mut diff_n_companions: Vec<DiffNCompanion> = Vec::new();
@@ -372,6 +374,7 @@ impl Packer for GowinPacker<'_> {
                 "rPLL" | "PLLVR" | "PLLA" => pll_cells.push(cell_id),
                 "DLL" => dll_cells.push(cell_id),
                 "DQS" => dqs_cells.push(cell_id),
+                "DHCEN" => dhcen_cells.push(cell_id),
                 k if is_gowin_iologic(k) => iologic_cells.push(cell_id),
                 k if is_gowin_osc(k) => osc_cells.push(cell_id),
                 k if is_gowin_dsp(k) => dsp_cells.push(cell_id),
@@ -828,6 +831,124 @@ impl Packer for GowinPacker<'_> {
         }
         for dqs in dqs_cells {
             detach_dqs_dedicated_ports(&mut packed_nl, dqs);
+        }
+        // Lock each `DHCEN` cell to an unused `DHCEN` BEL whose `CLKOUT` wire can reach
+        // all of its already-locked HCLK sinks (and whose `CLKIN` is reachable from any
+        // locked `CLKIN` driver such as an `rPLL`).
+        //
+        // Note: Per Gowin UG286 Table 4-1, `DHCEN.CE` is active-low (CE=0 passes CLKIN,
+        // CE=1 stops HCLK), matching the hardware `HCLKCIBSTOP*` polarity directly; no
+        // polarity inversion is needed.
+        if !dhcen_cells.is_empty() {
+            const DHCEN_OUT_MAX_HOPS: usize = 6;
+            const DHCEN_IN_MAX_HOPS: usize = 4;
+
+            let mut used_dhcen: FxHashSet<BelId> = fixed_bels.values().copied().collect();
+            let all_dhcen: Vec<BelId> = (0..self.device.num_bels())
+                .map(|i| BelId(i as u32))
+                .filter(|&b| self.device.bel_kind(b) == Some("DHCEN"))
+                .collect();
+            let reachable =
+                |start: WireId, targets: &[WireId], max_hops: usize, clock_only: bool| -> bool {
+                    if targets.is_empty() {
+                        return true;
+                    }
+                    let mut seen: FxHashSet<WireId> = FxHashSet::default();
+                    let mut q = std::collections::VecDeque::new();
+                    seen.insert(start);
+                    q.push_back((start, 0usize));
+                    while let Some((w, d)) = q.pop_front() {
+                        if d >= max_hops {
+                            continue;
+                        }
+                        if let Some(pips) = self.device.wire_downhill_pips(w) {
+                            for &pid in pips {
+                                if clock_only && !self.device.pip_is_clock(pid) {
+                                    continue;
+                                }
+                                if let Some(nw) = self.device.pip_dst(pid)
+                                    && seen.insert(nw)
+                                {
+                                    q.push_back((nw, d + 1));
+                                }
+                            }
+                        }
+                    }
+                    targets.iter().all(|t| seen.contains(t))
+                };
+
+            // Compute compatible candidate BELs for each unlocked DHCEN and assign
+            // most-constrained cells first so a constrained DHCEN is not starved.
+            let mut pending: Vec<(CellId, Vec<BelId>)> = Vec::new();
+            for dhcen in dhcen_cells {
+                if fixed_bels.contains_key(&dhcen) {
+                    continue;
+                }
+                let sink_wires: Vec<WireId> = packed_nl
+                    .port_net(dhcen, "CLKOUT")
+                    .map(|net_id| {
+                        packed_nl.nets[net_id]
+                            .users
+                            .iter()
+                            .filter_map(|u| {
+                                let b = *fixed_bels.get(&u.cell)?;
+                                let pname = packed_nl.interner.resolve(u.port);
+                                self.device.bel_pin_wire(b, pname)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let drv_wire: Option<WireId> = packed_nl
+                    .port_net(dhcen, "CLKIN")
+                    .and_then(|net_id| packed_nl.nets[net_id].driver.as_ref())
+                    .and_then(|d| {
+                        let b = *fixed_bels.get(&d.cell)?;
+                        let pname = packed_nl.interner.resolve(d.port);
+                        self.device.bel_pin_wire(b, pname)
+                    });
+                let find_cands = |clock_only: bool| -> Vec<BelId> {
+                    all_dhcen
+                        .iter()
+                        .copied()
+                        .filter(|&b| {
+                            let Some(w_out) = self.device.bel_pin_wire(b, "CLKOUT") else {
+                                return false;
+                            };
+                            if !reachable(w_out, &sink_wires, DHCEN_OUT_MAX_HOPS, clock_only) {
+                                return false;
+                            }
+                            if let Some(dw) = drv_wire {
+                                let Some(w_in) = self.device.bel_pin_wire(b, "CLKIN") else {
+                                    return false;
+                                };
+                                if !reachable(dw, &[w_in], DHCEN_IN_MAX_HOPS, clock_only) {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .collect()
+                };
+                let mut cands = find_cands(true);
+                if cands.is_empty() {
+                    cands = find_cands(false);
+                }
+                pending.push((dhcen, cands));
+            }
+            pending.sort_by_key(|(cid, cands)| (cands.len(), *cid));
+            for (dhcen, cands) in pending {
+                let chosen = cands
+                    .into_iter()
+                    .find(|b| !used_dhcen.contains(b))
+                    .ok_or_else(|| {
+                        PackError::Failed(format!(
+                            "no compatible DHCEN BEL found for `{}`",
+                            packed_nl.cells[dhcen].hier_name
+                        ))
+                    })?;
+                used_dhcen.insert(chosen);
+                fixed_bels.insert(dhcen, chosen);
+            }
         }
         if !absorbed_luts.is_empty() {
             let remap = packed_nl.remove_cells(|c| absorbed_luts.contains(&c.id));

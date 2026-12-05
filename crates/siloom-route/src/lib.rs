@@ -1586,12 +1586,15 @@ fn route_net<P: RoutePolicy>(
         };
         let fallback_h = base_h.saturating_mul(2);
         let fallback_h_scale_q8 = 256;
-        // On iter 0 (`allow_clock_restricted`), try a dedicated global-clock-only
-        // search using architecture-tagged clock PIPs (`edge.is_clock()`) with full
-        // tree seeding so global clocks stay completely off general fabric. On
-        // conflict retries (`iter > 0`) or unreachable sinks (e.g. LUT-driven clocks
-        // or two-clock bottlenecks), fall back to the full graph with A* heuristic
-        // guidance so routability is never lost without full-chip Dijkstra floods.
+        // During the first conflict-resolution passes (`allow_clock_restricted`,
+        // `iter < 8`), try a dedicated global-clock-only search using
+        // architecture-tagged clock PIPs (`edge.is_clock()`) with full tree
+        // seeding so global clocks resolve `GB`/branch conflicts on alternate
+        // clock branches instead of spilling onto general fabric. On later
+        // retries (`iter >= 8`) or unreachable sinks (e.g. LUT-driven clocks
+        // or two-clock bottlenecks with no alternate clock wire), fall back to
+        // the full graph with A* heuristic guidance so routability is never
+        // lost without full-chip Dijkstra floods.
         let alts = spec.alt_targets[idx].as_slice();
         let found = if spec.is_clock {
             if allow_clock_restricted {
@@ -1759,6 +1762,20 @@ struct RouteState {
     history_touched: Vec<WireId>,
     net_wires: BTreeMap<NetId, Vec<WireId>>,
     staged_pips: BTreeMap<NetId, Vec<PipId>>,
+}
+
+/// Maximum early PathFinder iterations during which global clock nets stay
+/// restricted to dedicated clock-tree PIPs before allowing general-fabric
+/// fallback.
+const MAX_CLOCK_RESTRICTED_ITERS: usize = 8;
+
+/// Whether iteration `iter` (out of `max_iters`) should keep global clock nets
+/// restricted to dedicated clock-tree resources. Always reserves at least 2
+/// unrestricted fallback passes when `max_iters` is small.
+#[inline]
+fn allow_clock_restricted_for_iter(iter: usize, max_iters: usize) -> bool {
+    let limit = MAX_CLOCK_RESTRICTED_ITERS.min(max_iters.saturating_sub(2).max(1));
+    iter < limit
 }
 
 impl RouteState {
@@ -1960,6 +1977,7 @@ impl RouteState {
         crit_cap: i64,
         scratch: &mut Scratch,
         iter: usize,
+        max_iters: usize,
     ) -> Result<(), RouteError> {
         self.rip_up(spec.id);
         let bb_margin = bb_margin_for_iter(iter);
@@ -1970,7 +1988,7 @@ impl RouteState {
             &self.cost(graph, delay_table, class_lookahead, pres_fac_fp, crit_cap),
             scratch,
             bb_margin,
-            iter == 0,
+            allow_clock_restricted_for_iter(iter, max_iters),
         )
         .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
         self.commit(graph, spec, pips);
@@ -2246,6 +2264,7 @@ impl RouterCtx {
                             crit_cap,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                         routed_count += 1;
                     }
@@ -2263,6 +2282,7 @@ impl RouterCtx {
                             crit_cap,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                         routed_count += 1;
                     }
@@ -2348,6 +2368,7 @@ impl RouterCtx {
                         crit_cap,
                         &mut self.scratch,
                         iter,
+                        max_iters,
                     )?;
                     routed_count += 1;
                 }
@@ -2425,6 +2446,7 @@ impl RouterCtx {
                             crit_cap,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                         routed_count += 1;
                     }
@@ -2471,7 +2493,7 @@ impl RouterCtx {
                                     &cost,
                                     local_scratch,
                                     bb_margin,
-                                    iter == 0,
+                                    allow_clock_restricted_for_iter(iter, max_iters),
                                 )
                                 .ok_or(RouteError::Unroutable(spec.id, iter + 1))
                             })
@@ -2489,7 +2511,7 @@ impl RouterCtx {
                                 &cost,
                                 &mut self.scratch,
                                 bb_margin,
-                                iter == 0,
+                                allow_clock_restricted_for_iter(iter, max_iters),
                             )
                             .ok_or(RouteError::Unroutable(spec.id, iter + 1))
                         })
@@ -2523,6 +2545,7 @@ impl RouterCtx {
                             crit_cap,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                         if let Some(ws) = self.state.net_wires.get(&spec.id) {
                             for &w in ws {
@@ -2668,6 +2691,7 @@ impl RouterCtx {
                                 crit_cap,
                                 &mut self.scratch,
                                 iter,
+                                max_iters,
                             )?;
                             routed_count += 1;
                         }
@@ -2686,6 +2710,7 @@ impl RouterCtx {
                                 crit_cap,
                                 &mut self.scratch,
                                 iter,
+                                max_iters,
                             )?;
                             routed_count += 1;
                         }
@@ -2938,6 +2963,7 @@ impl RouterCtx {
                             cc,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                     }
                 }

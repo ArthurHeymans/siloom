@@ -894,6 +894,115 @@ fn two_clocks_sharing_low_delay_bottleneck_resolve_via_fabric_detour() {
 }
 
 #[test]
+fn two_clocks_resolve_conflict_on_alternate_clock_branch_before_fabric() {
+    use siloom_physdb::{BelInfo, DelayPair, DeviceMeta, PipInfo, WireInfo};
+    let mut db = ChipDb {
+        meta: DeviceMeta {
+            family: "mock".into(),
+            part: "mock".into(),
+            package: "mock".into(),
+            speed_grade: "0".into(),
+            source_version: "test".into(),
+            width: 3,
+            height: 1,
+        },
+        bels: Vec::new(),
+        wires: Vec::new(),
+        pips: Vec::new(),
+    };
+    let add_w = |db: &mut ChipDb, x: u16, name: &str| -> WireId {
+        let id = WireId(db.wires.len() as u32);
+        db.wires.push(WireInfo {
+            id,
+            name: name.into(),
+            coord: TileCoord { x, y: 0 },
+            uphill: Vec::new(),
+            downhill: Vec::new(),
+        });
+        id
+    };
+    let add_p = |db: &mut ChipDb, src: WireId, dst: WireId, delay_ps: i32, is_clock: bool| {
+        let id = PipId(db.pips.len() as u32);
+        db.pips.push(PipInfo {
+            id,
+            src,
+            dst,
+            delay: DelayPair::uniform(delay_ps),
+            is_clock,
+        });
+        db.wires[src.0 as usize].downhill.push(id);
+        db.wires[dst.0 as usize].uphill.push(id);
+    };
+    let add_bel = |db: &mut ChipDb, kind: &str, pin: &str, w: WireId| -> BelId {
+        let id = BelId(db.bels.len() as u32);
+        let mut pins = BTreeMap::new();
+        pins.insert(pin.into(), w);
+        db.bels.push(BelInfo {
+            id,
+            name: format!("B{}", id.0),
+            kind: kind.into(),
+            coord: db.wires[w.0 as usize].coord,
+            z: id.0 as u16,
+            pins,
+        });
+        id
+    };
+
+    let d0 = add_w(&mut db, 0, "clk0_drv");
+    let d1 = add_w(&mut db, 0, "clk1_drv");
+    let shared_gclk = add_w(&mut db, 1, "shared_gclk");
+    let alt_gclk = add_w(&mut db, 1, "alt_gclk");
+    let fabric_detour = add_w(&mut db, 1, "fabric_detour");
+    let s0 = add_w(&mut db, 2, "clk0_sink");
+    let s1 = add_w(&mut db, 2, "clk1_sink");
+    // Both clocks contend for shared_gclk on iter 0; on iter 1, clk1 must pick
+    // alt_gclk (even though it is slower than fabric_detour) rather than falling
+    // off the global clock tree onto general fabric.
+    add_p(&mut db, d0, shared_gclk, 50, true);
+    add_p(&mut db, d1, shared_gclk, 50, true);
+    add_p(&mut db, shared_gclk, s0, 50, true);
+    add_p(&mut db, shared_gclk, s1, 50, true);
+    add_p(&mut db, d1, alt_gclk, 250, true);
+    add_p(&mut db, alt_gclk, s1, 250, true);
+    add_p(&mut db, d1, fabric_detour, 10, false);
+    add_p(&mut db, fabric_detour, s1, 10, false);
+
+    let mut nl = Netlist::new("two_clks_alt");
+    let c0 = nl.add_net("clk0");
+    let c1 = nl.add_net("clk1");
+    nl.nets[c0].is_clock = true;
+    nl.nets[c1].is_clock = true;
+    let b0 = nl.add_cell("b0", "IOB");
+    let b1 = nl.add_cell("b1", "IOB");
+    let f0 = nl.add_cell("f0", "DFF");
+    let f1 = nl.add_cell("f1", "DFF");
+    nl.connect(b0, "O", PortDir::Output, c0).unwrap();
+    nl.connect(b1, "O", PortDir::Output, c1).unwrap();
+    nl.connect(f0, "CLK", PortDir::Input, c0).unwrap();
+    nl.connect(f1, "CLK", PortDir::Input, c1).unwrap();
+
+    let mut pr = PlacedRouted::default();
+    pr.cell_to_bel.insert(b0, add_bel(&mut db, "IOB", "O", d0));
+    pr.cell_to_bel.insert(b1, add_bel(&mut db, "IOB", "O", d1));
+    pr.cell_to_bel
+        .insert(f0, add_bel(&mut db, "DFF", "CLK", s0));
+    pr.cell_to_bel
+        .insert(f1, add_bel(&mut db, "DFF", "CLK", s1));
+    let packed = PackedDesign::from_netlist(nl);
+
+    PathFinderRouter::default()
+        .route(&db, &MockArch, &packed, &mut pr)
+        .unwrap();
+    archcheck(&db, &MockArch, &packed, &pr).unwrap();
+    for &pid in &pr.net_pips[&c1] {
+        assert!(
+            db.pip_is_clock(pid),
+            "clk1 spilled onto non-clock fabric PIP {pid:?} despite alternate clock branch"
+        );
+    }
+}
+
+#[test]
 fn multi_target_free_pin_astar_avoids_detour_and_reports_move() {
     use siloom_physdb::{BelInfo, DelayPair, DeviceMeta, PipInfo, WireInfo};
     let mut db = ChipDb {

@@ -215,6 +215,10 @@ endmodule
             "BUFG",
             "module BUFG (output wire O, input wire I);\nendmodule\n",
         ),
+        (
+            "DHCEN",
+            "module DHCEN (output wire CLKOUT, input wire CLKIN, input wire CE);\nendmodule\n",
+        ),
         ("GSR", "module GSR (input wire GSRI);\nendmodule\n"),
         (
             "OSC",
@@ -449,6 +453,7 @@ pub fn gowin_blackbox_module_names() -> Vec<String> {
         "PLLVR",
         "PLLA",
         "BUFG",
+        "DHCEN",
         "GSR",
         "OSC",
         "OSCH",

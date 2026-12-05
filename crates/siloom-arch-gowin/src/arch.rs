@@ -38,6 +38,8 @@ pub const IOLOGICB_I_Z: u16 = 291;
 pub const DQS_Z: u16 = 292;
 /// `z` of `DLL` BELs.
 pub const DLL_Z: u16 = 293;
+/// `z` of `DHCEN0..5` HCLK dynamic enable BELs.
+pub const DHCEN_Z: u16 = 294;
 /// `z` of GW5A `PINCFG` BEL.
 pub const PINCFG_Z: u16 = 903;
 /// Base `z` of DSP multiplier BELs (`MULT18X18_0_0_Z = 520` in nextpnr `gowin_arch_gen.py`).
@@ -281,7 +283,11 @@ impl Arch for GowinArch {
         ]
     }
     fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
-        matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
+        match cell_kind {
+            "IBUF" | "BUFG" | "BUF" => Some(("I", "O")),
+            "DHCEN" => Some(("CLKIN", "CLKOUT")),
+            _ => None,
+        }
     }
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
         if is_gowin_dff(cell_kind) {
@@ -291,8 +297,58 @@ impl Arch for GowinArch {
                 "CE" => DelayPs(43),
                 _ => DelayPs(0),
             }
-        } else if cell_kind == "RAM16SDP4"
-            && (port == "WRE" || port.starts_with("DI") || port.starts_with("WAD"))
+        } else if (cell_kind == "RAM16SDP4"
+            && (port == "WRE" || port.starts_with("DI") || port.starts_with("WAD")))
+            || (matches!(
+                cell_kind,
+                "OSER4" | "OSER8" | "OSER8_MEM" | "OSER10" | "OSER16" | "OVIDEO" | "ODDR" | "ODDRC"
+            ) && matches!(
+                port,
+                "D0" | "D1"
+                    | "D2"
+                    | "D3"
+                    | "D4"
+                    | "D5"
+                    | "D6"
+                    | "D7"
+                    | "D8"
+                    | "D9"
+                    | "TX0"
+                    | "TX1"
+                    | "TX2"
+                    | "TX3"
+                    | "RESET"
+                    | "CALIB"
+            ))
+            || (matches!(
+                cell_kind,
+                "IDES4" | "IDES8" | "IDES8_MEM" | "IDES10" | "IDES16" | "IVIDEO" | "IDDR" | "IDDRC"
+            ) && matches!(port, "RESET" | "CALIB"))
+            || (cell_kind == "DQS"
+                && matches!(
+                    port,
+                    "RESET"
+                        | "HOLD"
+                        | "RLOADN"
+                        | "WLOADN"
+                        | "RMOVE"
+                        | "WMOVE"
+                        | "WSTEP0"
+                        | "WSTEP1"
+                        | "WSTEP2"
+                        | "WSTEP3"
+                        | "WSTEP4"
+                        | "WSTEP5"
+                        | "WSTEP6"
+                        | "WSTEP7"
+                        | "RCLKSEL0"
+                        | "RCLKSEL1"
+                        | "RCLKSEL2"
+                        | "READ0"
+                        | "READ1"
+                        | "READ2"
+                        | "READ3"
+                ))
         {
             DelayPs(self.timing.dff_setup_ps)
         } else {
@@ -346,7 +402,7 @@ impl Arch for GowinArch {
                 min: DelayPs(1200),
                 max: DelayPs(1800),
             },
-            "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "PINCFG" | "GSR" | "BUFG" => {
+            "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "DHCEN" | "PINCFG" | "GSR" | "BUFG" => {
                 DelayPair::uniform(0)
             }
             k if is_gowin_iologic(k) => DelayPair {
@@ -370,6 +426,7 @@ impl Arch for GowinArch {
             | ("GND", "GND")
             | ("GSR", "GSR")
             | ("BUFG", "BUFG")
+            | ("DHCEN", "DHCEN")
             | ("DLL", "DLL")
             | ("DQS", "DQS")
             | ("PINCFG", "PINCFG") => true,
