@@ -76,9 +76,36 @@ pub fn gowin_mux_level(kind: &str) -> Option<u8> {
 }
 
 /// Technology library descriptor for Gowin primitives (`LUT1..4`, `DFF*`,
-/// `IBUF`/`OBUF`, `VCC`/`GND`) so `siloom-synth` stays architecture-agnostic.
+/// `IBUF`/`OBUF`, `VCC`/`GND`) so `siloom-synth` and `siloom-flow` stay
+/// architecture-agnostic.
 pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
-    siloom_synth::TechLibrary::generic()
+    let mut lib = siloom_synth::TechLibrary::generic();
+    lib.supports_dff_control_factoring = true;
+    lib.lut_delay_ps = 600;
+    // Synchronous Gowin BSRAM read outputs (`CLK -> DO`) are slower than `DFF.Q`.
+    // (Async `RAM16SDP4` is excluded since its delay is `RAD -> DO`, not `CLK -> Q`.)
+    lib.boundary_output_arrivals_ps = vec![
+        ("SDP", 800),
+        ("SDPB", 800),
+        ("SDPX9B", 800),
+        ("SP", 800),
+        ("SPX9", 800),
+        ("DP", 800),
+        ("DPB", 800),
+        ("DPX9B", 800),
+        ("pROM", 800),
+    ];
+    lib.carry_chain_timing = Some(siloom_synth::tech::CarryChainTiming {
+        cell_kind: "ALU",
+        cin_port: "CIN",
+        cout_port: "COUT",
+        sum_port: "SUM",
+        data_to_cout_ps: 550,
+        cin_to_cout_ps: 35,
+        data_to_sum_ps: 600,
+        cin_to_sum_ps: 470,
+    });
+    lib
 }
 
 #[derive(Debug, Clone, Default)]
@@ -450,6 +477,22 @@ impl Arch for GowinArch {
             || (sink_port == "D"
                 && sink_kind.starts_with("DFF")
                 && matches!(drv_kind, Some(k) if k.starts_with("LUT") || k == "ALU"))
+    }
+    fn dedicated_wire_zero_delay_reach(&self) -> (u16, u16) {
+        // Gowin ALU carry chains propagate horizontally (`x` -> `x + 1`), while
+        // `F -> XD` and `F -> MUX` are intra-tile.
+        (1, 0)
+    }
+    fn cluster_lut_inputs_permutable(
+        &self,
+        nl: &siloom_ir::Netlist,
+        cluster: &siloom_physdb::RelativeCluster,
+    ) -> bool {
+        // Gowin `LUT4 + DFF` and `LUT4 + MUX2_LUT*` clusters only hardwire the
+        // LUT output `F`, so their `I0..I3` inputs remain freely permutable;
+        // `ALU` carry clusters have fixed input pins.
+        let is_alu = |cid: CellId| nl.interner.resolve(nl.cells[cid].kind) == "ALU";
+        !is_alu(cluster.root) && !cluster.members.iter().any(|&(cid, _, _, _)| is_alu(cid))
     }
     fn delay_seed_pin(&self, bel_kind: &str) -> Option<&'static str> {
         matches!(bel_kind, "LUT4" | "LUT1" | "LUT2" | "LUT3").then_some("F")

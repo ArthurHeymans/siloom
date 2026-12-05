@@ -6,14 +6,18 @@ use siloom_ir::Netlist;
 use thiserror::Error;
 
 mod cone;
+mod dff_factor;
 mod equiv;
 pub mod generic;
 mod mapper;
+mod refactor;
+mod resub;
 mod rewrite;
 mod sat;
 pub mod tech;
 
 pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};
+pub use dff_factor::{factor_dff_controls, verify_dff_factoring};
 pub use equiv::ConeEquivOracle;
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;

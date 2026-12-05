@@ -5,8 +5,7 @@ use crate::arch::{ALU0_Z, ALUS_PER_TILE, gowin_mux_level, is_gowin_lut};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_pack::PackError;
-use siloom_physdb::{BelId, RelativeCluster};
-use std::collections::BTreeMap;
+use siloom_physdb::RelativeCluster;
 
 fn mux_canonical_z(level: u8) -> i16 {
     match level {
@@ -163,10 +162,23 @@ fn invert_mux_subtree(nl: &mut Netlist, cid: CellId) {
 /// `MUX2_LUT*`) cells.
 pub(super) fn infer_gowin_wide_muxes(
     nl: &mut Netlist,
-    fixed_bels: &BTreeMap<CellId, BelId>,
+    locked_cells: &FxHashSet<CellId>,
+    ff_d_from_sel: bool,
 ) -> Result<(), PackError> {
     // Never promote or absorb `INS_LOC`-locked cells into hardwired `MUX2_LUT*` clusters.
-    let mut claimed: FxHashSet<CellId> = fixed_bels.keys().copied().collect();
+    let mut claimed: FxHashSet<CellId> = locked_cells.clone();
+    // Without `ff_d_from_sel`, a `MUX2_LUT*` cannot drive `DFF.D` without a
+    // `$pass_lut`, so skip promoting a root `LUT3` that directly feeds `DFF.D`.
+    let mut dff_d_nets: FxHashSet<NetId> = FxHashSet::default();
+    if !ff_d_from_sel {
+        for cell in &nl.cells {
+            if crate::arch::is_gowin_dff(nl.interner.resolve(cell.kind))
+                && let Some(n) = nl.port_net(cell.id, "D")
+            {
+                dff_d_nets.insert(n);
+            }
+        }
+    }
     for (target_kind, child_lvl) in [
         ("MUX2_LUT5", None),
         ("MUX2_LUT6", Some(5u8)),
@@ -187,7 +199,7 @@ pub(super) fn infer_gowin_wide_muxes(
             let Some(m) = match_mux2_lut(kind, init) else {
                 continue;
             };
-            let (Some(n0), Some(n1), Some(_ns), Some(_nf)) = (
+            let (Some(n0), Some(n1), Some(_ns), Some(nf)) = (
                 nl.port_net(cid, m.d0_port),
                 nl.port_net(cid, m.d1_port),
                 nl.port_net(cid, m.sel_port),
@@ -195,6 +207,9 @@ pub(super) fn infer_gowin_wide_muxes(
             ) else {
                 continue;
             };
+            if !ff_d_from_sel && dff_d_nets.contains(&nf) {
+                continue;
+            }
             if nl.nets[n0].users.len() != 1 || nl.nets[n1].users.len() != 1 {
                 continue;
             }
@@ -252,7 +267,7 @@ pub(super) fn infer_gowin_wide_muxes(
             nl.connect(cid, "O", PortDir::Output, nf)?;
         }
     }
-    crate::shannon::infer_shannon_wide_muxes(nl, &mut claimed)?;
+    crate::shannon::infer_shannon_wide_muxes(nl, &mut claimed, ff_d_from_sel)?;
     Ok(())
 }
 

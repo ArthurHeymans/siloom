@@ -54,6 +54,7 @@ pub fn gowin_frontend_options(device: Option<&dyn DeviceView>) -> FrontendOption
         iobuf_kind: Some("IOBUF".into()),
         blast_memories_up_to: 256,
         target: TargetCapabilities {
+            alu_min_width: 7,
             max_dsp_mult9x9: bel_count("MULT9X9"),
             max_dsp_mult18x18: bel_count("MULT18X18"),
             infer_ram16: bel_count("RAM16SDP4") > 0,

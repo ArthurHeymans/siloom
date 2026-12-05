@@ -226,6 +226,7 @@ pub(crate) struct Blaster<'a> {
     lib: &'a TechLibrary,
     next_id: u32,
     alu_carry_chains: bool,
+    alu_min_width: usize,
     rem_mult9x9: usize,
     rem_mult18x18: usize,
     shared_dsp_macros: bool,
@@ -239,6 +240,7 @@ impl<'a> Blaster<'a> {
         top: &str,
         lib: &'a TechLibrary,
         alu_carry_chains: bool,
+        alu_min_width: usize,
         max_dsp_mult9x9: usize,
         max_dsp_mult18x18: usize,
     ) -> Result<Self, FrontendError> {
@@ -256,6 +258,7 @@ impl<'a> Blaster<'a> {
             lib,
             next_id: 0,
             alu_carry_chains,
+            alu_min_width: if alu_min_width == 0 { 5 } else { alu_min_width },
             rem_mult9x9: max_dsp_mult9x9,
             rem_mult18x18: max_dsp_mult18x18,
             shared_dsp_macros,
@@ -592,7 +595,7 @@ impl<'a> Blaster<'a> {
     }
 
     pub(crate) fn use_alu_for(&self, a: &[Signal], b: &[Signal]) -> bool {
-        if !self.alu_carry_chains || !(5..=48).contains(&a.len()) {
+        if !self.alu_carry_chains || !(self.alu_min_width..=48).contains(&a.len()) {
             return false;
         }
         let non_const = a
@@ -600,7 +603,7 @@ impl<'a> Blaster<'a> {
             .zip(b.iter())
             .filter(|(ab, bb)| !matches!(ab, Signal::Const(_)) || !matches!(bb, Signal::Const(_)))
             .count();
-        non_const >= 5
+        non_const >= self.alu_min_width
     }
 
     /// Carry-chain threshold for COUT-only magnitude comparators (`<`, `<=`).

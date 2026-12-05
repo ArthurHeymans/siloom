@@ -174,7 +174,7 @@ impl RelocCtx<'_, '_> {
         if self.netted.is_empty() {
             return Ok(());
         }
-        let (live, mut raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 700);
+        let (live, mut raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 850);
         raw_edges.extend_from_slice(ext_edges);
 
         let mut weights: Vec<u64> = self
@@ -196,8 +196,11 @@ impl RelocCtx<'_, '_> {
         let mut crit_edges = CritEdges::default();
         self.rebuild_crit_edges(state, &raw_edges, &mut crit_edges);
 
-        // Focus proposals on movable units touching critical nets or critical edges.
-        let focus_units: Vec<usize> = self
+        // Focus proposals on movable units touching truly critical nets/edges
+        // (`>= 850`, falling back to `>= 700` if empty) so incremental TD
+        // placement concentrates moves on critical paths while keeping the
+        // dirty-net set compact for fast incremental rerouting.
+        let mut focus_units: Vec<usize> = self
             .movable
             .iter()
             .copied()
@@ -205,11 +208,25 @@ impl RelocCtx<'_, '_> {
                 crit_edges.by_unit.get(i).is_some_and(|v| !v.is_empty())
                     || self.unit_nets[i].iter().any(|&ni| {
                         let nid = self.nets.nets[ni].id;
-                        live.get(&nid).copied().unwrap_or(0) >= 650
-                            || ext_crits.get(&nid).copied().unwrap_or(0) >= 650
+                        live.get(&nid).copied().unwrap_or(0) >= 850
+                            || ext_crits.get(&nid).copied().unwrap_or(0) >= 850
                     })
             })
             .collect();
+        if focus_units.is_empty() {
+            focus_units = self
+                .movable
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    self.unit_nets[i].iter().any(|&ni| {
+                        let nid = self.nets.nets[ni].id;
+                        live.get(&nid).copied().unwrap_or(0) >= 700
+                            || ext_crits.get(&nid).copied().unwrap_or(0) >= 700
+                    })
+                })
+                .collect();
+        }
         let pool = if focus_units.is_empty() {
             &self.netted
         } else {
@@ -256,7 +273,7 @@ impl RelocCtx<'_, '_> {
                     state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);
                 }
                 let (live_now, mut refreshed_edges) =
-                    pt.placement_critical_edges(state, &self.ctx.coords, 700);
+                    pt.placement_critical_edges(state, &self.ctx.coords, 850);
                 refreshed_edges.extend_from_slice(ext_edges);
                 for (ni, net) in self.nets.nets.iter().enumerate() {
                     let c = live_now
@@ -1628,7 +1645,12 @@ impl RelocCtx<'_, '_> {
 #[inline]
 fn smooth_crit_weight(crit: u32, pin_count: usize) -> u64 {
     let c = u64::from(crit.min(1000));
-    let base = 1000 + (c * c) / 500;
+    let c2 = (c * c) / 1000;
+    let c4 = (c2 * c2) / 1000;
+    // Steep VPR/nextpnr-style criticality curve (`1x` at crit=0, `~2.2x` at
+    // crit=500, `~15x` at crit=1000) so truly critical paths win over
+    // non-critical fanouts during SA and incremental TD placement.
+    let base = 1000 + 2 * c2 + 12 * c4;
     let fanout_div = if pin_count > 4 {
         ((pin_count as u64 - 1).isqrt()).max(1)
     } else {

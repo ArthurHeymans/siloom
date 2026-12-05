@@ -390,6 +390,11 @@ impl Arch for Ice40Arch {
                 && matches!(drv_kind, Some("SB_LUT4" | "SB_CARRY" | "ICESTORM_LC")))
     }
 
+    fn dedicated_wire_zero_delay_reach(&self) -> (u16, u16) {
+        // iCE40 carry chains propagate vertically (`y` -> `y + 1`).
+        (0, 1)
+    }
+
     fn delay_seed_pin(&self, bel_kind: &str) -> Option<&'static str> {
         matches!(bel_kind, "ICESTORM_LC" | "SB_LUT4").then_some("O")
     }

@@ -313,9 +313,36 @@ impl Packer for GowinPacker<'_> {
         let mut clusters: Vec<RelativeCluster> = Vec::new();
         let mut matched_cst: FxHashSet<String> = FxHashSet::default();
 
+        let use_ff_d_from_sel = self.cst.ff_d_from_sel;
+
+        // Collect `INS_LOC`-locked cells BEFORE wide-mux / Shannon inference so
+        // locked LUTs (including internal cone cells) are never rewritten or absorbed.
+        // Uses the same hierarchical suffix / slash-to-dot matcher as the strict
+        // `INS_LOC` resolver below.
+        let locked_cells: FxHashSet<CellId> = self
+            .cst
+            .ins_locs
+            .keys()
+            .flat_map(|inst| {
+                let dot_inst = inst.replace('/', ".");
+                let slash_suffix = format!("/{inst}");
+                let dot_suffix = format!(".{dot_inst}");
+                packed_nl
+                    .cells
+                    .iter()
+                    .filter(move |c| {
+                        c.hier_name == *inst
+                            || c.hier_name == dot_inst
+                            || c.hier_name.ends_with(&slash_suffix)
+                            || c.hier_name.ends_with(&dot_suffix)
+                    })
+                    .map(|c| c.id)
+            })
+            .collect();
+
         // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs and Shannon-decomposable
         // cones BEFORE collecting CellIds so dead-cell compaction preserves indices.
-        infer_gowin_wide_muxes(&mut packed_nl, &fixed_bels)?;
+        infer_gowin_wide_muxes(&mut packed_nl, &locked_cells, use_ff_d_from_sel)?;
         promote_small_luts_to_fast_pins(&mut packed_nl)?;
 
         // Map top-port net -> (top-port name, direction) for matching IBUF/OBUF to CST IO_LOC.
@@ -1113,8 +1140,13 @@ impl Packer for GowinPacker<'_> {
             let root_lut = if let Some(lut_id) = direct_lut {
                 paired_luts.insert(lut_id);
                 lut_id
-            } else if self.cst.ff_d_from_sel {
+            } else if use_ff_d_from_sel
+                && Some(d_net) != consts.gnd
+                && !fixed_bels.contains_key(&dff_id)
+            {
                 // Leave DFF unpaired so the router uses the tile-local `SEL{i} -> XD{i}` bypass.
+                // (`SEL{i}` has a `VCC` tie-off in GW5A silicon but no `GND` tie-off, so GND
+                // and `INS_LOC`-locked DFFs still use a passthrough LUT.)
                 continue;
             } else if let Some((clone_kind, clone_init, clone_inputs)) =
                 packed_nl.nets[d_net].driver.as_ref().and_then(|drv| {

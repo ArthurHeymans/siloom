@@ -160,6 +160,48 @@ mod tests {
     }
 
     #[test]
+    fn timing_not_worse_guards_secondary_clock_domain_regression() {
+        use siloom_sta::ClockDomainTiming;
+        let mut base = dummy_report(400, 12000);
+        base.clock_domains.insert(
+            "clk".into(),
+            ClockDomainTiming {
+                target_period_ps: 8333,
+                worst_period_ps: 7933,
+                fmax_mhz: 126,
+                wns_ps: 400,
+                tns_ps: 0,
+                endpoints: 10,
+            },
+        );
+        base.clock_domains.insert(
+            "spi_clk".into(),
+            ClockDomainTiming {
+                target_period_ps: 14285,
+                worst_period_ps: 12285,
+                fmax_mhz: 81,
+                wns_ps: 2000,
+                tns_ps: 0,
+                endpoints: 10,
+            },
+        );
+
+        // Candidate improves `clk` slightly but drops `spi_clk` by 500 ps (> 250 ps).
+        let mut regressed = base.clone();
+        regressed.wns_ps = 450;
+        regressed.same_clock_wns_ps = 450;
+        regressed.fixable_wns_ps = 450;
+        regressed.clock_domains.get_mut("clk").unwrap().wns_ps = 450;
+        regressed.clock_domains.get_mut("spi_clk").unwrap().wns_ps = 1500;
+        assert!(!crate::timing_not_worse(&regressed, &base));
+
+        // Small secondary jitter (<= 250 ps) while improving `clk` is allowed.
+        let mut ok = regressed;
+        ok.clock_domains.get_mut("spi_clk").unwrap().wns_ps = 1800;
+        assert!(crate::timing_not_worse(&ok, &base));
+    }
+
+    #[test]
     fn td_candidate_better_ranks_wns_then_period_then_pips_then_hpwl() {
         let base = dummy_report(-100, 5000);
         assert!(td_candidate_better(

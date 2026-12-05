@@ -15,6 +15,7 @@ use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass, TechLibrary,
+    factor_dff_controls, verify_dff_factoring,
 };
 
 pub type FlowResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -48,6 +49,123 @@ pub struct OptOutcome {
     pub verified: bool,
 }
 
+/// Heuristically estimate structural arrival times (ps) for non-LUT boundary
+/// drivers (architecture-supplied slow hard blocks and carry chains) in
+/// topological order so pre-PnR AIG cut mapping absorbs late-arriving outputs
+/// into the top of downstream LUT cones.
+fn estimate_boundary_arrivals_ps(
+    nl: &Netlist,
+    lib: &TechLibrary,
+) -> std::collections::BTreeMap<siloom_ir::NetId, i32> {
+    use siloom_ir::{PortDir, Signal};
+    let mut arrivals: std::collections::BTreeMap<siloom_ir::NetId, i32> =
+        std::collections::BTreeMap::new();
+    // Seed synchronous hard-block outputs using target-supplied arrival times.
+    if !lib.boundary_output_arrivals_ps.is_empty() {
+        for cell in &nl.cells {
+            let kind = nl.interner.resolve(cell.kind);
+            if let Some(&(_, arr_ps)) = lib
+                .boundary_output_arrivals_ps
+                .iter()
+                .find(|&&(k, _)| k == kind)
+            {
+                for p in &cell.ports {
+                    if p.dir == PortDir::Output
+                        && let Signal::Net(nid) = p.signal
+                    {
+                        arrivals.insert(nid, arr_ps);
+                    }
+                }
+            }
+        }
+    }
+    let Some(carry) = lib.carry_chain_timing else {
+        return arrivals;
+    };
+    // Collect carry cells and propagate in Kahn topological order so long chains
+    // converge in a single pass regardless of cell numbering.
+    let mut carry_idx_by_cell: Vec<Option<usize>> = vec![None; nl.cells.len()];
+    let mut carry_cells: Vec<usize> = Vec::new();
+    for (i, c) in nl.cells.iter().enumerate() {
+        if nl.interner.resolve(c.kind) == carry.cell_kind {
+            carry_idx_by_cell[i] = Some(carry_cells.len());
+            carry_cells.push(i);
+        }
+    }
+    if carry_cells.is_empty() {
+        return arrivals;
+    }
+    let n_carry = carry_cells.len();
+    let mut indeg = vec![0u32; n_carry];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_carry];
+    for (ai, &ci) in carry_cells.iter().enumerate() {
+        for p in &nl.cells[ci].ports {
+            if p.dir == PortDir::Input
+                && let Signal::Net(nid) = p.signal
+                && let Some(drv) = &nl.nets[nid].driver
+                && let Some(drv_ai) = carry_idx_by_cell[drv.cell.0 as usize]
+                && drv_ai != ai
+            {
+                indeg[ai] += 1;
+                succs[drv_ai].push(ai);
+            }
+        }
+    }
+    let mut q: std::collections::VecDeque<usize> =
+        (0..n_carry).filter(|&a| indeg[a] == 0).collect();
+    while let Some(ai) = q.pop_front() {
+        let cell = &nl.cells[carry_cells[ai]];
+        let mut cin_arr: Option<i32> = None;
+        let mut data_arr: i32 = 0;
+        let mut sum_net = None;
+        let mut cout_net = None;
+        for p in &cell.ports {
+            let pname = nl.interner.resolve(p.port);
+            match (p.dir, p.signal) {
+                (PortDir::Input, Signal::Net(nid)) => {
+                    let a = arrivals.get(&nid).copied().unwrap_or(0);
+                    if pname == carry.cin_port {
+                        cin_arr = Some(a);
+                    } else {
+                        data_arr = data_arr.max(a);
+                    }
+                }
+                (PortDir::Output, Signal::Net(nid)) => {
+                    if pname == carry.sum_port {
+                        sum_net = Some(nid);
+                    } else if pname == carry.cout_port {
+                        cout_net = Some(nid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cout_val =
+            (data_arr + carry.data_to_cout_ps).max(cin_arr.map_or(0, |c| c + carry.cin_to_cout_ps));
+        let sum_val =
+            (data_arr + carry.data_to_sum_ps).max(cin_arr.map_or(0, |c| c + carry.cin_to_sum_ps));
+        if let Some(nid) = cout_net {
+            arrivals
+                .entry(nid)
+                .and_modify(|v| *v = (*v).max(cout_val))
+                .or_insert(cout_val);
+        }
+        if let Some(nid) = sum_net {
+            arrivals
+                .entry(nid)
+                .and_modify(|v| *v = (*v).max(sum_val))
+                .or_insert(sum_val);
+        }
+        for &s in &succs[ai] {
+            indeg[s] -= 1;
+            if indeg[s] == 0 {
+                q.push_back(s);
+            }
+        }
+    }
+    arrivals
+}
+
 impl OptFlags {
     pub fn optimize(&self, mut netlist: Netlist, lib: &TechLibrary) -> FlowResult<OptOutcome> {
         let lut_count = |nl: &Netlist| {
@@ -65,21 +183,52 @@ impl OptFlags {
                 verified: false,
             });
         }
-        let original = self.verify.then(|| netlist.clone());
-        AigLutMapper::with_library(lib.clone()).run(&mut netlist)?;
-        let mut verified = false;
-        if let Some(original) = original {
+        let verify_comb = |before: &Netlist, after: &Netlist| -> FlowResult<()> {
             match ConeEquivOracle::default()
                 .with_library(lib.clone())
-                .check_combinational(&original, &netlist)
+                .check_combinational(before, after)
             {
-                EquivalenceResult::Verified => verified = true,
+                EquivalenceResult::Verified => Ok(()),
                 EquivalenceResult::NotVerified(reason) => {
-                    return Err(format!("LUT optimization could not be verified: {reason}").into());
+                    Err(format!("LUT optimization could not be verified: {reason}").into())
                 }
                 EquivalenceResult::Counterexample(details) => {
-                    return Err(format!("LUT optimization changed behavior: {details}").into());
+                    Err(format!("LUT optimization changed behavior: {details}").into())
                 }
+            }
+        };
+        let original = self.verify.then(|| netlist.clone());
+        let arrivals = estimate_boundary_arrivals_ps(&netlist, lib);
+        let run_map = |nl: &mut Netlist| -> FlowResult<()> {
+            if arrivals.is_empty() {
+                AigLutMapper::with_library(lib.clone()).run(nl)?;
+            } else {
+                AigLutMapper::with_library(lib.clone()).map_with_arrivals(
+                    nl,
+                    &arrivals,
+                    lib.lut_delay_ps,
+                )?;
+            }
+            Ok(())
+        };
+        run_map(&mut netlist)?;
+        let mut verified = false;
+        if let Some(original) = original {
+            verify_comb(&original, &netlist)?;
+            verified = true;
+        }
+        let pre_factor = self.verify.then(|| netlist.clone());
+        let factored = factor_dff_controls(&mut netlist, lib);
+        if factored > 0 {
+            if let Some(pre_factor) = pre_factor {
+                verify_dff_factoring(&pre_factor, &netlist, lib)
+                    .map_err(|e| format!("DFF control factoring could not be verified: {e}"))?;
+            }
+            // Re-map once so newly simplified 1/2/3-input D-LUTs merge into upstream cones.
+            let post_factor = self.verify.then(|| netlist.clone());
+            run_map(&mut netlist)?;
+            if let Some(post_factor) = post_factor {
+                verify_comb(&post_factor, &netlist)?;
             }
         }
         let after_luts = lut_count(&netlist);
@@ -144,6 +293,29 @@ pub fn timing_not_worse(new: &TimingReport, old: &TimingReport) -> bool {
         }
         return new.worst_reg_period_ps <= old.worst_reg_period_ps;
     }
+    // In multi-clock designs, `worst_reg_period_ps` is dominated by the slowest
+    // clock domain, so once all clocks pass, optimize the tightest domain's
+    // setup margin (`primary_wns`) while guarding each secondary clock domain
+    // against slack regression beyond `SECONDARY_CLOCK_SLACK_GUARD_PS`.
+    const SECONDARY_CLOCK_SLACK_GUARD_PS: i32 = 250;
+    if !old.clock_domains.is_empty() {
+        if new_wns < old_wns {
+            return false;
+        }
+        for (clk, old_dom) in &old.clock_domains {
+            let Some(new_dom) = new.clock_domains.get(clk) else {
+                return false;
+            };
+            if new_dom.wns_ps
+                < old_dom
+                    .wns_ps
+                    .saturating_sub(SECONDARY_CLOCK_SLACK_GUARD_PS)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
     new.worst_reg_period_ps <= old.worst_reg_period_ps && new_wns >= old_wns
 }
 
@@ -171,6 +343,19 @@ pub fn td_candidate_better(
         ) > (
             best_wns,
             best_report.same_clock_tns_ps,
+            std::cmp::Reverse(best_report.worst_reg_period_ps),
+            std::cmp::Reverse(best_pips),
+            std::cmp::Reverse(best_hpwl),
+        );
+    }
+    if !best_report.clock_domains.is_empty() {
+        return (
+            cand_wns,
+            std::cmp::Reverse(cand_report.worst_reg_period_ps),
+            std::cmp::Reverse(cand_pips),
+            std::cmp::Reverse(cand_hpwl),
+        ) > (
+            best_wns,
             std::cmp::Reverse(best_report.worst_reg_period_ps),
             std::cmp::Reverse(best_pips),
             std::cmp::Reverse(best_hpwl),

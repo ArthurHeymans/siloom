@@ -12,11 +12,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{Aig, AigLit, AigNode};
 
-const MAX_REWRITE_CUTS: usize = 8;
-const MAX_SUBGRAPHS_PER_CLASS: usize = 6;
+const MAX_REWRITE_CUTS: usize = 12;
+const MAX_SUBGRAPHS_PER_CLASS: usize = 10;
 const VAR_TTS: [u16; 4] = [0xAAAA, 0xCCCC, 0xF0F0, 0xFF00];
 
-const PERMS: [[u8; 4]; 24] = [
+pub(crate) const PERMS: [[u8; 4]; 24] = [
     [0, 1, 2, 3],
     [0, 1, 3, 2],
     [0, 2, 1, 3],
@@ -47,32 +47,32 @@ const PERMS: [[u8; 4]; 24] = [
 /// Evaluating the class's canonical subgraph on `y_j = x_{perm[j]} ^ in_neg_j`
 /// and XORing the output with `out_neg` reproduces `tt`.
 #[derive(Clone, Copy, Debug)]
-struct NpnEntry {
-    class: u8,
-    perm: u8,
-    in_neg: u8,
-    out_neg: u8,
+pub(crate) struct NpnEntry {
+    pub(crate) class: u8,
+    pub(crate) perm: u8,
+    pub(crate) in_neg: u8,
+    pub(crate) out_neg: u8,
 }
 
 /// Compact 4-input AIG subgraph.
 /// Node indices: `0` = Const0, `1..=4` = inputs `y0..y3`, `5..` = internal AND gates.
 /// Literals are `(node_idx << 1) | inv`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Subgraph {
-    gates: Vec<(u8, u8)>,
-    out: u8,
+pub(crate) struct Subgraph {
+    pub(crate) gates: Vec<(u8, u8)>,
+    pub(crate) out: u8,
 }
 
-struct RewriteLib {
-    npn: Vec<NpnEntry>,
+pub(crate) struct RewriteLib {
+    pub(crate) npn: Vec<NpnEntry>,
     #[cfg(test)]
     canon_tts: Vec<u16>,
-    subgraphs: Vec<Vec<Subgraph>>,
+    pub(crate) subgraphs: Vec<Vec<Subgraph>>,
 }
 
 static REWRITE_LIB: OnceLock<RewriteLib> = OnceLock::new();
 
-fn rewrite_lib() -> &'static RewriteLib {
+pub(crate) fn rewrite_lib() -> &'static RewriteLib {
     REWRITE_LIB.get_or_init(build_rewrite_lib)
 }
 
@@ -341,7 +341,7 @@ fn build_rewrite_lib() -> RewriteLib {
     }
 }
 
-fn tile_truth_table(tt: u16, arity: usize) -> u16 {
+pub(crate) fn tile_truth_table(tt: u16, arity: usize) -> u16 {
     match arity {
         0 => {
             if (tt & 1) != 0 {
@@ -419,7 +419,7 @@ fn compute_node_cuts(
     list
 }
 
-fn resolve_lit(remap: &[AigLit], mut lit: AigLit) -> AigLit {
+pub(crate) fn resolve_lit(remap: &[AigLit], mut lit: AigLit) -> AigLit {
     let mut inv = 0u32;
     loop {
         inv ^= lit.0 & 1;
@@ -432,9 +432,46 @@ fn resolve_lit(remap: &[AigLit], mut lit: AigLit) -> AigLit {
     }
 }
 
+/// Compute `(levels, req_levels)` for all live nodes in an AIG.
+/// Each PO's required level equals its current arrival level so no PO's depth
+/// increases, while off-critical fanins receive slack for area-saving rewrites.
+pub(crate) fn compute_req_levels(
+    nodes: &[AigNode],
+    pos: &[AigLit],
+    reachable: &[bool],
+) -> Vec<u32> {
+    let n = nodes.len();
+    let mut levels = vec![0u32; n];
+    for (i, node) in nodes.iter().enumerate().skip(1) {
+        if reachable[i]
+            && let AigNode::And(a, b) = *node
+        {
+            levels[i] = levels[a.node_index()].max(levels[b.node_index()]) + 1;
+        }
+    }
+    let mut req = vec![u32::MAX; n];
+    for &po in pos {
+        let idx = po.node_index();
+        req[idx] = req[idx].min(levels[idx]);
+    }
+    for i in (1..n).rev() {
+        if reachable[i]
+            && req[i] != u32::MAX
+            && let AigNode::And(a, b) = nodes[i]
+        {
+            let child_req = req[i].saturating_sub(1);
+            let ai = a.node_index();
+            let bi = b.node_index();
+            req[ai] = req[ai].min(child_req);
+            req[bi] = req[bi].min(child_req);
+        }
+    }
+    req
+}
+
 const MAX_MFFC_WALK: usize = 32;
 
-fn deref_iter(nodes: &[AigNode], fanout: &mut [u32], root: AigLit) {
+pub(crate) fn deref_iter(nodes: &[AigNode], fanout: &mut [u32], root: AigLit) {
     let mut stack = vec![root.node_index()];
     while let Some(idx) = stack.pop() {
         if idx == 0 {
@@ -451,7 +488,7 @@ fn deref_iter(nodes: &[AigNode], fanout: &mut [u32], root: AigLit) {
     }
 }
 
-fn ref_iter(nodes: &[AigNode], fanout: &mut [u32], root: AigLit) {
+pub(crate) fn ref_iter(nodes: &[AigNode], fanout: &mut [u32], root: AigLit) {
     let mut stack = vec![root.node_index()];
     while let Some(idx) = stack.pop() {
         if idx == 0 {
@@ -508,18 +545,21 @@ fn undo_cut_mffc(fanout: &mut [u32], undo: &mut Vec<usize>) {
 }
 
 /// Dry-run a candidate subgraph against live `strash` + `fanout` (with the cut's
-/// internal MFFC temporarily dereferenced) to compute the exact number of new or
-/// revived AND gates it would add relative to `cut`.
+/// internal MFFC temporarily dereferenced) to compute `(added, out_level)`:
+/// the exact number of new or revived AND gates it would add relative to `cut`
+/// and the resulting AIG depth of its output.
 fn dry_run_added(
     aig: &Aig,
     fanout: &[u32],
+    levels: &[u32],
     sg: &Subgraph,
     e: NpnEntry,
     cut_lits: &[AigLit],
     cut: &[usize],
-) -> usize {
+) -> (usize, u32) {
     let perm = PERMS[e.perm as usize];
     let mut vals: [Option<AigLit>; 16] = [None; 16];
+    let mut val_lvls: [u32; 16] = [0; 16];
     vals[0] = Some(AigLit::FALSE);
     for j in 0..4 {
         let leaf_idx = perm[j] as usize;
@@ -530,6 +570,7 @@ fn dry_run_added(
             base
         };
         vals[1 + j] = Some(lit);
+        val_lvls[1 + j] = levels[base.node_index()];
     }
 
     let mut added = 0usize;
@@ -554,20 +595,25 @@ fn dry_run_added(
     };
 
     for (idx, &(a, b)) in sg.gates.iter().enumerate() {
-        let va = vals[(a >> 1) as usize].map(|l| if (a & 1) != 0 { l.inv() } else { l });
-        let vb = vals[(b >> 1) as usize].map(|l| if (b & 1) != 0 { l.inv() } else { l });
+        let na = (a >> 1) as usize;
+        let nb = (b >> 1) as usize;
+        let va = vals[na].map(|l| if (a & 1) != 0 { l.inv() } else { l });
+        let vb = vals[nb].map(|l| if (b & 1) != 0 { l.inv() } else { l });
         match (va, vb) {
             (Some(mut la), Some(mut lb)) => {
                 if la == AigLit::FALSE || lb == AigLit::FALSE || la == lb.inv() {
                     vals[5 + idx] = Some(AigLit::FALSE);
+                    val_lvls[5 + idx] = 0;
                     continue;
                 }
                 if la == AigLit::TRUE {
                     vals[5 + idx] = Some(lb);
+                    val_lvls[5 + idx] = val_lvls[nb];
                     continue;
                 }
                 if lb == AigLit::TRUE || la == lb {
                     vals[5 + idx] = Some(la);
+                    val_lvls[5 + idx] = val_lvls[na];
                     continue;
                 }
                 if la > lb {
@@ -577,26 +623,30 @@ fn dry_run_added(
                     let uid = id as usize;
                     added += count_revive(uid, &mut revived);
                     vals[5 + idx] = Some(AigLit(id << 1));
+                    val_lvls[5 + idx] = levels[uid];
                 } else {
                     added += 1;
                     vals[5 + idx] = None;
+                    val_lvls[5 + idx] = val_lvls[na].max(val_lvls[nb]) + 1;
                 }
             }
             _ => {
                 added += 1;
                 vals[5 + idx] = None;
+                val_lvls[5 + idx] = val_lvls[na].max(val_lvls[nb]) + 1;
             }
         }
     }
-    if let Some(out_lit) = vals[(sg.out >> 1) as usize] {
+    let out_idx = (sg.out >> 1) as usize;
+    if let Some(out_lit) = vals[out_idx] {
         added += count_revive(out_lit.node_index(), &mut revived);
     }
-    added
+    (added, val_lvls[out_idx])
 }
 
 /// Structural-hashing AND without peeking below cut leaves, matching `dry_run_added`
 /// so newly instantiated subgraphs stay strictly above `cut_lits`.
-fn add_and_strash(aig: &mut Aig, mut a: AigLit, mut b: AigLit) -> AigLit {
+pub(crate) fn add_and_strash(aig: &mut Aig, mut a: AigLit, mut b: AigLit) -> AigLit {
     if a == AigLit::FALSE || b == AigLit::FALSE || a == b.inv() {
         return AigLit::FALSE;
     }
@@ -625,6 +675,7 @@ fn instantiate_subgraph(
     aig: &mut Aig,
     fanout: &mut Vec<u32>,
     remap: &mut Vec<AigLit>,
+    levels: &mut Vec<u32>,
     cuts: &mut Vec<Vec<Vec<usize>>>,
     sg: &Subgraph,
     e: NpnEntry,
@@ -665,9 +716,12 @@ fn instantiate_subgraph(
             fanout.push(0);
             remap.push(AigLit((new_id as u32) << 1));
             if let AigNode::And(ca, cb) = node {
+                let lvl = levels[ca.node_index()].max(levels[cb.node_index()]) + 1;
+                levels.push(lvl);
                 let c = compute_node_cuts(new_id, ca.node_index(), cb.node_index(), cuts);
                 cuts.push(c);
             } else {
+                levels.push(0);
                 cuts.push(vec![vec![new_id]]);
             }
         }
@@ -679,10 +733,14 @@ fn instantiate_subgraph(
 }
 
 impl Aig {
-    /// Bounded 4-leaf DAG-aware Boolean rewriting. Replaces 4-feasible cuts
-    /// whose cut-local MFFC strictly exceeds the net new/revived AND gates of an
-    /// equivalent precomputed subgraph, then compacts unreachable nodes via [`Self::sweep`].
+    /// Bounded 4-leaf DAG-aware Boolean rewriting (level-preserving, strict gain).
     pub fn rewrite(&mut self) -> Vec<Option<AigLit>> {
+        self.rewrite_ex(false, true)
+    }
+
+    /// Bounded 4-leaf DAG-aware Boolean rewriting with configurable zero-gain
+    /// restructuring (`rwz`) and level preservation (`-l`).
+    pub fn rewrite_ex(&mut self, zero_gain: bool, preserve_level: bool) -> Vec<Option<AigLit>> {
         let lib = rewrite_lib();
         let orig_n = self.nodes.len();
         if orig_n <= 1 {
@@ -716,6 +774,8 @@ impl Aig {
         }
 
         let mut remap: Vec<AigLit> = (0..orig_n).map(|i| AigLit((i as u32) << 1)).collect();
+        let req_levels = compute_req_levels(&self.nodes, &self.pos, &reachable);
+        let mut levels: Vec<u32> = vec![0; orig_n];
         let mut cuts: Vec<Vec<Vec<usize>>> = vec![Vec::new(); orig_n];
         cuts[0] = vec![vec![]];
         let mut undo: Vec<usize> = Vec::with_capacity(64);
@@ -740,6 +800,8 @@ impl Aig {
                         std::mem::swap(&mut a, &mut b);
                     }
                     self.nodes[i] = AigNode::And(a, b);
+                    let old_lvl = levels[a.node_index()].max(levels[b.node_index()]) + 1;
+                    levels[i] = old_lvl;
 
                     // Check trivial collapse or strash hit after resolving children.
                     let collapsed = if a == AigLit::FALSE || b == AigLit::FALSE || a == b.inv() {
@@ -771,7 +833,9 @@ impl Aig {
 
                     cuts[i] = compute_node_cuts(i, a.node_index(), b.node_index(), &cuts);
 
-                    let mut best: Option<(usize, usize, usize, NpnEntry, u16)> = None;
+                    let max_lvl = req_levels[i].max(old_lvl);
+                    // `(gain, out_level, cut_idx, sg_idx, e, raw_tt)`
+                    let mut best: Option<(usize, u32, usize, usize, NpnEntry, u16)> = None;
                     for (cut_idx, cut) in cuts[i].iter().enumerate() {
                         if cut.len() < 2 || cut.len() > 4 {
                             continue;
@@ -790,18 +854,25 @@ impl Aig {
                         }
                         let mffc = deref_cut_mffc(&self.nodes, &mut fanout, a, b, cut, &mut undo);
                         for (sg_idx, sg) in sgs.iter().enumerate() {
-                            let added = dry_run_added(self, &fanout, sg, e, &leaf_lits, cut);
-                            if added < mffc {
+                            let (added, out_lvl) =
+                                dry_run_added(self, &fanout, &levels, sg, e, &leaf_lits, cut);
+                            if preserve_level && out_lvl > max_lvl {
+                                continue;
+                            }
+                            let ok = added < mffc || (zero_gain && added == mffc);
+                            if ok {
                                 let gain = mffc - added;
-                                if best.is_none_or(|(best_gain, _, _, _, _)| gain > best_gain) {
-                                    best = Some((gain, cut_idx, sg_idx, e, raw_tt));
+                                if best.is_none_or(|(bg, bl, _, _, _, _)| {
+                                    gain > bg || (gain == bg && out_lvl < bl)
+                                }) {
+                                    best = Some((gain, out_lvl, cut_idx, sg_idx, e, raw_tt));
                                 }
                             }
                         }
                         undo_cut_mffc(&mut fanout, &mut undo);
                     }
 
-                    if let Some((_gain, cut_idx, sg_idx, e, orig_tt)) = best {
+                    if let Some((_gain, _out_lvl, cut_idx, sg_idx, e, orig_tt)) = best {
                         let cut = cuts[i][cut_idx].clone();
                         let leaf_lits: Vec<AigLit> =
                             cut.iter().map(|&l| AigLit((l as u32) << 1)).collect();
@@ -810,6 +881,7 @@ impl Aig {
                             self,
                             &mut fanout,
                             &mut remap,
+                            &mut levels,
                             &mut cuts,
                             sg,
                             e,

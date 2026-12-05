@@ -261,11 +261,85 @@ fn connect_leaf_lut(
     Ok(())
 }
 
+/// Collect a fanout-free LUT cone rooted at `root` up to `max_depth` BFS hops
+/// and `MAX_CONE_LUTS` total LUTs, together with its external leaf nets.
+fn collect_cone_and_leaves(
+    nl: &Netlist,
+    root: CellId,
+    claimed: &FxHashSet<CellId>,
+    max_depth: usize,
+) -> Option<(Vec<CellId>, Vec<NetId>)> {
+    let mut cone: Vec<CellId> = vec![root];
+    let mut cone_set: FxHashSet<CellId> = FxHashSet::default();
+    cone_set.insert(root);
+    let mut queue: VecDeque<(CellId, usize)> = VecDeque::new();
+    queue.push_back((root, 0));
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        let ck = nl.interner.resolve(nl.cells[cur.0 as usize].kind);
+        let init_s = nl.cells[cur.0 as usize]
+            .params
+            .get("INIT")
+            .map(String::as_str)?;
+        let (k, _) = parse_lut_tt(ck, init_s)?;
+        let in_nets = lut_input_nets(nl, cur, k)?;
+        if depth >= max_depth {
+            continue;
+        }
+        for nid in in_nets {
+            if nl.nets[nid.0 as usize].users.len() != 1 {
+                continue;
+            }
+            if let Some(drv) = nl.nets[nid.0 as usize].driver.as_ref() {
+                let dc = drv.cell;
+                if !cone_set.contains(&dc)
+                    && !claimed.contains(&dc)
+                    && is_gowin_lut(nl.interner.resolve(nl.cells[dc.0 as usize].kind))
+                    && cone.len() < MAX_CONE_LUTS
+                {
+                    cone_set.insert(dc);
+                    cone.push(dc);
+                    queue.push_back((dc, depth + 1));
+                }
+            }
+        }
+    }
+    if cone.len() < 3 {
+        return None;
+    }
+
+    let mut leaves: Vec<NetId> = Vec::new();
+    let mut leaf_set: FxHashSet<NetId> = FxHashSet::default();
+    for &cid in &cone {
+        let ck = nl.interner.resolve(nl.cells[cid.0 as usize].kind);
+        let init_s = nl.cells[cid.0 as usize]
+            .params
+            .get("INIT")
+            .map(String::as_str)?;
+        let (k, _) = parse_lut_tt(ck, init_s)?;
+        let in_nets = lut_input_nets(nl, cid, k)?;
+        for nid in in_nets {
+            let driven_inside = nl.nets[nid.0 as usize]
+                .driver
+                .as_ref()
+                .is_some_and(|d| cone_set.contains(&d.cell));
+            if !driven_inside && leaf_set.insert(nid) {
+                leaves.push(nid);
+            }
+        }
+    }
+    if leaves.len() < 5 || leaves.len() > MAX_LEAVES {
+        return None;
+    }
+    Some((cone, leaves))
+}
+
 /// Reconstruct `MUX2_LUT5` / `MUX2_LUT6` trees from fanout-free `LUT1..4` cones
 /// via Shannon cofactor decomposition, then compact any freed LUT cells.
 pub(crate) fn infer_shannon_wide_muxes(
     nl: &mut Netlist,
     claimed: &mut FxHashSet<CellId>,
+    ff_d_from_sel: bool,
 ) -> Result<(), PackError> {
     // Nets that directly feed a DFF `D` port: on GW2A a MUX2_LUT* output cannot
     // drive DFF.D without a `$pass_lut`, so account for that +1 LUT cost.
@@ -278,7 +352,10 @@ pub(crate) fn infer_shannon_wide_muxes(
         }
     }
 
-    // Candidate roots: prefer LUTs whose fanout-free cone is largest (bottom-up conflicts avoided).
+    // Collect both full BFS cones and depth-1 subcones (root + immediate children)
+    // for every unclaimed LUT root. Sorting by cone size descending ensures larger
+    // outer cones win when they decompose, while still letting inner subcones or
+    // depth-1 cones match when a leaf-heavy grandchild poisons the outer cone.
     let mut candidates: Vec<(usize, CellId, Vec<CellId>, Vec<NetId>)> = Vec::new();
     let num_cells = nl.cells.len();
     for ci in 0..num_cells {
@@ -290,104 +367,19 @@ pub(crate) fn infer_shannon_wide_muxes(
         if !is_gowin_lut(kind) {
             continue;
         }
-        let Some(out_net) = nl.port_net(root, "F") else {
-            continue;
-        };
-        // Skip internal single-fanout LUTs whose sole user is another LUT4 (we want the cone root).
-        if nl.nets[out_net.0 as usize].users.len() == 1 {
-            let user_cell = nl.nets[out_net.0 as usize].users[0].cell;
-            if user_cell != root
-                && !claimed.contains(&user_cell)
-                && is_gowin_lut(nl.interner.resolve(nl.cells[user_cell.0 as usize].kind))
-            {
-                continue;
-            }
-        }
-
-        // BFS to gather fanout-free LUT cone.
-        let mut cone: Vec<CellId> = vec![root];
-        let mut cone_set: FxHashSet<CellId> = FxHashSet::default();
-        cone_set.insert(root);
-        let mut queue: VecDeque<CellId> = VecDeque::new();
-        queue.push_back(root);
-        let mut aborted = false;
-
-        while let Some(cur) = queue.pop_front() {
-            let ck = nl.interner.resolve(nl.cells[cur.0 as usize].kind);
-            let Some(init_s) = nl.cells[cur.0 as usize]
-                .params
-                .get("INIT")
-                .map(String::as_str)
-            else {
-                aborted = true;
-                break;
-            };
-            let Some((k, _)) = parse_lut_tt(ck, init_s) else {
-                aborted = true;
-                break;
-            };
-            let Some(in_nets) = lut_input_nets(nl, cur, k) else {
-                aborted = true;
-                break;
-            };
-            for nid in in_nets {
-                if nl.nets[nid.0 as usize].users.len() != 1 {
-                    continue;
-                }
-                if let Some(drv) = nl.nets[nid.0 as usize].driver.as_ref() {
-                    let dc = drv.cell;
-                    if !cone_set.contains(&dc)
-                        && !claimed.contains(&dc)
-                        && is_gowin_lut(nl.interner.resolve(nl.cells[dc.0 as usize].kind))
-                        && cone.len() < MAX_CONE_LUTS
-                    {
-                        cone_set.insert(dc);
-                        cone.push(dc);
-                        queue.push_back(dc);
-                    }
-                }
-            }
-        }
-        if aborted || cone.len() < 3 {
+        if nl.port_net(root, "F").is_none() {
             continue;
         }
-
-        // Collect distinct leaf nets feeding the cone from outside.
-        let mut leaves: Vec<NetId> = Vec::new();
-        let mut leaf_set: FxHashSet<NetId> = FxHashSet::default();
-        let mut ok = true;
-        for &cid in &cone {
-            let ck = nl.interner.resolve(nl.cells[cid.0 as usize].kind);
-            let Some(init_s) = nl.cells[cid.0 as usize]
-                .params
-                .get("INIT")
-                .map(String::as_str)
-            else {
-                ok = false;
-                break;
-            };
-            let Some((k, _)) = parse_lut_tt(ck, init_s) else {
-                ok = false;
-                break;
-            };
-            let Some(in_nets) = lut_input_nets(nl, cid, k) else {
-                ok = false;
-                break;
-            };
-            for nid in in_nets {
-                let driven_inside = nl.nets[nid.0 as usize]
-                    .driver
-                    .as_ref()
-                    .is_some_and(|d| cone_set.contains(&d.cell));
-                if !driven_inside && leaf_set.insert(nid) {
-                    leaves.push(nid);
-                }
-            }
+        let full = collect_cone_and_leaves(nl, root, claimed, MAX_CONE_LUTS);
+        let full_len = full.as_ref().map(|(c, _)| c.len());
+        if let Some((cone, leaves)) = full {
+            candidates.push((cone.len(), root, cone, leaves));
         }
-        if !ok || leaves.len() < 5 || leaves.len() > MAX_LEAVES {
-            continue;
+        if let Some((cone, leaves)) = collect_cone_and_leaves(nl, root, claimed, 1)
+            && Some(cone.len()) != full_len
+        {
+            candidates.push((cone.len(), root, cone, leaves));
         }
-        candidates.push((cone.len(), root, cone, leaves));
     }
 
     candidates.sort_by_key(|(sz, root, _, _)| (std::cmp::Reverse(*sz), *root));
@@ -401,7 +393,7 @@ pub(crate) fn infer_shannon_wide_muxes(
             continue;
         };
         let feeds_dff = dff_d_nets.contains(&out_net);
-        let pass_penalty = usize::from(feeds_dff);
+        let pass_penalty = usize::from(feeds_dff && !ff_d_from_sel);
 
         // Topologically evaluate cone truth tables (reverse BFS order is leaves -> root).
         let n_leaves = leaves.len();

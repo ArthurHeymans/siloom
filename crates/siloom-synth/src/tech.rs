@@ -45,6 +45,20 @@ pub struct CombCellSpec {
     pub table: u16,
 }
 
+/// Architecture-supplied carry-chain timing model for pre-PnR structural arrival
+/// estimation during AIG technology mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarryChainTiming {
+    pub cell_kind: &'static str,
+    pub cin_port: &'static str,
+    pub cout_port: &'static str,
+    pub sum_port: &'static str,
+    pub data_to_cout_ps: i32,
+    pub cin_to_cout_ps: i32,
+    pub data_to_sum_ps: i32,
+    pub cin_to_sum_ps: i32,
+}
+
 /// Architecture-supplied primitive library for `siloom-synth`.
 #[derive(Clone, Debug)]
 pub struct TechLibrary {
@@ -55,6 +69,18 @@ pub struct TechLibrary {
     /// oracle treats like flip-flops: matched by name and configuration, with
     /// every output a free input and every input an observed sink.
     pub boxes: Vec<&'static str>,
+    /// Whether the target fabric supports combined `CE` + sync/async reset
+    /// flip-flop variants (`DFFRE`/`DFFSE`/`DFFCE`/`DFFPE`) with reset
+    /// overriding `CE` (e.g. Gowin). Must remain `false` for targets like iCE40
+    /// where `CE` gates synchronous reset or combined variants are unsupported.
+    pub supports_dff_control_factoring: bool,
+    /// Representative single-LUT delay (ps) for arrival-guided technology mapping.
+    pub lut_delay_ps: i32,
+    /// Estimated clock-to-output arrival times (ps) for slow synchronous hard
+    /// blocks (e.g. block RAMs) used to seed pre-PnR arrival-guided mapping.
+    pub boundary_output_arrivals_ps: Vec<(&'static str, i32)>,
+    /// Optional carry-chain timing descriptor for pre-PnR arrival propagation.
+    pub carry_chain_timing: Option<CarryChainTiming>,
 }
 
 impl Default for TechLibrary {
@@ -160,6 +186,10 @@ impl TechLibrary {
                 },
             ],
             boxes: Vec::new(),
+            supports_dff_control_factoring: false,
+            lut_delay_ps: 600,
+            boundary_output_arrivals_ps: Vec::new(),
+            carry_chain_timing: None,
         }
     }
 

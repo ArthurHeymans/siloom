@@ -48,6 +48,7 @@ pub(crate) struct TimingSnapshot {
     pub arr: Vec<Option<i32>>,
     pub req: Vec<i32>,
     pub worst_reg: i32,
+    pub min_constrained_slack: Option<i32>,
 }
 
 pub(crate) struct PlacementTiming {
@@ -70,6 +71,8 @@ pub(crate) struct PlacementTiming {
     max_clock_period_ps: i32,
     /// Per-device `(dx, dy)` fabric wire delay table.
     delay_table: DelayTable,
+    /// Architecture-supplied `(max_dx, max_dy)` reach for zero-delay dedicated wires.
+    dedicated_zero_delay_reach: (u16, u16),
 }
 
 impl PlacementTiming {
@@ -251,16 +254,25 @@ impl PlacementTiming {
             cell_reg_inputs,
             max_clock_period_ps,
             delay_table,
+            dedicated_zero_delay_reach: arch.dedicated_wire_zero_delay_reach(),
         }
     }
 
     #[inline]
     fn est_wire_ps(&self, a: Option<TileCoord>, b: Option<TileCoord>, dedicated: bool) -> i32 {
-        if dedicated {
-            return 0;
-        }
         match (a, b) {
-            (Some(ca), Some(cb)) => self.delay_table.est_delay_ps(ca, cb),
+            (Some(ca), Some(cb)) => {
+                // Dedicated wires only have zero fabric delay within the
+                // architecture-declared `(max_dx, max_dy)` reach; inter-tile
+                // bypass routes beyond that reach pay normal wire delay.
+                if dedicated
+                    && ca.x.abs_diff(cb.x) <= self.dedicated_zero_delay_reach.0
+                    && ca.y.abs_diff(cb.y) <= self.dedicated_zero_delay_reach.1
+                {
+                    return 0;
+                }
+                self.delay_table.est_delay_ps(ca, cb)
+            }
             _ => 0,
         }
     }
@@ -470,6 +482,7 @@ impl PlacementTiming {
             arr: Vec::new(),
             req: Vec::new(),
             worst_reg: 0,
+            min_constrained_slack: None,
         };
         if self.topo_nets.is_empty() {
             return (BTreeMap::new(), BTreeMap::new(), Vec::new(), empty_snap());
@@ -631,6 +644,8 @@ impl PlacementTiming {
                 arr,
                 req,
                 worst_reg,
+                min_constrained_slack: (min_constrained_slack < i32::MAX)
+                    .then_some(min_constrained_slack),
             },
         )
     }

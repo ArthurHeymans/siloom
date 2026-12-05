@@ -211,12 +211,31 @@ pub struct PhysicalPinSwapper {
     library: TechLibrary,
 }
 
-/// Cells participating in hardwired `RelativeCluster`s (e.g. carry chains or
-/// wide-MUX trees) have dedicated inter-BEL pins (like `I3 <- COUT`) that must
-/// never be permuted by LUT pin swapping.
-fn clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
+/// Mask of all cells belonging to any relative cluster (used by
+/// `collect_free_lut_pins` to keep multi-target router A* search compact).
+fn all_clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
     let mut mask = vec![false; packed.netlist.cells.len()];
     for cl in &packed.clusters {
+        if let Some(slot) = mask.get_mut(cl.root.0 as usize) {
+            *slot = true;
+        }
+        for &(cid, _, _, _) in &cl.members {
+            if let Some(slot) = mask.get_mut(cid.0 as usize) {
+                *slot = true;
+            }
+        }
+    }
+    mask
+}
+
+/// Mask of cells whose LUT input pins (`I0..I3`) cannot be freely permuted
+/// according to [`Arch::cluster_lut_inputs_permutable`].
+fn clustered_cells_mask(arch: &dyn Arch, packed: &PackedDesign) -> Vec<bool> {
+    let mut mask = vec![false; packed.netlist.cells.len()];
+    for cl in &packed.clusters {
+        if arch.cluster_lut_inputs_permutable(&packed.netlist, cl) {
+            continue;
+        }
         if let Some(slot) = mask.get_mut(cl.root.0 as usize) {
             *slot = true;
         }
@@ -324,7 +343,7 @@ impl PhysicalPinSwapper {
             return 0;
         }
 
-        let clustered = clustered_cells_mask(packed);
+        let clustered = clustered_cells_mask(arch, packed);
         let mut total_swaps = 0usize;
         for nid in topo {
             let ni = nid.0 as usize;
@@ -656,7 +675,7 @@ impl PhysicalPinSwapper {
             .map_err(sta_error)?;
         let stop_when_met = report.wns_ps < 0;
 
-        let clustered = clustered_cells_mask(packed);
+        let clustered = clustered_cells_mask(arch, packed);
         let mut total_accepted = 0usize;
         for _pass in 0..MAX_PASSES {
             let mut candidates = Vec::new();
@@ -821,7 +840,7 @@ impl PhysicalPinSwapper {
         net_crit: &BTreeMap<NetId, u32>,
         full_perm_crit: u32,
     ) -> FreePinAlts {
-        let clustered = clustered_cells_mask(packed);
+        let clustered = all_clustered_cells_mask(packed);
         let mut out = FreePinAlts::new();
         for cell in &packed.netlist.cells {
             let id = cell.id;

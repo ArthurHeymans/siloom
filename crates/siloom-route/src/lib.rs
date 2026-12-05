@@ -2302,7 +2302,8 @@ impl RouterCtx {
                 pres_fac_fp.saturating_mul(3) / 2
             } else {
                 pres_fac_fp.saturating_mul(2)
-            };
+            }
+            .min(COST_SCALE * 16_384);
         }
         let bad = nets
             .iter()
@@ -2586,7 +2587,8 @@ impl RouterCtx {
                 pres_fac_fp.saturating_mul(3) / 2
             } else {
                 pres_fac_fp.saturating_mul(2)
-            };
+            }
+            .min(COST_SCALE * 16_384);
         }
 
         let bad = nets

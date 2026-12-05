@@ -88,6 +88,7 @@ pub fn canonical_library() -> TechLibrary {
         }],
         comb_cells: Vec::new(),
         boxes: vec![CANON_BOX_KIND],
+        ..TechLibrary::generic()
     }
 }
 

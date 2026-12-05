@@ -58,6 +58,9 @@ pub enum FrontendError {
 pub struct TargetCapabilities {
     /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry chains.
     pub alu_carry_chains: bool,
+    /// Minimum operand width (bits) to use `ALU` carry chains for `+`/`-` when
+    /// `alu_carry_chains` is enabled (`0` uses the default threshold of `5`).
+    pub alu_min_width: usize,
     /// Emit the full generic flip-flop set (negative edge, clock enable,
     /// synchronous and asynchronous reset/set; see [`siloom_synth::generic::GenericDff`]).
     pub extended_dffs: bool,
@@ -76,6 +79,7 @@ impl TargetCapabilities {
     pub const fn all() -> Self {
         Self {
             alu_carry_chains: true,
+            alu_min_width: 5,
             extended_dffs: true,
             infer_block_ram: true,
             max_dsp_mult9x9: usize::MAX,
