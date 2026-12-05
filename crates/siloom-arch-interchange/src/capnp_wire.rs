@@ -279,6 +279,12 @@ impl MessageReader {
         if bytes.len() < total_bytes {
             return Err(CapnpError::Truncated("segment payload words"));
         }
+        if bytes.len() > total_bytes {
+            return Err(CapnpError::InvalidFraming(format!(
+                "trailing bytes after Cap'n Proto message: {} extra byte(s)",
+                bytes.len() - total_bytes
+            )));
+        }
 
         let mut segments = Vec::with_capacity(seg_count);
         let mut cursor = header_bytes;

@@ -18,8 +18,16 @@ pub const IN_SUFFIX: &str = "__siloom_in";
 pub const OUT_SUFFIX: &str = "__siloom_out";
 pub const OE_SUFFIX: &str = "__siloom_oe";
 
-/// Map from module name to the set of `inout` port names declared by that module.
-pub type ModuleInoutMap = BTreeMap<String, BTreeSet<String>>;
+/// Per-module `inout` port metadata: the set of `inout` port names and the
+/// ordered list of all formal port names declared in the module header.
+#[derive(Debug, Default, Clone)]
+pub struct ModuleInoutInfo {
+    pub inouts: BTreeSet<String>,
+    pub ports: Vec<String>,
+}
+
+/// Map from module name to its `inout` port metadata.
+pub type ModuleInoutMap = BTreeMap<String, ModuleInoutInfo>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TokKind {
@@ -109,8 +117,7 @@ fn tokenize(src: &str) -> Vec<Tok> {
         {
             let start = i;
             i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'\'' | b'?'))
+            while i < len && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'\''))
             {
                 i += 1;
             }
@@ -138,9 +145,38 @@ fn tok_text(src: &str, t: Tok) -> &str {
 }
 
 /// Strictly match a standalone Verilog high-impedance literal (`'z`, `'bz`, `1'bz`,
-/// `8'hzz`, `4'sbzzzz`, etc.) — never an expression that merely ends in `'bz`.
+/// `4'dz`, `4'oz`, `8'hzz`, `1'b z`, `(1'bz)`, etc.) — never an expression that
+/// merely ends in `'bz`.
 fn is_z_literal(expr: &str) -> bool {
-    let s = expr.trim().to_ascii_lowercase();
+    let mut s = expr.trim();
+    // Strip balanced outer parentheses only when the opening `(` matches the final `)`.
+    loop {
+        let bytes = s.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+            break;
+        }
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < bytes.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    let s = s.to_ascii_lowercase();
     if s == "'z" || s == "'bz" {
         return true;
     }
@@ -153,10 +189,18 @@ fn is_z_literal(expr: &str) -> bool {
     }
     let rhs = rhs_with_base.trim_start();
     let rhs = rhs.strip_prefix('s').unwrap_or(rhs);
-    let Some(digits_raw) = rhs.strip_prefix('b').or_else(|| rhs.strip_prefix('h')) else {
+    let Some(digits_raw) = rhs
+        .strip_prefix('b')
+        .or_else(|| rhs.strip_prefix('o'))
+        .or_else(|| rhs.strip_prefix('d'))
+        .or_else(|| rhs.strip_prefix('h'))
+    else {
         return false;
     };
-    let digits: String = digits_raw.chars().filter(|&c| c != '_').collect();
+    let digits: String = digits_raw
+        .chars()
+        .filter(|&c| c != '_' && !c.is_ascii_whitespace())
+        .collect();
     !digits.is_empty() && digits.chars().all(|c| c == 'z' || c == '?')
 }
 
@@ -184,8 +228,9 @@ fn skip_balanced(toks: &[Tok], pos: usize, open: u8, close: u8) -> Option<usize>
     None
 }
 
-/// Skip a `task ... endtask` or `function ... endfunction` subprogram block.
-fn skip_subprogram(src: &str, toks: &[Tok], pos: usize) -> Option<usize> {
+/// Locate the end of a `task`/`function` declaration or DPI/extern prototype
+/// starting at `pos`. Returns `Some((after_idx, is_prototype))`.
+fn find_subprogram_end(src: &str, toks: &[Tok], pos: usize) -> Option<(usize, bool)> {
     if toks.get(pos)?.kind != TokKind::Ident {
         return None;
     }
@@ -194,14 +239,119 @@ fn skip_subprogram(src: &str, toks: &[Tok], pos: usize) -> Option<usize> {
         "function" => "endfunction",
         _ => return None,
     };
+    // Check if preceded in the same statement by `import`, `export`, or `extern`
+    // (e.g. `import "DPI-C" [pure|context] function void foo();`), which has no `endfunction`.
+    let mut is_proto = false;
+    let mut back = pos;
+    while back > 0 {
+        back -= 1;
+        if toks[back].kind == TokKind::Symbol(b';') {
+            break;
+        }
+        if toks[back].kind == TokKind::Ident {
+            let w = tok_text(src, toks[back]);
+            if matches!(w, "import" | "export" | "extern") {
+                is_proto = true;
+                break;
+            }
+            if matches!(w, "endmodule" | "endtask" | "endfunction" | "end") {
+                break;
+            }
+        }
+    }
+    if is_proto {
+        let mut i = pos + 1;
+        let mut depth = 0usize;
+        while i < toks.len() {
+            match toks[i].kind {
+                TokKind::Symbol(b'(' | b'[' | b'{') => depth += 1,
+                TokKind::Symbol(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+                TokKind::Symbol(b';') if depth == 0 => return Some((i + 1, true)),
+                _ => {}
+            }
+            i += 1;
+        }
+        return Some((toks.len(), true));
+    }
     let mut i = pos + 1;
     while i < toks.len() {
         if toks[i].kind == TokKind::Ident && tok_text(src, toks[i]) == end_kw {
-            return Some(i + 1);
+            return Some((i + 1, false));
         }
         i += 1;
     }
-    Some(toks.len())
+    Some((toks.len(), false))
+}
+
+/// Split `toks` on top-level commas (outside `()`, `[]`, `{}`).
+fn split_top_level_commas(toks: &[Tok]) -> Vec<&[Tok]> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, t) in toks.iter().enumerate() {
+        match t.kind {
+            TokKind::Symbol(b'(' | b'[' | b'{') => depth += 1,
+            TokKind::Symbol(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+            TokKind::Symbol(b',') if depth == 0 => {
+                parts.push(&toks[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < toks.len() || !parts.is_empty() {
+        parts.push(&toks[start..]);
+    }
+    parts
+}
+
+/// Extract ordered formal port names from a parenthesized port list slice
+/// (works for both ANSI `input wire [7:0] a, inout wire b, c` and non-ANSI `a, b, c`).
+fn extract_ordered_ports(src: &str, port_toks: &[Tok]) -> Vec<String> {
+    let mut ports = Vec::new();
+    for item in split_top_level_commas(port_toks) {
+        // Stop before any default value `= ...` at depth 0.
+        let mut end = item.len();
+        let mut depth = 0usize;
+        for (idx, t) in item.iter().enumerate() {
+            match t.kind {
+                TokKind::Symbol(b'(' | b'[' | b'{') => depth += 1,
+                TokKind::Symbol(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+                TokKind::Symbol(b'=') if depth == 0 => {
+                    end = idx;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // Strip trailing unpacked array dimensions `[...]`.
+        let mut k = end;
+        while k > 0 && item[k - 1].kind == TokKind::Symbol(b']') {
+            let mut d = 0usize;
+            let mut j = k;
+            while j > 0 {
+                j -= 1;
+                match item[j].kind {
+                    TokKind::Symbol(b']') => d += 1,
+                    TokKind::Symbol(b'[') => {
+                        d -= 1;
+                        if d == 0 {
+                            k = j;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if d != 0 {
+                break;
+            }
+        }
+        if k > 0 && item[k - 1].kind == TokKind::Ident {
+            ports.push(tok_text(src, item[k - 1]).to_owned());
+        }
+    }
+    ports
 }
 
 /// Parse module name after `module [automatic|static]`.
@@ -303,7 +453,7 @@ fn parse_inout_decl(
     Some((range, names, i))
 }
 
-/// Collect all `(module_name -> set of inout port names)` declared in `src`,
+/// Collect all `(module_name -> ModuleInoutInfo)` declared in `src`,
 /// ignoring `task`/`function` subprogram arguments.
 pub fn collect_module_inout_ports(src: &str) -> ModuleInoutMap {
     let mut out = ModuleInoutMap::new();
@@ -330,21 +480,32 @@ pub fn collect_module_inout_ports(src: &str) -> ModuleInoutMap {
             mod_end += 1;
         }
         let port_list = find_module_port_list(&toks, after_name);
+        let mut inouts = BTreeSet::new();
         let mut k = after_name;
         while k < mod_end {
-            if let Some(after_sub) = skip_subprogram(src, &toks, k) {
+            if let Some((after_sub, _)) = find_subprogram_end(src, &toks, k) {
                 k = after_sub.min(mod_end);
                 continue;
             }
             if toks[k].kind == TokKind::Ident && tok_text(src, toks[k]) == "inout" {
                 let in_hdr = port_list.is_some_and(|(po, pc)| k > po && k < pc);
                 if let Some((_, names, next_k)) = parse_inout_decl(src, &toks, k, in_hdr) {
-                    out.entry(mod_name.clone()).or_default().extend(names);
+                    inouts.extend(names);
                     k = next_k;
                     continue;
                 }
             }
             k += 1;
+        }
+        if !inouts.is_empty() {
+            let ports = port_list
+                .map(|(po, pc)| extract_ordered_ports(src, &toks[po + 1..pc]))
+                .unwrap_or_default();
+            let entry = out.entry(mod_name).or_default();
+            entry.inouts.extend(inouts);
+            if entry.ports.is_empty() {
+                entry.ports = ports;
+            }
         }
         i = (mod_end + 1).min(toks.len());
     }
@@ -435,8 +596,11 @@ fn lower_tristate_rhs(
         return None;
     }
     let cond_raw = &src[rhs_toks[0].start..rhs_toks[q_rel - 1].end];
-    let t_toks = &rhs_toks[q_rel + 1..c_rel];
-    let f_toks = &rhs_toks[c_rel + 1..];
+    let t_toks = strip_outer_parens(&rhs_toks[q_rel + 1..c_rel]);
+    let f_toks = strip_outer_parens(&rhs_toks[c_rel + 1..]);
+    if t_toks.is_empty() || f_toks.is_empty() {
+        return None;
+    }
     let t_raw = &src[t_toks[0].start..t_toks[t_toks.len() - 1].end];
     let f_raw = &src[f_toks[0].start..f_toks[f_toks.len() - 1].end];
     let cond_s = rewrite_expr_idents(cond_raw, inout_ports);
@@ -483,25 +647,25 @@ fn lower_tristate_rhs(
 }
 
 /// Rewrite `inout` ports and their `assign P[...] = cond ? data : 'bz;` drivers in `src`.
-/// Returns `None` if `src` has no `inout` ports.
-pub fn rewrite_inout_source(src: &str) -> Option<String> {
+/// Returns `Ok(None)` if `src` has no `inout` ports, or `Err` on unsupported inout usage.
+pub fn rewrite_inout_source(src: &str) -> Result<Option<String>, String> {
     let local = collect_module_inout_ports(src);
     rewrite_inout_source_with_children(src, &local)
 }
 
 /// Rewrite `inout` ports, tri-state assignments, and hierarchical `.child(parent)`
-/// pass-through connections scoped strictly per `module ... endmodule` and by
-/// instantiated child module name.
+/// / positional pass-through connections scoped strictly per `module ... endmodule`
+/// and by instantiated child module name.
 pub fn rewrite_inout_source_with_children(
     src: &str,
     child_module_inouts: &ModuleInoutMap,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     if !src.contains("inout") {
-        return None;
+        return Ok(None);
     }
     let local_map = collect_module_inout_ports(src);
     if local_map.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let toks = tokenize(src);
@@ -525,8 +689,8 @@ pub fn rewrite_inout_source_with_children(
             mod_end += 1;
         }
 
-        if let Some(inout_ports) = local_map.get(&mod_name)
-            && !inout_ports.is_empty()
+        if let Some(mod_info) = local_map.get(&mod_name)
+            && !mod_info.inouts.is_empty()
         {
             let port_list = find_module_port_list(&toks, mod_start)
                 .map(|(po, pc)| (po - mod_start, pc - mod_start));
@@ -534,17 +698,17 @@ pub fn rewrite_inout_source_with_children(
                 src,
                 &toks[mod_start..mod_end],
                 port_list,
-                inout_ports,
+                &mod_info.inouts,
                 child_module_inouts,
                 &mut edits,
-            );
+            )?;
         }
 
         i = (mod_end + 1).min(toks.len());
     }
 
     if edits.is_empty() {
-        return None;
+        return Ok(None);
     }
     edits.sort_by_key(|(s, e, _)| (*s, *e));
     let mut out = String::with_capacity(src.len() + 256);
@@ -558,7 +722,148 @@ pub fn rewrite_inout_source_with_children(
         cursor = e;
     }
     out.push_str(&src[cursor..]);
-    Some(out)
+    Ok(Some(out))
+}
+
+/// Rewrite references to module-level `inout` ports inside a `task ... endtask`
+/// or `function ... endfunction` body while respecting shadowed formals, local
+/// variable declarations, and the subprogram's own name.
+fn rewrite_subprogram(
+    src: &str,
+    sub_toks: &[Tok],
+    inout_ports: &BTreeSet<String>,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    // Find the end of the subprogram header (`;` at depth 0).
+    let mut hdr_semi = None;
+    let mut depth = 0usize;
+    let mut hdr_paren: Option<(usize, usize)> = None;
+    for (idx, t) in sub_toks.iter().enumerate() {
+        match t.kind {
+            TokKind::Symbol(b'(') => {
+                if depth == 0
+                    && hdr_paren.is_none()
+                    && let Some(after) = skip_balanced(sub_toks, idx, b'(', b')')
+                {
+                    hdr_paren = Some((idx, after - 1));
+                }
+                depth += 1;
+            }
+            TokKind::Symbol(b'[' | b'{') => depth += 1,
+            TokKind::Symbol(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+            TokKind::Symbol(b';') if depth == 0 => {
+                hdr_semi = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(hdr_end) = hdr_semi else {
+        return;
+    };
+
+    let mut shadowed: BTreeSet<String> = BTreeSet::new();
+    // Subprogram name is the last identifier before `(` (if present) or `;`.
+    let name_before = hdr_paren.map(|(po, _)| po).unwrap_or(hdr_end);
+    if name_before > 0 && sub_toks[name_before - 1].kind == TokKind::Ident {
+        shadowed.insert(tok_text(src, sub_toks[name_before - 1]).to_owned());
+    }
+    // ANSI formal arguments in `(...)`.
+    if let Some((po, pc)) = hdr_paren {
+        for arg in extract_ordered_ports(src, &sub_toks[po + 1..pc]) {
+            shadowed.insert(arg);
+        }
+    }
+
+    // Walk the body after the header `;`: collect non-ANSI formal & local
+    // declarations into `shadowed`, and rewrite unshadowed reads of `inout_ports`.
+    let body_end = sub_toks.len().saturating_sub(1); // exclude `endtask`/`endfunction`
+    let mut k = hdr_end + 1;
+    while k < body_end {
+        if sub_toks[k].kind == TokKind::Ident
+            && matches!(
+                tok_text(src, sub_toks[k]),
+                "input"
+                    | "output"
+                    | "inout"
+                    | "ref"
+                    | "logic"
+                    | "reg"
+                    | "wire"
+                    | "bit"
+                    | "int"
+                    | "integer"
+                    | "byte"
+                    | "shortint"
+                    | "longint"
+                    | "real"
+                    | "time"
+                    | "localparam"
+                    | "parameter"
+                    | "genvar"
+            )
+        {
+            // Find statement `;` at depth 0.
+            let mut semi = k + 1;
+            let mut d = 0usize;
+            while semi < body_end {
+                match sub_toks[semi].kind {
+                    TokKind::Symbol(b'(' | b'[' | b'{') => d += 1,
+                    TokKind::Symbol(b')' | b']' | b'}') => d = d.saturating_sub(1),
+                    TokKind::Symbol(b';') if d == 0 => break,
+                    _ => {}
+                }
+                semi += 1;
+            }
+            for item in split_top_level_commas(&sub_toks[k..semi]) {
+                // Extract declared variable name and also rewrite any initializer RHS.
+                let mut eq_pos = None;
+                let mut d2 = 0usize;
+                for (idx, t) in item.iter().enumerate() {
+                    match t.kind {
+                        TokKind::Symbol(b'(' | b'[' | b'{') => d2 += 1,
+                        TokKind::Symbol(b')' | b']' | b'}') => d2 = d2.saturating_sub(1),
+                        TokKind::Symbol(b'=') if d2 == 0 => {
+                            eq_pos = Some(idx);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let lhs_end = eq_pos.unwrap_or(item.len());
+                for name in extract_ordered_ports(src, &item[..lhs_end]) {
+                    shadowed.insert(name);
+                }
+                if let Some(ep) = eq_pos {
+                    let rhs = &item[ep + 1..];
+                    for (rel, &rt) in rhs.iter().enumerate() {
+                        let prev_dot = rel > 0 && rhs[rel - 1].kind == TokKind::Symbol(b'.');
+                        if !prev_dot && rt.kind == TokKind::Ident {
+                            let w = tok_text(src, rt);
+                            if inout_ports.contains(w) && !shadowed.contains(w) {
+                                edits.push((rt.start, rt.end, format!("{w}{IN_SUFFIX}")));
+                            }
+                        }
+                    }
+                }
+            }
+            k = (semi + 1).min(body_end);
+            continue;
+        }
+
+        let prev_dot = k > 0 && sub_toks[k - 1].kind == TokKind::Symbol(b'.');
+        if !prev_dot && sub_toks[k].kind == TokKind::Ident {
+            let w = tok_text(src, sub_toks[k]);
+            if inout_ports.contains(w) && !shadowed.contains(w) {
+                edits.push((
+                    sub_toks[k].start,
+                    sub_toks[k].end,
+                    format!("{w}{IN_SUFFIX}"),
+                ));
+            }
+        }
+        k += 1;
+    }
 }
 
 fn rewrite_module_tokens(
@@ -568,11 +873,14 @@ fn rewrite_module_tokens(
     inout_ports: &BTreeSet<String>,
     child_module_inouts: &ModuleInoutMap,
     edits: &mut Vec<(usize, usize, String)>,
-) {
+) -> Result<(), String> {
     let mut i = 0usize;
     while i < toks.len() {
-        // Never touch `task ... endtask` or `function ... endfunction` blocks.
-        if let Some(after_sub) = skip_subprogram(src, toks, i) {
+        // Handle `task ... endtask`, `function ... endfunction`, and DPI/extern prototypes.
+        if let Some((after_sub, is_proto)) = find_subprogram_end(src, toks, i) {
+            if !is_proto {
+                rewrite_subprogram(src, &toks[i..after_sub], inout_ports, edits);
+            }
             i = after_sub;
             continue;
         }
@@ -648,22 +956,25 @@ fn rewrite_module_tokens(
                         break;
                     }
                 }
-                if lhs_ok
-                    && eq_rel + 1 < semi
-                    && let Some((data_s, oe_s)) =
+                if lhs_ok && eq_rel + 1 < semi {
+                    if let Some((data_s, oe_s)) =
                         lower_tristate_rhs(src, &toks[eq_rel + 1..semi], inout_ports)
-                {
-                    let slice_str = if eq_rel > i + 2 {
-                        &src[toks[i + 2].start..toks[eq_rel - 1].end]
-                    } else {
-                        ""
-                    };
-                    let repl = format!(
-                        "assign {lhs_name}{OUT_SUFFIX}{slice_str} = {data_s}; assign {lhs_name}{OE_SUFFIX}{slice_str} = {oe_s};"
-                    );
-                    edits.push((t.start, toks[semi].end, repl));
-                    i = semi + 1;
-                    continue;
+                    {
+                        let slice_str = if eq_rel > i + 2 {
+                            &src[toks[i + 2].start..toks[eq_rel - 1].end]
+                        } else {
+                            ""
+                        };
+                        let repl = format!(
+                            "assign {lhs_name}{OUT_SUFFIX}{slice_str} = {data_s}; assign {lhs_name}{OE_SUFFIX}{slice_str} = {oe_s};"
+                        );
+                        edits.push((t.start, toks[semi].end, repl));
+                        i = semi + 1;
+                        continue;
+                    }
+                    return Err(format!(
+                        "unsupported continuous assignment to inout port `{lhs_name}`: expected tri-state conditional with Z branch"
+                    ));
                 }
             }
         }
@@ -671,9 +982,10 @@ fn rewrite_module_tokens(
         // 3. Instantiation of a known child module with `inout` ports:
         //    `<child_mod> [#(...)] <inst1> [range] ( ... ) [, <inst2> ( ... )]* ;`
         if t.kind == TokKind::Ident
-            && let Some(child_ports) = child_module_inouts.get(tok_text(src, t))
-            && !child_ports.is_empty()
+            && let Some(child_info) = child_module_inouts.get(tok_text(src, t))
+            && !child_info.inouts.is_empty()
         {
+            let child_mod = tok_text(src, t);
             let mut k = i + 1;
             if k < toks.len()
                 && toks[k].kind == TokKind::Symbol(b'#')
@@ -700,11 +1012,12 @@ fn rewrite_module_tokens(
                 };
                 rewrite_instance_ports(
                     src,
+                    child_mod,
                     &toks[port_pos + 1..after_ports - 1],
                     inout_ports,
-                    child_ports,
+                    child_info,
                     edits,
-                );
+                )?;
                 matched_any = true;
                 k = after_ports;
                 if k < toks.len() && toks[k].kind == TokKind::Symbol(b',') {
@@ -728,53 +1041,62 @@ fn rewrite_module_tokens(
 
         i += 1;
     }
+    Ok(())
+}
+
+/// Match `<parent_inout>[slice]*` and return `(parent_port_name, slice_str)`.
+fn match_parent_inout_slice<'a>(
+    src: &'a str,
+    arg_toks: &[Tok],
+    parent_inouts: &BTreeSet<String>,
+) -> Option<(&'a str, &'a str)> {
+    if arg_toks.is_empty()
+        || arg_toks[0].kind != TokKind::Ident
+        || !parent_inouts.contains(tok_text(src, arg_toks[0]))
+    {
+        return None;
+    }
+    let mut k = 1usize;
+    while k < arg_toks.len() {
+        k = skip_balanced(arg_toks, k, b'[', b']')?;
+    }
+    let p = tok_text(src, arg_toks[0]);
+    let slice = if arg_toks.len() > 1 {
+        &src[arg_toks[1].start..arg_toks[arg_toks.len() - 1].end]
+    } else {
+        ""
+    };
+    Some((p, slice))
 }
 
 fn rewrite_instance_ports(
     src: &str,
+    child_mod: &str,
     toks: &[Tok],
     parent_inouts: &BTreeSet<String>,
-    child_inouts: &BTreeSet<String>,
+    child_info: &ModuleInoutInfo,
     edits: &mut Vec<(usize, usize, String)>,
-) {
-    let mut i = 0usize;
-    while i < toks.len() {
-        if toks[i].kind == TokKind::Symbol(b'.')
-            && i + 2 < toks.len()
-            && toks[i + 1].kind == TokKind::Ident
-            && let Some(after_arg) = skip_balanced(toks, i + 2, b'(', b')')
+) -> Result<(), String> {
+    for (arg_idx, item) in split_top_level_commas(toks).into_iter().enumerate() {
+        if item.is_empty() {
+            continue;
+        }
+        // Named port connection `.port(expr)`.
+        if item[0].kind == TokKind::Symbol(b'.')
+            && item.len() >= 3
+            && item[1].kind == TokKind::Ident
+            && let Some(after_arg) = skip_balanced(item, 2, b'(', b')')
         {
-            let cp = tok_text(src, toks[i + 1]);
-            let arg_toks = &toks[i + 3..after_arg - 1];
-            if child_inouts.contains(cp)
-                && !arg_toks.is_empty()
-                && arg_toks[0].kind == TokKind::Ident
-                && parent_inouts.contains(tok_text(src, arg_toks[0]))
+            let cp = tok_text(src, item[1]);
+            let arg_toks = &item[3..after_arg - 1];
+            if child_info.inouts.contains(cp)
+                && let Some((p, slice)) = match_parent_inout_slice(src, arg_toks, parent_inouts)
             {
-                let mut k = 1usize;
-                let mut slice_ok = true;
-                while k < arg_toks.len() {
-                    if let Some(after_br) = skip_balanced(arg_toks, k, b'[', b']') {
-                        k = after_br;
-                    } else {
-                        slice_ok = false;
-                        break;
-                    }
-                }
-                if slice_ok {
-                    let p = tok_text(src, arg_toks[0]);
-                    let slice = if arg_toks.len() > 1 {
-                        &src[arg_toks[1].start..arg_toks[arg_toks.len() - 1].end]
-                    } else {
-                        ""
-                    };
-                    let repl = format!(
-                        ".{cp}{IN_SUFFIX}({p}{IN_SUFFIX}{slice}), .{cp}{OUT_SUFFIX}({p}{OUT_SUFFIX}{slice}), .{cp}{OE_SUFFIX}({p}{OE_SUFFIX}{slice})"
-                    );
-                    edits.push((toks[i].start, toks[after_arg - 1].end, repl));
-                    i = after_arg;
-                    continue;
-                }
+                let repl = format!(
+                    ".{cp}{IN_SUFFIX}({p}{IN_SUFFIX}{slice}), .{cp}{OUT_SUFFIX}({p}{OUT_SUFFIX}{slice}), .{cp}{OE_SUFFIX}({p}{OE_SUFFIX}{slice})"
+                );
+                edits.push((item[0].start, item[after_arg - 1].end, repl));
+                continue;
             }
             for (rel_idx, &at) in arg_toks.iter().enumerate() {
                 let prev_dot = rel_idx > 0 && arg_toks[rel_idx - 1].kind == TokKind::Symbol(b'.');
@@ -789,23 +1111,37 @@ fn rewrite_instance_ports(
                     ));
                 }
             }
-            i = after_arg;
             continue;
         }
-        // Positional port argument: still rewrite bare parent inout identifiers to `*_in`.
-        let prev_dot = i > 0 && toks[i - 1].kind == TokKind::Symbol(b'.');
-        if !prev_dot
-            && toks[i].kind == TokKind::Ident
-            && parent_inouts.contains(tok_text(src, toks[i]))
+
+        // Positional port connection: expand inout formals into their 3-port triple
+        // matching the child module's rewritten header order.
+        if let Some(cp) = child_info.ports.get(arg_idx)
+            && child_info.inouts.contains(cp)
         {
-            edits.push((
-                toks[i].start,
-                toks[i].end,
-                format!("{}{IN_SUFFIX}", tok_text(src, toks[i])),
+            if let Some((p, slice)) = match_parent_inout_slice(src, item, parent_inouts) {
+                let repl =
+                    format!("{p}{IN_SUFFIX}{slice}, {p}{OUT_SUFFIX}{slice}, {p}{OE_SUFFIX}{slice}");
+                edits.push((item[0].start, item[item.len() - 1].end, repl));
+                continue;
+            }
+            return Err(format!(
+                "positional connection #{arg_idx} to inout port `{cp}` of `{child_mod}` must connect to a parent inout port"
             ));
         }
-        i += 1;
+
+        for (rel_idx, &at) in item.iter().enumerate() {
+            let prev_dot = rel_idx > 0 && item[rel_idx - 1].kind == TokKind::Symbol(b'.');
+            if !prev_dot && at.kind == TokKind::Ident && parent_inouts.contains(tok_text(src, at)) {
+                edits.push((
+                    at.start,
+                    at.end,
+                    format!("{}{IN_SUFFIX}", tok_text(src, at)),
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -832,7 +1168,9 @@ module b (
     assign y = data;
 endmodule
 "#;
-        let out = rewrite_inout_source(src).expect("should rewrite module a");
+        let out = rewrite_inout_source(src)
+            .expect("ok")
+            .expect("should rewrite module a");
         assert!(out.contains("data__siloom_in"));
         assert!(out.contains("data__siloom_out"));
         assert!(out.contains("data__siloom_oe"));
@@ -860,7 +1198,9 @@ module top (
     assign pad = a ? x : b ? y : 1'bz;
 endmodule
 "#;
-        let out = rewrite_inout_source(src).expect("should rewrite");
+        let out = rewrite_inout_source(src)
+            .expect("ok")
+            .expect("should rewrite");
         assert!(
             out.contains("assign dq__siloom_out[7:0] = bus[7:0];"),
             "unexpected output:\n{out}"
@@ -903,10 +1243,12 @@ endmodule
 "#;
         let map = collect_module_inout_ports(src);
         assert!(!map.contains_key("only_task"));
-        assert!(map["multi"].contains("a"));
-        assert!(map["multi"].contains("b"));
+        assert!(map["multi"].inouts.contains("a"));
+        assert!(map["multi"].inouts.contains("b"));
 
-        let out = rewrite_inout_source(src).expect("should rewrite multi");
+        let out = rewrite_inout_source(src)
+            .expect("ok")
+            .expect("should rewrite multi");
         let task_part = out.split("module automatic multi").next().unwrap();
         assert!(
             !task_part.contains("__siloom_"),
@@ -947,13 +1289,159 @@ module top (
     );
 endmodule
 "#;
-        let out = rewrite_inout_source(src).expect("should rewrite");
+        let out = rewrite_inout_source(src)
+            .expect("ok")
+            .expect("should rewrite");
         assert!(out.contains("/* inout wire fake; pad = 0; */"));
         assert!(out.contains("\"pad inout\""));
         assert!(out.contains(".dq__siloom_in(pad__siloom_in)"));
         assert!(
             out.contains(".dq(pad__siloom_in)"),
             "unrelated submodule port should not expand to triple:\n{out}"
+        );
+    }
+
+    #[test]
+    fn positional_child_inouts_expand_in_order_and_reject_non_inout() {
+        let src = r#"
+module child (
+    inout wire dq,
+    input wire x
+);
+    assign dq = x ? 1'b1 : 1'bz;
+endmodule
+
+module top (
+    inout wire [1:0] pad,
+    input wire a,
+    input wire b
+);
+    child u0 (pad[0], a), u1 (pad[1], b);
+endmodule
+"#;
+        let out = rewrite_inout_source(src)
+            .expect("ok")
+            .expect("should rewrite");
+        assert!(
+            out.contains("child u0 (pad__siloom_in[0], pad__siloom_out[0], pad__siloom_oe[0], a)"),
+            "first positional instance not expanded:\n{out}"
+        );
+        assert!(
+            out.contains("u1 (pad__siloom_in[1], pad__siloom_out[1], pad__siloom_oe[1], b)"),
+            "second positional instance not expanded:\n{out}"
+        );
+
+        let bad = r#"
+module child (inout wire dq, input wire x);
+    assign dq = x ? 1'b1 : 1'bz;
+endmodule
+module top (inout wire pad, input wire sig);
+    child u0 (sig, pad);
+endmodule
+"#;
+        assert!(
+            rewrite_inout_source(bad).is_err(),
+            "non-inout positional connection to child inout must fail explicitly"
+        );
+    }
+
+    #[test]
+    fn compact_ternary_parenthesized_z_and_unsupported_assign() {
+        let src = r#"
+module top (
+    inout wire p0,
+    inout wire p1,
+    inout wire [3:0] p2,
+    input wire a,
+    input wire [3:0] d
+);
+    assign p0 = 1'b1?a:1'bz;
+    assign p1 = a ? a : (1'bz);
+    assign p2 = a ? d : 4'dz;
+endmodule
+"#;
+        let out = rewrite_inout_source(src)
+            .expect("ok")
+            .expect("should rewrite");
+        assert!(
+            out.contains("assign p0__siloom_out = a; assign p0__siloom_oe = (1'b1) ? '1 : '0;"),
+            "compact ternary without spaces failed:\n{out}"
+        );
+        assert!(
+            out.contains("assign p1__siloom_out = a; assign p1__siloom_oe = (a) ? '1 : '0;"),
+            "parenthesized Z branch failed:\n{out}"
+        );
+        assert!(
+            out.contains("assign p2__siloom_out = d; assign p2__siloom_oe = (a) ? '1 : '0;"),
+            "decimal Z literal failed:\n{out}"
+        );
+        assert!(is_z_literal("4'oz"));
+        assert!(is_z_literal("1'b z"));
+
+        let unsupported = r#"
+module top (inout wire p, input wire a);
+    assign p = a;
+endmodule
+"#;
+        assert!(
+            rewrite_inout_source(unsupported).is_err(),
+            "unsupported non-tristate assign to inout must fail explicitly"
+        );
+    }
+
+    #[test]
+    fn subprograms_rewrite_module_inouts_respect_shadowing_and_dpi_prototypes() {
+        let src = r#"
+module top (
+    inout wire p,
+    input wire oe,
+    input wire d,
+    output wire y0,
+    output wire y1,
+    output wire y2
+);
+    import "DPI-C" function void ext_fn();
+
+    function automatic logic sample();
+        return p;
+    endfunction
+
+    function automatic logic shadowed_arg(input logic p);
+        return p;
+    endfunction
+
+    function automatic logic shadowed_local();
+        logic p;
+        p = 1'b0;
+        return p;
+    endfunction
+
+    assign p = oe ? d : 1'bz;
+    assign y0 = sample();
+    assign y1 = shadowed_arg(1'b1);
+    assign y2 = shadowed_local();
+endmodule
+"#;
+        let out = rewrite_inout_source(src)
+            .expect("ok")
+            .expect("should rewrite");
+        assert!(
+            out.contains("function automatic logic sample();\n        return p__siloom_in;"),
+            "unshadowed inout read in function was not rewritten:\n{out}"
+        );
+        assert!(
+            out.contains(
+                "function automatic logic shadowed_arg(input logic p);\n        return p;"
+            ),
+            "shadowed formal was wrongly rewritten:\n{out}"
+        );
+        assert!(
+            out.contains("logic p;\n        p = 1'b0;\n        return p;"),
+            "shadowed local was wrongly rewritten:\n{out}"
+        );
+        assert!(
+            out.contains("assign p__siloom_out = d;"),
+            "DPI prototype broke subsequent rewriting:\n{out}"
         );
     }
 }

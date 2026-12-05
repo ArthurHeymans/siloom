@@ -38,9 +38,9 @@ pub(crate) struct PreparedSta {
 }
 
 /// Zero-allocation 64-bit FNV-1a fingerprint covering netlist connectivity,
-/// cell kinds, timing-endpoint classification, endpoint parameters/setup/clock
-/// metadata, and top-level ports so `PreparedSta` is never reused across any
-/// same-size topological or configuration edit.
+/// hierarchical names, cell kinds, architecture timing/clock metadata,
+/// endpoint parameters, and top-level ports so `PreparedSta` is never reused
+/// across any same-size topological, rename, or architecture edit.
 fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
@@ -57,6 +57,7 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
     };
 
     mix_bytes(&mut h, arch.name().as_bytes());
+    mix_u64(&mut h, 0xff);
     mix_u64(&mut h, netlist.cells.len() as u64);
     mix_u64(&mut h, netlist.nets.len() as u64);
     mix_u64(&mut h, netlist.top_ports.len() as u64);
@@ -65,18 +66,41 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
         let kind = netlist.interner.resolve(cell.kind);
         let is_ep = arch.is_timing_endpoint(netlist, cell);
         let is_io = arch.is_io_endpoint(netlist, cell);
-        mix_u64(&mut h, u64::from(cell.kind.0));
+        mix_bytes(&mut h, cell.hier_name.as_bytes());
+        mix_u64(&mut h, 0xff);
+        mix_bytes(&mut h, kind.as_bytes());
+        mix_u64(&mut h, 0xff);
         mix_u64(&mut h, (u64::from(is_ep) << 1) | u64::from(is_io));
+        if let Some((in_p, out_p)) = arch.clock_buffer_ports(kind) {
+            mix_u64(&mut h, 1);
+            mix_bytes(&mut h, in_p.as_bytes());
+            mix_u64(&mut h, 0xff);
+            mix_bytes(&mut h, out_p.as_bytes());
+            mix_u64(&mut h, 0xff);
+        } else {
+            mix_u64(&mut h, 0);
+        }
+        let gen_clks = arch.generated_clocks(kind, &cell.params);
+        mix_u64(&mut h, gen_clks.len() as u64);
+        for (in_p, out_p, mul, den) in &gen_clks {
+            mix_bytes(&mut h, in_p.as_bytes());
+            mix_u64(&mut h, 0xff);
+            mix_bytes(&mut h, out_p.as_bytes());
+            mix_u64(&mut h, 0xff);
+            mix_u64(&mut h, *mul);
+            mix_u64(&mut h, *den);
+        }
         mix_u64(&mut h, cell.ports.len() as u64);
         for p in &cell.ports {
-            mix_u64(&mut h, u64::from(p.port.0));
+            let pname = netlist.interner.resolve(p.port);
+            mix_bytes(&mut h, pname.as_bytes());
+            mix_u64(&mut h, 0xff);
             mix_u64(&mut h, p.dir as u64);
             match p.signal {
                 Signal::Net(n) => mix_u64(&mut h, (u64::from(n.0) << 1) | 1),
                 Signal::Const(c) => mix_u64(&mut h, (c as u64) << 1),
             }
             if is_ep {
-                let pname = netlist.interner.resolve(p.port);
                 mix_u64(&mut h, u64::from(arch.setup_time(kind, pname).0 as u32));
                 mix_u64(
                     &mut h,
@@ -84,23 +108,62 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
                         | u64::from(arch.is_comb_input_on_endpoint(kind, pname)),
                 );
                 if let Some(cp) = arch.pin_clock_port(kind, pname) {
+                    mix_u64(&mut h, 1);
                     mix_bytes(&mut h, cp.as_bytes());
+                    mix_u64(&mut h, 0xff);
+                } else {
+                    mix_u64(&mut h, 0);
+                }
+                if p.dir == PortDir::Input {
+                    for op in &cell.ports {
+                        if op.dir == PortDir::Output {
+                            let opname = netlist.interner.resolve(op.port);
+                            mix_u64(
+                                &mut h,
+                                u64::from(arch.is_comb_arc_on_endpoint(kind, pname, opname)),
+                            );
+                            if is_io {
+                                let cd = arch.cell_delay(kind, pname, opname);
+                                mix_u64(
+                                    &mut h,
+                                    (u64::from(cd.min.0 as u32) << 32) | u64::from(cd.max.0 as u32),
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
         // Hash params for endpoints and clock generators (e.g., PLL dividers, DFF_ENABLE).
-        if is_ep || !arch.generated_clocks(kind, &cell.params).is_empty() {
+        if is_ep || !gen_clks.is_empty() {
             mix_u64(&mut h, cell.params.len() as u64);
             for (k, v) in &cell.params {
                 mix_bytes(&mut h, k.as_bytes());
                 mix_u64(&mut h, 0xff);
                 mix_bytes(&mut h, v.as_bytes());
+                mix_u64(&mut h, 0xff);
             }
         }
     }
 
+    for net in &netlist.nets {
+        mix_bytes(&mut h, net.hier_name.as_bytes());
+        mix_u64(&mut h, 0xff);
+        mix_u64(&mut h, u64::from(net.is_clock));
+        if let Some(ref drv) = net.driver {
+            mix_u64(
+                &mut h,
+                (u64::from(drv.cell.0) << 32) | u64::from(drv.port.0),
+            );
+        } else {
+            mix_u64(&mut h, u64::MAX);
+        }
+        mix_u64(&mut h, net.users.len() as u64);
+    }
+
     for tp in &netlist.top_ports {
         mix_bytes(&mut h, tp.name.as_bytes());
+        mix_u64(&mut h, 0xff);
         mix_u64(&mut h, tp.dir as u64);
         mix_u64(&mut h, tp.bits.len() as u64);
         for &sig in &tp.bits {

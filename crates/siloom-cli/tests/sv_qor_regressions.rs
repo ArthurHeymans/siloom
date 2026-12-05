@@ -141,7 +141,7 @@ endmodule
     assert_eq!(
         count_kind(&nl, siloom_synth::generic::GENERIC_SDP_RAM),
         1,
-        "expected 64x16 sync FIFO to infer 1 $sdp_ram"
+        "expected 64x16 sync FIFO to infer 1 $siloom_sdp_ram"
     );
 
     // Trace all 16 `fifo_dout` top outputs through `OBUF` directly back to `SDPB.DO[*]`.
@@ -176,7 +176,7 @@ endmodule
         assert_eq!(
             nl.interner.resolve(sdpb.kind),
             siloom_synth::generic::GENERIC_SDP_RAM,
-            "fifo_dout[{bit}] must be driven directly by $sdp_ram"
+            "fifo_dout[{bit}] must be driven directly by $siloom_sdp_ram"
         );
     }
 

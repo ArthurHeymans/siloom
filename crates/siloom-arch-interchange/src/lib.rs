@@ -170,6 +170,25 @@ mod tests {
             MessageReader::from_packed_with_limits(&packed_oob, too_small),
             Err(CapnpError::InvalidFraming(_))
         ));
+        // Trailing-data parity: a 2-word frame plus an extra trailing word is rejected
+        // by both unpacked and packed readers at the 2-word limit and at larger limits.
+        let mut oob_trailing = oob.clone();
+        oob_trailing.extend_from_slice(&0u64.to_le_bytes());
+        let packed_trailing = capnp_wire::pack_stream(&oob_trailing).unwrap();
+        let generous = capnp_wire::CapnpLimits {
+            max_segments: 1,
+            max_total_words: 8,
+        };
+        for lim in [exact, generous] {
+            assert!(matches!(
+                MessageReader::from_unpacked_with_limits(&oob_trailing, lim),
+                Err(CapnpError::InvalidFraming(_))
+            ));
+            assert!(matches!(
+                MessageReader::from_packed_with_limits(&packed_trailing, lim),
+                Err(CapnpError::InvalidFraming(_))
+            ));
+        }
     }
 
     #[test]

@@ -1897,3 +1897,73 @@ fn incremental_sta_invalidates_cache_on_same_size_data_and_clock_rewire() {
     let full_clk = fresh2.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
     assert_eq!(inc_clk, full_clk);
 }
+
+#[test]
+fn incremental_sta_handles_net_rename_and_arch_metadata_change() {
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = MockArch;
+
+    let mut nl = Netlist::new("rename_and_arch");
+    let clk_in = nl.add_net("clk_in");
+    let clk_buf_out = nl.add_net("clk_buf_out");
+    let q0 = nl.add_net("q0");
+
+    let gbuf = nl.add_cell("u_gbuf", "GBUF");
+    let ff0 = nl.add_cell("ff0", "DFF");
+    let ff1 = nl.add_cell("ff1", "DFF");
+    nl.connect(gbuf, "I", PortDir::Input, clk_in).unwrap();
+    nl.connect(gbuf, "O", PortDir::Output, clk_buf_out).unwrap();
+    nl.connect(ff0, "CLK", PortDir::Input, clk_buf_out).unwrap();
+    nl.connect(ff0, "Q", PortDir::Output, q0).unwrap();
+    nl.connect(ff1, "CLK", PortDir::Input, clk_buf_out).unwrap();
+    nl.connect(ff1, "D", PortDir::Input, q0).unwrap();
+
+    let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk_in").unwrap();
+    let mut packed = PackedDesign::from_netlist(nl);
+    let pr = PlacedRouted::default();
+
+    // Arch with GBUF producing a 2x generated clock (same arch.name() as MockArch!).
+    let arch_with_gen =
+        siloom_testkit::arch::TestArch::new(arch.name()).with_generated_clocks(|kind, _| {
+            if kind == "GBUF" {
+                vec![("I", "O", 2, 1)]
+            } else {
+                vec![]
+            }
+        });
+
+    let mut sta = StaEngine::default();
+    let r0 = sta
+        .full_analyze(&db, &arch_with_gen, &packed, &pr, &sdc)
+        .unwrap();
+    assert!(r0.unmatched_clocks.is_empty());
+
+    // 1. Architecture metadata change (same arch.name(), no GBUF generated clock):
+    //    `PreparedSta` must invalidate and match fresh full STA.
+    let inc_arch = sta
+        .incremental_update(&db, &arch, &packed, &pr, &sdc, &[q0])
+        .unwrap();
+    let mut fresh_arch = StaEngine::default();
+    let full_arch = fresh_arch
+        .full_analyze(&db, &arch, &packed, &pr, &sdc)
+        .unwrap();
+    assert_eq!(inc_arch, full_arch);
+    assert_ne!(inc_arch.wns_ps, r0.wns_ps);
+
+    // Re-seed with `arch_with_gen`.
+    let _ = sta
+        .full_analyze(&db, &arch_with_gen, &packed, &pr, &sdc)
+        .unwrap();
+
+    // 2. Rename net targeted by `create_clock` without changing connectivity or counts:
+    packed.netlist.nets[clk_in].hier_name = "clk_renamed".into();
+    let inc_rename = sta
+        .incremental_update(&db, &arch_with_gen, &packed, &pr, &sdc, &[clk_in])
+        .unwrap();
+    let mut fresh_rename = StaEngine::default();
+    let full_rename = fresh_rename
+        .full_analyze(&db, &arch_with_gen, &packed, &pr, &sdc)
+        .unwrap();
+    assert_eq!(inc_rename, full_rename);
+    assert_eq!(inc_rename.unmatched_clocks, vec!["clk_in".to_string()]);
+}

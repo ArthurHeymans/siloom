@@ -305,7 +305,11 @@ fn gowin_infers_sdpb_bsram_for_sync_fifo_memory() {
     let sdpb_cells: Vec<_> = nl
         .cells_of_kind(siloom_synth::generic::GENERIC_SDP_RAM)
         .collect();
-    assert_eq!(sdpb_cells.len(), 1, "expected 1 inferred $sdp_ram cell");
+    assert_eq!(
+        sdpb_cells.len(),
+        1,
+        "expected 1 inferred $siloom_sdp_ram cell"
+    );
     assert_eq!(sdpb_cells[0].params["BIT_WIDTH"], "8");
     assert_eq!(sdpb_cells[0].params["READ_MODE"], "0");
     // Data array and read register were absorbed into the BSRAM — zero DFFs remain.
@@ -1352,11 +1356,15 @@ endmodule
         .copied()
         .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("18"))
         .collect();
-    assert_eq!(mult9.len(), 1, "8x8 non-const mul should infer 1 9x9 $mul");
+    assert_eq!(
+        mult9.len(),
+        1,
+        "8x8 non-const mul should infer 1 9x9 $siloom_mul"
+    );
     assert_eq!(
         mult18.len(),
         1,
-        "12x12 non-const mul should infer 1 18x18 $mul (const and 4x4 stay in fabric)"
+        "12x12 non-const mul should infer 1 18x18 $siloom_mul (const and 4x4 stay in fabric)"
     );
     assert_eq!(
         mult9[0].params.get("OUT_WIDTH").map(String::as_str),
@@ -1367,7 +1375,7 @@ endmodule
         Some("36")
     );
 
-    // Verify `p8` top port bits are directly driven by the 9x9 $mul DOUT outputs.
+    // Verify `p8` top port bits are directly driven by the 9x9 $siloom_mul DOUT outputs.
     let p8_port = nl.top_ports.iter().find(|p| p.name == "p8").unwrap();
     assert_eq!(p8_port.bits.len(), 16);
     for (i, &sig) in p8_port.bits.iter().enumerate() {
@@ -1394,10 +1402,10 @@ endmodule
             .cells_of_kind(siloom_synth::generic::GENERIC_MUL)
             .count(),
         0,
-        "zero DSP budgets must emit no $mul cells"
+        "zero DSP budgets must emit no $siloom_mul cells"
     );
 
-    // Budgeted DSP inference: 0 small + 1 wide uses at most 1 18x18 $mul
+    // Budgeted DSP inference: 0 small + 1 wide uses at most 1 18x18 $siloom_mul
     // and leaves excess multiplies in fabric.
     let budgeted_opts = FrontendOptions {
         target: TargetCapabilities {
@@ -1415,7 +1423,7 @@ endmodule
             .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("9"))
             .count(),
         0,
-        "max_dsp_mult9x9=0 must emit no 9x9 $mul"
+        "max_dsp_mult9x9=0 must emit no 9x9 $siloom_mul"
     );
     assert_eq!(
         budgeted
@@ -1423,7 +1431,7 @@ endmodule
             .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("18"))
             .count(),
         1,
-        "max_dsp_mult18x18=1 must cap 18x18 $mul at 1"
+        "max_dsp_mult18x18=1 must cap 18x18 $siloom_mul at 1"
     );
 }
 
@@ -1478,7 +1486,7 @@ endmodule
         .cells_of_kind(siloom_synth::generic::GENERIC_DIST_RAM)
         .collect();
     // 16x8 -> 2 slices; 8x8 -> 2 slices = 4 total.
-    assert_eq!(ram16s.len(), 4, "expected 4 $dist_ram cells");
+    assert_eq!(ram16s.len(), 4, "expected 4 $siloom_dist_ram cells");
 
     // Only the 8-bit `rd_s` output register should be DFFs (not 16*8 + 8*8 = 192 storage DFFs).
     let dff_count = nl
@@ -1529,7 +1537,7 @@ endmodule
             .cells
             .iter()
             .any(|c| no_ram16.interner.resolve(c.kind) == siloom_synth::generic::GENERIC_DIST_RAM),
-        "infer_ram16=false must emit no $dist_ram cells"
+        "infer_ram16=false must emit no $siloom_dist_ram cells"
     );
 }
 
@@ -1688,7 +1696,11 @@ fn gowin_infers_sdpb_for_registered_read_addr_and_zero_init_ram() {
         .iter()
         .filter(|c| nl.interner.resolve(c.kind) == siloom_synth::generic::GENERIC_SDP_RAM)
         .collect();
-    assert_eq!(sdpb_cells.len(), 1, "expected 1 inferred $sdp_ram cell");
+    assert_eq!(
+        sdpb_cells.len(),
+        1,
+        "expected 1 inferred $siloom_sdp_ram cell"
+    );
     assert_eq!(sdpb_cells[0].params["BIT_WIDTH"], "8");
     let dffs = nl
         .cells

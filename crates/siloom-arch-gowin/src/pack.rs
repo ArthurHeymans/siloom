@@ -302,7 +302,7 @@ impl GowinPacker<'_> {
 }
 
 /// Lower vendor-neutral hard-block macros emitted by `siloom-frontend`
-/// (`$sdp_ram`, `$dist_ram`, `$mul`) into Gowin physical primitives
+/// (`$siloom_sdp_ram`, `$siloom_dist_ram`, `$siloom_mul`) into Gowin physical primitives
 /// (`SDPB`/`SDPX9B`, `RAM16SDP4`, `MULT9X9`/`MULT18X18`).
 fn lower_generic_hard_blocks(nl: &mut Netlist) -> Result<(), PackError> {
     use siloom_synth::generic::{GENERIC_DIST_RAM, GENERIC_MUL, GENERIC_SDP_RAM};
