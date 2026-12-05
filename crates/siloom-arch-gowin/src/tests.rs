@@ -4024,12 +4024,14 @@ fn ddr3_phy_bottom_edge_dll_iobb_direction_and_shared_wire_checks() {
 }
 
 #[test]
-fn dhcen_pack_ce_invert_and_emit() {
+fn dhcen_pack_route_and_emit() {
+    use siloom_route::{PathFinderRouter, Router};
+
     let db = GowinDevice::from_gwdb(
         "DEVICE GW2A-18C P QFN88 C8/I7 3 2 12 8 6\n\
          W 0 0 X0Y0/VCC\nW 0 0 X0Y0/VSS\n\
          W 0 0 X0Y0/PLL_OUT\n\
-         W 1 0 X1Y0/DHCEN0_CLKIN\nW 1 0 X1Y0/HCLK_IN0\nW 1 0 X1Y0/A2\n\
+         W 1 0 X1Y0/DHCEN_HCLK_IN0_CLKIN\nW 1 0 X1Y0/HCLK_IN0\nW 1 0 X1Y0/A2\n\
          W 2 0 X2Y0/FCLKA\nW 2 0 X2Y0/PCLK\nW 2 0 X2Y0/Q0\nW 2 0 X2Y0/PAD\n\
          W 1 1 X1Y1/I0\nW 1 1 X1Y1/F0\n\
          B 0 0 900 VCC VCC V=0\n\
@@ -4041,7 +4043,7 @@ fn dhcen_pack_ce_invert_and_emit() {
          B 2 0 0 IOB IOBA I=8 O=9\n\
          B 1 1 0 LUT4 LUT0 I0=10 F=11\n\
          P 2 3 0 1 HCLK_IN0 PLL_OUT\n\
-         P 4 6 0 1 FCLKA HCLK_IN0\n\
+         P 4 6 0 1 FCLKA HCLK_OUT0\n\
          P 11 5 0 0 A2 F0\n\
          P 0 10 0 0 I0 VCC\n\
          P 1 5 0 0 A2 VSS\n\
@@ -4053,6 +4055,7 @@ fn dhcen_pack_ce_invert_and_emit() {
     assert_eq!(arch.clock_buffer_ports("DHCEN"), Some(("CLKIN", "CLKOUT")));
     assert!(arch.bel_accepts_cell("DHCEN", "DHCEN"));
     assert!(arch.setup_time("OSER8", "D0").0 > 0);
+    assert_eq!(arch.setup_time("IDES8", "D").0, 0);
     assert!(arch.setup_time("DQS", "RESET").0 > 0);
 
     let mut nl = Netlist::new("dhcen_test");
@@ -4068,9 +4071,9 @@ fn dhcen_pack_ce_invert_and_emit() {
     });
     let pll = nl.add_cell("u_pll", "rPLL");
     nl.connect(pll, "CLKOUT", PortDir::Output, n_fclk).unwrap();
-    let vcc = nl.add_cell("u_vcc", "VCC");
-    let n_ce = nl.add_net("ce_hi");
-    nl.connect(vcc, "V", PortDir::Output, n_ce).unwrap();
+    let gnd = nl.add_cell("u_gnd", "GND");
+    let n_ce = nl.add_net("ce_lo");
+    nl.connect(gnd, "G", PortDir::Output, n_ce).unwrap();
     let dhcen = nl.add_cell("u_dhcen", "DHCEN");
     nl.connect(dhcen, "CLKIN", PortDir::Input, n_fclk).unwrap();
     nl.connect(dhcen, "CE", PortDir::Input, n_ce).unwrap();
@@ -4096,7 +4099,43 @@ fn dhcen_pack_ce_invert_and_emit() {
     let dhcen_id = cell_named(&packed.netlist, "u_dhcen");
     let dhcen_bel = packed.fixed_bels[&dhcen_id];
     assert_eq!(db.bel_name(dhcen_bel), "DHCEN0");
-    // Constant CE=1 (active-high enable) must be inverted to $PACKER_GND (active-high STOP=0).
+    // Per Gowin UG286 Table 4-1, DHCEN.CE is active-low (matches HCLKCIBSTOP* directly).
+    // Constant CE=0 ($PACKER_GND) must pass through uninverted without spawning an inverter LUT.
     let ce_net = packed.netlist.port_net(dhcen_id, "CE").unwrap();
     assert_eq!(packed.netlist.nets[ce_net].hier_name, "$PACKER_GND");
+    assert!(
+        !packed
+            .netlist
+            .cells
+            .iter()
+            .any(|c| c.hier_name.contains("dhcen_ce_inv")),
+        "DHCEN.CE must not insert an inverter LUT"
+    );
+
+    let mut pr = siloom_physdb::PlacedRouted {
+        cell_to_bel: packed.fixed_bels.clone(),
+        ..Default::default()
+    };
+    for cell in &packed.netlist.cells {
+        if pr.cell_to_bel.contains_key(&cell.id) {
+            continue;
+        }
+        let kind = packed.netlist.interner.resolve(cell.kind);
+        let bel = (0..db.num_bels())
+            .map(|i| BelId(i as u32))
+            .find(|&b| arch.bel_accepts_cell(db.bel_kind(b).unwrap_or(""), kind))
+            .unwrap_or_else(|| panic!("no BEL for cell `{}` ({kind})", cell.hier_name));
+        pr.cell_to_bel.insert(cell.id, bel);
+    }
+    PathFinderRouter::default()
+        .route(&db, &arch, &packed, &mut pr)
+        .unwrap();
+    let emitted = GowinEmitter { device: &db }
+        .emit_config(&db, &packed, &pr)
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&emitted).unwrap();
+    assert_eq!(
+        json["modules"]["dhcen_test"]["cells"]["u_dhcen"]["attributes"]["DHCEN_USED"],
+        serde_json::json!("1")
+    );
 }

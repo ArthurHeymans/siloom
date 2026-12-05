@@ -1764,6 +1764,20 @@ struct RouteState {
     staged_pips: BTreeMap<NetId, Vec<PipId>>,
 }
 
+/// Maximum early PathFinder iterations during which global clock nets stay
+/// restricted to dedicated clock-tree PIPs before allowing general-fabric
+/// fallback.
+const MAX_CLOCK_RESTRICTED_ITERS: usize = 8;
+
+/// Whether iteration `iter` (out of `max_iters`) should keep global clock nets
+/// restricted to dedicated clock-tree resources. Always reserves at least 2
+/// unrestricted fallback passes when `max_iters` is small.
+#[inline]
+fn allow_clock_restricted_for_iter(iter: usize, max_iters: usize) -> bool {
+    let limit = MAX_CLOCK_RESTRICTED_ITERS.min(max_iters.saturating_sub(2).max(1));
+    iter < limit
+}
+
 impl RouteState {
     fn new(num_wires: usize, max_fabric_span: i64) -> Self {
         Self {
@@ -1963,6 +1977,7 @@ impl RouteState {
         crit_cap: i64,
         scratch: &mut Scratch,
         iter: usize,
+        max_iters: usize,
     ) -> Result<(), RouteError> {
         self.rip_up(spec.id);
         let bb_margin = bb_margin_for_iter(iter);
@@ -1973,7 +1988,7 @@ impl RouteState {
             &self.cost(graph, delay_table, class_lookahead, pres_fac_fp, crit_cap),
             scratch,
             bb_margin,
-            iter < 8,
+            allow_clock_restricted_for_iter(iter, max_iters),
         )
         .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
         self.commit(graph, spec, pips);
@@ -2249,6 +2264,7 @@ impl RouterCtx {
                             crit_cap,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                         routed_count += 1;
                     }
@@ -2266,6 +2282,7 @@ impl RouterCtx {
                             crit_cap,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                         routed_count += 1;
                     }
@@ -2351,6 +2368,7 @@ impl RouterCtx {
                         crit_cap,
                         &mut self.scratch,
                         iter,
+                        max_iters,
                     )?;
                     routed_count += 1;
                 }
@@ -2428,6 +2446,7 @@ impl RouterCtx {
                             crit_cap,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                         routed_count += 1;
                     }
@@ -2474,7 +2493,7 @@ impl RouterCtx {
                                     &cost,
                                     local_scratch,
                                     bb_margin,
-                                    iter < 8,
+                                    allow_clock_restricted_for_iter(iter, max_iters),
                                 )
                                 .ok_or(RouteError::Unroutable(spec.id, iter + 1))
                             })
@@ -2492,7 +2511,7 @@ impl RouterCtx {
                                 &cost,
                                 &mut self.scratch,
                                 bb_margin,
-                                iter == 0,
+                                allow_clock_restricted_for_iter(iter, max_iters),
                             )
                             .ok_or(RouteError::Unroutable(spec.id, iter + 1))
                         })
@@ -2526,6 +2545,7 @@ impl RouterCtx {
                             crit_cap,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                         if let Some(ws) = self.state.net_wires.get(&spec.id) {
                             for &w in ws {
@@ -2671,6 +2691,7 @@ impl RouterCtx {
                                 crit_cap,
                                 &mut self.scratch,
                                 iter,
+                                max_iters,
                             )?;
                             routed_count += 1;
                         }
@@ -2689,6 +2710,7 @@ impl RouterCtx {
                                 crit_cap,
                                 &mut self.scratch,
                                 iter,
+                                max_iters,
                             )?;
                             routed_count += 1;
                         }
@@ -2941,6 +2963,7 @@ impl RouterCtx {
                             cc,
                             &mut self.scratch,
                             iter,
+                            max_iters,
                         )?;
                     }
                 }

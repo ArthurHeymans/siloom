@@ -1180,10 +1180,11 @@ impl GowinDevice {
                 }
 
                 // HCLK dynamic enable (`DHCEN`) BELs from `extra_func[(r, c)]["dhcen"]`.
-                // Like `BUFG`, `CLKIN` uses a virtual `DHCEN{i}_CLKIN` wire fed by parallel
-                // copies of the real `hclk_pips` into `hclk_wire`, while `CLKOUT` sits on
-                // the real `hclk_wire` (`HCLK_IN0..3` / `HCLK_BANK_OUT0..1`) and `CE` sits
-                // on the control wire in tile `(r, c)`.
+                // Like `BUFG`, `CLKIN` uses a virtual `DHCEN_{hclk_w}_CLKIN` wire (keyed by
+                // `hclk_w` because multiple CE tiles can target the same HCLK tile) fed by
+                // parallel copies of the real `hclk_pips` into `hclk_wire`, while `CLKOUT`
+                // sits on the real `hclk_wire` (`HCLK_IN0..3` / `HCLK_BANK_OUT0..1`) and
+                // `CE` sits on the control wire in tile `(r, c)`.
                 if let Some(entries) = dhcen_bels.get(&(r, c)) {
                     for (
                         i,
@@ -1195,8 +1196,9 @@ impl GowinDevice {
                         },
                     ) in entries.iter().enumerate()
                     {
+                        debug_assert!(i < 6, "unexpected DHCEN index {i} >= 6 in tile ({r}, {c})");
                         let w_ce = get_wire(r, c, ce_w);
-                        let w_in = get_wire(*hclk_r, *hclk_c, &format!("DHCEN{i}_CLKIN"));
+                        let w_in = get_wire(*hclk_r, *hclk_c, &format!("DHCEN_{hclk_w}_CLKIN"));
                         let w_out = get_wire(*hclk_r, *hclk_c, hclk_w);
                         let mut pins = BTreeMap::new();
                         pins.insert("CE".into(), w_ce);

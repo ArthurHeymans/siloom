@@ -299,17 +299,56 @@ impl Arch for GowinArch {
             }
         } else if (cell_kind == "RAM16SDP4"
             && (port == "WRE" || port.starts_with("DI") || port.starts_with("WAD")))
-            || (is_gowin_iologic(cell_kind)
-                && (port.starts_with('D')
-                    || port.starts_with("TX")
-                    || matches!(port, "RESET" | "CALIB")))
+            || (matches!(
+                cell_kind,
+                "OSER4" | "OSER8" | "OSER8_MEM" | "OSER10" | "OSER16" | "OVIDEO" | "ODDR" | "ODDRC"
+            ) && matches!(
+                port,
+                "D0" | "D1"
+                    | "D2"
+                    | "D3"
+                    | "D4"
+                    | "D5"
+                    | "D6"
+                    | "D7"
+                    | "D8"
+                    | "D9"
+                    | "TX0"
+                    | "TX1"
+                    | "TX2"
+                    | "TX3"
+                    | "RESET"
+                    | "CALIB"
+            ))
+            || (matches!(
+                cell_kind,
+                "IDES4" | "IDES8" | "IDES8_MEM" | "IDES10" | "IDES16" | "IVIDEO" | "IDDR" | "IDDRC"
+            ) && matches!(port, "RESET" | "CALIB"))
             || (cell_kind == "DQS"
-                && (matches!(
+                && matches!(
                     port,
-                    "RESET" | "HOLD" | "RLOADN" | "WLOADN" | "RMOVE" | "WMOVE"
-                ) || port.starts_with("WSTEP")
-                    || port.starts_with("RCLKSEL")
-                    || port.starts_with("READ")))
+                    "RESET"
+                        | "HOLD"
+                        | "RLOADN"
+                        | "WLOADN"
+                        | "RMOVE"
+                        | "WMOVE"
+                        | "WSTEP0"
+                        | "WSTEP1"
+                        | "WSTEP2"
+                        | "WSTEP3"
+                        | "WSTEP4"
+                        | "WSTEP5"
+                        | "WSTEP6"
+                        | "WSTEP7"
+                        | "RCLKSEL0"
+                        | "RCLKSEL1"
+                        | "RCLKSEL2"
+                        | "READ0"
+                        | "READ1"
+                        | "READ2"
+                        | "READ3"
+                ))
         {
             DelayPs(self.timing.dff_setup_ps)
         } else {

@@ -835,36 +835,51 @@ impl Packer for GowinPacker<'_> {
         // Lock each `DHCEN` cell to an unused `DHCEN` BEL whose `CLKOUT` wire can reach
         // all of its already-locked HCLK sinks (and whose `CLKIN` is reachable from any
         // locked `CLKIN` driver such as an `rPLL`).
+        //
+        // Note: Per Gowin UG286 Table 4-1, `DHCEN.CE` is active-low (CE=0 passes CLKIN,
+        // CE=1 stops HCLK), matching the hardware `HCLKCIBSTOP*` polarity directly; no
+        // polarity inversion is needed.
         if !dhcen_cells.is_empty() {
+            const DHCEN_OUT_MAX_HOPS: usize = 6;
+            const DHCEN_IN_MAX_HOPS: usize = 4;
+
             let mut used_dhcen: FxHashSet<BelId> = fixed_bels.values().copied().collect();
             let all_dhcen: Vec<BelId> = (0..self.device.num_bels())
                 .map(|i| BelId(i as u32))
                 .filter(|&b| self.device.bel_kind(b) == Some("DHCEN"))
                 .collect();
-            let reachable = |start: WireId, targets: &[WireId], max_hops: usize| -> bool {
-                if targets.is_empty() {
-                    return true;
-                }
-                let mut seen: FxHashSet<WireId> = FxHashSet::default();
-                let mut q = std::collections::VecDeque::new();
-                seen.insert(start);
-                q.push_back((start, 0usize));
-                while let Some((w, d)) = q.pop_front() {
-                    if d >= max_hops {
-                        continue;
+            let reachable =
+                |start: WireId, targets: &[WireId], max_hops: usize, clock_only: bool| -> bool {
+                    if targets.is_empty() {
+                        return true;
                     }
-                    if let Some(pips) = self.device.wire_downhill_pips(w) {
-                        for &pid in pips {
-                            if let Some(nw) = self.device.pip_dst(pid)
-                                && seen.insert(nw)
-                            {
-                                q.push_back((nw, d + 1));
+                    let mut seen: FxHashSet<WireId> = FxHashSet::default();
+                    let mut q = std::collections::VecDeque::new();
+                    seen.insert(start);
+                    q.push_back((start, 0usize));
+                    while let Some((w, d)) = q.pop_front() {
+                        if d >= max_hops {
+                            continue;
+                        }
+                        if let Some(pips) = self.device.wire_downhill_pips(w) {
+                            for &pid in pips {
+                                if clock_only && !self.device.pip_is_clock(pid) {
+                                    continue;
+                                }
+                                if let Some(nw) = self.device.pip_dst(pid)
+                                    && seen.insert(nw)
+                                {
+                                    q.push_back((nw, d + 1));
+                                }
                             }
                         }
                     }
-                }
-                targets.iter().all(|t| seen.contains(t))
-            };
+                    targets.iter().all(|t| seen.contains(t))
+                };
+
+            // Compute compatible candidate BELs for each unlocked DHCEN and assign
+            // most-constrained cells first so a constrained DHCEN is not starved.
+            let mut pending: Vec<(CellId, Vec<BelId>)> = Vec::new();
             for dhcen in dhcen_cells {
                 if fixed_bels.contains_key(&dhcen) {
                     continue;
@@ -891,27 +906,40 @@ impl Packer for GowinPacker<'_> {
                         let pname = packed_nl.interner.resolve(d.port);
                         self.device.bel_pin_wire(b, pname)
                     });
-                let chosen = all_dhcen
-                    .iter()
-                    .copied()
-                    .find(|&b| {
-                        if used_dhcen.contains(&b) {
-                            return false;
-                        }
-                        let Some(w_out) = self.device.bel_pin_wire(b, "CLKOUT") else {
-                            return false;
-                        };
-                        if !reachable(w_out, &sink_wires, 6) {
-                            return false;
-                        }
-                        if let Some(dw) = drv_wire
-                            && let Some(w_in) = self.device.bel_pin_wire(b, "CLKIN")
-                            && !reachable(dw, &[w_in], 4)
-                        {
-                            return false;
-                        }
-                        true
-                    })
+                let find_cands = |clock_only: bool| -> Vec<BelId> {
+                    all_dhcen
+                        .iter()
+                        .copied()
+                        .filter(|&b| {
+                            let Some(w_out) = self.device.bel_pin_wire(b, "CLKOUT") else {
+                                return false;
+                            };
+                            if !reachable(w_out, &sink_wires, DHCEN_OUT_MAX_HOPS, clock_only) {
+                                return false;
+                            }
+                            if let Some(dw) = drv_wire {
+                                let Some(w_in) = self.device.bel_pin_wire(b, "CLKIN") else {
+                                    return false;
+                                };
+                                if !reachable(dw, &[w_in], DHCEN_IN_MAX_HOPS, clock_only) {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .collect()
+                };
+                let mut cands = find_cands(true);
+                if cands.is_empty() {
+                    cands = find_cands(false);
+                }
+                pending.push((dhcen, cands));
+            }
+            pending.sort_by_key(|(cid, cands)| (cands.len(), *cid));
+            for (dhcen, cands) in pending {
+                let chosen = cands
+                    .into_iter()
+                    .find(|b| !used_dhcen.contains(b))
                     .ok_or_else(|| {
                         PackError::Failed(format!(
                             "no compatible DHCEN BEL found for `{}`",
@@ -920,34 +948,6 @@ impl Packer for GowinPacker<'_> {
                     })?;
                 used_dhcen.insert(chosen);
                 fixed_bels.insert(dhcen, chosen);
-
-                // Hardware `HCLKCIBSTOP*` is active-high STOP while the Gowin `DHCEN.CE`
-                // primitive port is active-high enable; invert `CE` so `CE=1` runs HCLK.
-                if let Some(ce_net) = packed_nl.port_net(dhcen, "CE") {
-                    let inv_net = if packed_nl.nets[ce_net].hier_name == "$PACKER_VCC" {
-                        consts.get_or_create(&mut packed_nl, false)?
-                    } else if packed_nl.nets[ce_net].hier_name == "$PACKER_GND" {
-                        consts.get_or_create(&mut packed_nl, true)?
-                    } else {
-                        let inv_name = format!("{}$dhcen_ce_inv", packed_nl.cells[dhcen].hier_name);
-                        let inv_cell = packed_nl.add_cell(inv_name.clone(), "LUT1");
-                        packed_nl.cells[inv_cell]
-                            .params
-                            .insert("INIT".into(), "01".into());
-                        let out_net = packed_nl.add_net(format!("{inv_name}_o"));
-                        packed_nl
-                            .connect(inv_cell, "I0", PortDir::Input, ce_net)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
-                        packed_nl
-                            .connect(inv_cell, "F", PortDir::Output, out_net)
-                            .map_err(|e| PackError::Failed(e.to_string()))?;
-                        out_net
-                    };
-                    packed_nl.disconnect_port(dhcen, "CE");
-                    packed_nl
-                        .connect(dhcen, "CE", PortDir::Input, inv_net)
-                        .map_err(|e| PackError::Failed(e.to_string()))?;
-                }
             }
         }
         if !absorbed_luts.is_empty() {
