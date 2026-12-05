@@ -139,9 +139,9 @@ endmodule
         "expected 49 DFFREs (32 addr + 16 dq_o + 1 dq_oe)"
     );
     assert_eq!(
-        count_kind(&nl, "SDPB"),
+        count_kind(&nl, siloom_synth::generic::GENERIC_SDP_RAM),
         1,
-        "expected 64x16 sync FIFO to infer 1 SDPB"
+        "expected 64x16 sync FIFO to infer 1 $sdp_ram"
     );
 
     // Trace all 16 `fifo_dout` top outputs through `OBUF` directly back to `SDPB.DO[*]`.
@@ -175,8 +175,8 @@ endmodule
         let sdpb = &nl.cells[sdpb_drv.cell];
         assert_eq!(
             nl.interner.resolve(sdpb.kind),
-            "SDPB",
-            "fifo_dout[{bit}] must be driven directly by SDPB"
+            siloom_synth::generic::GENERIC_SDP_RAM,
+            "fifo_dout[{bit}] must be driven directly by $sdp_ram"
         );
     }
 

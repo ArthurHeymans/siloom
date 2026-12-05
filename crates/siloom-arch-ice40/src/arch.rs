@@ -184,6 +184,23 @@ impl Arch for Ice40Arch {
         )
     }
 
+    fn pin_clock_port(&self, _cell_kind: &str, pin_name: &str) -> Option<&'static str> {
+        if pin_name.starts_with("RADDR")
+            || pin_name.starts_with("RDATA")
+            || matches!(pin_name, "RCLKE" | "RE")
+        {
+            Some("RCLK")
+        } else if pin_name.starts_with("WADDR")
+            || pin_name.starts_with("WDATA")
+            || pin_name.starts_with("MASK")
+            || matches!(pin_name, "WCLKE" | "WE")
+        {
+            Some("WCLK")
+        } else {
+            None
+        }
+    }
+
     fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
         match cell_kind {
             "SB_GB" => Some(("USER_SIGNAL_TO_GLOBAL_BUFFER", "GLOBAL_BUFFER_OUTPUT")),

@@ -12,10 +12,16 @@
 //! | `DFF*` | `CLK`, `D` -> `Q` (+ `CE`, + reset/set port) | flip-flop, see [`GenericDff`] |
 //! | `ALU` | `I0`, `I1`, `I3` (tied 0), `CIN` -> `SUM`, `COUT`, param `ALU_MODE` | one bit of a carry chain; `ALU_MODE` `"0"` adds, `"1"` subtracts |
 //! | `IBUF` / `OBUF` / `IOBUF` | `I` -> `O` (+ `OEN`) | top-level pad buffers (only with `FrontendOptions::io_buffers` / `iobuf_kind`) |
-//!
-//! Target-assisted inference (`TargetCapabilities` in `siloom-frontend`) can
-//! additionally emit Gowin hard blocks (`SDPB`/`SDPX9B` block RAM,
-//! `RAM16SDP4`, `MULT9X9`/`MULT18X18`); only the Gowin flow enables it.
+//! | `$sdp_ram` | `CLKA`/`CEA`/`ADA*`/`DI*`, `CLKB`/`CEB`/`ADB*`/`DO*`, params `BIT_WIDTH`, `IS_X9`, `INIT_RAM_*` | generic synchronous 18Kbit simple-dual-port block RAM lowered by target packers |
+//! | `$dist_ram` | `CLK`, `WRE`, `WAD[3:0]`, `DI[3:0]`, `RAD[3:0]` -> `DO[3:0]`, params `INIT_0..INIT_3` | generic 16-deep distributed RAM lowered by target packers |
+//! | `$mul` | `A[..]` * `B[..]` -> `DOUT[..]`, params `A_WIDTH`, `B_WIDTH`, `OUT_WIDTH` | generic unsigned hard multiplier lowered by target packers |
+
+/// Generic synchronous simple-dual-port block RAM cell kind emitted by `siloom-frontend`.
+pub const GENERIC_SDP_RAM: &str = "$sdp_ram";
+/// Generic 16-deep distributed RAM cell kind emitted by `siloom-frontend`.
+pub const GENERIC_DIST_RAM: &str = "$dist_ram";
+/// Generic unsigned hard multiplier cell kind emitted by `siloom-frontend`.
+pub const GENERIC_MUL: &str = "$mul";
 
 /// Reset/set behaviour of a generic flip-flop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

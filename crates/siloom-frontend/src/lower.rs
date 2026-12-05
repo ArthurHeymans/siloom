@@ -180,9 +180,9 @@ pub(crate) fn lower_sv_netlist_with_elab(
                             format!("{base_name}[{i}]")
                         };
                         let nid = b.nl.add_net(nname);
-                        if matches!(inst.definition.as_str(), "rPLL" | "PLLVR" | "PLLA")
-                            && sym.name.starts_with("CLKOUT")
-                        {
+                        if opts.clock_output_ports.iter().any(|(kind, prefix)| {
+                            kind == &inst.definition && sym.name.starts_with(prefix.as_str())
+                        }) {
                             b.nl.nets[nid].is_clock = true;
                         }
                         nets.push(Signal::Net(nid));
@@ -867,21 +867,14 @@ pub(crate) fn lower_sv_netlist_with_elab(
                         format!("{}$m{}$bsram_{ri}_s{si}", plan.mem_name, plan.mem_id.0)
                     }
                 };
-                let cid = b.nl.add_cell(cname, slice.prim_kind);
+                let cid = b.nl.add_cell(cname, siloom_synth::generic::GENERIC_SDP_RAM);
                 {
                     let params = &mut b.nl.cells[cid].params;
-                    params.insert("BIT_WIDTH_0".into(), slice.bit_width.to_string());
-                    params.insert("BIT_WIDTH_1".into(), slice.bit_width.to_string());
+                    params.insert("BIT_WIDTH".into(), slice.bit_width.to_string());
+                    params.insert("IS_X9".into(), if slice.is_x9 { "1" } else { "0" }.into());
                     params.insert("READ_MODE".into(), "0".into());
-                    params.insert("BLK_SEL_0".into(), "000".into());
-                    params.insert("BLK_SEL_1".into(), "000".into());
-                    params.insert("RESET_MODE".into(), "SYNC".into());
                     if plan.has_init {
-                        let row_width: usize = if slice.prim_kind == "SDPX9B" {
-                            288
-                        } else {
-                            256
-                        };
+                        let row_width: usize = if slice.is_x9 { 288 } else { 256 };
                         let mut rows: std::collections::BTreeMap<usize, Vec<u8>> =
                             std::collections::BTreeMap::new();
                         let bw = slice.bit_width as usize;
@@ -1016,7 +1009,8 @@ pub(crate) fn lower_sv_netlist_with_elab(
                         format!("{}$m{}$ram16_r{ri}_s{si}", plan.mem_name, plan.mem_id.0)
                     }
                 };
-                let cid = b.nl.add_cell(cname, "RAM16SDP4");
+                let cid =
+                    b.nl.add_cell(cname, siloom_synth::generic::GENERIC_DIST_RAM);
                 {
                     let params = &mut b.nl.cells[cid].params;
                     let mut init_rows = [[b'0'; 16]; 4];

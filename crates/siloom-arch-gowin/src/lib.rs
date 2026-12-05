@@ -7,6 +7,7 @@
 //! - [`stubs`]: Built-in Verilog black-box declarations for Gowin vendor primitives.
 
 mod apycula;
+mod apycula_msgpack;
 mod arch;
 mod cst;
 mod device;

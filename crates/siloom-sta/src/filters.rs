@@ -50,6 +50,7 @@ pub(crate) struct ClassNetArrival {
     pub(crate) pred_min: Option<PredArc>,
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedIoDelay {
     pub(crate) net: NetId,
     pub(crate) clock_info: ClockInfo,

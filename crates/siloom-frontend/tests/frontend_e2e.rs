@@ -248,6 +248,7 @@ fn gowin_blackbox_rpll_inout_iobuf_and_async_negedge_dffs() {
         iobuf_kind: Some("IOBUF".into()),
         target: TargetCapabilities::all(),
         black_box_stubs: vec![("rPLL".into(), RPLL_STUB.into())],
+        clock_output_ports: vec![("rPLL".into(), "CLKOUT".into())],
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate gowin features");
@@ -301,10 +302,11 @@ fn gowin_infers_sdpb_bsram_for_sync_fifo_memory() {
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("fifo_ram.v", sv, &opts).expect("infer SDPB");
-    let sdpb_cells: Vec<_> = nl.cells_of_kind("SDPB").collect();
-    assert_eq!(sdpb_cells.len(), 1, "expected 1 inferred SDPB cell");
-    assert_eq!(sdpb_cells[0].params["BIT_WIDTH_0"], "8");
-    assert_eq!(sdpb_cells[0].params["BIT_WIDTH_1"], "8");
+    let sdpb_cells: Vec<_> = nl
+        .cells_of_kind(siloom_synth::generic::GENERIC_SDP_RAM)
+        .collect();
+    assert_eq!(sdpb_cells.len(), 1, "expected 1 inferred $sdp_ram cell");
+    assert_eq!(sdpb_cells[0].params["BIT_WIDTH"], "8");
     assert_eq!(sdpb_cells[0].params["READ_MODE"], "0");
     // Data array and read register were absorbed into the BSRAM — zero DFFs remain.
     let dffs = nl
@@ -463,6 +465,7 @@ fn gowin_plla_stub_and_hierarchical_inout_passthrough() {
         iobuf_kind: Some("IOBUF".into()),
         target: TargetCapabilities::all(),
         black_box_stubs: vec![("PLLA".into(), PLLA_STUB.into())],
+        clock_output_ports: vec![("PLLA".into(), "CLKOUT".into())],
         ..FrontendOptions::default()
     };
     let nl = elaborate_sv_source("top.v", sv, &opts).expect("elaborate PLLA + hier inout");
@@ -519,7 +522,7 @@ fn gowin_use_before_declare_wide_bsram_slice_and_init_rom() {
         .iter()
         .filter(|c| {
             let k = nl.interner.resolve(c.kind);
-            k == "SDPB" || k == "SDPX9B"
+            k == siloom_synth::generic::GENERIC_SDP_RAM
         })
         .collect();
     // 50-bit RAM slices into 2 BSRAMs (36 + 16), 36-bit initialized ROM slices into 2x 18-bit SDPX9B.
@@ -1336,25 +1339,35 @@ endmodule
         .run(&mut nl)
         .expect("map DSP");
 
-    let mult9: Vec<_> = nl.cells_of_kind("MULT9X9").collect();
-    let mult18: Vec<_> = nl.cells_of_kind("MULT18X18").collect();
-    assert_eq!(mult9.len(), 1, "8x8 non-const mul should infer 1 MULT9X9");
+    let muls: Vec<_> = nl
+        .cells_of_kind(siloom_synth::generic::GENERIC_MUL)
+        .collect();
+    let mult9: Vec<_> = muls
+        .iter()
+        .copied()
+        .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("9"))
+        .collect();
+    let mult18: Vec<_> = muls
+        .iter()
+        .copied()
+        .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("18"))
+        .collect();
+    assert_eq!(mult9.len(), 1, "8x8 non-const mul should infer 1 9x9 $mul");
     assert_eq!(
         mult18.len(),
         1,
-        "12x12 non-const mul should infer 1 MULT18X18 (const and 4x4 stay in fabric)"
-    );
-    assert_eq!(mult9[0].params.get("AREG").map(String::as_str), Some("0"));
-    assert_eq!(
-        mult9[0].params.get("OUT_REG").map(String::as_str),
-        Some("0")
+        "12x12 non-const mul should infer 1 18x18 $mul (const and 4x4 stay in fabric)"
     );
     assert_eq!(
-        mult18[0].params.get("MULT_RESET_MODE").map(String::as_str),
-        Some("SYNC")
+        mult9[0].params.get("OUT_WIDTH").map(String::as_str),
+        Some("18")
+    );
+    assert_eq!(
+        mult18[0].params.get("OUT_WIDTH").map(String::as_str),
+        Some("36")
     );
 
-    // Verify `p8` top port bits are directly driven by the MULT9X9 DOUT outputs.
+    // Verify `p8` top port bits are directly driven by the 9x9 $mul DOUT outputs.
     let p8_port = nl.top_ports.iter().find(|p| p.name == "p8").unwrap();
     assert_eq!(p8_port.bits.len(), 16);
     for (i, &sig) in p8_port.bits.iter().enumerate() {
@@ -1376,16 +1389,16 @@ endmodule
         ..opts.clone()
     };
     let no_dsp = elaborate_sv_source("dsp_off.sv", sv, &no_dsp_opts).expect("elaborate no-DSP");
-    assert!(
-        !no_dsp
-            .cells
-            .iter()
-            .any(|c| no_dsp.interner.resolve(c.kind).starts_with("MULT")),
-        "zero DSP budgets must emit no MULT* cells"
+    assert_eq!(
+        no_dsp
+            .cells_of_kind(siloom_synth::generic::GENERIC_MUL)
+            .count(),
+        0,
+        "zero DSP budgets must emit no $mul cells"
     );
 
-    // Budgeted DSP inference: 0 MULT9X9 + 1 MULT18X18 uses at most 1 MULT18X18
-    // (never emitting unplaceable MULT9X9) and leaves excess multiplies in fabric.
+    // Budgeted DSP inference: 0 small + 1 wide uses at most 1 18x18 $mul
+    // and leaves excess multiplies in fabric.
     let budgeted_opts = FrontendOptions {
         target: TargetCapabilities {
             max_dsp_mult9x9: 0,
@@ -1397,14 +1410,20 @@ endmodule
     let budgeted =
         elaborate_sv_source("dsp_budget.sv", sv, &budgeted_opts).expect("elaborate budgeted DSP");
     assert_eq!(
-        budgeted.cells_of_kind("MULT9X9").count(),
+        budgeted
+            .cells_of_kind(siloom_synth::generic::GENERIC_MUL)
+            .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("9"))
+            .count(),
         0,
-        "max_dsp_mult9x9=0 must emit no MULT9X9"
+        "max_dsp_mult9x9=0 must emit no 9x9 $mul"
     );
     assert_eq!(
-        budgeted.cells_of_kind("MULT18X18").count(),
+        budgeted
+            .cells_of_kind(siloom_synth::generic::GENERIC_MUL)
+            .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("18"))
+            .count(),
         1,
-        "max_dsp_mult18x18=1 must cap MULT18X18 at 1"
+        "max_dsp_mult18x18=1 must cap 18x18 $mul at 1"
     );
 }
 
@@ -1455,9 +1474,11 @@ endmodule
         .run(&mut nl)
         .expect("map RAM16");
 
-    let ram16s: Vec<_> = nl.cells_of_kind("RAM16SDP4").collect();
-    // 16x8 -> 2 RAM16SDP4 slices; 8x8 -> 2 RAM16SDP4 slices = 4 total.
-    assert_eq!(ram16s.len(), 4, "expected 4 RAM16SDP4 cells");
+    let ram16s: Vec<_> = nl
+        .cells_of_kind(siloom_synth::generic::GENERIC_DIST_RAM)
+        .collect();
+    // 16x8 -> 2 slices; 8x8 -> 2 slices = 4 total.
+    assert_eq!(ram16s.len(), 4, "expected 4 $dist_ram cells");
 
     // Only the 8-bit `rd_s` output register should be DFFs (not 16*8 + 8*8 = 192 storage DFFs).
     let dff_count = nl
@@ -1507,8 +1528,8 @@ endmodule
         !no_ram16
             .cells
             .iter()
-            .any(|c| no_ram16.interner.resolve(c.kind) == "RAM16SDP4"),
-        "infer_ram16=false must emit no RAM16SDP4 cells"
+            .any(|c| no_ram16.interner.resolve(c.kind) == siloom_synth::generic::GENERIC_DIST_RAM),
+        "infer_ram16=false must emit no $dist_ram cells"
     );
 }
 
@@ -1553,7 +1574,7 @@ endmodule
     };
     let nl = elaborate_sv_source("dup_ram16.sv", sv_dup, &opts).expect("elaborate colliding RAM16");
     let ram_names: rustc_hash::FxHashSet<&str> = nl
-        .cells_of_kind("RAM16SDP4")
+        .cells_of_kind(siloom_synth::generic::GENERIC_DIST_RAM)
         .map(|c| c.hier_name.as_str())
         .collect();
     assert_eq!(
@@ -1581,7 +1602,9 @@ endmodule
 "#;
     let dead_nl = elaborate_sv_source("dead_ram16.sv", sv_dead, &opts).expect("elaborate dead RAM");
     assert_eq!(
-        dead_nl.cells_of_kind("RAM16SDP4").count(),
+        dead_nl
+            .cells_of_kind(siloom_synth::generic::GENERIC_DIST_RAM)
+            .count(),
         0,
         "dead RAM read must not allocate physical RAM16SDP4"
     );
@@ -1663,11 +1686,10 @@ fn gowin_infers_sdpb_for_registered_read_addr_and_zero_init_ram() {
     let sdpb_cells: Vec<_> = nl
         .cells
         .iter()
-        .filter(|c| nl.interner.resolve(c.kind) == "SDPB")
+        .filter(|c| nl.interner.resolve(c.kind) == siloom_synth::generic::GENERIC_SDP_RAM)
         .collect();
-    assert_eq!(sdpb_cells.len(), 1, "expected 1 inferred SDPB cell");
-    assert_eq!(sdpb_cells[0].params["BIT_WIDTH_0"], "8");
-    assert_eq!(sdpb_cells[0].params["BIT_WIDTH_1"], "8");
+    assert_eq!(sdpb_cells.len(), 1, "expected 1 inferred $sdp_ram cell");
+    assert_eq!(sdpb_cells[0].params["BIT_WIDTH"], "8");
     let dffs = nl
         .cells
         .iter()

@@ -4,12 +4,29 @@
 
 use thiserror::Error;
 
-/// Maximum number of segments accepted in a single Cap'n Proto message.
-const MAX_SEGMENTS: usize = 512;
-/// Maximum total words accepted per message (64 MiB of 8-byte words).
-const MAX_TOTAL_WORDS: usize = 8 * 1024 * 1024;
+/// Default maximum number of segments accepted in a single Cap'n Proto message.
+pub const DEFAULT_MAX_SEGMENTS: usize = 4096;
+/// Default maximum total words accepted per message (2 GiB of 8-byte words) so
+/// real FPGA Interchange `.device` databases (hundreds of MiB–GiB) load cleanly.
+pub const DEFAULT_MAX_TOTAL_WORDS: usize = 256 * 1024 * 1024;
 /// Maximum pointer indirection depth to prevent cyclic pointer bombs.
 const MAX_DEPTH: usize = 64;
+
+/// Resource limits for Cap'n Proto stream decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapnpLimits {
+    pub max_segments: usize,
+    pub max_total_words: usize,
+}
+
+impl Default for CapnpLimits {
+    fn default() -> Self {
+        Self {
+            max_segments: DEFAULT_MAX_SEGMENTS,
+            max_total_words: DEFAULT_MAX_TOTAL_WORDS,
+        }
+    }
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CapnpError {
@@ -32,11 +49,19 @@ pub enum CapnpError {
 }
 
 /// Unpack a Cap'n Proto packed byte stream into a standard framed (unpacked)
-/// stream according to the Cap'n Proto packing specification.
+/// stream using [`CapnpLimits::default`].
 pub fn unpack_stream(packed: &[u8]) -> Result<Vec<u8>, CapnpError> {
+    unpack_stream_with_limits(packed, CapnpLimits::default())
+}
+
+/// Unpack a Cap'n Proto packed byte stream with explicit resource limits.
+pub fn unpack_stream_with_limits(
+    packed: &[u8],
+    limits: CapnpLimits,
+) -> Result<Vec<u8>, CapnpError> {
     let mut out = Vec::with_capacity(packed.len().saturating_mul(2).min(1 << 20));
     let mut i = 0usize;
-    let max_out_bytes = MAX_TOTAL_WORDS * 8;
+    let max_out_bytes = limits.max_total_words.saturating_mul(8);
 
     while i < packed.len() {
         let tag = packed[i];
@@ -187,8 +212,16 @@ pub struct MessageReader {
 }
 
 impl MessageReader {
-    /// Parse a standard unpacked Cap'n Proto stream.
+    /// Parse a standard unpacked Cap'n Proto stream using [`CapnpLimits::default`].
     pub fn from_unpacked(bytes: &[u8]) -> Result<Self, CapnpError> {
+        Self::from_unpacked_with_limits(bytes, CapnpLimits::default())
+    }
+
+    /// Parse a standard unpacked Cap'n Proto stream with explicit resource limits.
+    pub fn from_unpacked_with_limits(
+        bytes: &[u8],
+        limits: CapnpLimits,
+    ) -> Result<Self, CapnpError> {
         if bytes.len() < 8 {
             return Err(CapnpError::Truncated("segment table header"));
         }
@@ -196,9 +229,10 @@ impl MessageReader {
         let seg_count = (seg_count_minus_one as usize)
             .checked_add(1)
             .ok_or_else(|| CapnpError::InvalidFraming("segment count overflow".into()))?;
-        if seg_count > MAX_SEGMENTS {
+        if seg_count > limits.max_segments {
             return Err(CapnpError::InvalidFraming(format!(
-                "segment count {seg_count} exceeds limit {MAX_SEGMENTS}"
+                "segment count {seg_count} exceeds limit {}",
+                limits.max_segments
             )));
         }
 
@@ -223,9 +257,10 @@ impl MessageReader {
             total_words = total_words
                 .checked_add(len_words)
                 .ok_or_else(|| CapnpError::InvalidFraming("total segment words overflow".into()))?;
-            if total_words > MAX_TOTAL_WORDS {
+            if total_words > limits.max_total_words {
                 return Err(CapnpError::InvalidFraming(format!(
-                    "total message size {total_words} words exceeds limit {MAX_TOTAL_WORDS}"
+                    "total message size {total_words} words exceeds limit {}",
+                    limits.max_total_words
                 )));
             }
             seg_lens.push(len_words);
@@ -268,10 +303,15 @@ impl MessageReader {
         Ok(Self { segments })
     }
 
-    /// Parse a packed Cap'n Proto stream.
+    /// Parse a packed Cap'n Proto stream using [`CapnpLimits::default`].
     pub fn from_packed(packed: &[u8]) -> Result<Self, CapnpError> {
-        let unpacked = unpack_stream(packed)?;
-        Self::from_unpacked(&unpacked)
+        Self::from_packed_with_limits(packed, CapnpLimits::default())
+    }
+
+    /// Parse a packed Cap'n Proto stream with explicit resource limits.
+    pub fn from_packed_with_limits(packed: &[u8], limits: CapnpLimits) -> Result<Self, CapnpError> {
+        let unpacked = unpack_stream_with_limits(packed, limits)?;
+        Self::from_unpacked_with_limits(&unpacked, limits)
     }
 
     /// Number of segments in this message.

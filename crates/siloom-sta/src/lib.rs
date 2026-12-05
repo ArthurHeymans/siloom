@@ -162,6 +162,9 @@ pub struct StaEngine {
     /// Exact physical driver-to-sink route delay per sink pin, maintained
     /// incrementally so min & max wire delays are always exact.
     sink_route_delay_sym: FxHashMap<SymPinKey, DelayPair>,
+    /// Cached topology, resolved clocks, SDC IO delays, and capture endpoints
+    /// reused across incremental updates on the same netlist and SDC.
+    cached_prep: Option<analyze::PreparedSta>,
 }
 
 impl StaEngine {
@@ -180,7 +183,8 @@ impl StaEngine {
         self.clear_state();
         let all_nets: Vec<NetId> = packed.netlist.nets.iter().map(|n| n.id).collect();
         self.update_physical_cone(db, arch, packed, pr, &all_nets)?;
-        let (report, details) = self.analyze_core(arch, &packed.netlist, sdc, max_paths, true)?;
+        let (report, details) =
+            self.analyze_with_cache(arch, &packed.netlist, sdc, max_paths, true)?;
         Ok(DetailedTimingReport { report, details })
     }
 
@@ -198,7 +202,8 @@ impl StaEngine {
         max_paths: usize,
     ) -> Result<DetailedTimingReport, StaError> {
         self.update_physical_cone(db, arch, packed, pr, dirty_nets)?;
-        let (report, details) = self.analyze_core(arch, &packed.netlist, sdc, max_paths, true)?;
+        let (report, details) =
+            self.analyze_with_cache(arch, &packed.netlist, sdc, max_paths, true)?;
         Ok(DetailedTimingReport { report, details })
     }
 
@@ -224,6 +229,7 @@ impl StaEngine {
         self.sink_arrival_max_sym.clear();
         self.sink_arrival_min_sym.clear();
         self.sink_route_delay_sym.clear();
+        self.cached_prep = None;
     }
 
     fn routed_wire_delays(
@@ -477,6 +483,9 @@ impl StaEngine {
                 let arr_max = DelayPs(drv_d.max.0.saturating_add(route_d.max.0));
                 let arr_min = DelayPs(drv_d.min.0.saturating_add(route_d.min.0));
                 let sym_key = (user.cell, user.port);
+                if let Some(ref mut prep) = self.cached_prep {
+                    prep.update_sink_net(sym_key, nid);
+                }
                 self.sink_route_delay_sym.insert(sym_key, route_d);
                 self.sink_arrival_max_sym.insert(sym_key, arr_max);
                 self.sink_arrival_min_sym.insert(sym_key, arr_min);
@@ -514,7 +523,7 @@ impl TimingEngine for StaEngine {
         dirty_nets: &[NetId],
     ) -> Result<TimingReport, StaError> {
         self.update_physical_cone(db, arch, packed, pr, dirty_nets)?;
-        let (report, _) = self.analyze_core(arch, &packed.netlist, sdc, 0, false)?;
+        let (report, _) = self.analyze_with_cache(arch, &packed.netlist, sdc, 0, false)?;
         Ok(report)
     }
 }

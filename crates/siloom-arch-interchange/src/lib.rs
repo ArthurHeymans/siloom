@@ -100,11 +100,23 @@ mod tests {
             MessageReader::from_unpacked(&[0, 0, 0]),
             Err(CapnpError::Truncated(_))
         ));
-        // Huge segment count.
+        // Huge segment count (above default limit and custom tight limit).
         let mut huge_segs = vec![0u8; 16];
-        huge_segs[0..4].copy_from_slice(&1000u32.to_le_bytes());
+        huge_segs[0..4].copy_from_slice(&(capnp_wire::DEFAULT_MAX_SEGMENTS as u32).to_le_bytes());
         assert!(matches!(
             MessageReader::from_unpacked(&huge_segs),
+            Err(CapnpError::InvalidFraming(_))
+        ));
+        let mut ten_segs = vec![0u8; 16];
+        ten_segs[0..4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(matches!(
+            MessageReader::from_unpacked_with_limits(
+                &ten_segs,
+                capnp_wire::CapnpLimits {
+                    max_segments: 4,
+                    max_total_words: 1024,
+                },
+            ),
             Err(CapnpError::InvalidFraming(_))
         ));
         // Truncated payload.

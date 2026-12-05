@@ -21,16 +21,37 @@ use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{Arch, DelayPair};
 use std::collections::{BTreeMap, VecDeque};
 
-impl StaEngine {
-    pub(crate) fn analyze_core(
-        &self,
-        arch: &dyn Arch,
-        netlist: &Netlist,
-        sdc: &SdcConstraints,
-        max_paths: usize,
-        need_details: bool,
-    ) -> Result<(TimingReport, TimingDetails), StaError> {
-        let track_paths = max_paths > 0;
+/// Cached topology, resolved clocks, SDC IO delays, and capture endpoints reused
+/// across incremental timing updates on the same netlist and SDC.
+#[derive(Debug)]
+pub(crate) struct PreparedSta {
+    arch_name: String,
+    num_cells: usize,
+    num_nets: usize,
+    sdc: SdcConstraints,
+    net_to_clock: FxHashMap<NetId, ClockInfo>,
+    clock_infos: FxHashMap<String, ClockInfo>,
+    unmatched_clocks: Vec<String>,
+    derived_clocks: BTreeMap<String, i32>,
+    input_delays: Vec<ResolvedIoDelay>,
+    topo_nets: Vec<NetId>,
+    captures: Vec<CaptureEndpoint>,
+    sink_to_net: FxHashMap<SymPinKey, NetId>,
+}
+
+impl PreparedSta {
+    pub(crate) fn update_sink_net(&mut self, skey: SymPinKey, nid: NetId) {
+        self.sink_to_net.insert(skey, nid);
+    }
+
+    fn matches(&self, arch: &dyn Arch, netlist: &Netlist, sdc: &SdcConstraints) -> bool {
+        self.arch_name == arch.name()
+            && self.num_cells == netlist.cells.len()
+            && self.num_nets == netlist.nets.len()
+            && self.sdc == *sdc
+    }
+
+    fn build(arch: &dyn Arch, netlist: &Netlist, sdc: &SdcConstraints) -> Result<Self, StaError> {
         let idx = NameIndex::build(netlist);
         let clk_res = resolve_clocks_internal(arch, netlist, sdc, &idx);
         if let Some(err) = clk_res.error {
@@ -41,144 +62,331 @@ impl StaEngine {
         let unmatched_clocks = clk_res.unmatched_clocks;
         let derived_clocks = clk_res.derived_clocks;
 
-        // Validate `set_clock_groups -asynchronous` clock names.
-        for groups in &sdc.async_clock_groups {
-            for g in groups {
-                for clk_name in g {
-                    if !clock_infos.contains_key(clk_name) {
-                        return Err(StaError::UnmatchedConstraint(format!(
-                            "set_clock_groups references unknown clock `{clk_name}`"
-                        )));
-                    }
-                }
-            }
-        }
+        validate_sdc(netlist, sdc, &idx, &clock_infos, &net_to_clock)?;
 
-        // Validate `set_false_path` / `set_multicycle_path` filters & multipliers.
-        for exc in &sdc.exceptions {
-            if let ExceptionKind::MulticycleSetup(0) = exc.kind {
-                return Err(StaError::UnmatchedConstraint(
-                    "set_multicycle_path -setup requires multiplier >= 1".to_owned(),
-                ));
-            }
-            for f in &exc.from {
-                validate_path_filter(f, netlist, &idx, &clock_infos, &net_to_clock)?;
-            }
-            for f in &exc.to {
-                validate_path_filter(f, netlist, &idx, &clock_infos, &net_to_clock)?;
-            }
-        }
-
-        // Resolve `set_input_delay` and `set_output_delay`.
         let input_delays = resolve_io_delays(&sdc.input_delay_entries, &idx, &clock_infos, true)?;
         let output_delays =
             resolve_io_delays(&sdc.output_delay_entries, &idx, &clock_infos, false)?;
 
-        // Compute topological net order (combinational DAG).
-        let n_nets = netlist.nets.len();
-        let mut indeg = vec![0u32; n_nets];
-        let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
+        let topo_nets = build_topo_order(arch, netlist)?;
+        let captures =
+            collect_capture_endpoints(arch, netlist, &input_delays, &output_delays, &net_to_clock);
+
+        let mut sink_to_net = FxHashMap::default();
         for net in &netlist.nets {
             for u in &net.users {
-                let ucell = &netlist.cells[u.cell];
-                let ukind = netlist.interner.resolve(ucell.kind);
-                let uport = netlist.interner.resolve(u.port);
-                let is_ep = arch.is_timing_endpoint(netlist, ucell);
-                for p in &ucell.ports {
-                    if p.dir == PortDir::Output
-                        && let Signal::Net(on) = p.signal
-                    {
-                        if is_ep
-                            && !arch.is_comb_arc_on_endpoint(
-                                ukind,
-                                uport,
-                                netlist.interner.resolve(p.port),
-                            )
-                        {
-                            continue;
-                        }
-                        net_succs[net.id.0 as usize].push(on);
-                        indeg[on.0 as usize] += 1;
-                    }
-                }
+                sink_to_net.insert((u.cell, u.port), net.id);
             }
-        }
-        let mut q = VecDeque::new();
-        for (i, &deg) in indeg.iter().enumerate() {
-            if deg == 0 {
-                q.push_back(NetId(i as u32));
-            }
-        }
-        let mut topo_nets = Vec::with_capacity(n_nets);
-        while let Some(nid) = q.pop_front() {
-            topo_nets.push(nid);
-            for &succ in &net_succs[nid.0 as usize] {
-                indeg[succ.0 as usize] -= 1;
-                if indeg[succ.0 as usize] == 0 {
-                    q.push_back(succ);
-                }
-            }
-        }
-        if topo_nets.len() != n_nets {
-            let loop_net = indeg
-                .iter()
-                .enumerate()
-                .find_map(|(i, &deg)| (deg > 0).then_some(NetId(i as u32)))
-                .unwrap();
-            return Err(StaError::CombinationalLoop(loop_net));
         }
 
-        let cell_pin_clock_info = |cell: &siloom_ir::Cell, pin_name: &str| -> Option<ClockInfo> {
-            let kind = netlist.interner.resolve(cell.kind);
-            let preferred_clk: Option<&str> = if pin_name.starts_with("ADB")
-                || pin_name.starts_with("DOB")
-                || pin_name.starts_with("DO[")
-                || pin_name == "DO"
-                || pin_name.starts_with("BLKSELB")
-                || matches!(pin_name, "CEB" | "WREB" | "RESETB" | "OCE" | "OCEB")
-            {
-                Some("CLKB")
-            } else if pin_name.starts_with("ADA")
-                || pin_name.starts_with("DI")
-                || pin_name.starts_with("DOA")
-                || pin_name.starts_with("BLKSELA")
-                || matches!(pin_name, "CEA" | "WREA" | "RESETA" | "OCEA")
-            {
-                Some("CLKA")
-            } else if pin_name.starts_with("RADDR")
-                || pin_name.starts_with("RDATA")
-                || matches!(pin_name, "RCLKE" | "RE")
-            {
-                Some("RCLK")
-            } else if pin_name.starts_with("WADDR")
-                || pin_name.starts_with("WDATA")
-                || pin_name.starts_with("MASK")
-                || matches!(pin_name, "WCLKE" | "WE")
-            {
-                Some("WCLK")
-            } else {
-                None
-            };
-            let mut first_clk: Option<ClockInfo> = None;
-            for p in &cell.ports {
-                if p.dir == PortDir::Input {
-                    let pname = netlist.interner.resolve(p.port);
-                    if arch.is_clock_port(kind, pname)
-                        && let Signal::Net(nid) = p.signal
-                    {
-                        if preferred_clk == Some(pname) {
-                            return net_to_clock.get(&nid).cloned();
-                        }
-                        if first_clk.is_none() {
-                            first_clk = net_to_clock.get(&nid).cloned();
-                        }
-                    }
+        Ok(Self {
+            arch_name: arch.name().to_owned(),
+            num_cells: netlist.cells.len(),
+            num_nets: netlist.nets.len(),
+            sdc: sdc.clone(),
+            net_to_clock,
+            clock_infos,
+            unmatched_clocks,
+            derived_clocks,
+            input_delays,
+            topo_nets,
+            captures,
+            sink_to_net,
+        })
+    }
+}
+
+fn validate_sdc(
+    netlist: &Netlist,
+    sdc: &SdcConstraints,
+    idx: &NameIndex<'_>,
+    clock_infos: &FxHashMap<String, ClockInfo>,
+    net_to_clock: &FxHashMap<NetId, ClockInfo>,
+) -> Result<(), StaError> {
+    for groups in &sdc.async_clock_groups {
+        for g in groups {
+            for clk_name in g {
+                if !clock_infos.contains_key(clk_name) {
+                    return Err(StaError::UnmatchedConstraint(format!(
+                        "set_clock_groups references unknown clock `{clk_name}`"
+                    )));
                 }
             }
-            first_clk
+        }
+    }
+    for exc in &sdc.exceptions {
+        if let ExceptionKind::MulticycleSetup(0) = exc.kind {
+            return Err(StaError::UnmatchedConstraint(
+                "set_multicycle_path -setup requires multiplier >= 1".to_owned(),
+            ));
+        }
+        for f in &exc.from {
+            validate_path_filter(f, netlist, idx, clock_infos, net_to_clock)?;
+        }
+        for f in &exc.to {
+            validate_path_filter(f, netlist, idx, clock_infos, net_to_clock)?;
+        }
+    }
+    Ok(())
+}
+
+fn build_topo_order(arch: &dyn Arch, netlist: &Netlist) -> Result<Vec<NetId>, StaError> {
+    let n_nets = netlist.nets.len();
+    let mut indeg = vec![0u32; n_nets];
+    let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
+    for net in &netlist.nets {
+        for u in &net.users {
+            let ucell = &netlist.cells[u.cell];
+            let ukind = netlist.interner.resolve(ucell.kind);
+            let uport = netlist.interner.resolve(u.port);
+            let is_ep = arch.is_timing_endpoint(netlist, ucell);
+            for p in &ucell.ports {
+                if p.dir == PortDir::Output
+                    && let Signal::Net(on) = p.signal
+                {
+                    if is_ep
+                        && !arch.is_comb_arc_on_endpoint(
+                            ukind,
+                            uport,
+                            netlist.interner.resolve(p.port),
+                        )
+                    {
+                        continue;
+                    }
+                    net_succs[net.id.0 as usize].push(on);
+                    indeg[on.0 as usize] += 1;
+                }
+            }
+        }
+    }
+    let mut q = VecDeque::new();
+    for (i, &deg) in indeg.iter().enumerate() {
+        if deg == 0 {
+            q.push_back(NetId(i as u32));
+        }
+    }
+    let mut topo_nets = Vec::with_capacity(n_nets);
+    while let Some(nid) = q.pop_front() {
+        topo_nets.push(nid);
+        for &succ in &net_succs[nid.0 as usize] {
+            indeg[succ.0 as usize] -= 1;
+            if indeg[succ.0 as usize] == 0 {
+                q.push_back(succ);
+            }
+        }
+    }
+    if topo_nets.len() != n_nets {
+        let loop_net = indeg
+            .iter()
+            .enumerate()
+            .find_map(|(i, &deg)| (deg > 0).then_some(NetId(i as u32)))
+            .unwrap();
+        return Err(StaError::CombinationalLoop(loop_net));
+    }
+    Ok(topo_nets)
+}
+
+fn cell_pin_clock_info(
+    arch: &dyn Arch,
+    netlist: &Netlist,
+    net_to_clock: &FxHashMap<NetId, ClockInfo>,
+    cell: &siloom_ir::Cell,
+    pin_name: &str,
+) -> Option<ClockInfo> {
+    let kind = netlist.interner.resolve(cell.kind);
+    let preferred_clk = arch.pin_clock_port(kind, pin_name);
+    let mut first_clk: Option<ClockInfo> = None;
+    for p in &cell.ports {
+        if p.dir == PortDir::Input {
+            let pname = netlist.interner.resolve(p.port);
+            if arch.is_clock_port(kind, pname)
+                && let Signal::Net(nid) = p.signal
+            {
+                if preferred_clk == Some(pname) {
+                    return net_to_clock.get(&nid).cloned();
+                }
+                if first_clk.is_none() {
+                    first_clk = net_to_clock.get(&nid).cloned();
+                }
+            }
+        }
+    }
+    first_clk
+}
+
+struct ForwardResult {
+    class_keys: Vec<ClassKey>,
+    net_arrivals: Vec<Vec<(usize, ClassNetArrival)>>,
+}
+
+struct EndpointReqSeed {
+    class_id: usize,
+    sym_key: Option<SymPinKey>,
+    bare_net: Option<NetId>,
+    has_clock: bool,
+    /// Required time at the sink pin (for IOB outputs, already minus `io_cell_delay.max`).
+    req_at_sink: i64,
+    setup_offset_at_sink: i64,
+    is_constrained: bool,
+    is_same_clock: bool,
+}
+
+struct CaptureEval {
+    has_reg_paths: bool,
+    has_constrained_setup_paths: bool,
+    worst_path_max: i64,
+    worst_reg_max: i64,
+    worst_all_setup_slack: Option<i64>,
+    wns_ps: i32,
+    fixable_wns_ps: i32,
+    same_clock_wns_ps: i32,
+    same_clock_tns_ps: i64,
+    clock_domains: BTreeMap<String, ClockDomainTiming>,
+    hold_wns_ps: i32,
+    hold_tns_ps: i64,
+    sink_hold_slack_ps: BTreeMap<SinkPinKey, i32>,
+    unconstrained: usize,
+    setup_candidates: Vec<PathCandidate>,
+    hold_candidates: Vec<PathCandidate>,
+    endpoint_seeds: Vec<EndpointReqSeed>,
+}
+
+struct BackwardResult {
+    sink_slack_ps: BTreeMap<SinkPinKey, i32>,
+    sink_criticality: BTreeMap<SinkPinKey, u32>,
+    net_criticality: BTreeMap<NetId, u32>,
+}
+
+impl StaEngine {
+    pub(crate) fn analyze_with_cache(
+        &mut self,
+        arch: &dyn Arch,
+        netlist: &Netlist,
+        sdc: &SdcConstraints,
+        max_paths: usize,
+        need_details: bool,
+    ) -> Result<(TimingReport, TimingDetails), StaError> {
+        let reuse = self
+            .cached_prep
+            .as_ref()
+            .is_some_and(|p| p.matches(arch, netlist, sdc));
+        if !reuse {
+            self.cached_prep = Some(PreparedSta::build(arch, netlist, sdc)?);
+        }
+        let prep = self.cached_prep.as_ref().expect("cached_prep populated");
+        self.analyze_with_prep(arch, netlist, sdc, prep, max_paths, need_details)
+    }
+
+    pub(crate) fn analyze_core(
+        &self,
+        arch: &dyn Arch,
+        netlist: &Netlist,
+        sdc: &SdcConstraints,
+        max_paths: usize,
+        need_details: bool,
+    ) -> Result<(TimingReport, TimingDetails), StaError> {
+        if let Some(prep) = self
+            .cached_prep
+            .as_ref()
+            .filter(|p| p.matches(arch, netlist, sdc))
+        {
+            return self.analyze_with_prep(arch, netlist, sdc, prep, max_paths, need_details);
+        }
+        let prep = PreparedSta::build(arch, netlist, sdc)?;
+        self.analyze_with_prep(arch, netlist, sdc, &prep, max_paths, need_details)
+    }
+
+    fn analyze_with_prep(
+        &self,
+        arch: &dyn Arch,
+        netlist: &Netlist,
+        sdc: &SdcConstraints,
+        prep: &PreparedSta,
+        max_paths: usize,
+        need_details: bool,
+    ) -> Result<(TimingReport, TimingDetails), StaError> {
+        let track_paths = max_paths > 0;
+        let exc_idx = (!sdc.exceptions.is_empty()).then(|| NameIndex::build(netlist));
+
+        let fwd = self.forward_propagate(arch, netlist, sdc, prep, exc_idx.as_ref(), track_paths);
+        let cap_eval = self.evaluate_captures(
+            netlist,
+            sdc,
+            prep,
+            exc_idx.as_ref(),
+            &fwd,
+            max_paths,
+            need_details,
+        )?;
+        let bwd = self.propagate_backward_required(arch, netlist, prep, &fwd, &cap_eval);
+
+        let reg_to_reg_fmax_mhz = if cap_eval.worst_reg_max > 0 {
+            (1_000_000i64 / cap_eval.worst_reg_max).clamp(0, i64::from(u32::MAX)) as u32
+        } else {
+            0
+        };
+        let fmax_mhz = if reg_to_reg_fmax_mhz > 0 {
+            reg_to_reg_fmax_mhz
+        } else if cap_eval.worst_path_max > 0 {
+            (1_000_000i64 / cap_eval.worst_path_max).clamp(0, i64::from(u32::MAX)) as u32
+        } else {
+            0
         };
 
-        // Intern launch classes.
+        let setup_paths = build_worst_paths(
+            netlist,
+            &fwd.class_keys,
+            &fwd.net_arrivals,
+            cap_eval.setup_candidates,
+            max_paths,
+        );
+        let hold_paths = build_worst_paths(
+            netlist,
+            &fwd.class_keys,
+            &fwd.net_arrivals,
+            cap_eval.hold_candidates,
+            max_paths,
+        );
+
+        let report = TimingReport {
+            wns_ps: cap_eval.wns_ps,
+            fixable_wns_ps: cap_eval.fixable_wns_ps,
+            same_clock_wns_ps: cap_eval.same_clock_wns_ps,
+            same_clock_tns_ps: cap_eval.same_clock_tns_ps,
+            whs_ps: cap_eval.hold_wns_ps,
+            fmax_mhz,
+            reg_to_reg_fmax_mhz,
+            worst_reg_period_ps: clamp_i64_to_i32(cap_eval.worst_reg_max),
+            clock_domains: cap_eval.clock_domains,
+            unconstrained_endpoints: cap_eval.unconstrained,
+            unmatched_clocks: prep.unmatched_clocks.clone(),
+            derived_clocks: prep.derived_clocks.clone(),
+            driver_arrival_max: self.driver_arrival_max.clone(),
+            sink_arrival_max: self.sink_arrival_max.clone(),
+            sink_arrival_min: self.sink_arrival_min.clone(),
+            sink_slack_ps: bwd.sink_slack_ps,
+            sink_criticality: bwd.sink_criticality,
+            net_criticality: bwd.net_criticality,
+        };
+        let details = TimingDetails {
+            hold_wns_ps: cap_eval.hold_wns_ps,
+            hold_tns_ps: cap_eval.hold_tns_ps,
+            sink_hold_slack_ps: cap_eval.sink_hold_slack_ps,
+            setup_paths,
+            hold_paths,
+        };
+        Ok((report, details))
+    }
+
+    fn forward_propagate(
+        &self,
+        arch: &dyn Arch,
+        netlist: &Netlist,
+        sdc: &SdcConstraints,
+        prep: &PreparedSta,
+        exc_idx: Option<&NameIndex<'_>>,
+        track_paths: bool,
+    ) -> ForwardResult {
         let mut class_keys: Vec<ClassKey> = Vec::new();
         let mut class_map: BTreeMap<ClassKey, usize> = BTreeMap::new();
         let mut intern_class = |key: ClassKey| -> usize {
@@ -197,6 +405,9 @@ impl StaEngine {
                                     nid: NetId,
                                     io_nid: Option<NetId>|
          -> Vec<(u32, u8)> {
+            let Some(idx) = exc_idx else {
+                return Vec::new();
+            };
             let pt = PointRef {
                 clock_name: clk,
                 cell,
@@ -206,14 +417,15 @@ impl StaEngine {
             };
             let mut m = Vec::new();
             for (ei, exc) in sdc.exceptions.iter().enumerate() {
-                if let Some(spec) = filter_list_matches(&exc.from, netlist, &idx, &pt) {
+                if let Some(spec) = filter_list_matches(&exc.from, netlist, idx, &pt) {
                     m.push((ei as u32, spec));
                 }
             }
             m
         };
 
-        let mut net_arrivals: Vec<Vec<(usize, ClassNetArrival)>> = vec![Vec::new(); n_nets];
+        let mut net_arrivals: Vec<Vec<(usize, ClassNetArrival)>> =
+            vec![Vec::new(); netlist.nets.len()];
         let mut constrained_io_nets: FxHashSet<NetId> = FxHashSet::default();
 
         let seed_net = |net_arrivals: &mut [Vec<(usize, ClassNetArrival)>],
@@ -239,7 +451,7 @@ impl StaEngine {
         };
 
         // 1. Seed constrained primary inputs (`set_input_delay`).
-        for idelay in &input_delays {
+        for idelay in &prep.input_delays {
             let pad_net = idelay.net;
             let io_users: Vec<(CellId, String)> = netlist.nets[pad_net]
                 .users
@@ -348,7 +560,6 @@ impl StaEngine {
                 );
                 constrained_io_nets.insert(pad_net);
             } else {
-                // Bare top-level input port net (no IOB cell).
                 let from_matches = compute_from_matches(
                     Some(&idelay.clock_info.name),
                     None,
@@ -389,7 +600,7 @@ impl StaEngine {
         // 2. Seed registers, unconstrained I/O endpoints, and 0-input sources,
         // and propagate forward along `topo_nets`.
         let mut updates: Vec<(usize, ClassNetArrival)> = Vec::new();
-        for &nid in &topo_nets {
+        for &nid in &prep.topo_nets {
             let net = &netlist.nets[nid];
             if let Some(drv) = &net.driver {
                 let dcell = &netlist.cells[drv.cell];
@@ -398,7 +609,8 @@ impl StaEngine {
                 let is_endpoint = arch.is_timing_endpoint(netlist, dcell);
                 if is_endpoint && !arch.is_comb_output_on_endpoint(dkind, out_port) {
                     if !arch.is_io_endpoint(netlist, dcell) {
-                        let clk_info = cell_pin_clock_info(dcell, out_port);
+                        let clk_info =
+                            cell_pin_clock_info(arch, netlist, &prep.net_to_clock, dcell, out_port);
                         let cd = arch.cell_delay(dkind, "CLK", out_port);
                         let from_matches = compute_from_matches(
                             clk_info.as_ref().map(|c| c.name.as_str()),
@@ -462,8 +674,6 @@ impl StaEngine {
                     }
                 }
 
-                // Combinational cell (or combinational-through-endpoint inputs such as
-                // `RAM16SDP4`'s async read address `RAD*`): propagate all active classes from inputs.
                 let mut has_net_input = false;
                 updates.clear();
                 for p in &dcell.ports {
@@ -563,7 +773,6 @@ impl StaEngine {
                     }
                 }
             } else if !constrained_io_nets.contains(&nid) && !net.users.is_empty() {
-                // Undriven net feeding fabric (e.g., unconstrained primary input).
                 let from_matches = compute_from_matches(None, None, None, nid, None);
                 let cid = intern_class(ClassKey {
                     kind: LaunchKind::IoUnconstrained,
@@ -592,26 +801,34 @@ impl StaEngine {
             }
         }
 
-        // 3. Collect capture endpoints (registers + constrained/unconstrained outputs).
-        let captures = collect_capture_endpoints(
-            arch,
-            netlist,
-            &input_delays,
-            &output_delays,
-            &cell_pin_clock_info,
-        );
+        ForwardResult {
+            class_keys,
+            net_arrivals,
+        }
+    }
 
-        // Helper: evaluate SDC exceptions for `(class_id, capture)`.
-        // Returns `None` if cut (async clock group or false path),
-        // else `Some((n_setup, m_hold))`.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_captures(
+        &self,
+        netlist: &Netlist,
+        sdc: &SdcConstraints,
+        prep: &PreparedSta,
+        exc_idx: Option<&NameIndex<'_>>,
+        fwd: &ForwardResult,
+        max_paths: usize,
+        need_details: bool,
+    ) -> Result<CaptureEval, StaError> {
         let eval_exceptions = |cid: usize, cap: &CaptureEndpoint| -> Option<(u32, u32)> {
-            let ck = &class_keys[cid];
+            let ck = &fwd.class_keys[cid];
             if let (Some(l_clk_name), Some(c_info)) = (&ck.clock, &cap.capture_clock)
-                && let Some(l_info) = clock_infos.get(l_clk_name)
+                && let Some(l_info) = prep.clock_infos.get(l_clk_name)
                 && are_clocks_async(sdc, l_info, c_info)
             {
                 return None;
             }
+            let Some(idx) = exc_idx else {
+                return Some((1, 0));
+            };
             let cap_clk_name = cap.capture_clock.as_ref().map(|c| c.name.as_str());
             let mut n_setup: u32 = 1;
             let mut setup_spec: u8 = 0;
@@ -629,7 +846,7 @@ impl StaEngine {
                     net: cap.net,
                     io_net: cap.io_net,
                 };
-                let Some(to_spec) = filter_list_matches(&exc.to, netlist, &idx, &pt) else {
+                let Some(to_spec) = filter_list_matches(&exc.to, netlist, idx, &pt) else {
                     continue;
                 };
                 let combined_spec = from_spec.saturating_add(to_spec);
@@ -654,17 +871,16 @@ impl StaEngine {
             Some((n_setup, m_hold))
         };
 
-        // 4. First pass over captures: determine whether physical reg paths or
-        // constrained clocked setup paths exist.
+        // Pass 1: determine whether physical reg paths or constrained clocked setup paths exist.
         let mut has_reg_paths = false;
         let mut has_constrained_setup_paths = false;
-        for cap in &captures {
+        for cap in &prep.captures {
             let check_max = cap.output_delay.is_none_or(|(_, _, hmax, _)| hmax);
-            for &(cid, ref arr) in &net_arrivals[cap.net.0 as usize] {
+            for &(cid, ref arr) in &fwd.net_arrivals[cap.net.0 as usize] {
                 if eval_exceptions(cid, cap).is_none() {
                     continue;
                 }
-                let ck = &class_keys[cid];
+                let ck = &fwd.class_keys[cid];
                 if !cap.is_io && ck.kind == LaunchKind::Reg {
                     has_reg_paths = true;
                 }
@@ -674,7 +890,7 @@ impl StaEngine {
                     && ck
                         .clock
                         .as_ref()
-                        .is_some_and(|ln| clock_infos.contains_key(ln))
+                        .is_some_and(|ln| prep.clock_infos.contains_key(ln))
                     && cap.capture_clock.is_some()
                 {
                     has_constrained_setup_paths = true;
@@ -701,21 +917,9 @@ impl StaEngine {
             endpoints: usize,
         }
         let mut domain_acc: BTreeMap<String, DomainAcc> = BTreeMap::new();
+        let mut endpoint_seeds: Vec<EndpointReqSeed> = Vec::with_capacity(prep.captures.len());
 
-        struct EndpointReqSeed {
-            class_id: usize,
-            sym_key: Option<SymPinKey>,
-            bare_net: Option<NetId>,
-            has_clock: bool,
-            /// Required time at the sink pin (for IOB outputs, already minus `io_cell_delay.max`).
-            req_at_sink: i64,
-            setup_offset_at_sink: i64,
-            is_constrained: bool,
-            is_same_clock: bool,
-        }
-        let mut endpoint_seeds: Vec<EndpointReqSeed> = Vec::with_capacity(captures.len());
-
-        for cap in &captures {
+        for cap in &prep.captures {
             let route_d = if let Some(skey) = cap.sym_key {
                 self.sink_route_delay_sym
                     .get(&skey)
@@ -730,16 +934,16 @@ impl StaEngine {
             let mut best_ep_hold_slack: Option<i64> = None;
             let mut ep_same_clk_worst: Option<(&str, i64, i64, i64)> = None;
 
-            for &(cid, ref arr) in &net_arrivals[cap.net.0 as usize] {
+            for &(cid, ref arr) in &fwd.net_arrivals[cap.net.0 as usize] {
                 any_arriving = true;
                 let Some((n_setup, m_hold)) = eval_exceptions(cid, cap) else {
                     continue;
                 };
                 any_non_cut = true;
 
-                let ck = &class_keys[cid];
+                let ck = &fwd.class_keys[cid];
                 let is_physical_reg_to_reg = !cap.is_io && ck.kind == LaunchKind::Reg;
-                let launch_clk_info = ck.clock.as_ref().and_then(|ln| clock_infos.get(ln));
+                let launch_clk_info = ck.clock.as_ref().and_then(|ln| prep.clock_infos.get(ln));
                 let is_constrained_launch =
                     ck.kind != LaunchKind::IoUnconstrained && launch_clk_info.is_some();
                 let (setup_off, hold_off, check_max, check_min) = match cap.output_delay {
@@ -839,8 +1043,6 @@ impl StaEngine {
                                 is_same_clock: l_info.name == c_info.name,
                             });
                         } else {
-                            // Unclocked launch (unconstrained I/O or unclocked register)
-                            // arriving at a clocked capture: only used if no constrained setup paths exist.
                             let setup_edge = setup_edge_ps(c_info, c_info, n_setup)?;
                             let req_setup = setup_edge.saturating_sub(setup_off);
                             let slack = req_setup.saturating_sub(arr_max);
@@ -1010,27 +1212,40 @@ impl StaEngine {
         } else {
             BTreeMap::new()
         };
-        let whs_ps = hold_wns_ps;
 
-        let reg_to_reg_fmax_mhz = if worst_reg_max > 0 {
-            (1_000_000i64 / worst_reg_max).clamp(0, i64::from(u32::MAX)) as u32
-        } else {
-            0
-        };
-        let fmax_mhz = if reg_to_reg_fmax_mhz > 0 {
-            reg_to_reg_fmax_mhz
-        } else if worst_path_max > 0 {
-            (1_000_000i64 / worst_path_max).clamp(0, i64::from(u32::MAX)) as u32
-        } else {
-            0
-        };
+        Ok(CaptureEval {
+            has_reg_paths,
+            has_constrained_setup_paths,
+            worst_path_max,
+            worst_reg_max,
+            worst_all_setup_slack,
+            wns_ps,
+            fixable_wns_ps,
+            same_clock_wns_ps,
+            same_clock_tns_ps,
+            clock_domains,
+            hold_wns_ps,
+            hold_tns_ps,
+            sink_hold_slack_ps,
+            unconstrained,
+            setup_candidates,
+            hold_candidates,
+            endpoint_seeds,
+        })
+    }
 
-        // 5. Exact reverse-topological backward setup required-time propagation
-        // per launch class so cut/unclocked paths never pollute valid paths' criticality.
-        let ref_period = if has_reg_paths {
-            worst_reg_max.max(1)
+    fn propagate_backward_required(
+        &self,
+        arch: &dyn Arch,
+        netlist: &Netlist,
+        prep: &PreparedSta,
+        fwd: &ForwardResult,
+        cap_eval: &CaptureEval,
+    ) -> BackwardResult {
+        let ref_period = if cap_eval.has_reg_paths {
+            cap_eval.worst_reg_max.max(1)
         } else {
-            worst_path_max.max(1)
+            cap_eval.worst_path_max.max(1)
         };
         let mut class_sink_req: FxHashMap<(usize, SymPinKey), i64> = FxHashMap::default();
         let mut bare_net_req: FxHashMap<(usize, NetId), i64> = FxHashMap::default();
@@ -1038,19 +1253,21 @@ impl StaEngine {
         let mut constrained_bare_keys: FxHashSet<(usize, NetId)> = FxHashSet::default();
 
         let has_fallback_clocked_setup =
-            !has_constrained_setup_paths && worst_all_setup_slack.is_some();
-        let has_mixed_clock_domains = has_constrained_setup_paths
-            && endpoint_seeds
+            !cap_eval.has_constrained_setup_paths && cap_eval.worst_all_setup_slack.is_some();
+        let has_mixed_clock_domains = cap_eval.has_constrained_setup_paths
+            && cap_eval
+                .endpoint_seeds
                 .iter()
                 .any(|s| s.is_constrained && s.is_same_clock)
-            && endpoint_seeds
+            && cap_eval
+                .endpoint_seeds
                 .iter()
                 .any(|s| s.is_constrained && !s.is_same_clock);
         let mut same_clock_sink_req: FxHashMap<(usize, SymPinKey), i64> = FxHashMap::default();
         let mut same_clock_ep_keys: FxHashSet<(usize, SymPinKey)> = FxHashSet::default();
 
-        for seed in &endpoint_seeds {
-            if has_constrained_setup_paths {
+        for seed in &cap_eval.endpoint_seeds {
+            if cap_eval.has_constrained_setup_paths {
                 if !seed.is_constrained {
                     continue;
                 }
@@ -1058,7 +1275,9 @@ impl StaEngine {
                 if !seed.has_clock {
                     continue;
                 }
-            } else if has_reg_paths && class_keys[seed.class_id].kind != LaunchKind::Reg {
+            } else if cap_eval.has_reg_paths
+                && fwd.class_keys[seed.class_id].kind != LaunchKind::Reg
+            {
                 continue;
             }
             let req = if seed.has_clock {
@@ -1094,10 +1313,9 @@ impl StaEngine {
             }
         }
 
-        // Propagate backward per class.
-        for &nid in topo_nets.iter().rev() {
+        for &nid in prep.topo_nets.iter().rev() {
             let net = &netlist.nets[nid];
-            let arrivals = &net_arrivals[nid.0 as usize];
+            let arrivals = &fwd.net_arrivals[nid.0 as usize];
             if arrivals.is_empty() {
                 continue;
             }
@@ -1149,7 +1367,7 @@ impl StaEngine {
                                     netlist.interner.resolve(p.port),
                                     out_port,
                                 ))
-                            && class_arrival_get(&net_arrivals[in_nid.0 as usize], cid)
+                            && class_arrival_get(&fwd.net_arrivals[in_nid.0 as usize], cid)
                                 .is_some_and(|a| a.max.is_some())
                         {
                             let in_port = netlist.interner.resolve(p.port);
@@ -1175,14 +1393,6 @@ impl StaEngine {
             }
         }
 
-        let mut sink_to_net: FxHashMap<SymPinKey, NetId> =
-            FxHashMap::with_capacity_and_hasher(class_sink_req.len(), Default::default());
-        for net in &netlist.nets {
-            for u in &net.users {
-                sink_to_net.insert((u.cell, u.port), net.id);
-            }
-        }
-
         let mut sink_slack_sym: FxHashMap<SymPinKey, i64> =
             FxHashMap::with_capacity_and_hasher(class_sink_req.len(), Default::default());
         let mut same_clock_slack_sym: FxHashMap<SymPinKey, i64> = FxHashMap::default();
@@ -1193,7 +1403,7 @@ impl StaEngine {
 
         for (&(cid, bare_nid), &req) in &bare_net_req {
             let Some(drv_max) =
-                class_arrival_get(&net_arrivals[bare_nid.0 as usize], cid).and_then(|a| a.max)
+                class_arrival_get(&fwd.net_arrivals[bare_nid.0 as usize], cid).and_then(|a| a.max)
             else {
                 continue;
             };
@@ -1210,11 +1420,11 @@ impl StaEngine {
         }
 
         for (&(cid, skey), &req) in &class_sink_req {
-            let Some(&in_nid) = sink_to_net.get(&skey) else {
+            let Some(&in_nid) = prep.sink_to_net.get(&skey) else {
                 continue;
             };
             let Some(drv_max) =
-                class_arrival_get(&net_arrivals[in_nid.0 as usize], cid).and_then(|a| a.max)
+                class_arrival_get(&fwd.net_arrivals[in_nid.0 as usize], cid).and_then(|a| a.max)
             else {
                 continue;
             };
@@ -1237,11 +1447,11 @@ impl StaEngine {
 
         if has_mixed_clock_domains {
             for (&(cid, skey), &req) in &same_clock_sink_req {
-                let Some(&in_nid) = sink_to_net.get(&skey) else {
+                let Some(&in_nid) = prep.sink_to_net.get(&skey) else {
                     continue;
                 };
-                let Some(drv_max) =
-                    class_arrival_get(&net_arrivals[in_nid.0 as usize], cid).and_then(|a| a.max)
+                let Some(drv_max) = class_arrival_get(&fwd.net_arrivals[in_nid.0 as usize], cid)
+                    .and_then(|a| a.max)
                 else {
                     continue;
                 };
@@ -1263,7 +1473,7 @@ impl StaEngine {
         }
 
         let slack_floor = min_constrained_slack.or(min_all_slack).unwrap_or(0);
-        let norm_span = worst_reg_max.max(ref_period).max(1);
+        let norm_span = cap_eval.worst_reg_max.max(ref_period).max(1);
         let compute_crit_for = |slack: i64, floor: i64| -> u32 {
             let rel_slack = slack.saturating_sub(floor);
             if rel_slack <= 0 {
@@ -1310,50 +1520,11 @@ impl StaEngine {
             }
         }
 
-        // 6. Reconstruct worst setup & hold paths with HDL provenance.
-        let setup_paths = build_worst_paths(
-            netlist,
-            &class_keys,
-            &net_arrivals,
-            setup_candidates,
-            max_paths,
-        );
-        let hold_paths = build_worst_paths(
-            netlist,
-            &class_keys,
-            &net_arrivals,
-            hold_candidates,
-            max_paths,
-        );
-
-        let report = TimingReport {
-            wns_ps,
-            fixable_wns_ps,
-            same_clock_wns_ps,
-            same_clock_tns_ps,
-            whs_ps,
-            fmax_mhz,
-            reg_to_reg_fmax_mhz,
-            worst_reg_period_ps: clamp_i64_to_i32(worst_reg_max),
-            clock_domains,
-            unconstrained_endpoints: unconstrained,
-            unmatched_clocks,
-            derived_clocks,
-            driver_arrival_max: self.driver_arrival_max.clone(),
-            sink_arrival_max: self.sink_arrival_max.clone(),
-            sink_arrival_min: self.sink_arrival_min.clone(),
+        BackwardResult {
             sink_slack_ps,
             sink_criticality,
             net_criticality,
-        };
-        let details = TimingDetails {
-            hold_wns_ps,
-            hold_tns_ps,
-            sink_hold_slack_ps,
-            setup_paths,
-            hold_paths,
-        };
-        Ok((report, details))
+        }
     }
 }
 
@@ -1362,7 +1533,7 @@ fn collect_capture_endpoints(
     netlist: &Netlist,
     input_delays: &[ResolvedIoDelay],
     output_delays: &[ResolvedIoDelay],
-    cell_pin_clock_info: &impl Fn(&siloom_ir::Cell, &str) -> Option<ClockInfo>,
+    net_to_clock: &FxHashMap<NetId, ClockInfo>,
 ) -> Vec<CaptureEndpoint> {
     let input_delay_nets: FxHashSet<NetId> = input_delays.iter().map(|id| id.net).collect();
     let output_delay_by_net: FxHashMap<NetId, &ResolvedIoDelay> =
@@ -1377,7 +1548,6 @@ fn collect_capture_endpoints(
         }
         let is_io = arch.is_io_endpoint(netlist, cell);
 
-        // Check if an I/O output cell's output/pad net has a `set_output_delay`.
         let pad_output_delay = if is_io {
             cell.ports.iter().find_map(|p| {
                 if p.dir != PortDir::Input
@@ -1402,7 +1572,6 @@ fn collect_capture_endpoints(
                     continue;
                 }
                 if let Signal::Net(nid) = p.signal {
-                    // An input pad net feeding an input IOB is a launch point, not a capture endpoint.
                     if is_io && input_delay_nets.contains(&nid) {
                         continue;
                     }
@@ -1449,7 +1618,13 @@ fn collect_capture_endpoints(
                             io_out_port: None,
                             net: nid,
                             io_net: None,
-                            capture_clock: cell_pin_clock_info(cell, pname),
+                            capture_clock: cell_pin_clock_info(
+                                arch,
+                                netlist,
+                                net_to_clock,
+                                cell,
+                                pname,
+                            ),
                             is_io,
                             output_delay: None,
                             io_cell_delay: DelayPair::default(),
@@ -1461,7 +1636,6 @@ fn collect_capture_endpoints(
         }
     }
 
-    // Bare top-level output ports with `set_output_delay` and no `IOB` cell.
     for od in output_delays {
         if !matched_output_delay_nets.contains(&od.net) {
             let port_name = netlist.nets[od.net].hier_name.clone();

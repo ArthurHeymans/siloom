@@ -312,10 +312,10 @@ fn conformance_multiplier_comb_and_dsp_inference() {
         endmodule
     "#;
     let raw9 = elaborate_sv_source("mul9.sv", sv9, &gowin_opts()).unwrap();
-    let dsp_count = count_kind(&raw9, "MULT9X9") + count_kind(&raw9, "MULT18X18");
+    let dsp_count = count_kind(&raw9, siloom_synth::generic::GENERIC_MUL);
     assert!(
         dsp_count >= 1,
-        "expected Gowin DSP inference (MULT9X9/MULT18X18) for 9x9 multiply"
+        "expected hard multiplier inference ($mul) for 9x9 multiply"
     );
 }
 
@@ -339,9 +339,9 @@ fn conformance_bram_and_lutram_inference() {
     "#;
     let raw_bram = elaborate_sv_source("sdp_bram.sv", bram_sv, &gowin_opts()).unwrap();
     assert_eq!(
-        count_kind(&raw_bram, "SDPB"),
+        count_kind(&raw_bram, siloom_synth::generic::GENERIC_SDP_RAM),
         1,
-        "expected 512x8 synchronous RAM to infer 1 SDPB"
+        "expected 512x8 synchronous RAM to infer 1 $sdp_ram"
     );
 
     let lutram_sv = r#"
@@ -362,8 +362,8 @@ fn conformance_bram_and_lutram_inference() {
     "#;
     let raw_lutram = elaborate_sv_source("dist_ram.sv", lutram_sv, &gowin_opts()).unwrap();
     assert!(
-        count_kind(&raw_lutram, "RAM16SDP4") >= 1,
-        "expected 16x4 async-read RAM to infer RAM16SDP4"
+        count_kind(&raw_lutram, siloom_synth::generic::GENERIC_DIST_RAM) >= 1,
+        "expected 16x4 async-read RAM to infer $dist_ram"
     );
 }
 
@@ -416,8 +416,8 @@ fn conformance_tangnano9k_hw_selftest_elaborates_and_maps_bsram() {
     let raw = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("tangnano9k_selftest.sv must elaborate cleanly");
     assert!(
-        count_kind(&raw, "SDPB") >= 1,
-        "expected tangnano9k_selftest.sv to infer >=1 SDPB BSRAM"
+        count_kind(&raw, siloom_synth::generic::GENERIC_SDP_RAM) >= 1,
+        "expected tangnano9k_selftest.sv to infer >=1 $sdp_ram block RAM"
     );
     assert!(count_kind(&raw, "IBUF") >= 3);
     assert!(count_kind(&raw, "OBUF") >= 7);
