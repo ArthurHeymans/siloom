@@ -536,7 +536,19 @@ fn parse_output_port_names(
             }
             TokKind::Symbol(b';') if depth == 0 => break,
             TokKind::Symbol(b',') if depth == 0 && in_port_header => {
-                if let Some(&next) = toks.get(end + 1)
+                let mut peek = end + 1;
+                // Skip leading SystemVerilog attribute instances `(* ... *)`.
+                while peek + 1 < toks.len()
+                    && toks[peek].kind == TokKind::Symbol(b'(')
+                    && toks[peek + 1].kind == TokKind::Symbol(b'*')
+                {
+                    if let Some(after_attr) = skip_balanced(toks, peek, b'(', b')') {
+                        peek = after_attr;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&next) = toks.get(peek)
                     && next.kind == TokKind::Ident
                     && matches!(tok_text(src, next), "input" | "output" | "inout" | "ref")
                 {
@@ -2040,6 +2052,25 @@ endmodule
         assert!(
             out.contains("drv u (.x(bus[idx__siloom_in]));"),
             "selector read inside child output port was not rewritten:\n{out}"
+        );
+
+        // 3. Attribute `(* keep = 1 *)` before next ANSI port direction must not
+        //    misclassify the following `input` as an `output`.
+        let attr_src = r#"
+module child (output wire x, (* keep = 1 *) input wire y);
+    assign x = y;
+endmodule
+module top (inout wire y, output wire x);
+    child u (.x(x), .y(y));
+    assign y = 1'b0 ? 1'b0 : 1'bz;
+endmodule
+"#;
+        let attr_out = rewrite_inout_source(attr_src)
+            .expect("attributed input after output should succeed")
+            .expect("should rewrite");
+        assert!(
+            attr_out.contains("child u (.x(x), .y(y__siloom_in));"),
+            "attributed input port was misclassified:\n{attr_out}"
         );
     }
 }
