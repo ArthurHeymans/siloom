@@ -217,6 +217,7 @@ where
             for (m, info) in inout::collect_module_inout_ports(&text) {
                 let entry = child_inout_ports.entry(m).or_default();
                 entry.inouts.extend(info.inouts);
+                entry.outputs.extend(info.outputs);
                 if entry.ports.is_empty() {
                     entry.ports = info.ports;
                 }

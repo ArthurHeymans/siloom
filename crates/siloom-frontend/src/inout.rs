@@ -18,11 +18,12 @@ pub const IN_SUFFIX: &str = "__siloom_in";
 pub const OUT_SUFFIX: &str = "__siloom_out";
 pub const OE_SUFFIX: &str = "__siloom_oe";
 
-/// Per-module `inout` port metadata: the set of `inout` port names and the
-/// ordered list of all formal port names declared in the module header.
+/// Per-module port metadata: `inout` ports, `output` ports, and the ordered
+/// list of all formal port names declared in the module header.
 #[derive(Debug, Default, Clone)]
 pub struct ModuleInoutInfo {
     pub inouts: BTreeSet<String>,
+    pub outputs: BTreeSet<String>,
     pub ports: Vec<String>,
 }
 
@@ -130,9 +131,10 @@ fn tokenize(src: &str) -> Vec<Tok> {
                     if matches!(c, b'b' | b'B' | b'o' | b'O' | b'd' | b'D' | b'h' | b'H') {
                         base = Some(c.to_ascii_lowercase());
                         i += 1;
-                        // SystemVerilog permits whitespace between base and digits (e.g. `1'b ?`, `1'b z`).
+                        // SystemVerilog permits whitespace (including newlines) between base and digits
+                        // (e.g. `1'b ?`, `1'b\n?`, `1'b z`).
                         let mut ws = i;
-                        while ws < len && matches!(bytes[ws], b' ' | b'\t') {
+                        while ws < len && bytes[ws].is_ascii_whitespace() {
                             ws += 1;
                         }
                         if ws > i && ws < len && matches!(bytes[ws], b'?' | b'z' | b'Z') {
@@ -446,18 +448,16 @@ fn find_module_port_list(toks: &[Tok], after_name: usize) -> Option<(usize, usiz
     None
 }
 
-/// Parse an `inout [wire|tri|logic|reg|signed|unsigned]* [[...]]* <name1> [, <name2> ...]`
-/// declaration starting at `pos` (where `toks[pos]` is `"inout"`).
-/// When `in_port_header` is true, stops at `,` if the next token starts another port
-/// direction (`input`/`output`/`inout`); otherwise collects all comma-separated
-/// declarators up to `;` (non-ANSI body) or `)` / next direction (ANSI header).
-fn parse_inout_decl(
+/// Parse a directional port declaration (`inout` or `output`) with optional qualifiers,
+/// packed ranges, and comma-separated declarators.
+fn parse_dir_port_decl(
     src: &str,
     toks: &[Tok],
     pos: usize,
+    dir_kw: &str,
     in_port_header: bool,
 ) -> Option<(String, Vec<String>, usize)> {
-    if toks.get(pos)?.kind != TokKind::Ident || tok_text(src, toks[pos]) != "inout" {
+    if toks.get(pos)?.kind != TokKind::Ident || tok_text(src, toks[pos]) != dir_kw {
         return None;
     }
     let mut i = pos + 1;
@@ -488,7 +488,7 @@ fn parse_inout_decl(
     names.push(tok_text(src, toks[i]).to_owned());
     i += 1;
 
-    // Collect additional comma-separated declarators sharing this `inout` type,
+    // Collect additional comma-separated declarators sharing this direction/type,
     // e.g. `inout wire [7:0] a, b`.
     while i + 1 < toks.len() && toks[i].kind == TokKind::Symbol(b',') {
         let next = toks[i + 1];
@@ -511,11 +511,22 @@ fn parse_inout_decl(
     Some((range, names, i))
 }
 
-/// Collect all `(module_name -> ModuleInoutInfo)` declared in `src`,
-/// ignoring `task`/`function` subprogram arguments.
+fn parse_inout_decl(
+    src: &str,
+    toks: &[Tok],
+    pos: usize,
+    in_port_header: bool,
+) -> Option<(String, Vec<String>, usize)> {
+    parse_dir_port_decl(src, toks, pos, "inout", in_port_header)
+}
+
+/// Collect `(module_name -> ModuleInoutInfo)` for every module declared in `src`
+/// (including modules without their own `inout` ports so implicit `.name`/`.*`
+/// connections to ordinary children can be rewritten or validated), ignoring
+/// `task`/`function` subprogram arguments.
 pub fn collect_module_inout_ports(src: &str) -> ModuleInoutMap {
     let mut out = ModuleInoutMap::new();
-    if !src.contains("inout") {
+    if !src.contains("module") {
         return out;
     }
     let toks = tokenize(src);
@@ -539,31 +550,42 @@ pub fn collect_module_inout_ports(src: &str) -> ModuleInoutMap {
         }
         let port_list = find_module_port_list(&toks, after_name);
         let mut inouts = BTreeSet::new();
+        let mut outputs = BTreeSet::new();
         let mut k = after_name;
         while k < mod_end {
             if let Some((after_sub, _)) = find_subprogram_end(src, &toks, k) {
                 k = after_sub.min(mod_end);
                 continue;
             }
-            if toks[k].kind == TokKind::Ident && tok_text(src, toks[k]) == "inout" {
+            if toks[k].kind == TokKind::Ident {
+                let w = tok_text(src, toks[k]);
                 let in_hdr = port_list.is_some_and(|(po, pc)| k > po && k < pc);
-                if let Some((_, names, next_k)) = parse_inout_decl(src, &toks, k, in_hdr) {
+                if w == "inout"
+                    && let Some((_, names, next_k)) = parse_inout_decl(src, &toks, k, in_hdr)
+                {
                     inouts.extend(names);
+                    k = next_k;
+                    continue;
+                }
+                if w == "output"
+                    && let Some((_, names, next_k)) =
+                        parse_dir_port_decl(src, &toks, k, "output", in_hdr)
+                {
+                    outputs.extend(names);
                     k = next_k;
                     continue;
                 }
             }
             k += 1;
         }
-        if !inouts.is_empty() {
-            let ports = port_list
-                .map(|(po, pc)| extract_ordered_ports(src, &toks[po + 1..pc]))
-                .unwrap_or_default();
-            let entry = out.entry(mod_name).or_default();
-            entry.inouts.extend(inouts);
-            if entry.ports.is_empty() {
-                entry.ports = ports;
-            }
+        let ports = port_list
+            .map(|(po, pc)| extract_ordered_ports(src, &toks[po + 1..pc]))
+            .unwrap_or_default();
+        let entry = out.entry(mod_name).or_default();
+        entry.inouts.extend(inouts);
+        entry.outputs.extend(outputs);
+        if entry.ports.is_empty() {
+            entry.ports = ports;
         }
         i = (mod_end + 1).min(toks.len());
     }
@@ -723,7 +745,11 @@ pub fn rewrite_inout_source_with_children(
     } else {
         ModuleInoutMap::new()
     };
-    if local_map.is_empty() && child_module_inouts.is_empty() {
+    let has_local_inouts = local_map.values().any(|info| !info.inouts.is_empty());
+    let has_child_inouts = child_module_inouts
+        .values()
+        .any(|info| !info.inouts.is_empty());
+    if !has_local_inouts && !has_child_inouts {
         return Ok(None);
     }
 
@@ -1074,9 +1100,12 @@ fn rewrite_module_tokens(
                                 lower_tristate_rhs(src, &item[eq_idx + 1..], inout_ports)
                             {
                                 let slice_str = if eq_idx > 1 {
-                                    &src[item[1].start..item[eq_idx - 1].end]
+                                    rewrite_expr_idents(
+                                        &src[item[1].start..item[eq_idx - 1].end],
+                                        inout_ports,
+                                    )
                                 } else {
-                                    ""
+                                    String::new()
                                 };
                                 let repl = format!(
                                     "assign {lhs_name}{OUT_SUFFIX}{slice_str} = {data_s}; assign {lhs_name}{OE_SUFFIX}{slice_str} = {oe_s};"
@@ -1121,11 +1150,12 @@ fn rewrite_module_tokens(
             }
         }
 
-        // 3. Instantiation of a known child module with `inout` ports:
+        // 3. Instantiation of a known child module (either the child has `inout` ports
+        //    or this parent has `inout` ports that may bind via `.name`/`.*`):
         //    `<child_mod> [#(...)] <inst1> [range] ( ... ) [, <inst2> ( ... )]* ;`
         if t.kind == TokKind::Ident
             && let Some(child_info) = child_module_inouts.get(tok_text(src, t))
-            && !child_info.inouts.is_empty()
+            && (!child_info.inouts.is_empty() || !inout_ports.is_empty())
         {
             let child_mod = tok_text(src, t);
             let mut k = i + 1;
@@ -1294,6 +1324,11 @@ fn rewrite_instance_ports(
                     ));
                 }
                 if parent_inouts.contains(cp) {
+                    if child_info.outputs.contains(cp) {
+                        return Err(format!(
+                            "implicit named connection `.{cp}` connects output port of `{child_mod}` to parent inout port `{cp}`"
+                        ));
+                    }
                     edits.push((
                         item[0].start,
                         item[1].end,
@@ -1302,19 +1337,24 @@ fn rewrite_instance_ports(
                 }
                 continue;
             }
-            // Wildcard `.*`: explicitly bind any non-inout child port whose name
-            // matches a split parent `inout` port to `<name>__siloom_in`.
+            // Wildcard `.*`: explicitly bind any non-inout child input port whose name
+            // matches a split parent `inout` port to `<name>__siloom_in`, and reject
+            // child output ports implicitly driving a parent `inout` port.
             if item.len() == 2 && item[1].kind == TokKind::Symbol(b'*') {
-                let extra: Vec<String> = child_info
-                    .ports
-                    .iter()
-                    .filter(|cp| {
-                        !child_info.inouts.contains(*cp)
-                            && parent_inouts.contains(*cp)
-                            && !explicit_named.contains(cp.as_str())
-                    })
-                    .map(|cp| format!(".{cp}({cp}{IN_SUFFIX})"))
-                    .collect();
+                let mut extra = Vec::new();
+                for cp in &child_info.ports {
+                    if !child_info.inouts.contains(cp)
+                        && parent_inouts.contains(cp)
+                        && !explicit_named.contains(cp.as_str())
+                    {
+                        if child_info.outputs.contains(cp) {
+                            return Err(format!(
+                                "wildcard `.*` connects output port `{cp}` of `{child_mod}` to parent inout port `{cp}`"
+                            ));
+                        }
+                        extra.push(format!(".{cp}({cp}{IN_SUFFIX})"));
+                    }
+                }
                 if !extra.is_empty() {
                     edits.push((
                         item[0].start,
@@ -1454,7 +1494,7 @@ module automatic multi (
 endmodule
 "#;
         let map = collect_module_inout_ports(src);
-        assert!(!map.contains_key("only_task"));
+        assert!(map["only_task"].inouts.is_empty());
         assert!(map["multi"].inouts.contains("a"));
         assert!(map["multi"].inouts.contains("b"));
 
@@ -1820,6 +1860,89 @@ endmodule
         assert!(
             out.contains("end : x\n        return x__siloom_in;"),
             "closing block label `end : x` was wrongly rewritten:\n{out}"
+        );
+    }
+
+    #[test]
+    fn round5_edge_cases_ordinary_child_implicit_output_selector_and_multiline_z() {
+        // 1. Ordinary child (no inouts) in a separate file instantiated via `.x` and `.*`.
+        let child_in = r#"
+module sink (input wire x, output wire y);
+    assign y = x;
+endmodule
+"#;
+        let parent_src = r#"
+module top (inout wire x, input wire oe, input wire d, output wire y0, output wire y1);
+    sink u0 (.x, .y(y0));
+    sink u1 (.*, .y(y1));
+    assign x = oe ? 1'b
+        ? : d;
+endmodule
+"#;
+        let mut child_map = collect_module_inout_ports(child_in);
+        for (m, info) in collect_module_inout_ports(parent_src) {
+            let e = child_map.entry(m).or_default();
+            e.inouts.extend(info.inouts);
+            e.outputs.extend(info.outputs);
+            if e.ports.is_empty() {
+                e.ports = info.ports;
+            }
+        }
+        let out = rewrite_inout_source_with_children(parent_src, &child_map)
+            .expect("ordinary child + multiline Z should succeed")
+            .expect("should rewrite");
+        assert!(
+            out.contains("sink u0 (.x(x__siloom_in), .y(y0));"),
+            "ordinary child `.x` not rewritten:\n{out}"
+        );
+        assert!(
+            out.contains("sink u1 (.x(x__siloom_in), .*, .y(y1));"),
+            "ordinary child `.*` not expanded:\n{out}"
+        );
+        assert!(
+            out.contains("assign x__siloom_out = d; assign x__siloom_oe = (oe) ? '0 : '1;"),
+            "multiline `1'b\\n?` Z literal failed:\n{out}"
+        );
+
+        // 2. Child output implicitly connected to parent inout via `.x` or `.*` must fail.
+        let child_out_dot = r#"
+module drv (output wire x);
+    assign x = 1'b1;
+endmodule
+module top (inout wire x);
+    drv u0 (.x);
+endmodule
+"#;
+        assert!(
+            rewrite_inout_source(child_out_dot).is_err(),
+            "implicit `.x` connecting child output to parent inout must fail"
+        );
+        let child_out_star = r#"
+module drv (output wire x);
+    assign x = 1'b1;
+endmodule
+module top (inout wire x);
+    drv u0 (.*);
+endmodule
+"#;
+        assert!(
+            rewrite_inout_source(child_out_star).is_err(),
+            "wildcard `.*` connecting child output to parent inout must fail"
+        );
+
+        // 3. Selector read on split tri-state lvalue (`assign p[idx] = ...`).
+        let sel_src = r#"
+module top (inout wire [1:0] p, inout wire idx, input wire oe, input wire d);
+    assign p[idx] = oe ? d : 1'bz;
+    assign idx = 1'b0 ? 1'b0 : 1'bz;
+endmodule
+"#;
+        let sel_out = rewrite_inout_source(sel_src)
+            .expect("tri-state lvalue selector should succeed")
+            .expect("should rewrite");
+        assert!(
+            sel_out.contains("assign p__siloom_out[idx__siloom_in] = d; assign p__siloom_oe[idx__siloom_in] = (oe) ? '1 : '0;"),
+            "tri-state lvalue selector not rewritten:\n{sel_out}"
         );
     }
 }
