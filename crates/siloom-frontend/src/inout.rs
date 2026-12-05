@@ -511,6 +511,52 @@ fn parse_dir_port_decl(
     Some((range, names, i))
 }
 
+/// Collect port names declared by an `output ...` declaration (supporting any
+/// SystemVerilog built-in or user-defined type such as `output bit x` or
+/// `output my_t x, y`).
+fn parse_output_port_names(
+    src: &str,
+    toks: &[Tok],
+    pos: usize,
+    in_port_header: bool,
+) -> Option<(Vec<String>, usize)> {
+    if toks.get(pos)?.kind != TokKind::Ident || tok_text(src, toks[pos]) != "output" {
+        return None;
+    }
+    let mut end = pos + 1;
+    let mut depth = 0usize;
+    while end < toks.len() {
+        match toks[end].kind {
+            TokKind::Symbol(b'(' | b'[' | b'{') => depth += 1,
+            TokKind::Symbol(b')' | b']' | b'}') => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            TokKind::Symbol(b';') if depth == 0 => break,
+            TokKind::Symbol(b',') if depth == 0 && in_port_header => {
+                if let Some(&next) = toks.get(end + 1)
+                    && next.kind == TokKind::Ident
+                    && matches!(tok_text(src, next), "input" | "output" | "inout" | "ref")
+                {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        end += 1;
+    }
+    if end <= pos + 1 {
+        return None;
+    }
+    let names = extract_ordered_ports(src, &toks[pos + 1..end]);
+    if names.is_empty() {
+        return None;
+    }
+    Some((names, end))
+}
+
 fn parse_inout_decl(
     src: &str,
     toks: &[Tok],
@@ -568,8 +614,7 @@ pub fn collect_module_inout_ports(src: &str) -> ModuleInoutMap {
                     continue;
                 }
                 if w == "output"
-                    && let Some((_, names, next_k)) =
-                        parse_dir_port_decl(src, &toks, k, "output", in_hdr)
+                    && let Some((names, next_k)) = parse_output_port_names(src, &toks, k, in_hdr)
                 {
                     outputs.extend(names);
                     k = next_k;
@@ -985,6 +1030,30 @@ fn rewrite_subprogram(
     }
 }
 
+/// Check whether an lvalue expression (outside `[...]` index selectors and `.member`
+/// accesses) directly targets any port in `inout_ports`, returning the first match.
+fn lvalue_targets_inout<'a>(
+    src: &'a str,
+    lhs: &[Tok],
+    inout_ports: &BTreeSet<String>,
+) -> Option<&'a str> {
+    let mut br_depth = 0usize;
+    for (rel, &lt) in lhs.iter().enumerate() {
+        match lt.kind {
+            TokKind::Symbol(b'[') => br_depth += 1,
+            TokKind::Symbol(b']') => br_depth = br_depth.saturating_sub(1),
+            TokKind::Ident if br_depth == 0 => {
+                let prev_dot = rel > 0 && lhs[rel - 1].kind == TokKind::Symbol(b'.');
+                if !prev_dot && inout_ports.contains(tok_text(src, lt)) {
+                    return Some(tok_text(src, lt));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Find the top-level `=` (not `==`, `!=`, `<=`, `>=`) in an assignment item.
 fn find_top_level_assign_eq(item: &[Tok]) -> Option<usize> {
     let mut d = 0usize;
@@ -1125,26 +1194,13 @@ fn rewrite_module_tokens(
                 // (e.g. concatenated lvalue `assign {p, y} = ...;` or multi-item `assign y = a, p = b;`),
                 // while allowing inout reads inside index expressions like `assign y[p] = a;`.
                 for item in &items {
-                    if let Some(eq_idx) = find_top_level_assign_eq(item) {
-                        let lhs = &item[..eq_idx];
-                        let mut br_depth = 0usize;
-                        for (rel, &lt) in lhs.iter().enumerate() {
-                            match lt.kind {
-                                TokKind::Symbol(b'[') => br_depth += 1,
-                                TokKind::Symbol(b']') => br_depth = br_depth.saturating_sub(1),
-                                TokKind::Ident if br_depth == 0 => {
-                                    let prev_dot =
-                                        rel > 0 && lhs[rel - 1].kind == TokKind::Symbol(b'.');
-                                    if !prev_dot && inout_ports.contains(tok_text(src, lt)) {
-                                        return Err(format!(
-                                            "unsupported continuous assignment targeting inout port `{}`",
-                                            tok_text(src, lt)
-                                        ));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
+                    if let Some(eq_idx) = find_top_level_assign_eq(item)
+                        && let Some(target) =
+                            lvalue_targets_inout(src, &item[..eq_idx], inout_ports)
+                    {
+                        return Err(format!(
+                            "unsupported continuous assignment targeting inout port `{target}`"
+                        ));
                     }
                 }
             }
@@ -1294,6 +1350,13 @@ fn rewrite_instance_ports(
                     edits.push((item[0].start, item[after_arg - 1].end, repl));
                     continue;
                 }
+                if child_info.outputs.contains(cp)
+                    && let Some(target) = lvalue_targets_inout(src, arg_toks, parent_inouts)
+                {
+                    return Err(format!(
+                        "named connection `.{cp}(...)` connects output port of `{child_mod}` to parent inout port `{target}`"
+                    ));
+                }
                 for (rel_idx, &at) in arg_toks.iter().enumerate() {
                     let prev_dot =
                         rel_idx > 0 && arg_toks[rel_idx - 1].kind == TokKind::Symbol(b'.');
@@ -1379,6 +1442,15 @@ fn rewrite_instance_ports(
             }
             return Err(format!(
                 "positional connection #{arg_idx} to inout port `{cp}` of `{child_mod}` must connect to a parent inout port"
+            ));
+        }
+
+        if let Some(cp) = child_info.ports.get(arg_idx)
+            && child_info.outputs.contains(cp)
+            && let Some(target) = lvalue_targets_inout(src, item, parent_inouts)
+        {
+            return Err(format!(
+                "positional connection #{arg_idx} connects output port `{cp}` of `{child_mod}` to parent inout port `{target}`"
             ));
         }
 
@@ -1943,6 +2015,31 @@ endmodule
         assert!(
             sel_out.contains("assign p__siloom_out[idx__siloom_in] = d; assign p__siloom_oe[idx__siloom_in] = (oe) ? '1 : '0;"),
             "tri-state lvalue selector not rewritten:\n{sel_out}"
+        );
+    }
+
+    #[test]
+    fn round6_edge_cases_output_bit_explicit_and_positional_child_output_and_index_read() {
+        // 1. `output bit x` must be recorded in `outputs` and rejected for `.x`, `.*`, `.x(x)`, `(x)`.
+        let drv = "module drv (output bit x); assign x = 1'b1; endmodule\n";
+        for inst in ["drv u (.x);", "drv u (.*);", "drv u (.x(x));", "drv u (x);"] {
+            let src = format!("{drv}module top (inout wire x);\n    {inst}\nendmodule\n");
+            assert!(
+                rewrite_inout_source(&src).is_err(),
+                "child output connection `{inst}` to parent inout must fail"
+            );
+        }
+
+        // 2. Selector read `.x(bus[idx])` on a child output is NOT driving `idx` and must succeed.
+        let ok_src = format!(
+            "{drv}module top (inout wire idx, output wire [1:0] bus);\n    drv u (.x(bus[idx]));\n    assign idx = 1'b0 ? 1'b0 : 1'bz;\nendmodule\n"
+        );
+        let out = rewrite_inout_source(&ok_src)
+            .expect("selector read on child output should succeed")
+            .expect("should rewrite");
+        assert!(
+            out.contains("drv u (.x(bus[idx__siloom_in]));"),
+            "selector read inside child output port was not rewritten:\n{out}"
         );
     }
 }
