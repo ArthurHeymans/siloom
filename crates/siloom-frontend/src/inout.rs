@@ -118,14 +118,48 @@ fn tokenize(src: &str) -> Vec<Tok> {
             let start = i;
             i += 1;
             let mut saw_quote = b == b'\'';
+            let mut base: Option<u8> = None;
+            let mut saw_digit_after_base = false;
             while i < len {
                 let c = bytes[i];
+                if saw_quote && base.is_none() {
+                    if matches!(c, b's' | b'S') {
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(c, b'b' | b'B' | b'o' | b'O' | b'd' | b'D' | b'h' | b'H') {
+                        base = Some(c.to_ascii_lowercase());
+                        i += 1;
+                        // SystemVerilog permits whitespace between base and digits (e.g. `1'b ?`, `1'b z`).
+                        let mut ws = i;
+                        while ws < len && matches!(bytes[ws], b' ' | b'\t') {
+                            ws += 1;
+                        }
+                        if ws > i && ws < len && matches!(bytes[ws], b'?' | b'z' | b'Z') {
+                            let mut j = ws + 1;
+                            while j < len && matches!(bytes[j], b'?' | b'z' | b'Z' | b'_') {
+                                j += 1;
+                            }
+                            let followed_by_delim = j >= len
+                                || bytes[j].is_ascii_whitespace()
+                                || matches!(bytes[j], b':' | b';' | b')' | b',' | b'}' | b']');
+                            if followed_by_delim {
+                                i = j;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 if c.is_ascii_alphanumeric() || c == b'_' {
+                    if base.is_some() && c != b'_' {
+                        saw_digit_after_base = true;
+                    }
                     i += 1;
                 } else if c == b'\'' {
                     saw_quote = true;
                     i += 1;
-                } else if c == b'?' && saw_quote {
+                } else if c == b'?' && saw_quote && (base != Some(b'd') || !saw_digit_after_base) {
                     // Consume `?` as a Verilog based-literal wildcard/Z digit (e.g. `1'b?`, `4'b10??`)
                     // only when followed (after any run of `?`/`_`) by a token delimiter, never when
                     // it is the ternary conditional operator in compact expressions like `1'b1?a:1'bz`.
@@ -829,6 +863,13 @@ fn rewrite_subprogram(
                     scopes.pop();
                 }
                 k += 1;
+                // Skip optional closing block label `: label`.
+                if k + 1 < body_end
+                    && sub_toks[k].kind == TokKind::Symbol(b':')
+                    && sub_toks[k + 1].kind == TokKind::Ident
+                {
+                    k += 2;
+                }
                 continue;
             }
             if matches!(
@@ -918,6 +959,29 @@ fn rewrite_subprogram(
     }
 }
 
+/// Find the top-level `=` (not `==`, `!=`, `<=`, `>=`) in an assignment item.
+fn find_top_level_assign_eq(item: &[Tok]) -> Option<usize> {
+    let mut d = 0usize;
+    item.iter().enumerate().find_map(|(k, tk)| {
+        match tk.kind {
+            TokKind::Symbol(b'(' | b'[' | b'{') => d += 1,
+            TokKind::Symbol(b')' | b']' | b'}') => d = d.saturating_sub(1),
+            TokKind::Symbol(b'=')
+                if d == 0
+                    && !matches!(item.get(k + 1).map(|x| x.kind), Some(TokKind::Symbol(b'=')))
+                    && !matches!(
+                        item.get(k.saturating_sub(1)).map(|x| x.kind),
+                        Some(TokKind::Symbol(b'!' | b'<' | b'>' | b'='))
+                    ) =>
+            {
+                return Some(k);
+            }
+            _ => {}
+        }
+        None
+    })
+}
+
 fn rewrite_module_tokens(
     src: &str,
     toks: &[Tok],
@@ -989,29 +1053,7 @@ fn rewrite_module_tokens(
                 // Single-item tri-state assignment `assign <P>[slice] = <tristate_rhs>;`
                 if items.len() == 1 {
                     let item = items[0];
-                    let mut d = 0usize;
-                    let eq_rel = item.iter().enumerate().find_map(|(k, tk)| {
-                        match tk.kind {
-                            TokKind::Symbol(b'(' | b'[' | b'{') => d += 1,
-                            TokKind::Symbol(b')' | b']' | b'}') => d = d.saturating_sub(1),
-                            TokKind::Symbol(b'=')
-                                if d == 0
-                                    && !matches!(
-                                        item.get(k + 1).map(|x| x.kind),
-                                        Some(TokKind::Symbol(b'='))
-                                    )
-                                    && !matches!(
-                                        item.get(k.saturating_sub(1)).map(|x| x.kind),
-                                        Some(TokKind::Symbol(b'!' | b'<' | b'>' | b'='))
-                                    ) =>
-                            {
-                                return Some(k);
-                            }
-                            _ => {}
-                        }
-                        None
-                    });
-                    if let Some(eq_idx) = eq_rel
+                    if let Some(eq_idx) = find_top_level_assign_eq(item)
                         && let Some(&lhs_tok) = item.first()
                         && lhs_tok.kind == TokKind::Ident
                         && inout_ports.contains(tok_text(src, lhs_tok))
@@ -1050,43 +1092,28 @@ fn rewrite_module_tokens(
                     }
                 }
 
-                // Reject any other continuous assignment whose LHS targets an inout port
-                // (e.g. concatenated lvalue `assign {p, y} = ...;` or multi-item `assign y = a, p = b;`).
+                // Reject any other continuous assignment whose lvalue targets an inout port
+                // (e.g. concatenated lvalue `assign {p, y} = ...;` or multi-item `assign y = a, p = b;`),
+                // while allowing inout reads inside index expressions like `assign y[p] = a;`.
                 for item in &items {
-                    let mut d = 0usize;
-                    let eq_rel = item.iter().enumerate().find_map(|(k, tk)| {
-                        match tk.kind {
-                            TokKind::Symbol(b'(' | b'[' | b'{') => d += 1,
-                            TokKind::Symbol(b')' | b']' | b'}') => d = d.saturating_sub(1),
-                            TokKind::Symbol(b'=')
-                                if d == 0
-                                    && !matches!(
-                                        item.get(k + 1).map(|x| x.kind),
-                                        Some(TokKind::Symbol(b'='))
-                                    )
-                                    && !matches!(
-                                        item.get(k.saturating_sub(1)).map(|x| x.kind),
-                                        Some(TokKind::Symbol(b'!' | b'<' | b'>' | b'='))
-                                    ) =>
-                            {
-                                return Some(k);
-                            }
-                            _ => {}
-                        }
-                        None
-                    });
-                    if let Some(eq_idx) = eq_rel {
+                    if let Some(eq_idx) = find_top_level_assign_eq(item) {
                         let lhs = &item[..eq_idx];
+                        let mut br_depth = 0usize;
                         for (rel, &lt) in lhs.iter().enumerate() {
-                            let prev_dot = rel > 0 && lhs[rel - 1].kind == TokKind::Symbol(b'.');
-                            if !prev_dot
-                                && lt.kind == TokKind::Ident
-                                && inout_ports.contains(tok_text(src, lt))
-                            {
-                                return Err(format!(
-                                    "unsupported continuous assignment targeting inout port `{}`",
-                                    tok_text(src, lt)
-                                ));
+                            match lt.kind {
+                                TokKind::Symbol(b'[') => br_depth += 1,
+                                TokKind::Symbol(b']') => br_depth = br_depth.saturating_sub(1),
+                                TokKind::Ident if br_depth == 0 => {
+                                    let prev_dot =
+                                        rel > 0 && lhs[rel - 1].kind == TokKind::Symbol(b'.');
+                                    if !prev_dot && inout_ports.contains(tok_text(src, lt)) {
+                                        return Err(format!(
+                                            "unsupported continuous assignment targeting inout port `{}`",
+                                            tok_text(src, lt)
+                                        ));
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1192,7 +1219,24 @@ fn rewrite_instance_ports(
     child_info: &ModuleInoutInfo,
     edits: &mut Vec<(usize, usize, String)>,
 ) -> Result<(), String> {
-    for (arg_idx, item) in split_top_level_commas(toks).into_iter().enumerate() {
+    let items = split_top_level_commas(toks);
+    // Track explicitly named child ports so `.*` only expands unbound non-inout ports
+    // whose same-named parent signal is a split `inout`.
+    let explicit_named: BTreeSet<&str> = items
+        .iter()
+        .filter_map(|item| {
+            if item.len() >= 2
+                && item[0].kind == TokKind::Symbol(b'.')
+                && item[1].kind == TokKind::Ident
+            {
+                Some(tok_text(src, item[1]))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for (arg_idx, item) in items.into_iter().enumerate() {
         if item.is_empty() {
             if let Some(cp) = child_info.ports.get(arg_idx)
                 && child_info.inouts.contains(cp)
@@ -1236,7 +1280,7 @@ fn rewrite_instance_ports(
                 }
                 continue;
             }
-            // Implicit named `.name` (SystemVerilog 23.3.2.3): expand if targeting a child inout.
+            // Implicit named `.name` (SystemVerilog 23.3.2.3).
             if item.len() == 2 && item[1].kind == TokKind::Ident {
                 let cp = tok_text(src, item[1]);
                 if child_info.inouts.contains(cp) {
@@ -1249,8 +1293,36 @@ fn rewrite_instance_ports(
                         "implicit named connection `.{cp}` to inout port of `{child_mod}` requires a matching parent inout port"
                     ));
                 }
+                if parent_inouts.contains(cp) {
+                    edits.push((
+                        item[0].start,
+                        item[1].end,
+                        format!(".{cp}({cp}{IN_SUFFIX})"),
+                    ));
+                }
+                continue;
             }
-            // `.*` or non-inout `.name`: pass through unchanged (never treat as positional).
+            // Wildcard `.*`: explicitly bind any non-inout child port whose name
+            // matches a split parent `inout` port to `<name>__siloom_in`.
+            if item.len() == 2 && item[1].kind == TokKind::Symbol(b'*') {
+                let extra: Vec<String> = child_info
+                    .ports
+                    .iter()
+                    .filter(|cp| {
+                        !child_info.inouts.contains(*cp)
+                            && parent_inouts.contains(*cp)
+                            && !explicit_named.contains(cp.as_str())
+                    })
+                    .map(|cp| format!(".{cp}({cp}{IN_SUFFIX})"))
+                    .collect();
+                if !extra.is_empty() {
+                    edits.push((
+                        item[0].start,
+                        item[1].end,
+                        format!("{}, .*", extra.join(", ")),
+                    ));
+                }
+            }
             continue;
         }
 
@@ -1693,6 +1765,61 @@ endmodule
         assert!(
             rewrite_inout_source(multi_assign).is_err(),
             "comma-chained continuous assign targeting inout must fail"
+        );
+    }
+
+    #[test]
+    fn round4_edge_cases_implicit_inout_input_selector_read_spaced_z_and_end_label() {
+        // 1. Implicit `.x` and `.*` when parent has `inout x` and child has `input x`.
+        let src = r#"
+module child (inout wire dq, input wire x);
+    assign dq = x ? 1'b1 : 1'bz;
+endmodule
+
+module top (
+    inout wire dq,
+    inout wire x,
+    input wire oe,
+    input wire d,
+    output wire [1:0] y
+);
+    child u0 (.dq, .x);
+    child u1 (.*);
+    assign y[x] = d;
+    assign x = oe ? 1'b ? : d;
+    function automatic logic f();
+        begin : x
+            logic x;
+            x = 1'b0;
+        end : x
+        return x;
+    endfunction
+endmodule
+"#;
+        let out = rewrite_inout_source(src)
+            .expect("round4 cases should succeed")
+            .expect("should rewrite");
+        assert!(
+            out.contains(
+                "child u0 (.dq__siloom_in, .dq__siloom_out, .dq__siloom_oe, .x(x__siloom_in));"
+            ),
+            "implicit .x for parent inout not rewritten:\n{out}"
+        );
+        assert!(
+            out.contains("child u1 (.x(x__siloom_in), .*);"),
+            "wildcard .* did not bind parent inout x:\n{out}"
+        );
+        assert!(
+            out.contains("assign y[x__siloom_in] = d;"),
+            "LHS index selector read should rewrite to x__siloom_in:\n{out}"
+        );
+        assert!(
+            out.contains("assign x__siloom_out = d; assign x__siloom_oe = (oe) ? '0 : '1;"),
+            "spaced Z digit `1'b ?` failed:\n{out}"
+        );
+        assert!(
+            out.contains("end : x\n        return x__siloom_in;"),
+            "closing block label `end : x` was wrongly rewritten:\n{out}"
         );
     }
 }

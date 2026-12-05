@@ -116,32 +116,33 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
                 } else {
                     mix_u64(&mut h, 0);
                 }
-                if p.dir == PortDir::Input {
+                if p.dir != PortDir::Output {
+                    for op in &cell.ports {
+                        if op.dir == PortDir::Output {
+                            let opname = netlist.interner.resolve(op.port);
+                            mix_u64(
+                                &mut h,
+                                u64::from(arch.is_comb_arc_on_endpoint(kind, pname, opname)),
+                            );
+                        }
+                    }
+                }
+                if is_io && p.dir == PortDir::Input {
                     for op in &cell.ports {
                         if op.dir != PortDir::Input {
                             let opname = netlist.interner.resolve(op.port);
-                            if op.dir == PortDir::Output {
-                                mix_u64(
-                                    &mut h,
-                                    u64::from(arch.is_comb_arc_on_endpoint(kind, pname, opname)),
-                                );
-                            }
-                            if is_io {
-                                let cd = arch.cell_delay(kind, pname, opname);
-                                mix_u64(
-                                    &mut h,
-                                    (u64::from(cd.min.0 as u32) << 32) | u64::from(cd.max.0 as u32),
-                                );
-                            }
+                            let cd = arch.cell_delay(kind, pname, opname);
+                            mix_u64(
+                                &mut h,
+                                (u64::from(cd.min.0 as u32) << 32) | u64::from(cd.max.0 as u32),
+                            );
                         }
                     }
-                    if is_io {
-                        let pkg_cd = arch.cell_delay(kind, pname, "PACKAGE_PIN");
-                        mix_u64(
-                            &mut h,
-                            (u64::from(pkg_cd.min.0 as u32) << 32) | u64::from(pkg_cd.max.0 as u32),
-                        );
-                    }
+                    let pkg_cd = arch.cell_delay(kind, pname, "PACKAGE_PIN");
+                    mix_u64(
+                        &mut h,
+                        (u64::from(pkg_cd.min.0 as u32) << 32) | u64::from(pkg_cd.max.0 as u32),
+                    );
                 }
             }
         }
