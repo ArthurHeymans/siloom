@@ -1391,7 +1391,7 @@ impl RelocCtx<'_, '_> {
                 continue;
             };
             let dist = ca.x.abs_diff(cb.x) + ca.y.abs_diff(cb.y);
-            if dist <= 3 {
+            if dist <= 16 {
                 let (lo, hi) = if ua < ub { (ua, ub) } else { (ub, ua) };
                 pairs.push((w, lo, hi));
             }

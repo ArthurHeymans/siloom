@@ -405,7 +405,7 @@ fn steering_excludes_globals_and_preserves_fractional_criticality() {
     }
     let ff = nl.add_cell("ff", "DFF");
     nl.connect(ff, "CLK", PortDir::Input, clock).unwrap();
-    for i in 0..64 {
+    for i in 0..256 {
         let lut = nl.add_cell(format!("lut{i}"), "LUT4");
         nl.connect(lut, "I0", PortDir::Input, fanout).unwrap();
         if i == 0 {

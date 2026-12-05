@@ -211,23 +211,6 @@ pub struct PhysicalPinSwapper {
     library: TechLibrary,
 }
 
-/// Mask of all cells belonging to any relative cluster (used by
-/// `collect_free_lut_pins` to keep multi-target router A* search compact).
-fn all_clustered_cells_mask(packed: &PackedDesign) -> Vec<bool> {
-    let mut mask = vec![false; packed.netlist.cells.len()];
-    for cl in &packed.clusters {
-        if let Some(slot) = mask.get_mut(cl.root.0 as usize) {
-            *slot = true;
-        }
-        for &(cid, _, _, _) in &cl.members {
-            if let Some(slot) = mask.get_mut(cid.0 as usize) {
-                *slot = true;
-            }
-        }
-    }
-    mask
-}
-
 /// Mask of cells whose LUT input pins (`I0..I3`) cannot be freely permuted
 /// according to [`Arch::cluster_lut_inputs_permutable`].
 fn clustered_cells_mask(arch: &dyn Arch, packed: &PackedDesign) -> Vec<bool> {
@@ -400,25 +383,50 @@ impl PhysicalPinSwapper {
                             net_ids[slot] = Some(ip.net);
                         }
                     }
-                    let (swaps, _) = plan_local_swaps(n, arrivals, delays, wires, net_ids);
+                    let has_port = INPUTS.map(|pin| {
+                        packed.netlist.cells[cid].ports.iter().any(|p| {
+                            p.dir == PortDir::Input
+                                && packed.netlist.interner.resolve(p.port) == pin
+                        })
+                    });
+                    let (swaps, _) =
+                        plan_local_swaps(n, arrivals, delays, wires, net_ids, has_port);
                     if !swaps.is_empty() {
                         let width = 1 << n;
                         let init_key = spec.init_param;
                         let mut table = gate.table;
                         let mut applied = 0usize;
                         for &(a, b) in &swaps {
-                            let (Some(pin_a), Some(pin_b)) = (
+                            match (
                                 InputPin::find(&packed.netlist, cid, INPUTS[a]),
                                 InputPin::find(&packed.netlist, cid, INPUTS[b]),
-                            ) else {
-                                continue;
-                            };
-                            if pin_a.net == pin_b.net {
-                                continue;
+                            ) {
+                                (Some(pin_a), Some(pin_b)) => {
+                                    if pin_a.net == pin_b.net {
+                                        continue;
+                                    }
+                                    table = swap_table(table, width, a, b);
+                                    swap_inputs(&mut packed.netlist, cid, pin_a, pin_b);
+                                    applied += 1;
+                                }
+                                (Some(pin_a), None) => {
+                                    let target_sym = packed.netlist.interner.intern(INPUTS[b]);
+                                    packed.netlist.cells[cid].ports[pin_a.slot].port = target_sym;
+                                    packed.netlist.nets[pin_a.net].users[pin_a.user].port =
+                                        target_sym;
+                                    table = swap_table(table, width, a, b);
+                                    applied += 1;
+                                }
+                                (None, Some(pin_b)) => {
+                                    let target_sym = packed.netlist.interner.intern(INPUTS[a]);
+                                    packed.netlist.cells[cid].ports[pin_b.slot].port = target_sym;
+                                    packed.netlist.nets[pin_b.net].users[pin_b.user].port =
+                                        target_sym;
+                                    table = swap_table(table, width, a, b);
+                                    applied += 1;
+                                }
+                                (None, None) => continue,
                             }
-                            table = swap_table(table, width, a, b);
-                            swap_inputs(&mut packed.netlist, cid, pin_a, pin_b);
-                            applied += 1;
                         }
                         if applied > 0 {
                             packed.netlist.cells[cid]
@@ -752,7 +760,13 @@ impl PhysicalPinSwapper {
                             !info.is_clock && info.users.len() <= MAX_SWAP_NET_FANOUT
                         })
                 });
-                let (swaps, gain_ps) = plan_local_swaps(n, arrivals, delays, wires, net_ids);
+                let has_port = INPUTS.map(|pin| {
+                    packed.netlist.cells[idx].ports.iter().any(|p| {
+                        p.dir == PortDir::Input && packed.netlist.interner.resolve(p.port) == pin
+                    })
+                });
+                let (swaps, gain_ps) =
+                    plan_local_swaps(n, arrivals, delays, wires, net_ids, has_port);
                 if swaps.is_empty() {
                     continue;
                 }
@@ -840,7 +854,7 @@ impl PhysicalPinSwapper {
         net_crit: &BTreeMap<NetId, u32>,
         full_perm_crit: u32,
     ) -> FreePinAlts {
-        let clustered = all_clustered_cells_mask(packed);
+        let clustered = clustered_cells_mask(arch, packed);
         let mut out = FreePinAlts::new();
         for cell in &packed.netlist.cells {
             let id = cell.id;
@@ -1079,6 +1093,7 @@ fn plan_local_swaps(
     delays: [i32; 4],
     wires: [Option<WireId>; 4],
     mut net_ids: [Option<NetId>; 4],
+    mut has_port: [bool; 4],
 ) -> (Vec<(usize, usize)>, i64) {
     let initial_sums = sorted_pin_sums(arrivals, delays, n);
     let mut current_sums = initial_sums;
@@ -1091,12 +1106,17 @@ fn plan_local_swaps(
                     || wires[a].is_none()
                     || wires[b].is_none()
                     || wires[a] == wires[b]
-                    || arrivals[a].is_none()
-                    || arrivals[b].is_none()
-                    || net_ids[a].is_none()
-                    || net_ids[b].is_none()
-                    || net_ids[a] == net_ids[b]
                 {
+                    continue;
+                }
+                let a_used = arrivals[a].is_some() && net_ids[a].is_some();
+                let b_used = arrivals[b].is_some() && net_ids[b].is_some();
+                let a_empty = !has_port[a] && arrivals[a].is_none() && net_ids[a].is_none();
+                let b_empty = !has_port[b] && arrivals[b].is_none() && net_ids[b].is_none();
+                let valid = (a_used && b_used && net_ids[a] != net_ids[b])
+                    || (a_used && b_empty)
+                    || (b_used && a_empty);
+                if !valid {
                     continue;
                 }
                 let mut trial = arrivals;
@@ -1114,6 +1134,7 @@ fn plan_local_swaps(
         };
         arrivals.swap(a, b);
         net_ids.swap(a, b);
+        has_port.swap(a, b);
         current_sums = next_sums;
         swaps.push((a, b));
     }
@@ -1149,20 +1170,38 @@ fn apply_candidate_swaps(
     let mut table = cand.table;
     let mut applied = 0;
     for &(a, b) in &cand.swaps {
-        let (Some(pin_a), Some(pin_b)) = (
+        match (
             InputPin::find(&packed.netlist, cand.cell_id, INPUTS[a]),
             InputPin::find(&packed.netlist, cand.cell_id, INPUTS[b]),
-        ) else {
-            continue;
-        };
-        if pin_a.net == pin_b.net {
-            continue;
+        ) {
+            (Some(pin_a), Some(pin_b)) => {
+                if pin_a.net == pin_b.net {
+                    continue;
+                }
+                table = swap_table(table, cand.width, a, b);
+                swap_inputs(&mut packed.netlist, cand.cell_id, pin_a, pin_b);
+                dirty_nets.insert(pin_a.net);
+                dirty_nets.insert(pin_b.net);
+                applied += 1;
+            }
+            (Some(pin_a), None) => {
+                let target_sym = packed.netlist.interner.intern(INPUTS[b]);
+                packed.netlist.cells[cand.cell_id].ports[pin_a.slot].port = target_sym;
+                packed.netlist.nets[pin_a.net].users[pin_a.user].port = target_sym;
+                table = swap_table(table, cand.width, a, b);
+                dirty_nets.insert(pin_a.net);
+                applied += 1;
+            }
+            (None, Some(pin_b)) => {
+                let target_sym = packed.netlist.interner.intern(INPUTS[a]);
+                packed.netlist.cells[cand.cell_id].ports[pin_b.slot].port = target_sym;
+                packed.netlist.nets[pin_b.net].users[pin_b.user].port = target_sym;
+                table = swap_table(table, cand.width, a, b);
+                dirty_nets.insert(pin_b.net);
+                applied += 1;
+            }
+            (None, None) => continue,
         }
-        table = swap_table(table, cand.width, a, b);
-        swap_inputs(&mut packed.netlist, cand.cell_id, pin_a, pin_b);
-        dirty_nets.insert(pin_a.net);
-        dirty_nets.insert(pin_b.net);
-        applied += 1;
     }
     if applied > 0 {
         let width = cand.width;

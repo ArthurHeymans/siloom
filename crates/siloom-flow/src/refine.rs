@@ -342,7 +342,7 @@ impl<'a> RefineSession<'a> {
 
     fn run_default_effort(&mut self) {
         const TIGHT_MARGIN_PIN_SWAP_PS: i32 = 600;
-        const TIGHT_MARGIN_TD_REFINE_PS: i32 = 250;
+        const TIGHT_MARGIN_TD_REFINE_PS: i32 = 400;
         const MAX_INCREMENTAL_DIRTY_NETS: usize = 2048;
 
         if primary_wns(&self.report) < 0
@@ -739,8 +739,12 @@ pub fn place_route_and_refine(
     let clock_periods = siloom_sta::resolve_clock_periods(arch, &best_packed.netlist, sdc);
 
     let t_place = Instant::now();
-    let num_seeds = if parallel && effort != Effort::Fast && best_packed.netlist.cells.len() >= 64 {
-        threads.min(4)
+    let num_seeds = if parallel && best_packed.netlist.cells.len() >= 64 {
+        if effort == Effort::Fast {
+            threads.min(2)
+        } else {
+            threads.min(4)
+        }
     } else {
         1
     };
@@ -907,7 +911,7 @@ pub fn place_route_and_refine(
             report: initial,
             initial_reg_fmax,
             initial_wns,
-            pin_swaps: 0,
+            pin_swaps: preroute_swaps,
             td_place: false,
             td_passes: 0,
             timings,

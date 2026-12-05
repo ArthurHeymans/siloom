@@ -56,7 +56,7 @@ pub fn maybe_phys_remap(
     let mut remapped_nl = orig_nl.clone();
     let changed = PhysicalLutRemapper::default()
         .with_library(lib.clone())
-        .with_threshold(850)
+        .with_threshold(900)
         .with_lut_delay_ps(stage_delay_ps)
         .remap_critical_cones(&mut remapped_nl, &outcome.report)?;
     if !changed {
@@ -92,16 +92,27 @@ pub fn maybe_phys_remap(
             return Ok(false);
         }
     };
-    let mut cand_outcome =
-        match place_route_and_refine(view, arch, cand_packed, lib.clone(), sdc, effort, threads) {
-            Ok(o) => o,
-            Err(err) => {
-                outcome
-                    .diagnostics
-                    .push(format!("phys-remap PnR failed ({err}); keeping baseline"));
-                return Ok(false);
-            }
-        };
+    let remap_effort = match effort {
+        Effort::High => Effort::Default,
+        _ => Effort::Fast,
+    };
+    let mut cand_outcome = match place_route_and_refine(
+        view,
+        arch,
+        cand_packed,
+        lib.clone(),
+        sdc,
+        remap_effort,
+        threads,
+    ) {
+        Ok(o) => o,
+        Err(err) => {
+            outcome
+                .diagnostics
+                .push(format!("phys-remap PnR failed ({err}); keeping baseline"));
+            return Ok(false);
+        }
+    };
     if let Err(err) = archcheck(view, arch, &cand_outcome.packed, &cand_outcome.pr) {
         outcome.diagnostics.push(format!(
             "phys-remap archcheck failed ({err}); keeping baseline"
