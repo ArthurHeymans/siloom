@@ -448,6 +448,21 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
 /// recovery (ABC `if`-style): nodes on non-critical paths may pick any cut whose
 /// arrival stays within the node's required time, dramatically reducing logic
 /// duplication without worsening the critical path delay.
+/// Depth multiple above which a PO is treated as a late/tight endpoint and
+/// pinned to its arrival-optimal time during area recovery so deeper unrelated
+/// clock domains cannot inflate it.
+const LATE_PO_DEPTH_FACTOR: i64 = 8;
+
+/// Compute per-PO required time for area recovery.
+#[inline]
+fn po_required_time(arrival: i64, delay: i64, max_po_arrival: i64) -> i64 {
+    if arrival >= LATE_PO_DEPTH_FACTOR * delay {
+        arrival
+    } else {
+        (arrival + delay).min(max_po_arrival)
+    }
+}
+
 fn recover_area(
     aig: &Aig,
     choices: &[Vec<Cut>],
@@ -517,8 +532,8 @@ fn recover_area(
         let mut required = vec![i64::MAX; choices.len()];
         for &lit in &aig.pos {
             let idx = lit.node_index();
-            let po_req = (arrivals[idx] + delay).min(max_po_arrival);
-            required[idx] = required[idx].min(po_req);
+            required[idx] =
+                required[idx].min(po_required_time(arrivals[idx], delay, max_po_arrival));
         }
         for i in (0..choices.len()).rev() {
             if (!roots[i] && refs[i] == 0) || choices[i].is_empty() {
@@ -608,8 +623,8 @@ fn recover_area(
         let mut required = vec![i64::MAX; choices.len()];
         for &lit in &aig.pos {
             let idx = lit.node_index();
-            let po_req = (arrivals[idx] + delay).min(max_po_arrival);
-            required[idx] = required[idx].min(po_req);
+            required[idx] =
+                required[idx].min(po_required_time(arrivals[idx], delay, max_po_arrival));
         }
         for i in (0..choices.len()).rev() {
             if !roots[i] && refs[i] == 0 {
