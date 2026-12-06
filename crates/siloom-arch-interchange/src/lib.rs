@@ -100,11 +100,23 @@ mod tests {
             MessageReader::from_unpacked(&[0, 0, 0]),
             Err(CapnpError::Truncated(_))
         ));
-        // Huge segment count.
+        // Huge segment count (above default limit and custom tight limit).
         let mut huge_segs = vec![0u8; 16];
-        huge_segs[0..4].copy_from_slice(&1000u32.to_le_bytes());
+        huge_segs[0..4].copy_from_slice(&(capnp_wire::DEFAULT_MAX_SEGMENTS as u32).to_le_bytes());
         assert!(matches!(
             MessageReader::from_unpacked(&huge_segs),
+            Err(CapnpError::InvalidFraming(_))
+        ));
+        let mut ten_segs = vec![0u8; 16];
+        ten_segs[0..4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(matches!(
+            MessageReader::from_unpacked_with_limits(
+                &ten_segs,
+                capnp_wire::CapnpLimits {
+                    max_segments: 4,
+                    max_total_words: 1024,
+                },
+            ),
             Err(CapnpError::InvalidFraming(_))
         ));
         // Truncated payload.
@@ -138,6 +150,45 @@ mod tests {
             msg.root_struct(),
             Err(CapnpError::OutOfBounds { .. })
         ));
+        // Exact-boundary parity between unpacked and packed readers (1 header word + 1 payload word = 2 words).
+        let packed_oob = capnp_wire::pack_stream(&oob).unwrap();
+        let exact = capnp_wire::CapnpLimits {
+            max_segments: 1,
+            max_total_words: 2,
+        };
+        let too_small = capnp_wire::CapnpLimits {
+            max_segments: 1,
+            max_total_words: 1,
+        };
+        assert!(MessageReader::from_unpacked_with_limits(&oob, exact).is_ok());
+        assert!(MessageReader::from_packed_with_limits(&packed_oob, exact).is_ok());
+        assert!(matches!(
+            MessageReader::from_unpacked_with_limits(&oob, too_small),
+            Err(CapnpError::InvalidFraming(_))
+        ));
+        assert!(matches!(
+            MessageReader::from_packed_with_limits(&packed_oob, too_small),
+            Err(CapnpError::InvalidFraming(_))
+        ));
+        // Trailing-data parity: a 2-word frame plus an extra trailing word is rejected
+        // by both unpacked and packed readers at the 2-word limit and at larger limits.
+        let mut oob_trailing = oob.clone();
+        oob_trailing.extend_from_slice(&0u64.to_le_bytes());
+        let packed_trailing = capnp_wire::pack_stream(&oob_trailing).unwrap();
+        let generous = capnp_wire::CapnpLimits {
+            max_segments: 1,
+            max_total_words: 8,
+        };
+        for lim in [exact, generous] {
+            assert!(matches!(
+                MessageReader::from_unpacked_with_limits(&oob_trailing, lim),
+                Err(CapnpError::InvalidFraming(_))
+            ));
+            assert!(matches!(
+                MessageReader::from_packed_with_limits(&packed_trailing, lim),
+                Err(CapnpError::InvalidFraming(_))
+            ));
+        }
     }
 
     #[test]

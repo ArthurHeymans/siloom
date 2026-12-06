@@ -121,6 +121,40 @@ impl Arch for InterchangeArch {
         }
     }
 
+    fn pin_clock_port(&self, cell_kind: &str, pin_name: &str) -> Option<&'static str> {
+        if !is_interchange_ram(cell_kind) {
+            return None;
+        }
+        if pin_name.starts_with("ADDRA")
+            || pin_name.starts_with("DOA")
+            || pin_name.starts_with("DOUTA")
+            || pin_name.starts_with("DOPA")
+            || pin_name.starts_with("DIA")
+            || pin_name.starts_with("DINA")
+            || pin_name.starts_with("DIPA")
+            || pin_name.starts_with("WEA")
+            || matches!(
+                pin_name,
+                "ENARDEN" | "REGCEAREGCE" | "RSTRAMARSTRAM" | "RSTREGARSTREG"
+            )
+        {
+            Some("CLKARDCLK")
+        } else if pin_name.starts_with("ADDRB")
+            || pin_name.starts_with("DOB")
+            || pin_name.starts_with("DOUTB")
+            || pin_name.starts_with("DOPB")
+            || pin_name.starts_with("DIB")
+            || pin_name.starts_with("DINB")
+            || pin_name.starts_with("DIPB")
+            || pin_name.starts_with("WEB")
+            || matches!(pin_name, "ENBWREN" | "REGCEB" | "RSTRAMB" | "RSTREGB")
+        {
+            Some("CLKBWRCLK")
+        } else {
+            None
+        }
+    }
+
     fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
         if is_interchange_bufg(cell_kind) || cell_kind == "IBUF" {
             Some(("I", "O"))

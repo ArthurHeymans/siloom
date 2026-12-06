@@ -86,6 +86,7 @@ pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
     // Synchronous Gowin BSRAM read outputs (`CLK -> DO`) are slower than `DFF.Q`.
     // (Async `RAM16SDP4` is excluded since its delay is `RAD -> DO`, not `CLK -> Q`.)
     lib.boundary_output_arrivals_ps = vec![
+        (siloom_synth::generic::GENERIC_SDP_RAM, 800),
         ("SDP", 800),
         ("SDPB", 800),
         ("SDPX9B", 800),
@@ -177,6 +178,28 @@ impl Arch for GowinArch {
                 | "TCLK"
                 | "ICLK"
         )
+    }
+
+    fn pin_clock_port(&self, _cell_kind: &str, pin_name: &str) -> Option<&'static str> {
+        if pin_name.starts_with("ADB")
+            || pin_name.starts_with("DIB")
+            || pin_name.starts_with("DOB")
+            || pin_name.starts_with("DO[")
+            || pin_name == "DO"
+            || pin_name.starts_with("BLKSELB")
+            || matches!(pin_name, "CEB" | "WREB" | "RESETB" | "OCE" | "OCEB")
+        {
+            Some("CLKB")
+        } else if pin_name.starts_with("ADA")
+            || pin_name.starts_with("DI")
+            || pin_name.starts_with("DOA")
+            || pin_name.starts_with("BLKSELA")
+            || matches!(pin_name, "CEA" | "WREA" | "RESETA" | "OCEA")
+        {
+            Some("CLKA")
+        } else {
+            None
+        }
     }
     fn is_comb_input_on_endpoint(&self, cell_kind: &str, port: &str) -> bool {
         cell_kind == "RAM16SDP4" && port.starts_with("RAD")

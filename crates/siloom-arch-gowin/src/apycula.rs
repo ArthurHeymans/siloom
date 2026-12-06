@@ -210,11 +210,11 @@ pub(crate) const WIDE_LUT_BELS: [WideLutBel; 8] = [
     wl("MUX2_LUT8", "MUX7", 29, "OF30", "OF3", "OF7", "SEL7"),
 ];
 
-struct ParsedTile {
-    bels: BTreeMap<String, BTreeMap<String, String>>,
-    iob_diff_true_lvds: BTreeMap<String, bool>,
-    pips: BTreeMap<String, Vec<String>>,
-    clock_pips: BTreeMap<String, Vec<String>>,
+pub(crate) struct ParsedTile {
+    pub(crate) bels: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) iob_diff_true_lvds: BTreeMap<String, bool>,
+    pub(crate) pips: BTreeMap<String, Vec<String>>,
+    pub(crate) clock_pips: BTreeMap<String, Vec<String>>,
 }
 
 /// Map an Apycula DSP BEL name (`MULT9X9{mac}{idx}`, `MULT18X18{mac}{idx}`,
@@ -265,18 +265,13 @@ impl GowinDevice {
         lzma_rs::xz_decompress(&mut Cursor::new(xz_bytes), &mut decompressed)
             .map_err(|e| db_err(format!("xz decompress failed: {e}")))?;
 
-        let mut cursor = Cursor::new(&decompressed);
-        let root = rmpv::decode::read_value(&mut cursor)
-            .map_err(|e| db_err(format!("msgpack decode failed: {e}")))?;
-        if cursor.position() as usize != decompressed.len() {
-            return Err(db_err(format!(
-                "trailing {} bytes after msgpack payload",
-                decompressed.len() - cursor.position() as usize
-            )));
-        }
+        let payload = crate::apycula_msgpack::decode_apycula_payload(&decompressed)?;
+        let tiles = payload.tiles;
+        let sections = payload.sections;
+        let root_get = |key: &str| -> Option<&Value> { sections.get(key) };
 
         // 1. Parse `grid`: Vec<Vec<i64>>
-        let grid_val = map_get(&root, "grid").ok_or_else(|| db_err("missing `grid`"))?;
+        let grid_val = root_get("grid").ok_or_else(|| db_err("missing `grid`"))?;
         let grid_rows = grid_val
             .as_array()
             .ok_or_else(|| db_err("`grid` is not an array"))?;
@@ -308,7 +303,7 @@ impl GowinDevice {
         // `tile_types["M"]` on families without distributed RAM (e.g. GW5AT-60B)
         // even when raw `RAM16` BEL portmaps remain in the tile records.
         let mut ssram_tile_types: FxHashSet<i64> = FxHashSet::default();
-        if let Some(tt_map) = map_get(&root, "tile_types")
+        if let Some(tt_map) = root_get("tile_types")
             && let Some(m_list) = map_get(tt_map, "M").and_then(|v| v.as_array())
         {
             for item in m_list {
@@ -319,7 +314,7 @@ impl GowinDevice {
         }
 
         // 2. Resolve `(pkg, variant, speed)` from `packages[part]`
-        let pkgs_val = map_get(&root, "packages").ok_or_else(|| db_err("missing `packages`"))?;
+        let pkgs_val = root_get("packages").ok_or_else(|| db_err("missing `packages`"))?;
         let part_entry = map_get(pkgs_val, part)
             .ok_or_else(|| db_err(format!("part `{part}` not found in {family_code} packages")))?;
         let part_tup = part_entry
@@ -340,7 +335,7 @@ impl GowinDevice {
         }
 
         // 3. Parse `pinout[variant][pkg]`
-        let pinout_val = map_get(&root, "pinout").ok_or_else(|| db_err("missing `pinout`"))?;
+        let pinout_val = root_get("pinout").ok_or_else(|| db_err("missing `pinout`"))?;
         let var_pinout = map_get(pinout_val, &variant)
             .ok_or_else(|| db_err(format!("variant `{variant}` missing in pinout")))?;
         let pkg_pinout = map_get(var_pinout, &pkg)
@@ -370,7 +365,7 @@ impl GowinDevice {
 
         // 4. Parse `corner_tiles_io` and `extra_func` (for disabled PLL tiles).
         let mut corner_tiles_io: FxHashMap<(usize, usize), String> = FxHashMap::default();
-        if let Some(ct_val) = map_get(&root, "corner_tiles_io")
+        if let Some(ct_val) = root_get("corner_tiles_io")
             && let Some(ct_map) = ct_val.as_map()
         {
             for (k, v) in ct_map {
@@ -401,7 +396,7 @@ impl GowinDevice {
             FxHashMap::default();
         let mut hclk_pips: FxHashMap<(usize, usize), BTreeMap<String, Vec<String>>> =
             FxHashMap::default();
-        if let Some(ef_map) = map_get(&root, "extra_func").and_then(Value::as_map) {
+        if let Some(ef_map) = root_get("extra_func").and_then(Value::as_map) {
             for (k, v) in ef_map {
                 let Some(coord) = k.as_array() else { continue };
                 if coord.len() != 2 {
@@ -539,7 +534,7 @@ impl GowinDevice {
 
         // 4b. Parse real silicon wire timing tables (`wire_delay` + `timing[speed]["wire"]`).
         let mut wire_class: FxHashMap<String, String> = FxHashMap::default();
-        if let Some(wd) = map_get(&root, "wire_delay").and_then(Value::as_map) {
+        if let Some(wd) = root_get("wire_delay").and_then(Value::as_map) {
             for (k, v) in wd {
                 if let (Some(w), Some(cls)) = (k.as_str(), v.as_str()) {
                     wire_class.insert(w.to_owned(), cls.to_owned());
@@ -559,8 +554,8 @@ impl GowinDevice {
             }
         };
         let mut class_delay: FxHashMap<String, DelayPair> = FxHashMap::default();
-        let sg_timing = map_get(&root, "timing")
-            .and_then(|t| map_get(t, &speed).or_else(|| map_get(t, "C6/I5")));
+        let sg_timing =
+            root_get("timing").and_then(|t| map_get(t, &speed).or_else(|| map_get(t, "C6/I5")));
         if let Some(sg) = sg_timing {
             for cat in ["wire", "glbsrc", "hclk"] {
                 if let Some(tbl) = map_get(sg, cat).and_then(Value::as_map) {
@@ -709,91 +704,11 @@ impl GowinDevice {
                 || src_w.starts_with("PCLK")
         };
 
-        // 5. Parse `tiles` (only bels.portmap, pips, clock_pips)
-        let tiles_val = map_get(&root, "tiles").ok_or_else(|| db_err("missing `tiles`"))?;
-        let mut tiles: FxHashMap<i64, ParsedTile> = FxHashMap::default();
-        for (tk, tv) in tiles_val
-            .as_map()
-            .ok_or_else(|| db_err("`tiles` is not a map"))?
-        {
-            let ttyp = as_i64(tk, "tile type id")?;
-            let mut bels_map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-            let mut iob_diff_true_lvds: BTreeMap<String, bool> = BTreeMap::new();
-            if let Some(bels_v) = map_get(tv, "bels").and_then(Value::as_map) {
-                for (bk, bv) in bels_v {
-                    let bname = as_str(bk, "bel name")?.to_owned();
-                    let is_diff = map_get(bv, "is_diff")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let simplified_iob = map_get(bv, "simplified_iob")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let is_true_lvds = map_get(bv, "is_true_lvds")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if is_diff && !simplified_iob {
-                        iob_diff_true_lvds.insert(bname.clone(), is_true_lvds);
-                    }
-                    let mut portmap = BTreeMap::new();
-                    if let Some(pm) = map_get(bv, "portmap").and_then(Value::as_map) {
-                        for (pk, pv) in pm {
-                            let Some(pn) = pk.as_str() else {
-                                continue;
-                            };
-                            if let Some(wn) = pv.as_str() {
-                                portmap.insert(pn.to_owned(), wn.to_owned());
-                            } else if let Some(arr) = pv.as_array() {
-                                for (i, elem) in arr.iter().enumerate() {
-                                    if let Some(wn) = elem.as_str() {
-                                        portmap.insert(format!("{pn}{i}"), wn.to_owned());
-                                    } else if let Some(inner) = elem.as_array() {
-                                        for (j, sub) in inner.iter().enumerate() {
-                                            if let Some(wn) = sub.as_str() {
-                                                portmap
-                                                    .insert(format!("{pn}{i}_{j}"), wn.to_owned());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    bels_map.insert(bname, portmap);
-                }
-            }
-            let parse_pip_map = |field: &str| -> Result<BTreeMap<String, Vec<String>>, GowinError> {
-                let mut out = BTreeMap::new();
-                if let Some(pm) = map_get(tv, field).and_then(Value::as_map) {
-                    for (dk, dv) in pm {
-                        let dst = as_str(dk, "pip dst")?.to_owned();
-                        let mut srcs = Vec::new();
-                        if let Some(sm) = dv.as_map() {
-                            for (sk, _) in sm {
-                                srcs.push(as_str(sk, "pip src")?.to_owned());
-                            }
-                        }
-                        srcs.sort();
-                        out.insert(dst, srcs);
-                    }
-                }
-                Ok(out)
-            };
-            let pips = parse_pip_map("pips")?;
-            let clock_pips = parse_pip_map("clock_pips")?;
-            tiles.insert(
-                ttyp,
-                ParsedTile {
-                    bels: bels_map,
-                    iob_diff_true_lvds,
-                    pips,
-                    clock_pips,
-                },
-            );
-        }
+        // 5. `tiles` were already streamed selectively by `decode_apycula_payload`.
 
         // 6. Build canonical node equivalence classes from `nodes` + `wire2global`
         let mut uf = UnionFind::new();
-        if let Some(nodes_val) = map_get(&root, "nodes").and_then(Value::as_map) {
+        if let Some(nodes_val) = root_get("nodes").and_then(Value::as_map) {
             for (_nname, nval) in nodes_val {
                 let Some(ntup) = nval.as_array() else {
                     continue;
@@ -1350,7 +1265,7 @@ impl GowinDevice {
         }
 
         let mut dqs_groups: BTreeMap<u32, TileCoord> = BTreeMap::new();
-        if let Some(dg_map) = map_get(&root, "dqs_groups").and_then(Value::as_map) {
+        if let Some(dg_map) = root_get("dqs_groups").and_then(Value::as_map) {
             for (k, v) in dg_map {
                 if let (Some(gid), Some(rc)) = (k.as_u64(), v.as_array())
                     && rc.len() == 2
@@ -1367,7 +1282,7 @@ impl GowinDevice {
             }
         }
         let mut dqs_pads: FxHashMap<BelId, (u32, bool)> = FxHashMap::default();
-        if let Some(dp_map) = map_get(&root, "dqs_pads").and_then(Value::as_map) {
+        if let Some(dp_map) = root_get("dqs_pads").and_then(Value::as_map) {
             for (k, v) in dp_map {
                 if let (Some(loc), Some(arr)) = (k.as_str(), v.as_array())
                     && arr.len() == 2
@@ -1382,7 +1297,7 @@ impl GowinDevice {
             std::collections::BTreeSet::new();
         // Apycula stores `bottom_io` as a 3-tuple `(wire0, wire1, [(mode0_0, mode0_1), ...])`
         // (e.g. `('D6', 'C6', [('VSS', 'VSS'), ('VCC', 'VSS')])` on GW1N-9C, or `('', '', [])` on GW2A).
-        if let Some(bio_arr) = map_get(&root, "bottom_io").and_then(Value::as_array)
+        if let Some(bio_arr) = root_get("bottom_io").and_then(Value::as_array)
             && bio_arr.len() == 3
             && bio_arr[0].as_str().is_some_and(|s| !s.is_empty())
             && rows > 0

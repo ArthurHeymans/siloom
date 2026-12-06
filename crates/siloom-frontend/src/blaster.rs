@@ -1099,7 +1099,7 @@ impl<'a> Blaster<'a> {
                                 self.rem_mult18x18 = self.rem_mult18x18.saturating_sub(1);
                             }
                         }
-                        Some(("MULT9X9", 9usize, 18usize))
+                        Some((9usize, 18usize))
                     } else if self.rem_mult18x18 > 0 {
                         if self.rem_mult18x18 != usize::MAX {
                             self.rem_mult18x18 -= 1;
@@ -1107,31 +1107,21 @@ impl<'a> Blaster<'a> {
                                 self.rem_mult9x9 = self.rem_mult9x9.saturating_sub(2);
                             }
                         }
-                        Some(("MULT18X18", 18usize, 36usize))
+                        Some((18usize, 36usize))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                if let Some((kind, in_w, out_w)) = dsp_choice {
+                if let Some((in_w, out_w)) = dsp_choice {
                     let cname = self.fresh_name("dsp_mul");
-                    let cid = self.nl.add_cell(cname, kind);
+                    let cid = self.nl.add_cell(cname, siloom_synth::generic::GENERIC_MUL);
                     {
                         let params = &mut self.nl.cells[cid].params;
-                        for reg_p in [
-                            "AREG",
-                            "BREG",
-                            "OUT_REG",
-                            "PIPE_REG",
-                            "ASIGN_REG",
-                            "BSIGN_REG",
-                            "ASEL_REG",
-                            "BSEL_REG",
-                        ] {
-                            params.insert(reg_p.into(), "0".into());
-                        }
-                        params.insert("MULT_RESET_MODE".into(), "SYNC".into());
+                        params.insert("A_WIDTH".into(), in_w.to_string());
+                        params.insert("B_WIDTH".into(), in_w.to_string());
+                        params.insert("OUT_WIDTH".into(), out_w.to_string());
                     }
                     let zero = Signal::Const(ConstBit::Zero);
                     for i in 0..in_w {
@@ -1147,9 +1137,6 @@ impl<'a> Blaster<'a> {
                         };
                         self.connect(cid, &format!("A[{i}]"), PortDir::Input, sa)?;
                         self.connect(cid, &format!("B[{i}]"), PortDir::Input, sb)?;
-                    }
-                    for ctrl in ["ASIGN", "BSIGN", "ASEL", "BSEL", "CLK", "CE", "RESET"] {
-                        self.connect(cid, ctrl, PortDir::Input, zero)?;
                     }
                     let mut out = Vec::with_capacity(width);
                     let active_out = width.min(out_w);

@@ -198,8 +198,8 @@ impl OptFlags {
             }
         };
         let original = self.verify.then(|| netlist.clone());
-        let arrivals = estimate_boundary_arrivals_ps(&netlist, lib);
         let run_map = |nl: &mut Netlist| -> FlowResult<()> {
+            let arrivals = estimate_boundary_arrivals_ps(nl, lib);
             if arrivals.is_empty() {
                 AigLutMapper::with_library(lib.clone()).run(nl)?;
             } else {

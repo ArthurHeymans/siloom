@@ -301,6 +301,105 @@ impl GowinPacker<'_> {
     }
 }
 
+/// Lower vendor-neutral hard-block macros emitted by `siloom-frontend`
+/// (`$siloom_sdp_ram`, `$siloom_dist_ram`, `$siloom_mul`) into Gowin physical primitives
+/// (`SDPB`/`SDPX9B`, `RAM16SDP4`, `MULT9X9`/`MULT18X18`).
+fn lower_generic_hard_blocks(nl: &mut Netlist) -> Result<(), PackError> {
+    use siloom_synth::generic::{GENERIC_DIST_RAM, GENERIC_MUL, GENERIC_SDP_RAM};
+
+    for ci in 0..nl.cells.len() {
+        let cid = CellId(ci as u32);
+        let kind = nl.interner.resolve(nl.cells[cid].kind).to_owned();
+        match kind.as_str() {
+            GENERIC_SDP_RAM => {
+                let is_x9 = nl.cells[cid]
+                    .params
+                    .remove("IS_X9")
+                    .is_some_and(|v| v == "1");
+                let bw = nl.cells[cid]
+                    .params
+                    .remove("BIT_WIDTH")
+                    .unwrap_or_else(|| "1".into());
+                let gowin_kind = if is_x9 { "SDPX9B" } else { "SDPB" };
+                let sym = nl.interner.intern(gowin_kind);
+                let cell = &mut nl.cells[cid];
+                cell.kind = sym;
+                cell.params.insert("BIT_WIDTH_0".into(), bw.clone());
+                cell.params.insert("BIT_WIDTH_1".into(), bw);
+                cell.params
+                    .entry("READ_MODE".into())
+                    .or_insert_with(|| "0".into());
+                cell.params
+                    .entry("BLK_SEL_0".into())
+                    .or_insert_with(|| "000".into());
+                cell.params
+                    .entry("BLK_SEL_1".into())
+                    .or_insert_with(|| "000".into());
+                cell.params
+                    .entry("RESET_MODE".into())
+                    .or_insert_with(|| "SYNC".into());
+            }
+            GENERIC_DIST_RAM => {
+                let sym = nl.interner.intern("RAM16SDP4");
+                nl.cells[cid].kind = sym;
+            }
+            GENERIC_MUL => {
+                let a_w: usize = nl.cells[cid]
+                    .params
+                    .remove("A_WIDTH")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(18);
+                let b_w: usize = nl.cells[cid]
+                    .params
+                    .remove("B_WIDTH")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(18);
+                nl.cells[cid].params.remove("OUT_WIDTH");
+                let gowin_kind = if a_w <= 9 && b_w <= 9 {
+                    "MULT9X9"
+                } else {
+                    "MULT18X18"
+                };
+                let sym = nl.interner.intern(gowin_kind);
+                {
+                    let cell = &mut nl.cells[cid];
+                    cell.kind = sym;
+                    for reg_p in [
+                        "AREG",
+                        "BREG",
+                        "OUT_REG",
+                        "PIPE_REG",
+                        "ASIGN_REG",
+                        "BSIGN_REG",
+                        "ASEL_REG",
+                        "BSEL_REG",
+                    ] {
+                        cell.params
+                            .entry(reg_p.into())
+                            .or_insert_with(|| "0".into());
+                    }
+                    cell.params
+                        .entry("MULT_RESET_MODE".into())
+                        .or_insert_with(|| "SYNC".into());
+                }
+                let zero = Signal::Const(siloom_ir::ConstBit::Zero);
+                for ctrl in ["ASIGN", "BSIGN", "ASEL", "BSEL", "CLK", "CE", "RESET"] {
+                    let has_port = nl.cells[cid]
+                        .ports
+                        .iter()
+                        .any(|p| nl.interner.resolve(p.port) == ctrl);
+                    if !has_port {
+                        nl.connect_signal(cid, ctrl, PortDir::Input, zero)
+                            .map_err(|e| PackError::Failed(e.to_string()))?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Packer for GowinPacker<'_> {
     fn family(&self) -> &str {
         "gowin"
@@ -308,6 +407,7 @@ impl Packer for GowinPacker<'_> {
 
     fn pack(&self, netlist: &Netlist, _db: &dyn DeviceView) -> Result<PackedDesign, PackError> {
         let mut packed_nl = netlist.clone();
+        lower_generic_hard_blocks(&mut packed_nl)?;
         let mut consts = normalize_constants(&mut packed_nl)?;
         let mut fixed_bels: BTreeMap<CellId, BelId> = BTreeMap::new();
         let mut clusters: Vec<RelativeCluster> = Vec::new();
@@ -1306,4 +1406,51 @@ pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<u
         promoted += 1;
     }
     Ok(promoted)
+}
+
+#[cfg(test)]
+mod generic_lowering_tests {
+    use super::*;
+    use siloom_synth::generic::{GENERIC_DIST_RAM, GENERIC_MUL, GENERIC_SDP_RAM};
+
+    #[test]
+    fn lowers_siloom_macros_and_leaves_yosys_mul_untouched() {
+        let mut nl = Netlist::new("macro_lower");
+        let sdp = nl.add_cell("u_sdp", GENERIC_SDP_RAM);
+        nl.cells[sdp].params.insert("BIT_WIDTH".into(), "9".into());
+        nl.cells[sdp].params.insert("IS_X9".into(), "1".into());
+
+        let dist = nl.add_cell("u_dist", GENERIC_DIST_RAM);
+
+        let mul = nl.add_cell("u_mul", GENERIC_MUL);
+        nl.cells[mul].params.insert("A_WIDTH".into(), "9".into());
+        nl.cells[mul].params.insert("B_WIDTH".into(), "9".into());
+        nl.cells[mul].params.insert("OUT_WIDTH".into(), "18".into());
+
+        let yosys_mul = nl.add_cell("u_ymul", "$mul");
+        nl.cells[yosys_mul]
+            .params
+            .insert("A_SIGNED".into(), "1".into());
+
+        lower_generic_hard_blocks(&mut nl).unwrap();
+
+        assert_eq!(nl.interner.resolve(nl.cells[sdp].kind), "SDPX9B");
+        assert_eq!(nl.cells[sdp].params["BIT_WIDTH_0"], "9");
+        assert_eq!(nl.cells[sdp].params["BIT_WIDTH_1"], "9");
+        assert_eq!(nl.cells[sdp].params["RESET_MODE"], "SYNC");
+
+        assert_eq!(nl.interner.resolve(nl.cells[dist].kind), "RAM16SDP4");
+
+        assert_eq!(nl.interner.resolve(nl.cells[mul].kind), "MULT9X9");
+        assert_eq!(nl.cells[mul].params["MULT_RESET_MODE"], "SYNC");
+        assert!(
+            nl.cells[mul]
+                .ports
+                .iter()
+                .any(|p| nl.interner.resolve(p.port) == "ASIGN")
+        );
+
+        // Coarse Yosys `$mul` must NOT be silently rewritten into a Gowin DSP.
+        assert_eq!(nl.interner.resolve(nl.cells[yosys_mul].kind), "$mul");
+    }
 }

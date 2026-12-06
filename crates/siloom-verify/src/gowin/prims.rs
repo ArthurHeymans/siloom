@@ -604,9 +604,23 @@ pub fn lower_gowin_reference(reference: &Netlist) -> Result<Netlist, VerifyError
             })?;
             continue;
         }
-        if is_sdp_kind(kind) {
-            let params =
-                sdp_box_params(&cell.hier_name, kind, kind == "SDPX9B", false, &cell.params)?;
+        if is_sdp_kind(kind) || kind == siloom_synth::generic::GENERIC_SDP_RAM {
+            let (is_x9, eff_kind, norm_params) = if kind == siloom_synth::generic::GENERIC_SDP_RAM {
+                let mut p = cell.params.clone();
+                let is_x9 = p.remove("IS_X9").is_some_and(|v| v == "1");
+                let bw = p.remove("BIT_WIDTH").unwrap_or_else(|| "1".into());
+                p.insert("BIT_WIDTH_0".into(), bw.clone());
+                p.insert("BIT_WIDTH_1".into(), bw);
+                p.entry("READ_MODE".into()).or_insert_with(|| "0".into());
+                p.entry("BLK_SEL_0".into()).or_insert_with(|| "000".into());
+                p.entry("BLK_SEL_1".into()).or_insert_with(|| "000".into());
+                p.entry("RESET_MODE".into())
+                    .or_insert_with(|| "SYNC".into());
+                (is_x9, if is_x9 { "SDPX9B" } else { "SDPB" }, p)
+            } else {
+                (kind == "SDPX9B", kind, cell.params.clone())
+            };
+            let params = sdp_box_params(&cell.hier_name, eff_kind, is_x9, false, &norm_params)?;
             let width: u32 = params["BIT_WIDTH_1"]
                 .parse()
                 .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;

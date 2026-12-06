@@ -45,20 +45,20 @@ pub(crate) struct InferredWritePort {
     pub wr_data: ValueId,
 }
 
-/// One physical 18Kbit BSRAM width slice covering word bits `bit_lo..bit_hi`.
+/// One physical 18Kbit SDP RAM width slice covering word bits `bit_lo..bit_hi`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InferredBsramSlice {
     pub bit_lo: u32,
     pub bit_hi: u32,
-    /// Physical BSRAM port width (`1, 2, 4, 8, 9, 16, 18, 32, 36`).
+    /// Physical port width (`1, 2, 4, 8, 9, 16, 18, 32, 36`).
     pub bit_width: u32,
-    /// `"SDPB"` or `"SDPX9B"`.
-    pub prim_kind: &'static str,
+    /// Whether this slice uses a 9-bit-parity width (`9, 18, 36`).
+    pub is_x9: bool,
     /// Left-shift applied to word address onto `ADA[13:0]` / `ADB[13:0]`.
     pub addr_shift: u32,
 }
 
-/// One Gowin `SDPB` / `SDPX9B` BSRAM plan for a [`Memory`].
+/// One generic 18Kbit SDP block RAM plan for a [`Memory`].
 #[derive(Debug, Clone)]
 pub(crate) struct InferredBsram {
     pub mem_id: MemId,
@@ -73,23 +73,23 @@ pub(crate) struct InferredBsram {
     pub has_init: bool,
 }
 
-/// Pick the smallest Gowin 18Kb BSRAM mode (`prim_kind`, `bit_width`, `addr_shift`, `max_depth`)
+/// Pick the smallest 18Kb SDP RAM mode (`is_x9`, `bit_width`, `addr_shift`, `max_depth`)
 /// that holds `(width, depth)` with `bit_width <= max_slice_width`.
 fn select_bsram_mode(
     width: u32,
     depth: u32,
     max_slice_width: u32,
-) -> Option<(&'static str, u32, u32, u32)> {
-    const MODES: &[(&str, u32, u32, u32)] = &[
-        ("SDPB", 1, 0, 16384),
-        ("SDPB", 2, 1, 8192),
-        ("SDPB", 4, 2, 4096),
-        ("SDPB", 8, 3, 2048),
-        ("SDPX9B", 9, 3, 2048),
-        ("SDPB", 16, 4, 1024),
-        ("SDPX9B", 18, 4, 1024),
-        ("SDPB", 32, 5, 512),
-        ("SDPX9B", 36, 5, 512),
+) -> Option<(bool, u32, u32, u32)> {
+    const MODES: &[(bool, u32, u32, u32)] = &[
+        (false, 1, 0, 16384),
+        (false, 2, 1, 8192),
+        (false, 4, 2, 4096),
+        (false, 8, 3, 2048),
+        (true, 9, 3, 2048),
+        (false, 16, 4, 1024),
+        (true, 18, 4, 1024),
+        (false, 32, 5, 512),
+        (true, 36, 5, 512),
     ];
     MODES
         .iter()
@@ -97,9 +97,9 @@ fn select_bsram_mode(
         .find(|&(_, bw, _, max_d)| bw <= max_slice_width && width <= bw && depth <= max_d)
 }
 
-/// Partition `(width, depth)` into one or more physical 18Kbit BSRAM width slices.
-/// When `has_init` is true, caps per-slice width to 18 bits so GW5A never needs to
-/// split `INIT_RAM_*` rows across two 18-bit halves.
+/// Partition `(width, depth)` into one or more physical 18Kbit SDP RAM width slices.
+/// When `has_init` is true, caps per-slice width to 18 bits so architectures that
+/// split 36-bit init rows across halves stay uniform.
 fn select_bsram_slices(width: u32, depth: u32, has_init: bool) -> Option<Vec<InferredBsramSlice>> {
     const MAX_MODES: &[(u32, u32)] = &[
         (36, 512),
@@ -120,12 +120,12 @@ fn select_bsram_slices(width: u32, depth: u32, has_init: bool) -> Option<Vec<Inf
     while bit_lo < width {
         let rem = width - bit_lo;
         let chunk = rem.min(max_slice_w);
-        let (prim_kind, bit_width, addr_shift, _) = select_bsram_mode(chunk, depth, max_slice_w)?;
+        let (is_x9, bit_width, addr_shift, _) = select_bsram_mode(chunk, depth, max_slice_w)?;
         slices.push(InferredBsramSlice {
             bit_lo,
             bit_hi: bit_lo + chunk,
             bit_width,
-            prim_kind,
+            is_x9,
             addr_shift,
         });
         bit_lo += chunk;

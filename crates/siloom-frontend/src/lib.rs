@@ -9,8 +9,9 @@
 //! The output uses the generic cell set documented in [`siloom_synth::generic`]
 //! (LUTs, `DFF*`, `ALU`, IO buffers), which every packer accepts. The optional
 //! [`TargetCapabilities`] block-RAM, distributed-RAM and DSP inference passes
-//! emit Gowin hard-block primitives directly and are only meant for the Gowin
-//! flow; other targets get those memories and multipliers as logic.
+//! emit generic macro cells (`$siloom_sdp_ram`, `$siloom_dist_ram`,
+//! `$siloom_mul`) lowered by target packers; targets without those capabilities
+//! keep those memories and multipliers as fabric logic.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 mod affine;
@@ -50,10 +51,9 @@ pub enum FrontendError {
 
 /// Target-architecture lowering capabilities opted into by the caller.
 ///
-/// `alu_carry_chains` and `extended_dffs` only use generic cells (see
-/// [`siloom_synth::generic`]); `infer_block_ram`, `infer_ram16` and the DSP
-/// budgets emit Gowin primitives (`SDPB`/`SDPX9B`, `RAM16SDP4`,
-/// `MULT9X9`/`MULT18X18`).
+/// All passes emit generic cells documented in [`siloom_synth::generic`]
+/// (`ALU`, `DFF*`, `$siloom_sdp_ram`, `$siloom_dist_ram`, `$siloom_mul`), which
+/// target packers lower to architecture-specific primitives.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TargetCapabilities {
     /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry chains.
@@ -64,13 +64,13 @@ pub struct TargetCapabilities {
     /// Emit the full generic flip-flop set (negative edge, clock enable,
     /// synchronous and asynchronous reset/set; see [`siloom_synth::generic::GenericDff`]).
     pub extended_dffs: bool,
-    /// Infer Gowin synchronous 18Kbit SDP block RAMs (`SDPB`/`SDPX9B`) before memory blasting.
+    /// Infer generic 18Kbit SDP block RAMs (`$siloom_sdp_ram`) before memory blasting.
     pub infer_block_ram: bool,
-    /// Maximum number of Gowin `MULT9X9` DSP blocks to infer (`0` disables `MULT9X9`).
+    /// Maximum number of small (`<= 9x9`) hard multiplier macros (`$siloom_mul`) to infer (`0` disables).
     pub max_dsp_mult9x9: usize,
-    /// Maximum number of Gowin `MULT18X18` DSP blocks to infer (`0` disables `MULT18X18`).
+    /// Maximum number of wide (`<= 18x18`) hard multiplier macros (`$siloom_mul`) to infer (`0` disables).
     pub max_dsp_mult18x18: usize,
-    /// Infer Gowin `RAM16SDP4` distributed SSRAMs for small (`4..=16`-deep) memories.
+    /// Infer generic 16-deep distributed RAMs (`$siloom_dist_ram`) for small (`4..=16`-deep) memories.
     pub infer_ram16: bool,
 }
 
@@ -119,6 +119,10 @@ pub struct FrontendOptions {
     /// top-level pad port is exclusively connected to one of these primitives through a
     /// frontend-inserted `IBUF`/`OBUF`, the redundant wrapper buffer is bypassed and removed.
     pub explicit_io_pad_ports: Vec<(String, String, bool)>,
+    /// Optional `(cell_kind, port_prefix)` entries for clock-generating black-box
+    /// primitives (e.g., `("rPLL", "CLKOUT")`) whose matching output nets should
+    /// be marked `is_clock = true`.
+    pub clock_output_ports: Vec<(String, String)>,
 }
 
 impl Default for FrontendOptions {
@@ -135,6 +139,7 @@ impl Default for FrontendOptions {
             target: TargetCapabilities::default(),
             black_box_stubs: Vec::new(),
             explicit_io_pad_ports: Vec::new(),
+            clock_output_ports: Vec::new(),
         }
     }
 }
@@ -157,7 +162,8 @@ pub fn elaborate_sv_source(
     }
     let unescaped = escape::rewrite_escaped_identifiers(src);
     let src_after_escape = unescaped.as_deref().unwrap_or(src);
-    let effective = inout::rewrite_inout_source(src_after_escape);
+    let effective =
+        inout::rewrite_inout_source(src_after_escape).map_err(FrontendError::Unsupported)?;
     let body = effective.as_deref().unwrap_or(src_after_escape);
     driver = driver.add_source(name, body);
     for (mod_name, stub_src) in &opts.black_box_stubs {
@@ -190,8 +196,7 @@ where
     }
     let mut pass_args: Vec<String> = Vec::new();
     let mut hdl_files: Vec<(String, String, bool)> = Vec::new();
-    let mut child_inout_ports: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
+    let mut child_inout_ports = inout::ModuleInoutMap::new();
     let mut all_text = String::new();
     for raw in args {
         let s = raw.as_ref();
@@ -209,7 +214,14 @@ where
             };
             all_text.push_str(&text);
             all_text.push('\n');
-            child_inout_ports.extend(inout::collect_inout_ports(&text));
+            for (m, info) in inout::collect_module_inout_ports(&text) {
+                let entry = child_inout_ports.entry(m).or_default();
+                entry.inouts.extend(info.inouts);
+                entry.outputs.extend(info.outputs);
+                if entry.ports.is_empty() {
+                    entry.ports = info.ports;
+                }
+            }
             hdl_files.push((s.to_owned(), text, escaped_changed));
             continue;
         }
@@ -218,6 +230,7 @@ where
     for (s, text, escaped_changed) in hdl_files {
         if let Some(rewritten) =
             inout::rewrite_inout_source_with_children(&text, &child_inout_ports)
+                .map_err(FrontendError::Unsupported)?
         {
             driver = driver.add_source(s, rewritten);
         } else if escaped_changed {

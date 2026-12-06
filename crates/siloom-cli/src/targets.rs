@@ -62,6 +62,11 @@ pub fn gowin_frontend_options(device: Option<&dyn DeviceView>) -> FrontendOption
         },
         black_box_stubs: owned_stubs(gowin_primitive_stub_list()),
         explicit_io_pad_ports: gowin_explicit_io_pad_ports(),
+        clock_output_ports: vec![
+            ("rPLL".into(), "CLKOUT".into()),
+            ("PLLVR".into(), "CLKOUT".into()),
+            ("PLLA".into(), "CLKOUT".into()),
+        ],
         ..FrontendOptions::default()
     }
 }
