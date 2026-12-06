@@ -8,7 +8,7 @@ use crate::design::Design;
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, NetId};
 use siloom_physdb::{BelId, DeviceView, TileBelIndex, archcheck};
-use siloom_route::RouterCtx;
+use siloom_route::{Criticality, RouteTarget, RouterCtx};
 use siloom_sta::{StaEngine, TimingEngine};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -341,13 +341,13 @@ pub fn what_if_move(design: &Design, args: &WhatIfMoveArgs) -> Result<WhatIfMove
         let mut router = RouterCtx::new(db, arch, 1);
         router
             .reroute_nets(
-                db,
-                arch,
-                packed,
+                RouteTarget::new(db, arch, packed),
                 &mut pr,
                 &dirty_nets,
-                &design.report.net_criticality,
-                &design.report.sink_criticality,
+                Criticality::new(
+                    &design.report.net_criticality,
+                    &design.report.sink_criticality,
+                ),
                 max_route_iters,
             )
             .map_err(|e| ToolError::Unroutable(e.to_string()))?;

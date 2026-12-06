@@ -6,9 +6,8 @@ use siloom_physdb::{
     Arch, ArchCheckError, ChipDb, DeviceView, MockArch, PackedDesign, PlacedRouted, archcheck,
 };
 use siloom_place::{BaselinePlacer, PlaceError, Placer};
-use siloom_route::{RouteError, RouterCtx};
+use siloom_route::{Criticality, RouteError, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, SdcError, StaEngine, StaError, TimingEngine, TimingReport};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -152,15 +151,11 @@ pub fn mock_design_with_period_ns(period_ns: f64) -> Result<Design, DesignError>
     let state = BaselinePlacer.place(&*db, &*arch, &packed, 42)?;
     let mut pr = state.to_placed_routed();
     let mut router = RouterCtx::new(&*db, &*arch, 1);
-    router.route_with_sink_criticality(
-        &*db,
-        &*arch,
-        &packed,
+    router.route(
+        RouteTarget::new(&*db, &*arch, &packed),
         &mut pr,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        64,
-        false,
+        Criticality::NONE,
+        RouteOptions::new(64),
     )?;
 
     let sdc = SdcConstraints::parse_subset(&format!("create_clock -period {period_ns} clk"))?;

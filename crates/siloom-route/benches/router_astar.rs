@@ -2,7 +2,7 @@
 
 use siloom_ir::{Netlist, PortDir};
 use siloom_physdb::{BelId, ChipDb, MockArch, PackedDesign, PlacedRouted};
-use siloom_route::RouterCtx;
+use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_testkit::bench::measure;
 use std::hint::black_box;
 
@@ -64,15 +64,11 @@ fn main() {
     measure("router_astar/mesh_8x8_1t", 15, || {
         let mut pr = base_pr.clone();
         ctx_1t
-            .route_with_sink_criticality(
-                &db,
-                &arch,
-                &packed,
+            .route(
+                RouteTarget::new(&db, &arch, &packed),
                 &mut pr,
-                &Default::default(),
-                &Default::default(),
-                64,
-                true,
+                Criticality::NONE,
+                RouteOptions::new(64).parallel(true),
             )
             .expect("1T route");
         black_box(pr.net_pips.len());
@@ -82,15 +78,11 @@ fn main() {
     measure("router_astar/mesh_8x8_4t", 15, || {
         let mut pr = base_pr.clone();
         ctx_4t
-            .route_with_sink_criticality(
-                &db,
-                &arch,
-                &packed,
+            .route(
+                RouteTarget::new(&db, &arch, &packed),
                 &mut pr,
-                &Default::default(),
-                &Default::default(),
-                64,
-                true,
+                Criticality::NONE,
+                RouteOptions::new(64).parallel(true),
             )
             .expect("4T route");
         black_box(pr.net_pips.len());

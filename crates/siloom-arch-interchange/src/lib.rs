@@ -36,7 +36,7 @@ mod tests {
     use siloom_pack::{BitstreamEmitter, PackError, Packer};
     use siloom_physdb::{Arch, BelId, DelayPs, DeviceView, PipId, TileBelIndex, WireId, archcheck};
     use siloom_place::{AnalyticalPlacer, Placer};
-    use siloom_route::{PathFinderRouter, Router};
+    use siloom_route::{PathFinderRouter, RouteTarget, Router};
     use std::collections::BTreeMap;
 
     #[test]
@@ -510,7 +510,9 @@ mod tests {
 
         // 6. Route with PathFinderRouter against the rkyv LoadedArchive.
         let router = PathFinderRouter::default();
-        router.route(&loaded, &arch, &packed, &mut pr).unwrap();
+        router
+            .route(RouteTarget::new(&loaded, &arch, &packed), &mut pr)
+            .unwrap();
 
         // 7. Independently verify placement & routing with archcheck.
         archcheck(&loaded, &arch, &packed, &pr).unwrap();
