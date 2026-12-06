@@ -824,36 +824,51 @@ pub fn place_route_and_refine(
     let t_route = Instant::now();
     let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
     let mut best_state = ranked_seeds.remove(0);
-    // If every placement above fails to route, place further seeds before
-    // giving up. A single placement can be too congested to route (e.g.
-    // PicoRV32 on iCE40-8K with one thread), and without this the serial flow,
-    // which places only one seed, has no fallback at all.
+    // If every placement above fails, place further seeds before giving up. A
+    // single placement can be too congested to route (e.g. PicoRV32 on
+    // iCE40-8K with one thread), and the serial flow places only one seed up
+    // front. Fallback seeds are numbered after the initial ones, so the retry
+    // sequence is deterministic; a seed that fails to place is skipped and
+    // still counts against the budget. Total attempts are bounded by
+    // `num_seeds + MAX_FALLBACK_SEEDS`.
     const MAX_FALLBACK_SEEDS: u64 = 3;
     let mut next_seed = num_seeds as u64 + 1;
     let mut seed_diagnostics: Vec<String> = Vec::new();
-    let mut next_placement = |failed: &dyn std::fmt::Display,
+    let mut fallback_place = std::time::Duration::ZERO;
+    // `reseed` is false for failures a different placement cannot fix.
+    let mut next_placement = |failure: String,
+                              reseed: bool,
                               ranked: &mut Vec<PhysState>|
-     -> Option<FlowResult<PhysState>> {
-        if ranked.is_empty() {
-            if next_seed > num_seeds as u64 + MAX_FALLBACK_SEEDS {
-                return None;
-            }
+     -> Option<PhysState> {
+        if !ranked.is_empty() {
+            return Some(ranked.remove(0));
+        }
+        if !reseed {
+            return None;
+        }
+        while next_seed <= num_seeds as u64 + MAX_FALLBACK_SEEDS {
+            let seed = next_seed;
+            next_seed += 1;
             seed_diagnostics.push(format!(
-                "placement did not route ({failed}); retrying with placement seed {next_seed}"
+                "placement {failure}; retrying with placement seed {seed}"
             ));
+            let t = Instant::now();
             let placed = placer.place_with_options_and_delay(
                 view,
                 arch,
                 &best_packed,
-                next_seed,
+                seed,
                 &BTreeMap::new(),
                 &clock_periods,
                 &delay_table,
             );
-            next_seed += 1;
-            return Some(placed.map_err(Into::into));
+            fallback_place += t.elapsed();
+            match placed {
+                Ok(state) => return Some(state),
+                Err(err) => seed_diagnostics.push(format!("placement seed {seed} failed ({err})")),
+            }
         }
-        Some(Ok(ranked.remove(0)))
+        None
     };
     let best_pr;
     let preroute_swaps;
@@ -910,19 +925,29 @@ pub fn place_route_and_refine(
                         preroute_swaps = swaps;
                         break;
                     }
-                    Err(err) => match next_placement(&err, &mut ranked_seeds) {
-                        Some(next) => best_state = next?,
-                        None => return Err(err.into()),
-                    },
+                    Err(err) => {
+                        let failure = format!("failed archcheck ({err})");
+                        match next_placement(failure, true, &mut ranked_seeds) {
+                            Some(next) => best_state = next,
+                            None => return Err(err.into()),
+                        }
+                    }
                 }
             }
-            Err(err) => match next_placement(&err, &mut ranked_seeds) {
-                Some(next) => best_state = next?,
-                None => return Err(err.into()),
-            },
+            Err(err) => {
+                // A missing BEL pin is a property of the netlist, not of the placement.
+                let reseed = !matches!(err, siloom_route::RouteError::MissingPin { .. });
+                let failure = format!("did not route ({err})");
+                match next_placement(failure, reseed, &mut ranked_seeds) {
+                    Some(next) => best_state = next,
+                    None => return Err(err.into()),
+                }
+            }
         }
     }
-    timings.route_ms = t_route.elapsed().as_millis();
+    // Fallback seed placement counts as placement, not routing.
+    timings.place_ms += fallback_place.as_millis();
+    timings.route_ms = t_route.elapsed().saturating_sub(fallback_place).as_millis();
     let route_stats = router_ctx.last_stats();
 
     let t_sta = Instant::now();
