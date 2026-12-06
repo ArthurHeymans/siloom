@@ -15,7 +15,8 @@ use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass, TechLibrary,
-    factor_dff_controls, verify_dff_factoring,
+    factor_dff_controls, optimize_dffs_with_protected, pack_luts, simplify_dff_d_dont_cares,
+    verify_dff_factoring,
 };
 
 pub type FlowResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -167,7 +168,22 @@ fn estimate_boundary_arrivals_ps(
 }
 
 impl OptFlags {
-    pub fn optimize(&self, mut netlist: Netlist, lib: &TechLibrary) -> FlowResult<OptOutcome> {
+    pub fn optimize(&self, netlist: Netlist, lib: &TechLibrary) -> FlowResult<OptOutcome> {
+        self.optimize_with_protected(netlist, lib, &[])
+    }
+
+    /// Optimize `netlist` while preserving any cell matching `protected_instances`
+    /// (e.g. Gowin `INS_LOC` targets) from sequential FF removal or deduplication.
+    ///
+    /// Note: when `self.verify` is enabled, sequential `optimize_dffs_with_protected`
+    /// and `simplify_dff_d_dont_cares` are skipped because `ConeEquivOracle` checks
+    /// combinational equivalence across a fixed flip-flop boundary.
+    pub fn optimize_with_protected(
+        &self,
+        mut netlist: Netlist,
+        lib: &TechLibrary,
+        protected_instances: &[String],
+    ) -> FlowResult<OptOutcome> {
         let lut_count = |nl: &Netlist| {
             nl.cells
                 .iter()
@@ -209,8 +225,13 @@ impl OptFlags {
                     lib.lut_delay_ps,
                 )?;
             }
+            let _ = pack_luts(nl, lib);
             Ok(())
         };
+        if !self.verify {
+            let _ = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
+            let _ = simplify_dff_d_dont_cares(&mut netlist, lib);
+        }
         run_map(&mut netlist)?;
         let mut verified = false;
         if let Some(original) = original {
@@ -219,7 +240,14 @@ impl OptFlags {
         }
         let pre_factor = self.verify.then(|| netlist.clone());
         let factored = factor_dff_controls(&mut netlist, lib);
-        if factored > 0 {
+        let seq_after = if !self.verify {
+            let (c, d) = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
+            let dc = simplify_dff_d_dont_cares(&mut netlist, lib);
+            c + d + dc
+        } else {
+            0
+        };
+        if factored > 0 || seq_after > 0 {
             if let Some(pre_factor) = pre_factor {
                 verify_dff_factoring(&pre_factor, &netlist, lib)
                     .map_err(|e| format!("DFF control factoring could not be verified: {e}"))?;

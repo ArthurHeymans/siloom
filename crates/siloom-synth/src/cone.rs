@@ -4,6 +4,7 @@ use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 use std::collections::BTreeMap;
 
 /// A single-output combinational cell with its LSB-first truth table.
+#[derive(Clone)]
 pub struct Gate {
     pub inputs: Vec<Signal>,
     pub output: NetId,
