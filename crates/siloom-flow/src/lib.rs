@@ -349,6 +349,11 @@ pub(crate) fn sta_rejects_candidate(err: &siloom_sta::StaError) -> bool {
     )
 }
 
+/// Router guidance from a timing report's per-net and per-sink criticality.
+pub(crate) fn report_criticality(report: &TimingReport) -> siloom_route::Criticality<'_> {
+    siloom_route::Criticality::new(&report.net_criticality, &report.sink_criticality)
+}
+
 /// Primary setup WNS for optimization: uses `fixable_wns_ps` when clock domains
 /// exist (covering all same-clock and related commensurable cross-clock paths, while
 /// excluding unfixable near-zero asynchronous LCM edge alignments).
