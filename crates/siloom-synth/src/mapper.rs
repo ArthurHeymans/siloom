@@ -194,7 +194,9 @@ fn map(
     let remap12 = aig.rewrite_ex(false, true);
     let fam = remap_families(&fam, remap12, aig.nodes().len());
     let remap13 = aig.refactor(false, true);
-    let families = remap_families(&fam, remap13, aig.nodes().len());
+    let fam = remap_families(&fam, remap13, aig.nodes().len());
+    let remap14 = aig.balance();
+    let families = remap_families(&fam, remap14, aig.nodes().len());
     let cover = best_cuts(&aig, arrivals_ps, lut_delay_ps);
     emit_cover(&mut out, &aig, &roots, &families, &cover)?;
     Ok(Some(out.nl))

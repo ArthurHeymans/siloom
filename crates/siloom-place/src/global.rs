@@ -7,7 +7,7 @@ use siloom_physdb::{Arch, TileCoord};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const SCALE: i64 = 1024; // sub-tile precision
-const MAX_NET_PINS: usize = 64;
+const MAX_NET_PINS: usize = 256;
 
 pub(crate) struct SteeringNet {
     pub id: NetId,
