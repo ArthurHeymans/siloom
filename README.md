@@ -29,7 +29,7 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 | `siloom-pack` | Core | `Packer` & `BitstreamEmitter` traits plus mock packer |
 | `siloom-place` | Core | Dense `PhysState`, transactional moves, analytical + timing-driven placement |
 | `siloom-route` | Core | Deterministic negotiated-congestion A* router (`RouterCtx`), parallel disjoint-batch routing |
-| `siloom-flow` | Core | Reusable PnR + STA orchestration (`Effort::Fast` / `Default` / `High`), physical synthesis (LUT pin swapping, critical-cone remapping), and arch conformance harness |
+| `siloom-flow` | Core | Reusable PnR + STA orchestration (`Effort::Fast` / `Default` / `High`), physical synthesis (LUT pin swapping, critical-cone remapping), and the arch conformance harness (`conformance` feature, for tests) |
 | `siloom-verify` | Core | Independent post-emit functional equivalence verifier (decodes iCE40 `.asc` & Gowin PNR JSON back to canonical netlists and checks with `ConeEquivOracle`) |
 | `siloom-report` | Core | Structured design/timing/congestion analysis, transactional what-if moves, and offline single-file HTML report generator |
 | `siloom-arch-*` | Arch | Family-specific device DB, timing/legality `Arch`, packer, and emitter (`ice40`, `gowin`, experimental `interchange`) |

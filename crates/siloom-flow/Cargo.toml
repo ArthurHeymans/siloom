@@ -13,6 +13,11 @@ siloom-route.workspace = true
 siloom-sta.workspace = true
 siloom-synth.workspace = true
 
+[features]
+# Exposes `siloom_flow::conformance`, the architecture conformance test
+# contract. Only enabled by dev-dependencies; never part of the runtime library.
+conformance = []
+
 [dev-dependencies]
 siloom-testkit.workspace = true
 

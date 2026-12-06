@@ -6,9 +6,12 @@
 //! | Apycula DB | the variable passed in (e.g. `$SILOOM_GOWIN_DB`), `$APYCULA_DIR`, the installed `apycula` Python package |
 //! | PicoRV32 attosoc | `$SILOOM_ATTOSOC_DIR`, then a `nextpnr` checkout next to the repository |
 //!
-//! Tests skip when a database is missing unless `SILOOM_REQUIRE_REAL_DB=1`
-//! (see [`require_real_db`]), which CI sets in the `real-device-e2e` job.
+//! Tests skip when a database or tool is missing unless `SILOOM_REQUIRE_REAL_DB=1`
+//! (see [`require_real_db`]), which CI sets in the `real-device-e2e` job. Skips
+//! go through [`skip_or_fail`] so they are visible in `cargo test` output
+//! instead of silently reporting `ok`.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,8 +27,28 @@ pub fn repo_root() -> PathBuf {
 /// Whether missing real device databases or tools must fail instead of skip
 /// (`SILOOM_REQUIRE_REAL_DB=1` or `true`).
 pub fn require_real_db() -> bool {
-    std::env::var("SILOOM_REQUIRE_REAL_DB")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    env_flag("SILOOM_REQUIRE_REAL_DB")
+}
+
+/// Whether the boolean environment variable `var` is set to `1` or `true`.
+pub fn env_flag(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Give up on the current test because `missing` is unavailable.
+///
+/// Panics when `required` is set (typically [`require_real_db`]); otherwise
+/// prints a `SKIP` line naming the test. The line is written straight to the
+/// process stderr so libtest's output capture cannot hide it: an `ok` next to
+/// a `SKIP` line means nothing was checked.
+#[track_caller]
+pub fn skip_or_fail(required: bool, missing: &str) {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("<unnamed test>")
+        .to_owned();
+    assert!(!required, "{test}: required but unavailable: {missing}");
+    let _ = writeln!(std::io::stderr(), "SKIP {test}: {missing}");
 }
 
 fn env_file(var: &str) -> Option<PathBuf> {
