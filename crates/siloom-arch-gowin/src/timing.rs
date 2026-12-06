@@ -32,6 +32,17 @@ pub struct GowinTiming {
     pub bram_clk_q: (i32, i32),
 }
 
+// Delays not characterized from Apycula: device-independent estimates, kept
+// out of `GowinTiming` (which is archived in `.gwnames`) until they are.
+/// `IBUF`/`OBUF`/`IOBUF`/`TBUF` pad buffer delay `(min, max)` ps.
+pub const EST_IO_BUF: (i32, i32) = (700, 1000);
+/// `RAM16SDP4` `CLK -> DO`.
+pub const EST_RAM16_CLK_Q: (i32, i32) = (450, 700);
+/// `MULT*`/`MULTALU*` DSP delay, any arc.
+pub const EST_DSP: (i32, i32) = (1200, 1800);
+/// `IOLOGIC` (`IDDR`/`ODDR`/`IDES*`/`OSER*`...) delay, any arc.
+pub const EST_IOLOGIC: (i32, i32) = (300, 500);
+
 impl Default for GowinTiming {
     fn default() -> Self {
         Self::gw1n9c_c6i5()

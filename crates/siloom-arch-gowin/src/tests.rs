@@ -2171,7 +2171,7 @@ PIN 4 0 1 IOBB
     let sdc = siloom_sta::SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
     siloom_flow::conformance::assert_arch_conformance(
         &db,
-        &arch,
+        &siloom_testkit::arch::StrictTimingArch::new(&arch),
         &packer,
         &emitter,
         &nl,

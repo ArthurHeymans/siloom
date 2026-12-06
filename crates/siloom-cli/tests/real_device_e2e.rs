@@ -27,6 +27,7 @@ use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::SdcConstraints;
+use siloom_testkit::arch::StrictTimingArch;
 use siloom_testkit::devices::{
     env_flag, find_apycula_db, find_attosoc_dir, find_ice40_chipdb, repo_root, require_real_db,
     skip_or_fail, tool_in_path,
@@ -183,6 +184,8 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
     let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48").expect("parse chipdb-5k");
     let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
     let arch = Ice40Arch::for_device(&device);
+    // Fail on any timing arc the model does not cover.
+    let arch = StrictTimingArch::new(&arch);
     let lib = ice40_tech_library();
 
     let sv = "module top(input wire clk, input wire en, output wire y);\n\
@@ -242,6 +245,8 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48").expect("parse chipdb-5k");
     let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
     let arch = Ice40Arch::for_device(&device);
+    // Fail on any timing arc the model does not cover.
+    let arch = StrictTimingArch::new(&arch);
     let lib = ice40_tech_library();
 
     let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
@@ -517,6 +522,8 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let device = GowinDevice::from_apycula_msgpack_xz(&raw, "GW1N-9C", "GW1NR-LV9QN88PC6/I5", None)
         .expect("load GW1N-9C.msgpack.xz");
     let arch = GowinArch::from_device(&device);
+    // Fail on any timing arc the model does not cover.
+    let arch = StrictTimingArch::new(&arch);
     let lib = gowin_tech_library();
 
     // 1. inv_and.v -> SV frontend -> opt -> pack -> PnR -> archcheck -> emit -> full ROUTING verify!
@@ -698,6 +705,8 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
     )
     .expect("parse chipdb-8k.txt");
     let arch = Ice40Arch::for_device(&device);
+    // Fail on any timing arc the model does not cover.
+    let arch = StrictTimingArch::new(&arch);
     let nl = Netlist::from_yosys_json(
         &fs::read_to_string(tmp_dir.join("attosoc.json")).unwrap(),
         None,
@@ -950,6 +959,8 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     .expect("parse GW2A-18C DDR3 CST");
 
     let arch = GowinArch::default();
+    // Fail on any timing arc the model does not cover.
+    let arch = StrictTimingArch::new(&arch);
     let lib = gowin_tech_library();
     let opts = FrontendOptions {
         top: Some("ddr3_phy_smoke".into()),

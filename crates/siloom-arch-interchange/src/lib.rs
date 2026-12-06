@@ -40,6 +40,19 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn strict_timing_lists_carry_select_and_data_arcs() {
+        use siloom_physdb::Arch;
+        let arch = crate::InterchangeArch;
+        for (in_port, out_port) in [("S0", "O0"), ("DI3", "CO3"), ("CI", "CO7")] {
+            assert!(
+                arch.timing_arc("CARRY8", in_port, out_port).is_some(),
+                "CARRY8 {in_port} -> {out_port}"
+            );
+        }
+        assert!(arch.timing_arc("CARRY8", "BOGUS", "O0").is_none());
+    }
+
+    #[test]
     fn capnp_unpacked_and_packed_multisegment_roundtrip() {
         let mut mb = MessageBuilder::new();
         let seg1 = mb.add_segment();
@@ -549,7 +562,7 @@ mod tests {
             siloom_sta::SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
         siloom_flow::conformance::assert_arch_conformance(
             &loaded,
-            &arch,
+            &siloom_testkit::arch::StrictTimingArch::new(&arch),
             &packer,
             &emitter,
             &nl,

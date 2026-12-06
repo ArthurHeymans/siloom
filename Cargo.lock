@@ -553,6 +553,7 @@ dependencies = [
  "siloom-route",
  "siloom-sta",
  "siloom-synth",
+ "siloom-testkit",
  "thiserror",
 ]
 
@@ -568,6 +569,7 @@ dependencies = [
  "siloom-physdb",
  "siloom-sta",
  "siloom-synth",
+ "siloom-testkit",
  "thiserror",
 ]
 
@@ -587,6 +589,7 @@ dependencies = [
  "siloom-route",
  "siloom-sta",
  "siloom-synth",
+ "siloom-testkit",
  "thiserror",
 ]
 
