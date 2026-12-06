@@ -3,7 +3,7 @@
 use crate::clocks::{ClockInfo, NameIndex};
 use crate::paths::CheckKind;
 use crate::sdc::{IoDelayEntry, PathFilter, TargetKind};
-use crate::{SinkPinKey, StaError, SymPinKey};
+use crate::{EndpointKey, StaError, SymPinKey};
 use rustc_hash::FxHashMap;
 use siloom_ir::{CellId, NetId, Netlist, PortDir};
 use siloom_physdb::DelayPair;
@@ -61,7 +61,7 @@ pub(crate) struct ResolvedIoDelay {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CaptureEndpoint {
-    pub(crate) sink_key: SinkPinKey,
+    pub(crate) sink_key: EndpointKey,
     pub(crate) sym_key: Option<SymPinKey>,
     pub(crate) cell: Option<CellId>,
     pub(crate) in_port: Option<String>,
@@ -84,7 +84,7 @@ pub(crate) struct PathCandidate {
     pub(crate) slack_ps: i64,
     pub(crate) arrival_ps: i64,
     pub(crate) required_ps: i64,
-    pub(crate) sink_key: SinkPinKey,
+    pub(crate) sink_key: EndpointKey,
     pub(crate) endpoint_cell: Option<CellId>,
     pub(crate) endpoint_port: Option<String>,
     pub(crate) endpoint_out_port: Option<String>,

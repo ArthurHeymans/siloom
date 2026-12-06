@@ -2,7 +2,7 @@
 //! explicit tie-breaking, per-sink timing criticality, flat CSR device graph,
 //! per-net bounding boxes, persistent [`RouterCtx`], and atomic publication).
 
-use siloom_ir::{CellId, NetId};
+use siloom_ir::{NetId, PinKey};
 use siloom_physdb::{
     Arch, DelayTable, DeviceView, FastEdge, FastRouterGraph, PackedDesign, PipId, PlacedRouted,
     TileCoord, WireId,
@@ -84,8 +84,9 @@ pub trait Router: Send + Sync {
     ) -> Result<(), RouteError>;
 }
 
-/// Per-sink criticality key: `(sink cell, logical port name)` (matches the STA's `SinkPinKey`).
-pub type SinkCritKey = (CellId, String);
+/// Per-sink criticality key: `(sink cell, interned logical port)` (matches the
+/// STA's `SinkPinKey`).
+pub type SinkCritKey = PinKey;
 
 /// Alternative equivalent free LUT input pin `(port_name, wire_id, extra_cell_delay_ps)`
 /// that the router may target instead of a sink's nominal pin when switchbox
@@ -354,7 +355,7 @@ fn collect_nets(
             continue;
         }
         let drv_bel = pr.cell_to_bel[&drv.cell];
-        let drv_port = packed.physical_pin(drv.cell, netlist.interner.resolve(drv.port));
+        let drv_port = packed.physical_pin(drv.cell, drv.port);
         let drv_wire =
             db.bel_pin_wire(drv_bel, drv_port)
                 .ok_or_else(|| RouteError::MissingPin {
@@ -380,14 +381,15 @@ fn collect_nets(
                     is_clock = true;
                 }
             }
+            let key = (u.cell, u.port);
             let sc = if !has_sink_crit {
                 net_crit_fallback
             } else {
                 sink_criticality
-                    .get(&(u.cell, logical.to_owned()))
+                    .get(&key)
                     .map_or(0, |&c| i64::from(c.min(CRITICALITY_SCALE)))
             };
-            let u_port = packed.physical_pin(u.cell, logical);
+            let u_port = packed.physical_pin(u.cell, u.port);
             let u_wire = db
                 .bel_pin_wire(u_bel, u_port)
                 .ok_or_else(|| RouteError::MissingPin {
@@ -400,23 +402,22 @@ fn collect_nets(
             min_y = min_y.min(i32::from(uc.y));
             max_y = max_y.max(i32::from(uc.y));
             let mut alts_for_sink = Vec::new();
-            if has_free_pins && !is_clock {
-                let key = (u.cell, logical.to_owned());
-                if let Some(alt_list) = free_pins.get(&key)
-                    && !alt_list.is_empty()
-                {
-                    let mut meta_alts = Vec::with_capacity(alt_list.len());
-                    for (ap, aw, extra_ps) in alt_list {
-                        alts_for_sink.push((*aw, *extra_ps));
-                        meta_alts.push((ap.clone(), *aw));
-                    }
-                    alt_records.push(AltPinRecord {
-                        net_id: net.id,
-                        key,
-                        primary_port: logical.to_owned(),
-                        alts: meta_alts,
-                    });
+            if has_free_pins
+                && !is_clock
+                && let Some(alt_list) = free_pins.get(&key)
+                && !alt_list.is_empty()
+            {
+                let mut meta_alts = Vec::with_capacity(alt_list.len());
+                for (ap, aw, extra_ps) in alt_list {
+                    alts_for_sink.push((*aw, *extra_ps));
+                    meta_alts.push((ap.clone(), *aw));
                 }
+                alt_records.push(AltPinRecord {
+                    net_id: net.id,
+                    key,
+                    primary_port: logical.to_owned(),
+                    alts: meta_alts,
+                });
             }
             sinks.push((sc, u_wire, alts_for_sink));
         }
