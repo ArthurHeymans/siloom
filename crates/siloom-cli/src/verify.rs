@@ -1,7 +1,7 @@
 //! `siloom verify` and reporting of post-emit equivalence verdicts.
 
+use crate::CliResult;
 use clap::{Args, Subcommand};
-use siloom_flow::FlowResult;
 use siloom_ir::Netlist;
 use siloom_synth::EquivalenceResult;
 use siloom_verify::{Ice40BitDb, Verdict, verify_gowin_pnr_json, verify_ice40_asc};
@@ -43,7 +43,7 @@ pub(crate) enum VerifyTarget {
     },
 }
 
-pub(crate) fn run(args: VerifyArgs) -> FlowResult<()> {
+pub(crate) fn run(args: VerifyArgs) -> CliResult<()> {
     match args.target {
         VerifyTarget::Ice40 {
             json,
@@ -73,7 +73,7 @@ pub(crate) fn run(args: VerifyArgs) -> FlowResult<()> {
 }
 
 /// Print a successful verdict, or turn a failed one into an error.
-pub(crate) fn report_verdict(target: &str, verdict: &Verdict) -> FlowResult<()> {
+pub(crate) fn report_verdict(target: &str, verdict: &Verdict) -> CliResult<()> {
     match &verdict.result {
         EquivalenceResult::Verified => {
             println!(

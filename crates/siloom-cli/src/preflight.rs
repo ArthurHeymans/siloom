@@ -1,10 +1,10 @@
 //! `siloom preflight` and the `--board` check run before implementation.
 
+use crate::CliResult;
 use clap::Args;
 use siloom_board::{
     BoardProfile, PreflightOptions, PreflightReport, preflight_gowin_cst, preflight_ice40_pcf,
 };
-use siloom_flow::FlowResult;
 use std::fs;
 
 #[derive(Debug, Args)]
@@ -32,7 +32,7 @@ pub(crate) enum Constraints {
     Pcf,
 }
 
-pub(crate) fn run(args: PreflightArgs) -> FlowResult<()> {
+pub(crate) fn run(args: PreflightArgs) -> CliResult<()> {
     match (&args.cst, &args.pcf) {
         (Some(cst), None) => check_board(&args.board, cst, Constraints::Cst, args.strict),
         (None, Some(pcf)) => check_board(&args.board, pcf, Constraints::Pcf, args.strict),
@@ -48,7 +48,7 @@ pub(crate) fn check_board(
     constraints_path: &str,
     format: Constraints,
     strict: bool,
-) -> FlowResult<()> {
+) -> CliResult<()> {
     let profile = BoardProfile::resolve(board_spec)?;
     let raw = fs::read_to_string(constraints_path)?;
     let opts = PreflightOptions::default();

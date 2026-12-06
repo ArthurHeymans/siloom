@@ -797,15 +797,14 @@ impl<P> SeedSource<P> {
 
     /// The error to return once no placement is left: `last`, noting how many
     /// fresh seeds were tried so a slow failure is explained.
-    fn exhausted(&self, last: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    fn exhausted(&self, last: crate::FlowError) -> crate::FlowError {
         if self.fresh_seeds == 0 {
             last
         } else {
-            format!(
-                "{last} (no placement routed, including {} extra placement seed(s))",
-                self.fresh_seeds
-            )
-            .into()
+            crate::FlowError::PlacementsExhausted {
+                fresh_seeds: self.fresh_seeds,
+                last: Box::new(last),
+            }
         }
     }
 }
@@ -1069,6 +1068,11 @@ pub fn place_route_and_refine(
 #[cfg(test)]
 mod seed_source_tests {
     use super::SeedSource;
+    use crate::FlowError;
+
+    fn failure(msg: &str) -> FlowError {
+        siloom_synth::SynthError::Failed(msg.into()).into()
+    }
 
     /// Fake placer: "places" seed `s` as `s * 10`, failing for seeds in `bad`.
     fn placer(bad: &'static [u64], calls: &mut Vec<u64>) -> impl FnMut(u64) -> Result<u64, String> {
@@ -1111,7 +1115,7 @@ mod seed_source_tests {
         assert_eq!(calls, [2, 3, 4]);
         assert_eq!(seeds.diagnostics.len(), 4, "{:?}", seeds.diagnostics);
         assert!(seeds.diagnostics[2].contains("placement seed 3 failed"));
-        let err = seeds.exhausted("failed to route net".into()).to_string();
+        let err = seeds.exhausted(failure("failed to route net")).to_string();
         assert!(err.contains("including 3 extra placement seed(s)"), "{err}");
     }
 
@@ -1128,8 +1132,8 @@ mod seed_source_tests {
         assert!(calls.is_empty());
         // Without fresh seeds the original error is returned unchanged.
         assert_eq!(
-            seeds.exhausted("missing pin".into()).to_string(),
-            "missing pin"
+            seeds.exhausted(failure("missing pin")).to_string(),
+            "synthesis pass failed: missing pin"
         );
     }
 }

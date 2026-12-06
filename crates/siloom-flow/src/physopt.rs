@@ -2,6 +2,7 @@
 //! ([`PhysicalPinSwapper`]) and critical-cone LUT remapping
 //! ([`PhysicalLutRemapper`]).
 
+use crate::FlowResult;
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{
     Arch, BelId, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, TileCoord,
@@ -485,16 +486,13 @@ impl PhysicalPinSwapper {
         pr: &PlacedRouted,
         sdc: &SdcConstraints,
         sta: &mut StaEngine,
-    ) -> Result<usize, SynthError> {
+    ) -> FlowResult<usize> {
         if pr.net_pips.values().any(|pips| !pips.is_empty()) {
-            return Err(SynthError::Failed(
-                "pin swapping requires an unrouted design".into(),
-            ));
+            return Err(
+                SynthError::Failed("pin swapping requires an unrouted design".into()).into(),
+            );
         }
-        let sta_error = |err: siloom_sta::StaError| SynthError::Failed(err.to_string());
-        let mut report = sta
-            .full_analyze(db, arch, packed, pr, sdc)
-            .map_err(sta_error)?;
+        let mut report = sta.full_analyze(db, arch, packed, pr, sdc)?;
         let tile_bels = TileBelIndex::build(db);
         let mut cell_to_bel: Vec<Option<BelId>> = vec![None; packed.netlist.cells.len()];
         let mut bel_to_cell: Vec<Option<CellId>> = vec![None; db.num_bels()];
@@ -619,14 +617,11 @@ impl PhysicalPinSwapper {
                         *slot = old_init;
                     }
                     if let Some(err) = failure {
-                        sta.full_analyze(db, arch, packed, pr, sdc)
-                            .map_err(sta_error)?;
-                        return Err(sta_error(err));
+                        sta.full_analyze(db, arch, packed, pr, sdc)?;
+                        return Err(err.into());
                     }
                     if legal {
-                        report = sta
-                            .incremental_update(db, arch, packed, pr, sdc, &dirty)
-                            .map_err(sta_error)?;
+                        report = sta.incremental_update(db, arch, packed, pr, sdc, &dirty)?;
                     }
                 }
             }
@@ -655,7 +650,7 @@ impl PhysicalPinSwapper {
         pr: &mut PlacedRouted,
         sdc: &SdcConstraints,
         sta: &mut StaEngine,
-    ) -> Result<usize, SynthError> {
+    ) -> FlowResult<usize> {
         let mut router_ctx = RouterCtx::new(db, arch, 1);
         self.run_routed_aware_with_ctx(db, arch, packed, pr, sdc, sta, &mut router_ctx)
     }
@@ -670,17 +665,14 @@ impl PhysicalPinSwapper {
         sdc: &SdcConstraints,
         sta: &mut StaEngine,
         router_ctx: &mut RouterCtx,
-    ) -> Result<usize, SynthError> {
+    ) -> FlowResult<usize> {
         const ROUTED_CRIT_THRESHOLD: u32 = 700;
         const MAX_SWAP_NET_FANOUT: usize = 64;
         const MAX_BATCH_LUTS: usize = 32;
         const MAX_FALLBACK_LUTS: usize = 6;
         const MAX_PASSES: usize = 2;
 
-        let sta_error = |err: siloom_sta::StaError| SynthError::Failed(err.to_string());
-        let mut report = sta
-            .full_analyze(db, arch, packed, pr, sdc)
-            .map_err(sta_error)?;
+        let mut report = sta.full_analyze(db, arch, packed, pr, sdc)?;
         let stop_when_met = report.wns_ps < 0;
 
         let clustered = clustered_cells_mask(arch, packed);
