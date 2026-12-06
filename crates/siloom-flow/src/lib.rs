@@ -1,5 +1,6 @@
 //! Reusable PnR + STA flow orchestration shared by CLI, benchmarks, and embedding callers.
 
+#[cfg(feature = "conformance")]
 pub mod conformance;
 mod physopt;
 mod refine;
