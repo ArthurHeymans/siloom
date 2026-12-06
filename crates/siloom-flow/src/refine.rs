@@ -824,6 +824,37 @@ pub fn place_route_and_refine(
     let t_route = Instant::now();
     let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
     let mut best_state = ranked_seeds.remove(0);
+    // If every placement above fails to route, place further seeds before
+    // giving up. A single placement can be too congested to route (e.g.
+    // PicoRV32 on iCE40-8K with one thread), and without this the serial flow,
+    // which places only one seed, has no fallback at all.
+    const MAX_FALLBACK_SEEDS: u64 = 3;
+    let mut next_seed = num_seeds as u64 + 1;
+    let mut seed_diagnostics: Vec<String> = Vec::new();
+    let mut next_placement = |failed: &dyn std::fmt::Display,
+                              ranked: &mut Vec<PhysState>|
+     -> Option<FlowResult<PhysState>> {
+        if ranked.is_empty() {
+            if next_seed > num_seeds as u64 + MAX_FALLBACK_SEEDS {
+                return None;
+            }
+            seed_diagnostics.push(format!(
+                "placement did not route ({failed}); retrying with placement seed {next_seed}"
+            ));
+            let placed = placer.place_with_options_and_delay(
+                view,
+                arch,
+                &best_packed,
+                next_seed,
+                &BTreeMap::new(),
+                &clock_periods,
+                &delay_table,
+            );
+            next_seed += 1;
+            return Some(placed.map_err(Into::into));
+        }
+        Some(Ok(ranked.remove(0)))
+    };
     let best_pr;
     let preroute_swaps;
     let best_hpwl;
@@ -879,20 +910,16 @@ pub fn place_route_and_refine(
                         preroute_swaps = swaps;
                         break;
                     }
-                    Err(err) => {
-                        if ranked_seeds.is_empty() {
-                            return Err(err.into());
-                        }
-                        best_state = ranked_seeds.remove(0);
-                    }
+                    Err(err) => match next_placement(&err, &mut ranked_seeds) {
+                        Some(next) => best_state = next?,
+                        None => return Err(err.into()),
+                    },
                 }
             }
-            Err(err) => {
-                if ranked_seeds.is_empty() {
-                    return Err(err.into());
-                }
-                best_state = ranked_seeds.remove(0);
-            }
+            Err(err) => match next_placement(&err, &mut ranked_seeds) {
+                Some(next) => best_state = next?,
+                None => return Err(err.into()),
+            },
         }
     }
     timings.route_ms = t_route.elapsed().as_millis();
@@ -916,7 +943,7 @@ pub fn place_route_and_refine(
             td_passes: 0,
             timings,
             route_stats,
-            diagnostics: Vec::new(),
+            diagnostics: seed_diagnostics,
         });
     }
 
@@ -940,7 +967,7 @@ pub fn place_route_and_refine(
         best_pin_swaps: preroute_swaps,
         td_place: false,
         td_passes: 0,
-        diagnostics: Vec::new(),
+        diagnostics: seed_diagnostics,
     };
 
     match effort {
