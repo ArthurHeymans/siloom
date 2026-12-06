@@ -453,90 +453,168 @@ pub(crate) fn lower_sv_netlist_with_elab(
         }
     }
 
+    // 2c. Detect single-use `Mux(sel, Add(a, b), Sub(a, b))` (or reversed) on Gowin
+    //     so both arms merge into a single `ALU_MODE = "2"` (`ADDSUB`) chain.
+    let mut absorbed_addsub = vec![false; sv.values.len()];
+    let mut addsub_mux: FxHashMap<usize, (ValueId, ValueId, ValueId, bool)> = FxHashMap::default();
+    for (vi, v) in sv.values.iter().enumerate() {
+        if !live_val[vi] || absorbed_mux[vi] {
+            continue;
+        }
+        let w = v.width as usize;
+        if !b.supports_addsub(w) {
+            continue;
+        }
+        let ValueKind::Op {
+            op: NetOp::Mux,
+            args,
+        } = &v.kind
+        else {
+            continue;
+        };
+        if args.len() != 3 {
+            continue;
+        }
+        let t_idx = args[1].0 as usize;
+        let f_idx = args[2].0 as usize;
+        if !live_val[t_idx] || !live_val[f_idx] || val_uses[t_idx] != 1 || val_uses[f_idx] != 1 {
+            continue;
+        }
+        let match_pair = match (&sv.values[t_idx].kind, &sv.values[f_idx].kind) {
+            (
+                ValueKind::Op {
+                    op: NetOp::Add,
+                    args: ta,
+                },
+                ValueKind::Op {
+                    op: NetOp::Sub,
+                    args: fa,
+                },
+            ) if ta.len() == 2
+                && fa.len() == 2
+                && ((ta[0] == fa[0] && ta[1] == fa[1]) || (ta[0] == fa[1] && ta[1] == fa[0])) =>
+            {
+                Some((fa[0], fa[1], true))
+            }
+            (
+                ValueKind::Op {
+                    op: NetOp::Sub,
+                    args: ta,
+                },
+                ValueKind::Op {
+                    op: NetOp::Add,
+                    args: fa,
+                },
+            ) if ta.len() == 2
+                && fa.len() == 2
+                && ((ta[0] == fa[0] && ta[1] == fa[1]) || (ta[0] == fa[1] && ta[1] == fa[0])) =>
+            {
+                Some((ta[0], ta[1], false))
+            }
+            _ => None,
+        };
+        if let Some((a_vid, b_vid, t_is_add)) = match_pair {
+            absorbed_addsub[t_idx] = true;
+            absorbed_addsub[f_idx] = true;
+            addsub_mux.insert(vi, (args[0], a_vid, b_vid, t_is_add));
+        }
+    }
+
     // 3. Lower every live value node in topological order.
     let mut val_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.values.len());
     for (vi, v) in sv.values.iter().enumerate() {
-        if !live_val[vi] || absorbed_mux[vi] {
+        if !live_val[vi] || absorbed_mux[vi] || absorbed_addsub[vi] {
             val_bits.push(Vec::new());
             continue;
         }
         let vid = ValueId(vi as u32);
-        let bits = match &v.kind {
-            ValueKind::Input(idx) => input_bits[*idx].clone(),
-            ValueKind::Const(cval) => (0..v.width)
-                .map(|i| match cval.bit_state(i) {
-                    BitState::One => Signal::Const(ConstBit::One),
-                    // 2-state FPGA synthesis lowers X/Z don't-care constants to 0.
-                    BitState::Zero | BitState::X | BitState::Z => Signal::Const(ConstBit::Zero),
-                })
-                .collect(),
-            ValueKind::StateOut(sid) => state_q[sid.0 as usize].clone(),
-            ValueKind::Op {
-                op: NetOp::Mux,
-                args,
-            } if args.len() == 3 && absorbed_mux[args[2].0 as usize] => {
-                b.lower_mux_chain(sv, vid, &absorbed_mux, &val_bits)?
-            }
-            ValueKind::Op { op, args } => {
-                if *op == NetOp::Mux
-                    && args.len() == 3
-                    && bsram_mem_read_nets.contains_key(&args[1])
-                    && matches!(
-                        &sv.values[args[2].0 as usize].kind,
-                        ValueKind::Const(cv) if (0..cv.w).all(|i| cv.bit_state(i) == BitState::X)
-                    )
-                {
-                    val_bits[args[1].0 as usize].clone()
-                } else if args.len() == 2
-                    && let Some(const_res) = try_fold_affine_cmp(sv, op, args[0], args[1])
-                {
-                    vec![Signal::Const(if const_res {
-                        ConstBit::One
-                    } else {
-                        ConstBit::Zero
-                    })]
-                } else if let Some((idx_vid, stride, offset)) = effective_shift_affine(sv, op, args)
-                {
-                    b.lower_affine_shift(
-                        op,
-                        &val_bits[args[0].0 as usize],
-                        idx_vid,
-                        &val_bits[idx_vid.0 as usize],
-                        stride,
-                        offset,
-                        v.width as usize,
-                    )?
-                } else {
-                    b.lower_op(op, args, v.width as usize, &val_bits)?
+        let bits = if let Some(&(sel_vid, a_vid, b_vid, t_is_add)) = addsub_mux.get(&vi) {
+            let sel = val_bits[sel_vid.0 as usize][0];
+            let is_add = if t_is_add { sel } else { b.not1(sel)? };
+            b.alu_addsub_chain(
+                &val_bits[a_vid.0 as usize],
+                &val_bits[b_vid.0 as usize],
+                is_add,
+            )?
+        } else {
+            match &v.kind {
+                ValueKind::Input(idx) => input_bits[*idx].clone(),
+                ValueKind::Const(cval) => (0..v.width)
+                    .map(|i| match cval.bit_state(i) {
+                        BitState::One => Signal::Const(ConstBit::One),
+                        // 2-state FPGA synthesis lowers X/Z don't-care constants to 0.
+                        BitState::Zero | BitState::X | BitState::Z => Signal::Const(ConstBit::Zero),
+                    })
+                    .collect(),
+                ValueKind::StateOut(sid) => state_q[sid.0 as usize].clone(),
+                ValueKind::Op {
+                    op: NetOp::Mux,
+                    args,
+                } if args.len() == 3 && absorbed_mux[args[2].0 as usize] => {
+                    b.lower_mux_chain(sv, vid, &absorbed_mux, &val_bits)?
                 }
-            }
-            ValueKind::MemRead { .. } => {
-                if let Some(nets) = bsram_mem_read_nets.get(&vid) {
-                    nets.clone()
-                } else if bsram_mem_reads.contains(&vid) {
-                    vec![Signal::Const(ConstBit::Zero); v.width as usize]
-                } else if let Some(bits) = ram16_read_bits.get(&vid) {
-                    bits.clone()
-                } else {
+                ValueKind::Op { op, args } => {
+                    if *op == NetOp::Mux
+                        && args.len() == 3
+                        && bsram_mem_read_nets.contains_key(&args[1])
+                        && matches!(
+                            &sv.values[args[2].0 as usize].kind,
+                            ValueKind::Const(cv) if (0..cv.w).all(|i| cv.bit_state(i) == BitState::X)
+                        )
+                    {
+                        val_bits[args[1].0 as usize].clone()
+                    } else if args.len() == 2
+                        && let Some(const_res) = try_fold_affine_cmp(sv, op, args[0], args[1])
+                    {
+                        vec![Signal::Const(if const_res {
+                            ConstBit::One
+                        } else {
+                            ConstBit::Zero
+                        })]
+                    } else if let Some((idx_vid, stride, offset)) =
+                        effective_shift_affine(sv, op, args)
+                    {
+                        b.lower_affine_shift(
+                            op,
+                            &val_bits[args[0].0 as usize],
+                            idx_vid,
+                            &val_bits[idx_vid.0 as usize],
+                            stride,
+                            offset,
+                            v.width as usize,
+                        )?
+                    } else {
+                        b.lower_op(op, args, v.width as usize, &val_bits)?
+                    }
+                }
+                ValueKind::MemRead { .. } => {
+                    if let Some(nets) = bsram_mem_read_nets.get(&vid) {
+                        nets.clone()
+                    } else if bsram_mem_reads.contains(&vid) {
+                        vec![Signal::Const(ConstBit::Zero); v.width as usize]
+                    } else if let Some(bits) = ram16_read_bits.get(&vid) {
+                        bits.clone()
+                    } else {
+                        return Err(FrontendError::Unsupported(
+                            "unblasted memory read is not supported".into(),
+                        ));
+                    }
+                }
+                ValueKind::Sampled(_) => {
                     return Err(FrontendError::Unsupported(
-                        "unblasted memory read is not supported".into(),
+                        "SVA sampled-value expression is not synthesizable".into(),
                     ));
                 }
-            }
-            ValueKind::Sampled(_) => {
-                return Err(FrontendError::Unsupported(
-                    "SVA sampled-value expression is not synthesizable".into(),
-                ));
-            }
-            ValueKind::Undriven(idx) => {
-                if let Some(bb_nets) = bb_output_bits.get(&vid) {
-                    bb_nets.clone()
-                } else {
-                    let u = &sv.undriven[*idx];
-                    return Err(FrontendError::Unsupported(format!(
-                        "undriven signal `{}`[{}:{}] ({:?})",
-                        u.signal, u.hi, u.lo, u.free
-                    )));
+                ValueKind::Undriven(idx) => {
+                    if let Some(bb_nets) = bb_output_bits.get(&vid) {
+                        bb_nets.clone()
+                    } else {
+                        let u = &sv.undriven[*idx];
+                        return Err(FrontendError::Unsupported(format!(
+                            "undriven signal `{}`[{}:{}] ({:?})",
+                            u.signal, u.hi, u.lo, u.free
+                        )));
+                    }
                 }
             }
         };

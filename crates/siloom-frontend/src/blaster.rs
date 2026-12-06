@@ -681,6 +681,75 @@ impl<'a> Blaster<'a> {
         Ok((out, carry))
     }
 
+    /// Emit a Gowin `ALU` carry chain of arbitrary width by splitting chains
+    /// wider than 48 bits into 32-bit segments (which fit comfortably in any
+    /// device column and maximize `alu_memo` reuse on low-32 prefixes).
+    pub(crate) fn alu_carry_chain_segmented(
+        &mut self,
+        a: &[Signal],
+        b: &[Signal],
+        mut carry: Signal,
+        alu_mode: &str,
+    ) -> Result<(Vec<Signal>, Signal), FrontendError> {
+        if a.len() <= 48 {
+            return self.alu_carry_chain(a, b, carry, alu_mode);
+        }
+        let mut out = Vec::with_capacity(a.len());
+        let mut offset = 0usize;
+        while offset < a.len() {
+            let rem = a.len() - offset;
+            let chunk = if rem > 48 { 32 } else { rem };
+            let (seg_out, seg_cout) = self.alu_carry_chain(
+                &a[offset..offset + chunk],
+                &b[offset..offset + chunk],
+                carry,
+                alu_mode,
+            )?;
+            out.extend(seg_out);
+            carry = seg_cout;
+            offset += chunk;
+        }
+        Ok((out, carry))
+    }
+
+    pub(crate) fn supports_addsub(&self, width: usize) -> bool {
+        self.alu_carry_chains
+            && (self.alu_min_width..=48).contains(&width)
+            && self.lib.luts.iter().any(|l| l.kind == "LUT4")
+    }
+
+    /// Emit a Gowin dynamic `ADDSUB` carry chain (`ALU_MODE = "2"`):
+    /// `is_add = 1` computes `a + b` (`CIN = 0`), `is_add = 0` computes `a - b` (`CIN = 1`).
+    pub(crate) fn alu_addsub_chain(
+        &mut self,
+        a: &[Signal],
+        b: &[Signal],
+        is_add: Signal,
+    ) -> Result<Vec<Signal>, FrontendError> {
+        let mut carry = self.not1(is_add)?;
+        let mut out = Vec::with_capacity(a.len());
+        for (&ab, &bb) in a.iter().zip(b.iter()) {
+            let cname = self.fresh_name("alu");
+            let sum_name = self.fresh_name("sum");
+            let cout_name = self.fresh_name("cout");
+            let sum_net = self.nl.add_net(sum_name);
+            let cout_net = self.nl.add_net(cout_name);
+            let cid = self.nl.add_cell(cname, "ALU");
+            self.nl.cells[cid]
+                .params
+                .insert("ALU_MODE".into(), "2".into());
+            self.connect(cid, "I0", PortDir::Input, ab)?;
+            self.connect(cid, "I1", PortDir::Input, bb)?;
+            self.connect(cid, "I3", PortDir::Input, is_add)?;
+            self.connect(cid, "CIN", PortDir::Input, carry)?;
+            self.connect(cid, "SUM", PortDir::Output, Signal::Net(sum_net))?;
+            self.connect(cid, "COUT", PortDir::Output, Signal::Net(cout_net))?;
+            out.push(Signal::Net(sum_net));
+            carry = Signal::Net(cout_net);
+        }
+        Ok(out)
+    }
+
     pub(crate) fn is_two_state_const(bits: &[Signal]) -> bool {
         bits.iter()
             .all(|s| matches!(s, Signal::Const(ConstBit::Zero | ConstBit::One)))
@@ -738,7 +807,7 @@ impl<'a> Blaster<'a> {
     }
 
     pub(crate) fn use_alu_for(&self, a: &[Signal], b: &[Signal]) -> bool {
-        if !self.alu_carry_chains || !(self.alu_min_width..=48).contains(&a.len()) {
+        if !self.alu_carry_chains || a.len() < self.alu_min_width {
             return false;
         }
         let non_const = a
@@ -792,6 +861,18 @@ impl<'a> Blaster<'a> {
         let last = a.len() - 1;
         let a_msb = a[last];
         let b_msb = b[last];
+        if !Self::is_two_state_const(a)
+            && !Self::is_two_state_const(b)
+            && self.use_alu_for_cmp(a, b)
+        {
+            // Full-width `ripple_sub` shares the carry chain via `alu_memo`
+            // with `Sub` and `ULt`. For two's-complement `a - b` with borrow
+            // `!cout`: `a_s < b_s` iff `!cout ^ a_msb ^ b_msb`.
+            let (_, cout) = self.ripple_sub(a, b)?;
+            let ncout = self.not1(cout)?;
+            let sign_diff = self.xor2(a_msb, b_msb)?;
+            return self.xor2(ncout, sign_diff);
+        }
         let lt_low = self.cmp_unsigned_lt(&a[..last], &b[..last])?;
         // Signed a < b iff (a_msb & !b_msb) | (a_msb == b_msb & lt_low).
         let nb = self.not1(b_msb)?;
@@ -799,6 +880,70 @@ impl<'a> Blaster<'a> {
         let same_sign = self.xnor2(a_msb, b_msb)?;
         let low_term = self.and2(same_sign, lt_low)?;
         self.or2(neg_lt_pos, low_term)
+    }
+
+    /// If `sig` is driven by a 1-input inverter LUT (`not1`), return its uninverted input.
+    /// For two-state constants, returns the complemented constant.
+    fn unwrap_not_signal(&self, sig: Signal) -> Option<(Signal, bool)> {
+        match sig {
+            Signal::Const(ConstBit::Zero) => Some((Signal::Const(ConstBit::One), false)),
+            Signal::Const(ConstBit::One) => Some((Signal::Const(ConstBit::Zero), false)),
+            Signal::Const(_) => None,
+            Signal::Net(n) => {
+                let drv = self.nl.nets[n].driver.as_ref()?;
+                let cell = &self.nl.cells[drv.cell];
+                let kind = self.nl.interner.resolve(cell.kind);
+                let init = cell.params.get("INIT").map(String::as_str)?;
+                let is_inv = matches!((kind, init), ("LUT1", "01") | ("LUT4", "0101010101010101"));
+                if !is_inv {
+                    return None;
+                }
+                let i0 = cell
+                    .ports
+                    .iter()
+                    .find(|p| p.dir == PortDir::Input && self.nl.interner.resolve(p.port) == "I0")
+                    .map(|p| p.signal)?;
+                Some((i0, true))
+            }
+        }
+    }
+
+    /// If an operand vector is bitwise-inverted (`~x`) with at least `alu_min_width`
+    /// inverted net bits (and remaining bits two-state constants), return `Some(x)`.
+    fn try_peel_bitwise_not(&self, bits: &[Signal]) -> Option<Vec<Signal>> {
+        if !self.alu_carry_chains || bits.len() < self.alu_min_width {
+            return None;
+        }
+        let mut orig = Vec::with_capacity(bits.len());
+        let mut inv_nets = 0usize;
+        for &s in bits {
+            let (u, was_net) = self.unwrap_not_signal(s)?;
+            if was_net {
+                inv_nets += 1;
+            }
+            orig.push(u);
+        }
+        if inv_nets >= self.alu_min_width {
+            Some(orig)
+        } else {
+            None
+        }
+    }
+
+    /// If `bits` is a two-state constant >= 1, return `bits - 1`.
+    fn try_const_sub_one(bits: &[Signal]) -> Option<Vec<Signal>> {
+        if !Self::is_two_state_const(bits) || Self::all_zero(bits) {
+            return None;
+        }
+        let mut out = bits.to_vec();
+        for b in &mut out {
+            if matches!(*b, Signal::Const(ConstBit::One)) {
+                *b = Signal::Const(ConstBit::Zero);
+                break;
+            }
+            *b = Signal::Const(ConstBit::One);
+        }
+        Some(out)
     }
 
     pub(crate) fn ripple_add(
@@ -841,6 +986,24 @@ impl<'a> Blaster<'a> {
                 }),
             ));
         }
+        // Absorb bitwise-inverted operand `~x` directly into a SUB-mode ALU chain
+        // (`b + ~x + carry`), eliminating N inverter LUTs in front of the carry chain
+        // (especially two's-complement `~x + 1` -> `0 - x`).
+        for (inv_cand, other) in [(a, b), (b, a)] {
+            if let Some(orig) = self.try_peel_bitwise_not(inv_cand) {
+                if matches!(carry, Signal::Const(ConstBit::One)) {
+                    return self.ripple_sub(other, &orig);
+                }
+                if matches!(carry, Signal::Const(ConstBit::Zero))
+                    && let Some(other_m1) = Self::try_const_sub_one(other)
+                {
+                    return self.ripple_sub(&other_m1, &orig);
+                }
+                if self.use_alu_for(other, &orig) {
+                    return self.alu_carry_chain_segmented(other, &orig, carry, "1");
+                }
+            }
+        }
         let mut out = vec![Signal::Const(ConstBit::Zero); n];
         // Trim trailing positions where carry==0 and at least one operand bit is 0.
         let mut lo = 0usize;
@@ -873,7 +1036,7 @@ impl<'a> Blaster<'a> {
             } else if matches!(carry, Signal::Const(ConstBit::Zero)) && Self::all_zero(bslice) {
                 (aslice.to_vec(), Signal::Const(ConstBit::Zero))
             } else if self.use_alu_for(aslice, bslice) {
-                self.alu_carry_chain(aslice, bslice, carry, "0")?
+                self.alu_carry_chain_segmented(aslice, bslice, carry, "0")?
             } else {
                 let mut mid = Vec::with_capacity(aslice.len());
                 for (&ab, &bb) in aslice.iter().zip(bslice.iter()) {
@@ -940,7 +1103,7 @@ impl<'a> Blaster<'a> {
         let aslice = &a[lo..hi];
         let bslice = &b[lo..hi];
         let (mid, mid_cout) = if self.use_alu_for(aslice, bslice) {
-            self.alu_carry_chain(aslice, bslice, Signal::Const(ConstBit::One), "1")?
+            self.alu_carry_chain_segmented(aslice, bslice, Signal::Const(ConstBit::One), "1")?
         } else {
             let nb: Vec<Signal> = bslice
                 .iter()
