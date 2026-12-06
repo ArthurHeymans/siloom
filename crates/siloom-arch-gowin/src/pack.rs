@@ -7,7 +7,7 @@ mod dsp;
 
 use bsram::{pack_bsram_cell, pack_ram16_cell};
 pub(crate) use clb::promote_small_luts_to_fast_pins;
-use clb::{infer_gowin_wide_muxes, pack_alu_chains, pack_wide_luts};
+use clb::{AluPos, WideLutPos, infer_gowin_wide_muxes, pack_alu_chains, pack_wide_luts};
 use ddr::{
     DiffNCompanion, detach_dqs_dedicated_ports, is_true_lvds_io_type, lock_dll_for_dqs_lanes,
     pack_dll_cell, pack_dqs_cell_place_and_validate, pack_iologic_cell, pack_osc_cell,
@@ -400,35 +400,50 @@ fn lower_generic_hard_blocks(nl: &mut Netlist) -> Result<(), PackError> {
     Ok(())
 }
 
-impl Packer for GowinPacker<'_> {
-    fn family(&self) -> &str {
-        "gowin"
-    }
+/// Mutable state threaded through the [`GowinPacker::pack`] phases.
+struct PackState {
+    nl: Netlist,
+    consts: ConstNets,
+    fixed_bels: BTreeMap<CellId, BelId>,
+    clusters: Vec<RelativeCluster>,
+    /// CST ports matched by a top-level port, for [`GowinPacker::check_cst_coverage`].
+    matched_cst: FxHashSet<String>,
+}
 
-    fn pack(&self, netlist: &Netlist, _db: &dyn DeviceView) -> Result<PackedDesign, PackError> {
-        let mut packed_nl = netlist.clone();
-        lower_generic_hard_blocks(&mut packed_nl)?;
-        let mut consts = normalize_constants(&mut packed_nl)?;
-        let mut fixed_bels: BTreeMap<CellId, BelId> = BTreeMap::new();
-        let mut clusters: Vec<RelativeCluster> = Vec::new();
-        let mut matched_cst: FxHashSet<String> = FxHashSet::default();
+/// Cells sorted by kind in [`GowinPacker::classify_cells`] for the later phases.
+#[derive(Default)]
+struct CellsByKind {
+    dff: Vec<CellId>,
+    alu: Vec<CellId>,
+    bsram: Vec<CellId>,
+    pll: Vec<CellId>,
+    osc: Vec<CellId>,
+    dsp: Vec<CellId>,
+    ram16: Vec<CellId>,
+    dll: Vec<CellId>,
+    dqs: Vec<CellId>,
+    dhcen: Vec<CellId>,
+    iologic: Vec<CellId>,
+    /// IO pad BEL of each `DQS` whose `DQSIN` taps a pad net.
+    dqs_pad_bel: FxHashMap<CellId, BelId>,
+    diff_n_companions: Vec<DiffNCompanion>,
+    has_gsr: bool,
+    has_pincfg: bool,
+}
 
-        let use_ff_d_from_sel = self.cst.ff_d_from_sel;
-
-        // Collect `INS_LOC`-locked cells BEFORE wide-mux / Shannon inference so
-        // locked LUTs (including internal cone cells) are never rewritten or absorbed.
-        // Uses the same hierarchical suffix / slash-to-dot matcher as the strict
-        // `INS_LOC` resolver below.
-        let locked_cells: FxHashSet<CellId> = self
-            .cst
+/// Packing phases, in the order [`GowinPacker::pack`] runs them.
+impl GowinPacker<'_> {
+    /// Cells named by `INS_LOC`, using the same hierarchical suffix / slash-to-dot
+    /// matcher as [`Self::apply_ins_locs`].
+    fn ins_loc_cells(&self, nl: &Netlist) -> FxHashSet<CellId> {
+        self.cst
             .ins_locs
             .keys()
             .flat_map(|inst| {
                 let dot_inst = inst.replace('/', ".");
                 let slash_suffix = format!("/{inst}");
                 let dot_suffix = format!(".{dot_inst}");
-                packed_nl
-                    .cells
+                nl.cells
                     .iter()
                     .filter(move |c| {
                         c.hier_name == *inst
@@ -438,16 +453,16 @@ impl Packer for GowinPacker<'_> {
                     })
                     .map(|c| c.id)
             })
-            .collect();
+            .collect()
+    }
 
-        // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs and Shannon-decomposable
-        // cones BEFORE collecting CellIds so dead-cell compaction preserves indices.
-        infer_gowin_wide_muxes(&mut packed_nl, &locked_cells, use_ff_d_from_sel)?;
-        promote_small_luts_to_fast_pins(&mut packed_nl)?;
-
+    /// Sort cells into per-kind buckets for the later phases, failing closed on
+    /// unsupported primitives and constants, and lock IO buffers, `GSR`, `PINCFG`
+    /// and constant drivers to their BELs.
+    fn classify_cells(&self, st: &mut PackState) -> Result<CellsByKind, PackError> {
         // Map top-port net -> (top-port name, direction) for matching IBUF/OBUF to CST IO_LOC.
         let mut port_net_to_info: FxHashMap<NetId, (String, PortDir)> = FxHashMap::default();
-        for tp in &packed_nl.top_ports {
+        for tp in &st.nl.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
                 if let Signal::Net(nid) = *sig {
                     let pname = if tp.bits.len() == 1 {
@@ -460,33 +475,18 @@ impl Packer for GowinPacker<'_> {
             }
         }
 
-        let mut dff_cells: Vec<CellId> = Vec::new();
-        let mut alu_cells: Vec<CellId> = Vec::new();
-        let mut bsram_cells: Vec<CellId> = Vec::new();
-        let mut pll_cells: Vec<CellId> = Vec::new();
-        let mut osc_cells: Vec<CellId> = Vec::new();
-        let mut dsp_cells: Vec<CellId> = Vec::new();
-        let mut ram16_cells: Vec<CellId> = Vec::new();
-        let mut dll_cells: Vec<CellId> = Vec::new();
-        let mut dqs_cells: Vec<CellId> = Vec::new();
-        let mut dhcen_cells: Vec<CellId> = Vec::new();
-        let mut iologic_cells: Vec<CellId> = Vec::new();
-        let mut dqs_pad_bel: FxHashMap<CellId, BelId> = FxHashMap::default();
-        let mut diff_n_companions: Vec<DiffNCompanion> = Vec::new();
-        let mut has_gsr = false;
-        let mut has_pincfg = false;
-
-        for ci in 0..packed_nl.cells.len() {
-            let cell = &packed_nl.cells[ci];
+        let mut cells = CellsByKind::default();
+        for ci in 0..st.nl.cells.len() {
+            let cell = &st.nl.cells[ci];
             let cell_id = cell.id;
-            let kind = packed_nl.interner.resolve(cell.kind).to_owned();
+            let kind = st.nl.interner.resolve(cell.kind).to_owned();
             // Fail closed on literal constants outside supported primitives (lowered in `normalize_constants`).
             for p in &cell.ports {
                 if let Signal::Const(cb) = p.signal {
                     return Err(PackError::Failed(format!(
                         "unsupported constant {cb:?} on {kind} `{}` port `{}`",
                         cell.hier_name,
-                        packed_nl.interner.resolve(p.port)
+                        st.nl.interner.resolve(p.port)
                     )));
                 }
             }
@@ -494,335 +494,46 @@ impl Packer for GowinPacker<'_> {
                 "LUT1" | "LUT2" | "LUT3" | "LUT4" => {}
                 "BUFG" => {}
                 k if gowin_mux_level(k).is_some() => {}
-                "ALU" => alu_cells.push(cell_id),
+                "ALU" => cells.alu.push(cell_id),
                 "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" => {
-                    bsram_cells.push(cell_id)
+                    cells.bsram.push(cell_id)
                 }
-                "rPLL" | "PLLVR" | "PLLA" => pll_cells.push(cell_id),
-                "DLL" => dll_cells.push(cell_id),
-                "DQS" => dqs_cells.push(cell_id),
-                "DHCEN" => dhcen_cells.push(cell_id),
-                k if is_gowin_iologic(k) => iologic_cells.push(cell_id),
-                k if is_gowin_osc(k) => osc_cells.push(cell_id),
-                k if is_gowin_dsp(k) => dsp_cells.push(cell_id),
-                "RAM16SDP4" => ram16_cells.push(cell_id),
+                "rPLL" | "PLLVR" | "PLLA" => cells.pll.push(cell_id),
+                "DLL" => cells.dll.push(cell_id),
+                "DQS" => cells.dqs.push(cell_id),
+                "DHCEN" => cells.dhcen.push(cell_id),
+                k if is_gowin_iologic(k) => cells.iologic.push(cell_id),
+                k if is_gowin_osc(k) => cells.osc.push(cell_id),
+                k if is_gowin_dsp(k) => cells.dsp.push(cell_id),
+                "RAM16SDP4" => cells.ram16.push(cell_id),
                 "PINCFG" => {
-                    has_pincfg = true;
+                    cells.has_pincfg = true;
                     if let Some(bel) = (0..self.device.num_bels())
                         .map(|i| BelId(i as u32))
                         .find(|&b| self.device.bel_kind(b) == Some("PINCFG"))
                     {
-                        fixed_bels.insert(cell_id, bel);
+                        st.fixed_bels.insert(cell_id, bel);
                     }
                 }
                 "GSR" => {
-                    has_gsr = true;
+                    cells.has_gsr = true;
                     if let Some(bel) = (0..self.device.num_bels())
                         .map(|i| BelId(i as u32))
                         .find(|&b| self.device.bel_kind(b) == Some("GSR"))
                     {
-                        fixed_bels.insert(cell_id, bel);
+                        st.fixed_bels.insert(cell_id, bel);
                     }
                 }
                 "VCC" | "GND" => {
                     let bel = self.const_bel(&kind)?;
-                    fixed_bels.insert(cell_id, bel);
+                    st.fixed_bels.insert(cell_id, bel);
                 }
                 k if is_gowin_dff(k) => {
-                    dff_cells.push(cell_id);
+                    cells.dff.push(cell_id);
                 }
                 "IBUF" | "OBUF" | "IOBUF" | "TBUF" | "ELVDS_IBUF" | "ELVDS_OBUF" | "ELVDS_TBUF"
                 | "TLVDS_IBUF" | "TLVDS_OBUF" | "TLVDS_TBUF" => {
-                    let (
-                        base_kind,
-                        explicit_diff_type,
-                        pad_port,
-                        pad_n_port,
-                        expected_dir,
-                        pad_is_user,
-                    ) = match kind.as_str() {
-                        "IBUF" => ("IBUF", None, "I", None, PortDir::Input, true),
-                        "OBUF" => ("OBUF", None, "O", None, PortDir::Output, false),
-                        "TBUF" => ("TBUF", None, "O", None, PortDir::Output, false),
-                        "IOBUF" => ("IOBUF", None, "IO", None, PortDir::Inout, true),
-                        "ELVDS_IBUF" | "TLVDS_IBUF" => (
-                            "IBUF",
-                            Some(kind.as_str()),
-                            "I",
-                            Some("IB"),
-                            PortDir::Input,
-                            true,
-                        ),
-                        "ELVDS_OBUF" | "TLVDS_OBUF" => (
-                            "OBUF",
-                            Some(kind.as_str()),
-                            "O",
-                            Some("OB"),
-                            PortDir::Output,
-                            false,
-                        ),
-                        "ELVDS_TBUF" | "TLVDS_TBUF" => (
-                            "TBUF",
-                            Some(kind.as_str()),
-                            "O",
-                            Some("OB"),
-                            PortDir::Output,
-                            false,
-                        ),
-                        _ => unreachable!(),
-                    };
-                    let pad_net = cell
-                        .ports
-                        .iter()
-                        .find(|p| packed_nl.interner.resolve(p.port) == pad_port)
-                        .and_then(|p| match p.signal {
-                            Signal::Net(n) => Some(n),
-                            _ => None,
-                        })
-                        .ok_or_else(|| {
-                            PackError::Failed(format!(
-                                "{kind} `{}` missing pad net on port `{pad_port}`",
-                                cell.hier_name
-                            ))
-                        })?;
-                    let pad_n_net = if let Some(n_port) = pad_n_port {
-                        let net = cell
-                            .ports
-                            .iter()
-                            .find(|p| packed_nl.interner.resolve(p.port) == n_port)
-                            .and_then(|p| match p.signal {
-                                Signal::Net(n) => Some(n),
-                                _ => None,
-                            })
-                            .ok_or_else(|| {
-                                PackError::Failed(format!(
-                                    "{kind} `{}` missing negative pad net on port `{n_port}`",
-                                    cell.hier_name
-                                ))
-                            })?;
-                        Some((n_port, net))
-                    } else {
-                        None
-                    };
-                    // Validate that the pad net has ONLY this buffer terminal (plus optional
-                    // hardwired `DQS.DQSIN` taps) before excluding it from fabric routing.
-                    let ninfo = &packed_nl.nets[pad_net];
-                    let mut dqs_taps: Vec<CellId> = Vec::new();
-                    let valid_pad_net = if pad_is_user {
-                        let mut saw_self = false;
-                        let mut all_ok = ninfo.driver.is_none();
-                        for u in &ninfo.users {
-                            if u.cell == cell_id {
-                                saw_self = true;
-                            } else if packed_nl.cell_kind(u.cell) == "DQS"
-                                && packed_nl.interner.resolve(u.port) == "DQSIN"
-                            {
-                                dqs_taps.push(u.cell);
-                            } else {
-                                all_ok = false;
-                            }
-                        }
-                        all_ok && saw_self
-                    } else {
-                        ninfo.users.is_empty()
-                            && ninfo.driver.as_ref().is_some_and(|d| d.cell == cell_id)
-                    };
-                    if !valid_pad_net {
-                        return Err(PackError::Failed(format!(
-                            "pad net `{}` on {kind} `{}` has unexpected extra fabric connections",
-                            ninfo.hier_name, cell.hier_name
-                        )));
-                    }
-
-                    let (port_name, port_dir) =
-                        port_net_to_info.get(&pad_net).ok_or_else(|| {
-                            PackError::Failed(format!(
-                                "{kind} `{}` pad net {:?} is not a top-level port",
-                                cell.hier_name, pad_net
-                            ))
-                        })?;
-                    if *port_dir != expected_dir {
-                        return Err(PackError::Failed(format!(
-                            "{kind} `{}` connected to top port `{port_name}` with direction {:?} (expected {:?})",
-                            cell.hier_name, port_dir, expected_dir
-                        )));
-                    }
-                    let port_name = port_name.clone();
-                    let pin = self.cst.port_to_pin.get(&port_name).ok_or_else(|| {
-                        PackError::Failed(format!("missing CST IO_LOC for port `{port_name}`"))
-                    })?;
-                    matched_cst.insert(port_name.clone());
-                    let bel = self.device.pin_bel(pin)?;
-                    if fixed_bels.values().any(|&b| b == bel) {
-                        return Err(PackError::Failed(format!(
-                            "duplicate IO_LOC pin `{pin}` for port `{port_name}`"
-                        )));
-                    }
-                    fixed_bels.insert(cell_id, bel);
-                    for dqs_cid in dqs_taps {
-                        dqs_pad_bel.insert(dqs_cid, bel);
-                    }
-
-                    if let Some(io_attrs) = self.cst.port_attrs.get(&port_name) {
-                        let cell_attrs = &mut packed_nl.cells[ci].attrs;
-                        for (k, v) in io_attrs {
-                            cell_attrs.insert(k.clone(), v.clone());
-                        }
-                    }
-
-                    // For explicit `ELVDS_*`/`TLVDS_*` primitives, always validate that the
-                    // negative pad net has exclusive ownership and is a top-level port with the
-                    // expected direction before resolving CST pins or detaching it.
-                    let explicit_n_port_name: Option<String> = if let Some((n_port, n_net)) =
-                        pad_n_net
-                    {
-                        let n_ninfo = &packed_nl.nets[n_net];
-                        let valid_n_pad = if pad_is_user {
-                            n_ninfo.driver.is_none()
-                                && n_ninfo.users.len() == 1
-                                && n_ninfo.users[0].cell == cell_id
-                                && packed_nl.interner.resolve(n_ninfo.users[0].port) == n_port
-                        } else {
-                            n_ninfo.users.is_empty()
-                                && n_ninfo.driver.as_ref().is_some_and(|d| {
-                                    d.cell == cell_id
-                                        && packed_nl.interner.resolve(d.port) == n_port
-                                })
-                        };
-                        if !valid_n_pad {
-                            return Err(PackError::Failed(format!(
-                                "negative pad net `{}` on {kind} `{}` has unexpected extra fabric connections",
-                                n_ninfo.hier_name, packed_nl.cells[ci].hier_name
-                            )));
-                        }
-                        let (n_port_name, n_port_dir) =
-                            port_net_to_info.get(&n_net).ok_or_else(|| {
-                                PackError::Failed(format!(
-                                    "{kind} `{}` negative pad net {:?} is not a top-level port",
-                                    packed_nl.cells[ci].hier_name, n_net
-                                ))
-                            })?;
-                        if *n_port_dir != expected_dir {
-                            return Err(PackError::Failed(format!(
-                                "{kind} `{}` negative top port `{n_port_name}` has direction {:?} (expected {:?})",
-                                packed_nl.cells[ci].hier_name, n_port_dir, expected_dir
-                            )));
-                        }
-                        Some(n_port_name.clone())
-                    } else {
-                        None
-                    };
-
-                    // Resolve differential N pin either from `IO_LOC "<p>" P,N;` or from the
-                    // explicit `IB`/`OB`/`IOB` top port on `ELVDS_*`/`TLVDS_*` primitives.
-                    let resolved_pin_n: Option<String> = if let Some(pin_n) =
-                        self.cst.port_to_pin_n.get(&port_name)
-                    {
-                        if let Some(ref n_port_name) = explicit_n_port_name
-                            && let Some(separate_n_pin) = self.cst.port_to_pin.get(n_port_name)
-                        {
-                            if separate_n_pin != pin_n {
-                                return Err(PackError::Failed(format!(
-                                    "{kind} `{}` conflicting CST N pins: `{pin_n}` (from `{port_name}`) vs `{separate_n_pin}` (from `{n_port_name}`)",
-                                    packed_nl.cells[ci].hier_name
-                                )));
-                            }
-                            matched_cst.insert(n_port_name.clone());
-                        }
-                        Some(pin_n.clone())
-                    } else if let Some(ref n_port_name) = explicit_n_port_name {
-                        let n_pin = self.cst.port_to_pin.get(n_port_name).ok_or_else(|| {
-                            PackError::Failed(format!(
-                                "missing CST IO_LOC for negative port `{n_port_name}`"
-                            ))
-                        })?;
-                        matched_cst.insert(n_port_name.clone());
-                        Some(n_pin.clone())
-                    } else {
-                        None
-                    };
-
-                    if let Some(pin_n) = resolved_pin_n {
-                        let bel_n = self.device.pin_bel(&pin_n)?;
-                        let coord_p = self.device.bel_coord(bel);
-                        let coord_n = self.device.bel_coord(bel_n);
-                        let name_p = self.device.bel_name(bel);
-                        let name_n = self.device.bel_name(bel_n);
-                        if coord_p != coord_n || name_p != "IOBA" || name_n != "IOBB" {
-                            return Err(PackError::Failed(format!(
-                                "differential IO_LOC `{pin},{pin_n}` for port `{port_name}` is not a valid IOBA/IOBB mate pair (got `{name_p}` at {coord_p:?} and `{name_n}` at {coord_n:?})"
-                            )));
-                        }
-                        if fixed_bels.values().any(|&b| b == bel_n) {
-                            return Err(PackError::Failed(format!(
-                                "differential N pin `{pin_n}` for port `{port_name}` is already occupied"
-                            )));
-                        }
-                        let use_tlvds = if let Some(is_true_lvds) =
-                            self.device.iob_diff_is_true_lvds(bel)
-                        {
-                            is_true_lvds
-                        } else if self.device.has_diff_iob_metadata() {
-                            return Err(PackError::Failed(format!(
-                                "differential IO_LOC `{pin},{pin_n}` for port `{port_name}` is not a differential-capable IOB pair"
-                            )));
-                        } else {
-                            packed_nl.cells[ci]
-                                .attrs
-                                .get("IO_TYPE")
-                                .is_some_and(|t| is_true_lvds_io_type(t))
-                        };
-                        let diff_type = if let Some(explicit) = explicit_diff_type {
-                            if let Some(is_true_lvds) = self.device.iob_diff_is_true_lvds(bel) {
-                                let explicit_is_tlvds = explicit.starts_with("TLVDS_");
-                                if explicit_is_tlvds != is_true_lvds {
-                                    return Err(PackError::Failed(format!(
-                                        "{explicit} `{}` on pin `{pin}` contradicts physical IOB diff capability (is_true_lvds={is_true_lvds})",
-                                        packed_nl.cells[ci].hier_name
-                                    )));
-                                }
-                            }
-                            explicit
-                        } else {
-                            match (base_kind, use_tlvds) {
-                                ("OBUF", true) => "TLVDS_OBUF",
-                                ("IOBUF", true) => "TLVDS_IOBUF",
-                                ("TBUF", true) => "TLVDS_TBUF",
-                                ("IBUF", true) => "TLVDS_IBUF",
-                                ("OBUF", false) => "ELVDS_OBUF",
-                                ("IOBUF", false) => "ELVDS_IOBUF",
-                                ("TBUF", false) => "ELVDS_TBUF",
-                                ("IBUF", false) => "ELVDS_IBUF",
-                                _ => unreachable!(),
-                            }
-                        };
-                        if explicit_diff_type.is_some() {
-                            let base_sym = packed_nl.interner.intern(base_kind);
-                            packed_nl.cells[ci].kind = base_sym;
-                        }
-                        packed_nl.cells[ci].params.insert("DIFF".into(), "P".into());
-                        packed_nl.cells[ci]
-                            .params
-                            .insert("DIFF_TYPE".into(), diff_type.into());
-                        let n_hier = format!("{}$diff_n", packed_nl.cells[ci].hier_name);
-                        let n_attrs = packed_nl.cells[ci].attrs.clone();
-                        diff_n_companions.push(DiffNCompanion {
-                            hier_name: n_hier,
-                            kind: base_kind.to_owned(),
-                            bel_n,
-                            diff_type: diff_type.to_owned(),
-                            attrs: n_attrs,
-                        });
-                    }
-
-                    if let Some((n_port, n_net)) = pad_n_net {
-                        packed_nl.nets[n_net].driver = None;
-                        packed_nl.nets[n_net].users.clear();
-                        let n_sym = packed_nl.interner.intern(n_port);
-                        packed_nl.cells[ci].ports.retain(|p| p.port != n_sym);
-                    }
-                    packed_nl.nets[pad_net].driver = None;
-                    packed_nl.nets[pad_net].users.clear();
+                    self.lock_io_buffer(st, ci, &kind, &port_net_to_info, &mut cells)?;
                 }
                 other => {
                     return Err(PackError::UnsupportedPrimitive(
@@ -833,27 +544,338 @@ impl Packer for GowinPacker<'_> {
             }
         }
 
-        // Materialize and lock companion N-side IOBB cells for differential IO_LOC pairs.
+        Ok(cells)
+    }
+
+    /// Lock an IO buffer (`IBUF`/`OBUF`/`IOBUF`/`TBUF`, plus explicit `ELVDS_*`/`TLVDS_*`)
+    /// to its `IO_LOC` pin, validate its pad nets, set up differential pairs, and
+    /// detach the pads from fabric routing.
+    fn lock_io_buffer(
+        &self,
+        st: &mut PackState,
+        ci: usize,
+        kind: &str,
+        port_net_to_info: &FxHashMap<NetId, (String, PortDir)>,
+        cells: &mut CellsByKind,
+    ) -> Result<(), PackError> {
+        let cell = &st.nl.cells[ci];
+        let cell_id = cell.id;
+        let (base_kind, explicit_diff_type, pad_port, pad_n_port, expected_dir, pad_is_user) =
+            match kind {
+                "IBUF" => ("IBUF", None, "I", None, PortDir::Input, true),
+                "OBUF" => ("OBUF", None, "O", None, PortDir::Output, false),
+                "TBUF" => ("TBUF", None, "O", None, PortDir::Output, false),
+                "IOBUF" => ("IOBUF", None, "IO", None, PortDir::Inout, true),
+                "ELVDS_IBUF" | "TLVDS_IBUF" => {
+                    ("IBUF", Some(kind), "I", Some("IB"), PortDir::Input, true)
+                }
+                "ELVDS_OBUF" | "TLVDS_OBUF" => {
+                    ("OBUF", Some(kind), "O", Some("OB"), PortDir::Output, false)
+                }
+                "ELVDS_TBUF" | "TLVDS_TBUF" => {
+                    ("TBUF", Some(kind), "O", Some("OB"), PortDir::Output, false)
+                }
+                _ => unreachable!(),
+            };
+        let pad_net = cell
+            .ports
+            .iter()
+            .find(|p| st.nl.interner.resolve(p.port) == pad_port)
+            .and_then(|p| match p.signal {
+                Signal::Net(n) => Some(n),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                PackError::Failed(format!(
+                    "{kind} `{}` missing pad net on port `{pad_port}`",
+                    cell.hier_name
+                ))
+            })?;
+        let pad_n_net = if let Some(n_port) = pad_n_port {
+            let net = cell
+                .ports
+                .iter()
+                .find(|p| st.nl.interner.resolve(p.port) == n_port)
+                .and_then(|p| match p.signal {
+                    Signal::Net(n) => Some(n),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    PackError::Failed(format!(
+                        "{kind} `{}` missing negative pad net on port `{n_port}`",
+                        cell.hier_name
+                    ))
+                })?;
+            Some((n_port, net))
+        } else {
+            None
+        };
+        // Validate that the pad net has ONLY this buffer terminal (plus optional
+        // hardwired `DQS.DQSIN` taps) before excluding it from fabric routing.
+        let ninfo = &st.nl.nets[pad_net];
+        let mut dqs_taps: Vec<CellId> = Vec::new();
+        let valid_pad_net = if pad_is_user {
+            let mut saw_self = false;
+            let mut all_ok = ninfo.driver.is_none();
+            for u in &ninfo.users {
+                if u.cell == cell_id {
+                    saw_self = true;
+                } else if st.nl.cell_kind(u.cell) == "DQS"
+                    && st.nl.interner.resolve(u.port) == "DQSIN"
+                {
+                    dqs_taps.push(u.cell);
+                } else {
+                    all_ok = false;
+                }
+            }
+            all_ok && saw_self
+        } else {
+            ninfo.users.is_empty() && ninfo.driver.as_ref().is_some_and(|d| d.cell == cell_id)
+        };
+        if !valid_pad_net {
+            return Err(PackError::Failed(format!(
+                "pad net `{}` on {kind} `{}` has unexpected extra fabric connections",
+                ninfo.hier_name, cell.hier_name
+            )));
+        }
+
+        let (port_name, port_dir) = port_net_to_info.get(&pad_net).ok_or_else(|| {
+            PackError::Failed(format!(
+                "{kind} `{}` pad net {:?} is not a top-level port",
+                cell.hier_name, pad_net
+            ))
+        })?;
+        if *port_dir != expected_dir {
+            return Err(PackError::Failed(format!(
+                "{kind} `{}` connected to top port `{port_name}` with direction {:?} (expected {:?})",
+                cell.hier_name, port_dir, expected_dir
+            )));
+        }
+        let port_name = port_name.clone();
+        let pin = self.cst.port_to_pin.get(&port_name).ok_or_else(|| {
+            PackError::Failed(format!("missing CST IO_LOC for port `{port_name}`"))
+        })?;
+        st.matched_cst.insert(port_name.clone());
+        let bel = self.device.pin_bel(pin)?;
+        if st.fixed_bels.values().any(|&b| b == bel) {
+            return Err(PackError::Failed(format!(
+                "duplicate IO_LOC pin `{pin}` for port `{port_name}`"
+            )));
+        }
+        st.fixed_bels.insert(cell_id, bel);
+        for dqs_cid in dqs_taps {
+            cells.dqs_pad_bel.insert(dqs_cid, bel);
+        }
+
+        if let Some(io_attrs) = self.cst.port_attrs.get(&port_name) {
+            let cell_attrs = &mut st.nl.cells[ci].attrs;
+            for (k, v) in io_attrs {
+                cell_attrs.insert(k.clone(), v.clone());
+            }
+        }
+
+        // For explicit `ELVDS_*`/`TLVDS_*` primitives, always validate that the
+        // negative pad net has exclusive ownership and is a top-level port with the
+        // expected direction before resolving CST pins or detaching it.
+        let explicit_n_port_name: Option<String> = if let Some((n_port, n_net)) = pad_n_net {
+            let n_ninfo = &st.nl.nets[n_net];
+            let valid_n_pad = if pad_is_user {
+                n_ninfo.driver.is_none()
+                    && n_ninfo.users.len() == 1
+                    && n_ninfo.users[0].cell == cell_id
+                    && st.nl.interner.resolve(n_ninfo.users[0].port) == n_port
+            } else {
+                n_ninfo.users.is_empty()
+                    && n_ninfo.driver.as_ref().is_some_and(|d| {
+                        d.cell == cell_id && st.nl.interner.resolve(d.port) == n_port
+                    })
+            };
+            if !valid_n_pad {
+                return Err(PackError::Failed(format!(
+                    "negative pad net `{}` on {kind} `{}` has unexpected extra fabric connections",
+                    n_ninfo.hier_name, st.nl.cells[ci].hier_name
+                )));
+            }
+            let (n_port_name, n_port_dir) = port_net_to_info.get(&n_net).ok_or_else(|| {
+                PackError::Failed(format!(
+                    "{kind} `{}` negative pad net {:?} is not a top-level port",
+                    st.nl.cells[ci].hier_name, n_net
+                ))
+            })?;
+            if *n_port_dir != expected_dir {
+                return Err(PackError::Failed(format!(
+                    "{kind} `{}` negative top port `{n_port_name}` has direction {:?} (expected {:?})",
+                    st.nl.cells[ci].hier_name, n_port_dir, expected_dir
+                )));
+            }
+            Some(n_port_name.clone())
+        } else {
+            None
+        };
+
+        // Resolve differential N pin either from `IO_LOC "<p>" P,N;` or from the
+        // explicit `IB`/`OB`/`IOB` top port on `ELVDS_*`/`TLVDS_*` primitives.
+        let resolved_pin_n: Option<String> = if let Some(pin_n) =
+            self.cst.port_to_pin_n.get(&port_name)
+        {
+            if let Some(ref n_port_name) = explicit_n_port_name
+                && let Some(separate_n_pin) = self.cst.port_to_pin.get(n_port_name)
+            {
+                if separate_n_pin != pin_n {
+                    return Err(PackError::Failed(format!(
+                        "{kind} `{}` conflicting CST N pins: `{pin_n}` (from `{port_name}`) vs `{separate_n_pin}` (from `{n_port_name}`)",
+                        st.nl.cells[ci].hier_name
+                    )));
+                }
+                st.matched_cst.insert(n_port_name.clone());
+            }
+            Some(pin_n.clone())
+        } else if let Some(ref n_port_name) = explicit_n_port_name {
+            let n_pin = self.cst.port_to_pin.get(n_port_name).ok_or_else(|| {
+                PackError::Failed(format!(
+                    "missing CST IO_LOC for negative port `{n_port_name}`"
+                ))
+            })?;
+            st.matched_cst.insert(n_port_name.clone());
+            Some(n_pin.clone())
+        } else {
+            None
+        };
+
+        if let Some(pin_n) = resolved_pin_n {
+            let companion = self.make_diff_pair(
+                st,
+                ci,
+                (bel, pin, &pin_n),
+                &port_name,
+                (base_kind, explicit_diff_type),
+            )?;
+            cells.diff_n_companions.push(companion);
+        }
+
+        if let Some((n_port, n_net)) = pad_n_net {
+            st.nl.nets[n_net].driver = None;
+            st.nl.nets[n_net].users.clear();
+            let n_sym = st.nl.interner.intern(n_port);
+            st.nl.cells[ci].ports.retain(|p| p.port != n_sym);
+        }
+        st.nl.nets[pad_net].driver = None;
+        st.nl.nets[pad_net].users.clear();
+        Ok(())
+    }
+
+    /// Turn IO buffer `ci` locked at `bel` into the `P` side of a differential
+    /// pair on pins `(pin, pin_n)`, validating the `IOBA`/`IOBB` mate pair and the
+    /// `ELVDS`/`TLVDS` flavor, and return the `N`-side companion cell to place.
+    fn make_diff_pair(
+        &self,
+        st: &mut PackState,
+        ci: usize,
+        (bel, pin, pin_n): (BelId, &str, &str),
+        port_name: &str,
+        (base_kind, explicit_diff_type): (&str, Option<&str>),
+    ) -> Result<DiffNCompanion, PackError> {
+        let bel_n = self.device.pin_bel(pin_n)?;
+        let coord_p = self.device.bel_coord(bel);
+        let coord_n = self.device.bel_coord(bel_n);
+        let name_p = self.device.bel_name(bel);
+        let name_n = self.device.bel_name(bel_n);
+        if coord_p != coord_n || name_p != "IOBA" || name_n != "IOBB" {
+            return Err(PackError::Failed(format!(
+                "differential IO_LOC `{pin},{pin_n}` for port `{port_name}` is not a valid IOBA/IOBB mate pair (got `{name_p}` at {coord_p:?} and `{name_n}` at {coord_n:?})"
+            )));
+        }
+        if st.fixed_bels.values().any(|&b| b == bel_n) {
+            return Err(PackError::Failed(format!(
+                "differential N pin `{pin_n}` for port `{port_name}` is already occupied"
+            )));
+        }
+        let use_tlvds = if let Some(is_true_lvds) = self.device.iob_diff_is_true_lvds(bel) {
+            is_true_lvds
+        } else if self.device.has_diff_iob_metadata() {
+            return Err(PackError::Failed(format!(
+                "differential IO_LOC `{pin},{pin_n}` for port `{port_name}` is not a differential-capable IOB pair"
+            )));
+        } else {
+            st.nl.cells[ci]
+                .attrs
+                .get("IO_TYPE")
+                .is_some_and(|t| is_true_lvds_io_type(t))
+        };
+        let diff_type = if let Some(explicit) = explicit_diff_type {
+            if let Some(is_true_lvds) = self.device.iob_diff_is_true_lvds(bel) {
+                let explicit_is_tlvds = explicit.starts_with("TLVDS_");
+                if explicit_is_tlvds != is_true_lvds {
+                    return Err(PackError::Failed(format!(
+                        "{explicit} `{}` on pin `{pin}` contradicts physical IOB diff capability (is_true_lvds={is_true_lvds})",
+                        st.nl.cells[ci].hier_name
+                    )));
+                }
+            }
+            explicit
+        } else {
+            match (base_kind, use_tlvds) {
+                ("OBUF", true) => "TLVDS_OBUF",
+                ("IOBUF", true) => "TLVDS_IOBUF",
+                ("TBUF", true) => "TLVDS_TBUF",
+                ("IBUF", true) => "TLVDS_IBUF",
+                ("OBUF", false) => "ELVDS_OBUF",
+                ("IOBUF", false) => "ELVDS_IOBUF",
+                ("TBUF", false) => "ELVDS_TBUF",
+                ("IBUF", false) => "ELVDS_IBUF",
+                _ => unreachable!(),
+            }
+        };
+        if explicit_diff_type.is_some() {
+            let base_sym = st.nl.interner.intern(base_kind);
+            st.nl.cells[ci].kind = base_sym;
+        }
+        st.nl.cells[ci].params.insert("DIFF".into(), "P".into());
+        st.nl.cells[ci]
+            .params
+            .insert("DIFF_TYPE".into(), diff_type.into());
+        let n_hier = format!("{}$diff_n", st.nl.cells[ci].hier_name);
+        let n_attrs = st.nl.cells[ci].attrs.clone();
+        Ok(DiffNCompanion {
+            hier_name: n_hier,
+            kind: base_kind.to_owned(),
+            bel_n,
+            diff_type: diff_type.to_owned(),
+            attrs: n_attrs,
+        })
+    }
+
+    /// Materialize and lock companion N-side `IOBB` cells for differential `IO_LOC` pairs.
+    fn place_diff_companions(
+        &self,
+        st: &mut PackState,
+        diff_n_companions: Vec<DiffNCompanion>,
+    ) -> Result<(), PackError> {
         for comp in diff_n_companions {
-            if fixed_bels.values().any(|&b| b == comp.bel_n) {
+            if st.fixed_bels.values().any(|&b| b == comp.bel_n) {
                 return Err(PackError::Failed(format!(
                     "differential companion BEL for `{}` is already occupied",
                     comp.hier_name
                 )));
             }
-            let n_cid = packed_nl.add_cell(comp.hier_name, &comp.kind);
-            let n_cell = &mut packed_nl.cells[n_cid];
+            let n_cid = st.nl.add_cell(comp.hier_name, &comp.kind);
+            let n_cell = &mut st.nl.cells[n_cid];
             n_cell.params.insert("DIFF".into(), "N".into());
             n_cell.params.insert("DIFF_TYPE".into(), comp.diff_type);
             n_cell.attrs = comp.attrs;
-            fixed_bels.insert(n_cid, comp.bel_n);
+            st.fixed_bels.insert(n_cid, comp.bel_n);
         }
 
-        // Apply `INS_LOC` instance placement constraints strictly (exact 1 match, legal site,
-        // no conflicts with IO_LOC or other placement locks).
+        Ok(())
+    }
+
+    /// Apply `INS_LOC` instance placement constraints strictly (exactly one match, a
+    /// legal site, no conflict with `IO_LOC` or other placement locks).
+    fn apply_ins_locs(&self, st: &mut PackState) -> Result<(), PackError> {
         for (inst, site) in &self.cst.ins_locs {
             let dot_inst = inst.replace('/', ".");
-            let matches: Vec<CellId> = packed_nl
+            let matches: Vec<CellId> = st
+                .nl
                 .cells
                 .iter()
                 .filter(|c| {
@@ -878,226 +900,241 @@ impl Packer for GowinPacker<'_> {
                     )));
                 }
             };
-            let kind = packed_nl
-                .interner
-                .resolve(packed_nl.cells[cid].kind)
-                .to_owned();
+            let kind = st.nl.interner.resolve(st.nl.cells[cid].kind).to_owned();
             let bel = resolve_ins_loc_bel(self.device, &kind, site).ok_or_else(|| {
                 PackError::Failed(format!(
                     "INS_LOC `{inst}` ({kind}) cannot be placed at `{site}`"
                 ))
             })?;
-            if let Some(&existing) = fixed_bels.get(&cid) {
+            if let Some(&existing) = st.fixed_bels.get(&cid) {
                 if existing != bel {
                     return Err(PackError::Failed(format!(
                         "INS_LOC `{inst}` -> `{site}` conflicts with existing placement lock"
                     )));
                 }
-            } else if fixed_bels.values().any(|&b| b == bel) {
+            } else if st.fixed_bels.values().any(|&b| b == bel) {
                 return Err(PackError::Failed(format!(
                     "INS_LOC `{inst}` -> `{site}` targets an already occupied BEL"
                 )));
             } else {
-                fixed_bels.insert(cid, bel);
+                st.fixed_bels.insert(cid, bel);
             }
         }
 
+        Ok(())
+    }
+
+    /// Pack BSRAM, PLL, oscillator, DSP, RAM16, DLL, DQS and IOLOGIC cells (may create
+    /// `$PACKER_VCC`/`$PACKER_GND`), lock `DHCEN`s, and drop LUTs absorbed into IOLOGIC.
+    fn pack_hard_blocks(
+        &self,
+        st: &mut PackState,
+        cells: &mut CellsByKind,
+    ) -> Result<(), PackError> {
         // Pack BSRAM (`SP`/`SDP`), `rPLL`, `OSC*`, and DSP cells (may create `$PACKER_VCC`/`$PACKER_GND`).
-        for bsram in bsram_cells {
-            pack_bsram_cell(
-                &mut packed_nl,
-                &mut consts,
-                bsram,
-                self.device.family_code(),
-            )?;
+        for bsram in std::mem::take(&mut cells.bsram) {
+            pack_bsram_cell(&mut st.nl, &mut st.consts, bsram, self.device.family_code())?;
         }
-        for pll in pll_cells {
-            pack_pll_cell(&mut packed_nl, &consts, pll)?;
+        for pll in std::mem::take(&mut cells.pll) {
+            pack_pll_cell(&mut st.nl, &st.consts, pll)?;
         }
-        for osc in osc_cells {
-            pack_osc_cell(&mut packed_nl, osc)?;
+        for osc in std::mem::take(&mut cells.osc) {
+            pack_osc_cell(&mut st.nl, osc)?;
         }
-        for dsp in dsp_cells {
-            pack_dsp_cell(&mut packed_nl, &mut consts, dsp)?;
+        for dsp in std::mem::take(&mut cells.dsp) {
+            pack_dsp_cell(&mut st.nl, &mut st.consts, dsp)?;
         }
-        for ram16 in ram16_cells {
-            pack_ram16_cell(&mut packed_nl, ram16)?;
+        for ram16 in std::mem::take(&mut cells.ram16) {
+            pack_ram16_cell(&mut st.nl, ram16)?;
         }
-        for dll in dll_cells {
-            pack_dll_cell(&mut packed_nl, dll, self.device)?;
+        for dll in std::mem::take(&mut cells.dll) {
+            pack_dll_cell(&mut st.nl, dll, self.device)?;
         }
         let mut used_dqs_bels: FxHashSet<BelId> = FxHashSet::default();
         let mut dqs_cell_info: FxHashMap<CellId, (u32, NetId)> = FxHashMap::default();
         let mut dll_to_dqs_coords: FxHashMap<CellId, Vec<siloom_physdb::TileCoord>> =
             FxHashMap::default();
-        for &dqs in &dqs_cells {
+        for &dqs in &cells.dqs {
             let info = pack_dqs_cell_place_and_validate(
-                &mut packed_nl,
-                &consts,
+                &mut st.nl,
+                &st.consts,
                 dqs,
-                dqs_pad_bel.get(&dqs).copied(),
+                cells.dqs_pad_bel.get(&dqs).copied(),
                 self.device,
-                &mut fixed_bels,
+                &mut st.fixed_bels,
                 &mut used_dqs_bels,
                 &mut dll_to_dqs_coords,
             )?;
             dqs_cell_info.insert(dqs, info);
         }
-        lock_dll_for_dqs_lanes(&packed_nl, self.device, &dll_to_dqs_coords, &mut fixed_bels)?;
+        lock_dll_for_dqs_lanes(&st.nl, self.device, &dll_to_dqs_coords, &mut st.fixed_bels)?;
         let mut absorbed_luts: FxHashSet<CellId> = FxHashSet::default();
-        for iol in iologic_cells {
+        for iol in std::mem::take(&mut cells.iologic) {
             pack_iologic_cell(
-                &mut packed_nl,
-                &mut consts,
+                &mut st.nl,
+                &mut st.consts,
                 iol,
                 self.device,
-                &mut fixed_bels,
+                &mut st.fixed_bels,
                 &dqs_cell_info,
                 &mut absorbed_luts,
             )?;
         }
-        for dqs in dqs_cells {
-            detach_dqs_dedicated_ports(&mut packed_nl, dqs);
+        for &dqs in &cells.dqs {
+            detach_dqs_dedicated_ports(&mut st.nl, dqs);
         }
-        // Lock each `DHCEN` cell to an unused `DHCEN` BEL whose `CLKOUT` wire can reach
-        // all of its already-locked HCLK sinks (and whose `CLKIN` is reachable from any
-        // locked `CLKIN` driver such as an `rPLL`).
-        //
-        // Note: Per Gowin UG286 Table 4-1, `DHCEN.CE` is active-low (CE=0 passes CLKIN,
-        // CE=1 stops HCLK), matching the hardware `HCLKCIBSTOP*` polarity directly; no
-        // polarity inversion is needed.
-        if !dhcen_cells.is_empty() {
-            const DHCEN_OUT_MAX_HOPS: usize = 6;
-            const DHCEN_IN_MAX_HOPS: usize = 4;
-
-            let mut used_dhcen: FxHashSet<BelId> = fixed_bels.values().copied().collect();
-            let all_dhcen: Vec<BelId> = (0..self.device.num_bels())
-                .map(|i| BelId(i as u32))
-                .filter(|&b| self.device.bel_kind(b) == Some("DHCEN"))
-                .collect();
-            let reachable =
-                |start: WireId, targets: &[WireId], max_hops: usize, clock_only: bool| -> bool {
-                    if targets.is_empty() {
-                        return true;
-                    }
-                    let mut seen: FxHashSet<WireId> = FxHashSet::default();
-                    let mut q = std::collections::VecDeque::new();
-                    seen.insert(start);
-                    q.push_back((start, 0usize));
-                    while let Some((w, d)) = q.pop_front() {
-                        if d >= max_hops {
-                            continue;
-                        }
-                        if let Some(pips) = self.device.wire_downhill_pips(w) {
-                            for &pid in pips {
-                                if clock_only && !self.device.pip_is_clock(pid) {
-                                    continue;
-                                }
-                                if let Some(nw) = self.device.pip_dst(pid)
-                                    && seen.insert(nw)
-                                {
-                                    q.push_back((nw, d + 1));
-                                }
-                            }
-                        }
-                    }
-                    targets.iter().all(|t| seen.contains(t))
-                };
-
-            // Compute compatible candidate BELs for each unlocked DHCEN and assign
-            // most-constrained cells first so a constrained DHCEN is not starved.
-            let mut pending: Vec<(CellId, Vec<BelId>)> = Vec::new();
-            for dhcen in dhcen_cells {
-                if fixed_bels.contains_key(&dhcen) {
-                    continue;
-                }
-                let sink_wires: Vec<WireId> = packed_nl
-                    .port_net(dhcen, "CLKOUT")
-                    .map(|net_id| {
-                        packed_nl.nets[net_id]
-                            .users
-                            .iter()
-                            .filter_map(|u| {
-                                let b = *fixed_bels.get(&u.cell)?;
-                                let pname = packed_nl.interner.resolve(u.port);
-                                self.device.bel_pin_wire(b, pname)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let drv_wire: Option<WireId> = packed_nl
-                    .port_net(dhcen, "CLKIN")
-                    .and_then(|net_id| packed_nl.nets[net_id].driver.as_ref())
-                    .and_then(|d| {
-                        let b = *fixed_bels.get(&d.cell)?;
-                        let pname = packed_nl.interner.resolve(d.port);
-                        self.device.bel_pin_wire(b, pname)
-                    });
-                let find_cands = |clock_only: bool| -> Vec<BelId> {
-                    all_dhcen
-                        .iter()
-                        .copied()
-                        .filter(|&b| {
-                            let Some(w_out) = self.device.bel_pin_wire(b, "CLKOUT") else {
-                                return false;
-                            };
-                            if !reachable(w_out, &sink_wires, DHCEN_OUT_MAX_HOPS, clock_only) {
-                                return false;
-                            }
-                            if let Some(dw) = drv_wire {
-                                let Some(w_in) = self.device.bel_pin_wire(b, "CLKIN") else {
-                                    return false;
-                                };
-                                if !reachable(dw, &[w_in], DHCEN_IN_MAX_HOPS, clock_only) {
-                                    return false;
-                                }
-                            }
-                            true
-                        })
-                        .collect()
-                };
-                let mut cands = find_cands(true);
-                if cands.is_empty() {
-                    cands = find_cands(false);
-                }
-                pending.push((dhcen, cands));
-            }
-            pending.sort_by_key(|(cid, cands)| (cands.len(), *cid));
-            for (dhcen, cands) in pending {
-                let chosen = cands
-                    .into_iter()
-                    .find(|b| !used_dhcen.contains(b))
-                    .ok_or_else(|| {
-                        PackError::Failed(format!(
-                            "no compatible DHCEN BEL found for `{}`",
-                            packed_nl.cells[dhcen].hier_name
-                        ))
-                    })?;
-                used_dhcen.insert(chosen);
-                fixed_bels.insert(dhcen, chosen);
-            }
-        }
+        self.lock_dhcens(st, std::mem::take(&mut cells.dhcen))?;
         if !absorbed_luts.is_empty() {
-            let remap = packed_nl.remove_cells(|c| absorbed_luts.contains(&c.id));
-            fixed_bels = fixed_bels
+            let remap = st.nl.remove_cells(|c| absorbed_luts.contains(&c.id));
+            st.fixed_bels = std::mem::take(&mut st.fixed_bels)
                 .into_iter()
                 .filter_map(|(c, b)| Some((remap[c.0 as usize]?, b)))
                 .collect();
-            alu_cells = alu_cells
+            cells.alu = std::mem::take(&mut cells.alu)
                 .into_iter()
                 .filter_map(|c| remap[c.0 as usize])
                 .collect();
-            dff_cells = dff_cells
+            cells.dff = std::mem::take(&mut cells.dff)
                 .into_iter()
                 .filter_map(|c| remap[c.0 as usize])
                 .collect();
         }
-        // Wide-LUT `MUX2_LUT5..8` trees (rooted at the widest mux, LUT4 leaves).
-        let wide_pos = pack_wide_luts(&packed_nl, &mut clusters)?;
+        Ok(())
+    }
 
-        // ALU carry chains (may create `$PACKER_VCC` and carry-in/out/dummy ALUs).
-        let alu_pos = pack_alu_chains(&mut packed_nl, &mut consts, &alu_cells, &mut clusters)?;
+    /// Lock each `DHCEN` cell to an unused `DHCEN` BEL whose `CLKOUT` wire can reach
+    /// all of its already-locked HCLK sinks (and whose `CLKIN` is reachable from any
+    /// locked `CLKIN` driver such as an `rPLL`).
+    ///
+    /// Per Gowin UG286 Table 4-1, `DHCEN.CE` is active-low (CE=0 passes CLKIN,
+    /// CE=1 stops HCLK), matching the hardware `HCLKCIBSTOP*` polarity directly; no
+    /// polarity inversion is needed.
+    fn lock_dhcens(&self, st: &mut PackState, dhcen_cells: Vec<CellId>) -> Result<(), PackError> {
+        if dhcen_cells.is_empty() {
+            return Ok(());
+        }
+        const DHCEN_OUT_MAX_HOPS: usize = 6;
+        const DHCEN_IN_MAX_HOPS: usize = 4;
 
+        let mut used_dhcen: FxHashSet<BelId> = st.fixed_bels.values().copied().collect();
+        let all_dhcen: Vec<BelId> = (0..self.device.num_bels())
+            .map(|i| BelId(i as u32))
+            .filter(|&b| self.device.bel_kind(b) == Some("DHCEN"))
+            .collect();
+        let reachable =
+            |start: WireId, targets: &[WireId], max_hops: usize, clock_only: bool| -> bool {
+                if targets.is_empty() {
+                    return true;
+                }
+                let mut seen: FxHashSet<WireId> = FxHashSet::default();
+                let mut q = std::collections::VecDeque::new();
+                seen.insert(start);
+                q.push_back((start, 0usize));
+                while let Some((w, d)) = q.pop_front() {
+                    if d >= max_hops {
+                        continue;
+                    }
+                    if let Some(pips) = self.device.wire_downhill_pips(w) {
+                        for &pid in pips {
+                            if clock_only && !self.device.pip_is_clock(pid) {
+                                continue;
+                            }
+                            if let Some(nw) = self.device.pip_dst(pid)
+                                && seen.insert(nw)
+                            {
+                                q.push_back((nw, d + 1));
+                            }
+                        }
+                    }
+                }
+                targets.iter().all(|t| seen.contains(t))
+            };
+
+        // Compute compatible candidate BELs for each unlocked DHCEN and assign
+        // most-constrained cells first so a constrained DHCEN is not starved.
+        let mut pending: Vec<(CellId, Vec<BelId>)> = Vec::new();
+        for dhcen in dhcen_cells {
+            if st.fixed_bels.contains_key(&dhcen) {
+                continue;
+            }
+            let sink_wires: Vec<WireId> = st
+                .nl
+                .port_net(dhcen, "CLKOUT")
+                .map(|net_id| {
+                    st.nl.nets[net_id]
+                        .users
+                        .iter()
+                        .filter_map(|u| {
+                            let b = *st.fixed_bels.get(&u.cell)?;
+                            let pname = st.nl.interner.resolve(u.port);
+                            self.device.bel_pin_wire(b, pname)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let drv_wire: Option<WireId> = st
+                .nl
+                .port_net(dhcen, "CLKIN")
+                .and_then(|net_id| st.nl.nets[net_id].driver.as_ref())
+                .and_then(|d| {
+                    let b = *st.fixed_bels.get(&d.cell)?;
+                    let pname = st.nl.interner.resolve(d.port);
+                    self.device.bel_pin_wire(b, pname)
+                });
+            let find_cands = |clock_only: bool| -> Vec<BelId> {
+                all_dhcen
+                    .iter()
+                    .copied()
+                    .filter(|&b| {
+                        let Some(w_out) = self.device.bel_pin_wire(b, "CLKOUT") else {
+                            return false;
+                        };
+                        if !reachable(w_out, &sink_wires, DHCEN_OUT_MAX_HOPS, clock_only) {
+                            return false;
+                        }
+                        if let Some(dw) = drv_wire {
+                            let Some(w_in) = self.device.bel_pin_wire(b, "CLKIN") else {
+                                return false;
+                            };
+                            if !reachable(dw, &[w_in], DHCEN_IN_MAX_HOPS, clock_only) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .collect()
+            };
+            let mut cands = find_cands(true);
+            if cands.is_empty() {
+                cands = find_cands(false);
+            }
+            pending.push((dhcen, cands));
+        }
+        pending.sort_by_key(|(cid, cands)| (cands.len(), *cid));
+        for (dhcen, cands) in pending {
+            let chosen = cands
+                .into_iter()
+                .find(|b| !used_dhcen.contains(b))
+                .ok_or_else(|| {
+                    PackError::Failed(format!(
+                        "no compatible DHCEN BEL found for `{}`",
+                        st.nl.cells[dhcen].hier_name
+                    ))
+                })?;
+            used_dhcen.insert(chosen);
+            st.fixed_bels.insert(dhcen, chosen);
+        }
+        Ok(())
+    }
+
+    /// Add the device-wide cells Gowin requires (`GSR`, `PINCFG`) when the design
+    /// has none, and lock the `VCC`/`GND` drivers.
+    fn add_required_cells(
+        &self,
+        st: &mut PackState,
+        has_gsr: bool,
+        has_pincfg: bool,
+    ) -> Result<(), PackError> {
         // Gowin requires a placed & routed GSR cell (`GSRMODE = ACTIVE_LOW`): without GSR,
         // `gowin_pack` leaves GOE disabled; without routing `$PACKER_VCC` to `GSR.GSRI`, the
         // chip stays held in active-low global reset on real silicon.
@@ -1106,15 +1143,15 @@ impl Packer for GowinPacker<'_> {
                 .map(|i| BelId(i as u32))
                 .find(|&b| self.device.bel_kind(b) == Some("GSR"))
         {
-            let vcc = consts.get_or_create(&mut packed_nl, true)?;
-            let gsr_name = if packed_nl.cells.iter().any(|c| c.hier_name == "GSR") {
+            let vcc = st.consts.get_or_create(&mut st.nl, true)?;
+            let gsr_name = if st.nl.cells.iter().any(|c| c.hier_name == "GSR") {
                 "$PACKER_GSR"
             } else {
                 "GSR"
             };
-            let gsr_cell = packed_nl.add_cell(gsr_name, "GSR");
-            packed_nl.connect(gsr_cell, "GSRI", PortDir::Input, vcc)?;
-            fixed_bels.insert(gsr_cell, gsr_bel);
+            let gsr_cell = st.nl.add_cell(gsr_name, "GSR");
+            st.nl.connect(gsr_cell, "GSRI", PortDir::Input, vcc)?;
+            st.fixed_bels.insert(gsr_cell, gsr_bel);
         }
 
         // GW5A requires a placed & routed PINCFG cell: all UNK*_VCC pins must be
@@ -1124,108 +1161,91 @@ impl Packer for GowinPacker<'_> {
                 .map(|i| BelId(i as u32))
                 .find(|&b| self.device.bel_kind(b) == Some("PINCFG"))
         {
-            let vcc = consts.get_or_create(&mut packed_nl, true)?;
-            let pincfg_cell = packed_nl.add_cell("PINCFG", "PINCFG");
+            let vcc = st.consts.get_or_create(&mut st.nl, true)?;
+            let pincfg_cell = st.nl.add_cell("PINCFG", "PINCFG");
             for unk in ["UNK0_VCC", "UNK1_VCC", "UNK2_VCC", "UNK3_VCC", "UNK4_VCC"] {
                 if self.device.bel_pin_wire(pincfg_bel, unk).is_some() {
-                    packed_nl.connect(pincfg_cell, unk, PortDir::Input, vcc)?;
+                    st.nl.connect(pincfg_cell, unk, PortDir::Input, vcc)?;
                 }
             }
             if self.cst.i2c_as_gpio && self.device.bel_pin_wire(pincfg_bel, "I2C").is_some() {
-                packed_nl.connect(pincfg_cell, "I2C", PortDir::Input, vcc)?;
-                packed_nl.cells[pincfg_cell]
+                st.nl.connect(pincfg_cell, "I2C", PortDir::Input, vcc)?;
+                st.nl.cells[pincfg_cell]
                     .params
                     .insert("I2C".into(), "00000000000000000000000000000001".into());
             }
             if self.cst.sspi_as_gpio && self.device.bel_pin_wire(pincfg_bel, "SSPI").is_some() {
-                packed_nl.connect(pincfg_cell, "SSPI", PortDir::Input, vcc)?;
-                packed_nl.cells[pincfg_cell]
+                st.nl.connect(pincfg_cell, "SSPI", PortDir::Input, vcc)?;
+                st.nl.cells[pincfg_cell]
                     .params
                     .insert("SSPI".into(), "00000000000000000000000000000001".into());
             }
-            fixed_bels.insert(pincfg_cell, pincfg_bel);
+            st.fixed_bels.insert(pincfg_cell, pincfg_bel);
         }
 
-        for (kind, net) in [("VCC", consts.vcc), ("GND", consts.gnd)] {
-            let drv = net.and_then(|n| packed_nl.nets[n].driver.as_ref());
+        for (kind, net) in [("VCC", st.consts.vcc), ("GND", st.consts.gnd)] {
+            let drv = net.and_then(|n| st.nl.nets[n].driver.as_ref());
             if let Some(drv) = drv
-                && let std::collections::btree_map::Entry::Vacant(e) = fixed_bels.entry(drv.cell)
+                && let std::collections::btree_map::Entry::Vacant(e) = st.fixed_bels.entry(drv.cell)
             {
                 e.insert(self.const_bel(kind)?);
             }
         }
 
-        // Pair DFFs fed by a chained `ALU.SUM` into that ALU's slice (`SUM=F{i} -> XD{i}`),
-        // as long as both DFFs of the CLS share kind/CLK/CE/LSR.
-        let mut alu_paired: FxHashSet<CellId> = FxHashSet::default();
-        let mut cls_sigs: FxHashMap<(usize, usize, usize), DffSig> = FxHashMap::default();
-        let mut remaining_dffs = Vec::with_capacity(dff_cells.len());
-        for dff_id in dff_cells {
-            let alu = packed_nl
-                .port_net(dff_id, "D")
-                .and_then(|d| net_driven_by(&packed_nl, d, "ALU", "SUM"))
-                .filter(|a| !alu_paired.contains(a));
-            let Some((alu, p)) = alu.and_then(|a| alu_pos.get(&a).map(|p| (a, *p))) else {
-                remaining_dffs.push(dff_id);
-                continue;
-            };
-            let slice = p.k % ALUS_PER_TILE;
-            let dx = p.k / ALUS_PER_TILE;
-            let sig = dff_sig(&packed_nl, &packed_nl.cells[dff_id]);
-            let key = (p.cluster, dx, slice / 2);
-            if cls_sigs.get(&key).is_some_and(|prev| prev != &sig) {
-                remaining_dffs.push(dff_id);
-                continue;
-            }
-            cls_sigs.insert(key, sig);
-            alu_paired.insert(alu);
-            clusters[p.cluster].members.push((
-                dff_id,
-                dx as i16,
-                0,
-                (2 * slice + 1) as i16 - ALU0_Z as i16,
-            ));
-        }
+        Ok(())
+    }
 
-        // Pair every remaining DFF with its driving LUT at (dx=0, dy=0, dz=+1) so `F{i} -> XD{i}`
-        // connects directly in silicon. Insert a pass-through LUT1 (`INIT="10"`) when
-        // `DFF.D` is not driven by an unpaired LUT1..4.
-        // A DFF fed by a wide-LUT leaf joins that leaf's cluster (`dz + 1`) when its
-        // slice has a DFF and the CLS shares kind/CLK/CE/LSR; otherwise it falls back
-        // to a pass-through LUT1 (as does a DFF fed by a mux `O`, which has no `XD` path).
+    /// Pair each remaining DFF with a LUT at (dx=0, dy=0, dz=+1) so `F{i} -> XD{i}`
+    /// connects directly in silicon:
+    /// - a DFF fed by a wide-LUT leaf joins that leaf's cluster (`dz + 1`) when the
+    ///   CLS shares kind/CLK/CE/LSR;
+    /// - otherwise it pairs with its driving LUT1..4 if that LUT is still unpaired;
+    /// - with `ff_d_from_sel`, a DFF not driven by `GND` and not `INS_LOC`-locked is
+    ///   left unpaired so routing uses the tile-local `SEL{i} -> XD{i}` bypass;
+    /// - otherwise its driving LUT is cloned into the DFF's slot, or, if `D` is not
+    ///   driven by a LUT (e.g. a mux `O`, which has no `XD` path), a pass-through
+    ///   `LUT4` (`F = I3`, `INIT = 0xFF00`) is inserted.
+    fn pair_dffs_with_luts(
+        &self,
+        st: &mut PackState,
+        dff_cells: Vec<CellId>,
+        wide_pos: &FxHashMap<CellId, WideLutPos>,
+    ) -> Result<(), PackError> {
+        let use_ff_d_from_sel = self.cst.ff_d_from_sel;
         let mut paired_luts: FxHashSet<CellId> = FxHashSet::default();
         let mut wide_cls_sigs: FxHashMap<(usize, i16, i16), DffSig> = FxHashMap::default();
-        for dff_id in remaining_dffs {
-            let wide = packed_nl
+        for dff_id in dff_cells {
+            let wide = st
+                .nl
                 .port_net(dff_id, "D")
-                .and_then(|d| packed_nl.nets[d].driver.as_ref())
-                .filter(|drv| packed_nl.interner.resolve(drv.port) == "F")
+                .and_then(|d| st.nl.nets[d].driver.as_ref())
+                .filter(|drv| st.nl.interner.resolve(drv.port) == "F")
                 .and_then(|drv| wide_pos.get(&drv.cell).map(|p| (drv.cell, *p)))
                 .filter(|(lut, p)| !paired_luts.contains(lut) && p.canon_z / 2 < 6);
             if let Some((lut, p)) = wide {
-                let sig = dff_sig(&packed_nl, &packed_nl.cells[dff_id]);
+                let sig = dff_sig(&st.nl, &st.nl.cells[dff_id]);
                 let key = (p.cluster, p.dx, p.canon_z / 4);
                 if wide_cls_sigs.get(&key).is_none_or(|prev| prev == &sig) {
                     wide_cls_sigs.insert(key, sig);
                     paired_luts.insert(lut);
-                    clusters[p.cluster]
+                    st.clusters[p.cluster]
                         .members
                         .push((dff_id, p.dx, 0, p.dz + 1));
                     continue;
                 }
             }
             let (dff_name, d_net) = {
-                let dff = &packed_nl.cells[dff_id];
-                let d_net = packed_nl.port_net(dff_id, "D").ok_or_else(|| {
+                let dff = &st.nl.cells[dff_id];
+                let d_net = st.nl.port_net(dff_id, "D").ok_or_else(|| {
                     PackError::Failed(format!("DFF `{}` missing net on port `D`", dff.hier_name))
                 })?;
                 (dff.hier_name.clone(), d_net)
             };
 
-            let direct_lut = packed_nl.nets[d_net].driver.as_ref().and_then(|drv| {
-                let drv_cell = &packed_nl.cells[drv.cell];
-                let dk = packed_nl.interner.resolve(drv_cell.kind);
-                let dp = packed_nl.interner.resolve(drv.port);
+            let direct_lut = st.nl.nets[d_net].driver.as_ref().and_then(|drv| {
+                let drv_cell = &st.nl.cells[drv.cell];
+                let dk = st.nl.interner.resolve(drv_cell.kind);
+                let dp = st.nl.interner.resolve(drv.port);
                 if is_gowin_lut(dk)
                     && dp == "F"
                     && !paired_luts.contains(&drv.cell)
@@ -1241,18 +1261,18 @@ impl Packer for GowinPacker<'_> {
                 paired_luts.insert(lut_id);
                 lut_id
             } else if use_ff_d_from_sel
-                && Some(d_net) != consts.gnd
-                && !fixed_bels.contains_key(&dff_id)
+                && Some(d_net) != st.consts.gnd
+                && !st.fixed_bels.contains_key(&dff_id)
             {
                 // Leave DFF unpaired so the router uses the tile-local `SEL{i} -> XD{i}` bypass.
                 // (`SEL{i}` has a `VCC` tie-off in GW5A silicon but no `GND` tie-off, so GND
                 // and `INS_LOC`-locked DFFs still use a passthrough LUT.)
                 continue;
             } else if let Some((clone_kind, clone_init, clone_inputs)) =
-                packed_nl.nets[d_net].driver.as_ref().and_then(|drv| {
-                    let drv_cell = &packed_nl.cells[drv.cell];
-                    let dk = packed_nl.interner.resolve(drv_cell.kind);
-                    let dp = packed_nl.interner.resolve(drv.port);
+                st.nl.nets[d_net].driver.as_ref().and_then(|drv| {
+                    let drv_cell = &st.nl.cells[drv.cell];
+                    let dk = st.nl.interner.resolve(drv_cell.kind);
+                    let dp = st.nl.interner.resolve(drv.port);
                     if !is_gowin_lut(dk) || dp != "F" {
                         return None;
                     }
@@ -1263,7 +1283,7 @@ impl Packer for GowinPacker<'_> {
                             let Signal::Net(nid) = p.signal else {
                                 return None;
                             };
-                            inputs.push((packed_nl.interner.resolve(p.port).to_owned(), nid));
+                            inputs.push((st.nl.interner.resolve(p.port).to_owned(), nid));
                         }
                     }
                     Some((dk.to_owned(), init, inputs))
@@ -1272,41 +1292,46 @@ impl Packer for GowinPacker<'_> {
                 // Clone the driving LUT into the DFF's own slot instead of inserting
                 // a passthrough buffer: same 1-LUT site cost, one fewer logic level
                 // and one fewer routing hop on the DFF input.
-                let clone_lut = packed_nl.add_cell(format!("{dff_name}$clone_lut"), &clone_kind);
-                packed_nl.cells[clone_lut]
+                let clone_lut = st.nl.add_cell(format!("{dff_name}$clone_lut"), &clone_kind);
+                st.nl.cells[clone_lut]
                     .params
                     .insert("INIT".into(), clone_init);
                 for (pname, nid) in clone_inputs {
-                    packed_nl.connect(clone_lut, &pname, PortDir::Input, nid)?;
+                    st.nl.connect(clone_lut, &pname, PortDir::Input, nid)?;
                 }
-                let clone_net = packed_nl.add_net(format!("{dff_name}$clone_d"));
-                rewire_port(&mut packed_nl, dff_id, "D", PortDir::Input, clone_net)?;
-                packed_nl.connect(clone_lut, "F", PortDir::Output, clone_net)?;
+                let clone_net = st.nl.add_net(format!("{dff_name}$clone_d"));
+                rewire_port(&mut st.nl, dff_id, "D", PortDir::Input, clone_net)?;
+                st.nl.connect(clone_lut, "F", PortDir::Output, clone_net)?;
                 paired_luts.insert(clone_lut);
                 clone_lut
             } else {
                 // Insert pass-through LUT4 on the fastest input pin (`F = I3`, INIT = 0xFF00)
                 // instead of `I0` (`a_f` is ~400 ps slower than `d_f`).
-                let pass_lut = packed_nl.add_cell(format!("{dff_name}$pass_lut"), "LUT4");
-                packed_nl.cells[pass_lut]
+                let pass_lut = st.nl.add_cell(format!("{dff_name}$pass_lut"), "LUT4");
+                st.nl.cells[pass_lut]
                     .params
                     .insert("INIT".into(), "1111111100000000".into());
-                let pass_net = packed_nl.add_net(format!("{dff_name}$pass_d"));
-                rewire_port(&mut packed_nl, dff_id, "D", PortDir::Input, pass_net)?;
-                packed_nl.connect(pass_lut, "I3", PortDir::Input, d_net)?;
-                packed_nl.connect(pass_lut, "F", PortDir::Output, pass_net)?;
+                let pass_net = st.nl.add_net(format!("{dff_name}$pass_d"));
+                rewire_port(&mut st.nl, dff_id, "D", PortDir::Input, pass_net)?;
+                st.nl.connect(pass_lut, "I3", PortDir::Input, d_net)?;
+                st.nl.connect(pass_lut, "F", PortDir::Output, pass_net)?;
 
                 paired_luts.insert(pass_lut);
                 pass_lut
             };
 
-            clusters.push(RelativeCluster {
+            st.clusters.push(RelativeCluster {
                 root: root_lut,
                 members: vec![(dff_id, 0, 0, 1)],
                 require_root_z: None,
             });
         }
 
+        Ok(())
+    }
+
+    /// Fail on `IO_LOC`/`IO_PORT` constraints that matched no top-level port.
+    fn check_cst_coverage(&self, matched_cst: &FxHashSet<String>) -> Result<(), PackError> {
         for cst_port in self.cst.port_to_pin.keys() {
             if !matched_cst.contains(cst_port) {
                 return Err(PackError::Failed(format!(
@@ -1322,12 +1347,97 @@ impl Packer for GowinPacker<'_> {
             }
         }
 
+        Ok(())
+    }
+}
+
+/// Pair DFFs fed by a chained `ALU.SUM` into that ALU's slice (`SUM=F{i} -> XD{i}`) when
+/// both DFFs of the CLS share kind/CLK/CE/LSR. Returns the DFFs left unpaired.
+fn pair_dffs_with_alus(
+    st: &mut PackState,
+    dff_cells: Vec<CellId>,
+    alu_pos: &FxHashMap<CellId, AluPos>,
+) -> Vec<CellId> {
+    let mut alu_paired: FxHashSet<CellId> = FxHashSet::default();
+    let mut cls_sigs: FxHashMap<(usize, usize, usize), DffSig> = FxHashMap::default();
+    let mut remaining_dffs = Vec::with_capacity(dff_cells.len());
+    for dff_id in dff_cells {
+        let alu = st
+            .nl
+            .port_net(dff_id, "D")
+            .and_then(|d| net_driven_by(&st.nl, d, "ALU", "SUM"))
+            .filter(|a| !alu_paired.contains(a));
+        let Some((alu, p)) = alu.and_then(|a| alu_pos.get(&a).map(|p| (a, *p))) else {
+            remaining_dffs.push(dff_id);
+            continue;
+        };
+        let slice = p.k % ALUS_PER_TILE;
+        let dx = p.k / ALUS_PER_TILE;
+        let sig = dff_sig(&st.nl, &st.nl.cells[dff_id]);
+        let key = (p.cluster, dx, slice / 2);
+        if cls_sigs.get(&key).is_some_and(|prev| prev != &sig) {
+            remaining_dffs.push(dff_id);
+            continue;
+        }
+        cls_sigs.insert(key, sig);
+        alu_paired.insert(alu);
+        st.clusters[p.cluster].members.push((
+            dff_id,
+            dx as i16,
+            0,
+            (2 * slice + 1) as i16 - ALU0_Z as i16,
+        ));
+    }
+
+    remaining_dffs
+}
+
+impl Packer for GowinPacker<'_> {
+    fn family(&self) -> &str {
+        "gowin"
+    }
+
+    fn pack(&self, netlist: &Netlist, _db: &dyn DeviceView) -> Result<PackedDesign, PackError> {
+        let mut nl = netlist.clone();
+        lower_generic_hard_blocks(&mut nl)?;
+        let consts = normalize_constants(&mut nl)?;
+
+        // Collect `INS_LOC`-locked cells BEFORE wide-mux / Shannon inference so
+        // locked LUTs (including internal cone cells) are never rewritten or absorbed.
+        let locked_cells = self.ins_loc_cells(&nl);
+        // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs and Shannon-decomposable
+        // cones BEFORE collecting CellIds so dead-cell compaction preserves indices.
+        infer_gowin_wide_muxes(&mut nl, &locked_cells, self.cst.ff_d_from_sel)?;
+        promote_small_luts_to_fast_pins(&mut nl)?;
+
+        let mut st = PackState {
+            nl,
+            consts,
+            fixed_bels: BTreeMap::new(),
+            clusters: Vec::new(),
+            matched_cst: FxHashSet::default(),
+        };
+        let mut cells = self.classify_cells(&mut st)?;
+        self.place_diff_companions(&mut st, std::mem::take(&mut cells.diff_n_companions))?;
+        self.apply_ins_locs(&mut st)?;
+        self.pack_hard_blocks(&mut st, &mut cells)?;
+
+        // Wide-LUT `MUX2_LUT5..8` trees (rooted at the widest mux, LUT4 leaves).
+        let wide_pos = pack_wide_luts(&st.nl, &mut st.clusters)?;
+        // ALU carry chains (may create `$PACKER_VCC` and carry-in/out/dummy ALUs).
+        let alu_pos = pack_alu_chains(&mut st.nl, &mut st.consts, &cells.alu, &mut st.clusters)?;
+
+        self.add_required_cells(&mut st, cells.has_gsr, cells.has_pincfg)?;
+        let unpaired = pair_dffs_with_alus(&mut st, std::mem::take(&mut cells.dff), &alu_pos);
+        self.pair_dffs_with_luts(&mut st, unpaired, &wide_pos)?;
+        self.check_cst_coverage(&st.matched_cst)?;
+
         // Auto-BUFG promotion stays opt-in (`--auto-bufg` / `promote_global_clocks`)
         // because Gowin clock-capable IOBs already drive global clock spines directly
         // and forcing a quadrant BUFG can detour clock routing.
-        let mut pd = PackedDesign::from_netlist(packed_nl);
-        pd.fixed_bels = fixed_bels;
-        pd.clusters = clusters;
+        let mut pd = PackedDesign::from_netlist(st.nl);
+        pd.fixed_bels = st.fixed_bels;
+        pd.clusters = st.clusters;
         Ok(pd)
     }
 }
