@@ -688,85 +688,90 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
     }
     .pack(&nl, &device)
     .expect("pack attosoc");
-    let outcome = place_route_and_refine(
-        &device,
-        &arch,
-        packed,
-        ice40_tech_library(),
-        &SdcConstraints::default(),
-        Effort::Default,
-        4,
-    )
-    .expect("PnR attosoc");
-    archcheck(&device, &arch, &outcome.packed, &outcome.pr).expect("archcheck attosoc");
+    // Serial routing is covered too: with one thread there is a single
+    // placement seed, so a congested placement used to fail outright.
+    for threads in [4, 1] {
+        let outcome = place_route_and_refine(
+            &device,
+            &arch,
+            packed.clone(),
+            ice40_tech_library(),
+            &SdcConstraints::default(),
+            Effort::Default,
+            threads,
+        )
+        .unwrap_or_else(|e| panic!("PnR attosoc ({threads} threads): {e}"));
+        archcheck(&device, &arch, &outcome.packed, &outcome.pr).expect("archcheck attosoc");
 
-    let asc = Ice40Emitter { device: &device }
-        .emit_config(&device, &outcome.packed, &outcome.pr)
-        .expect("emit attosoc.asc");
-    let asc_path = tmp_dir.join("attosoc.asc");
-    fs::write(&asc_path, &asc).unwrap();
+        let asc = Ice40Emitter { device: &device }
+            .emit_config(&device, &outcome.packed, &outcome.pr)
+            .expect("emit attosoc.asc");
+        let asc_path = tmp_dir.join(format!("attosoc_t{threads}.asc"));
+        fs::write(&asc_path, &asc).unwrap();
 
-    // 3. Decompile with icebox_vlog, simulate in iverilog/vvp, and diff against golden.txt.
-    let vlog = Command::new("icebox_vlog")
-        .args([
-            "-L",
-            "-l",
-            "-p",
-            &attosoc_dir.join("attosoc.pcf").to_string_lossy(),
-            "-c",
-            "-n",
-            "attosoc",
-            &asc_path.to_string_lossy(),
-        ])
-        .output()
-        .expect("run icebox_vlog");
-    assert!(vlog.status.success(), "icebox_vlog failed on attosoc");
-    let pnr_v = tmp_dir.join("attosoc_pnr.v");
-    fs::write(&pnr_v, &vlog.stdout).unwrap();
+        // 3. Decompile with icebox_vlog, simulate in iverilog/vvp, and diff against golden.txt.
+        let vlog = Command::new("icebox_vlog")
+            .args([
+                "-L",
+                "-l",
+                "-p",
+                &attosoc_dir.join("attosoc.pcf").to_string_lossy(),
+                "-c",
+                "-n",
+                "attosoc",
+                &asc_path.to_string_lossy(),
+            ])
+            .output()
+            .expect("run icebox_vlog");
+        assert!(vlog.status.success(), "icebox_vlog failed on attosoc");
+        let pnr_v = tmp_dir.join(format!("attosoc_pnr_t{threads}.v"));
+        fs::write(&pnr_v, &vlog.stdout).unwrap();
 
-    let datdir_out = Command::new("yosys-config")
-        .arg("--datdir")
-        .output()
-        .expect("run yosys-config --datdir");
-    assert!(datdir_out.status.success());
-    let cells_sim =
-        PathBuf::from(String::from_utf8_lossy(&datdir_out.stdout).trim()).join("ice40/cells_sim.v");
+        let datdir_out = Command::new("yosys-config")
+            .arg("--datdir")
+            .output()
+            .expect("run yosys-config --datdir");
+        assert!(datdir_out.status.success());
+        let cells_sim = PathBuf::from(String::from_utf8_lossy(&datdir_out.stdout).trim())
+            .join("ice40/cells_sim.v");
 
-    let tb_bin = tmp_dir.join("attosoc_pnr_tb");
-    let iv = Command::new("iverilog")
-        .args([
-            "-DNO_ICE40_DEFAULT_ASSIGNMENTS",
-            "-o",
-            &tb_bin.to_string_lossy(),
-            &pnr_v.to_string_lossy(),
-            &attosoc_dir.join("attosoc_tb.v").to_string_lossy(),
-            &cells_sim.to_string_lossy(),
-        ])
-        .output()
-        .expect("run iverilog");
-    assert!(
-        iv.status.success(),
-        "iverilog failed: {}",
-        String::from_utf8_lossy(&iv.stderr)
-    );
+        let tb_bin = tmp_dir.join(format!("attosoc_pnr_tb_t{threads}"));
+        let iv = Command::new("iverilog")
+            .args([
+                "-DNO_ICE40_DEFAULT_ASSIGNMENTS",
+                "-o",
+                &tb_bin.to_string_lossy(),
+                &pnr_v.to_string_lossy(),
+                &attosoc_dir.join("attosoc_tb.v").to_string_lossy(),
+                &cells_sim.to_string_lossy(),
+            ])
+            .output()
+            .expect("run iverilog");
+        assert!(
+            iv.status.success(),
+            "iverilog failed: {}",
+            String::from_utf8_lossy(&iv.stderr)
+        );
 
-    let sim = Command::new("vvp")
-        .current_dir(&tmp_dir)
-        .arg(&tb_bin)
-        .output()
-        .expect("run vvp");
-    assert!(
-        sim.status.success(),
-        "vvp failed: {}",
-        String::from_utf8_lossy(&sim.stderr)
-    );
+        let _ = fs::remove_file(tmp_dir.join("output.txt"));
+        let sim = Command::new("vvp")
+            .current_dir(&tmp_dir)
+            .arg(&tb_bin)
+            .output()
+            .expect("run vvp");
+        assert!(
+            sim.status.success(),
+            "vvp failed: {}",
+            String::from_utf8_lossy(&sim.stderr)
+        );
 
-    let got = fs::read_to_string(tmp_dir.join("output.txt")).expect("read output.txt");
-    let golden = fs::read_to_string(attosoc_dir.join("golden.txt")).expect("read golden.txt");
-    assert_eq!(
-        got, golden,
-        "PicoRV32 attosoc post-PnR simulation output diverged from golden.txt"
-    );
+        let got = fs::read_to_string(tmp_dir.join("output.txt")).expect("read output.txt");
+        let golden = fs::read_to_string(attosoc_dir.join("golden.txt")).expect("read golden.txt");
+        assert_eq!(
+            got, golden,
+            "PicoRV32 attosoc post-PnR simulation ({threads} threads) diverged from golden.txt"
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
