@@ -57,8 +57,14 @@ pub fn assert_arch_conformance(
     let run_b = place_route_and_refine(db, arch, packed_b, lib, sdc, Effort::Default, 1)
         .expect("conformance: PnR failed (run B)");
 
-    // 2. Independent physical legality oracle.
+    // 2. Independent physical legality oracle, and no router/STA bug caught
+    //    (and silently discarded) during refinement.
     archcheck(db, arch, &run_a.packed, &run_a.pr).expect("conformance: archcheck failed");
+    assert!(
+        run_a.internal_errors.is_empty(),
+        "conformance: refinement caught internal errors: {:?}",
+        run_a.internal_errors
+    );
 
     // 3. End-to-end replay determinism across independent runs.
     assert_eq!(

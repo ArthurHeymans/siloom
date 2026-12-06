@@ -1,6 +1,7 @@
 //! Post-placement physical remapping (`--phys-remap`).
 
 use crate::physopt::PhysicalLutRemapper;
+use crate::sta_rejects_candidate;
 use crate::{
     Effort, FlowError, FlowResult, OptFlags, PnrOutcome, VerificationFailure,
     place_route_and_refine, td_candidate_better,
@@ -34,6 +35,18 @@ fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &Tec
     ));
     let total = avg_lut_ps + hop_ps;
     if total > 0 { total as i32 } else { 800 }
+}
+
+/// Whether a failed candidate PnR hit a bug (a route that failed archcheck,
+/// or STA failing on a legal design for a reason other than its constraints)
+/// rather than an ordinary rejection.
+fn is_independent_check_failure(err: &FlowError) -> bool {
+    match err {
+        FlowError::ArchCheck(_) | FlowError::Internal(_) => true,
+        FlowError::Sta(sta) => !sta_rejects_candidate(sta),
+        FlowError::PlacementsExhausted { last, .. } => is_independent_check_failure(last),
+        _ => false,
+    }
 }
 
 /// Optional post-PnR critical-cone physical LUT remapping (`--phys-remap`).
@@ -110,6 +123,14 @@ pub fn maybe_phys_remap(
         threads,
     ) {
         Ok(o) => o,
+        // A route that failed archcheck, or STA failing on a legal remapped
+        // design for a reason other than its constraints, is a bug.
+        Err(err) if is_independent_check_failure(&err) => {
+            outcome.internal_errors.push(format!(
+                "phys-remap PnR failed an independent check ({err}); keeping baseline"
+            ));
+            return Ok(false);
+        }
         Err(err) => {
             outcome
                 .diagnostics
@@ -117,9 +138,13 @@ pub fn maybe_phys_remap(
             return Ok(false);
         }
     };
+    // Bugs found while implementing the candidate are bugs whether or not it wins.
+    outcome
+        .internal_errors
+        .extend(std::mem::take(&mut cand_outcome.internal_errors));
     if let Err(err) = archcheck(view, arch, &cand_outcome.packed, &cand_outcome.pr) {
-        outcome.diagnostics.push(format!(
-            "phys-remap archcheck failed ({err}); keeping baseline"
+        outcome.internal_errors.push(format!(
+            "phys-remap PnR reported success but failed archcheck ({err}); keeping baseline"
         ));
         return Ok(false);
     }
@@ -134,6 +159,7 @@ pub fn maybe_phys_remap(
         let mut prior_diag = std::mem::take(&mut outcome.diagnostics);
         prior_diag.extend(cand_outcome.diagnostics);
         cand_outcome.diagnostics = prior_diag;
+        cand_outcome.internal_errors = std::mem::take(&mut outcome.internal_errors);
         cand_outcome.initial_reg_fmax = outcome.initial_reg_fmax;
         cand_outcome.initial_wns = outcome.initial_wns;
         *outcome = cand_outcome;
