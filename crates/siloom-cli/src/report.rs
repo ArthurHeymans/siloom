@@ -1,6 +1,6 @@
 //! Optional post-implementation reports (`--report-timing`, `--html-report`).
 
-use siloom_flow::FlowResult;
+use crate::CliResult;
 use siloom_physdb::{Arch, DeviceView, PackedDesign, PlacedRouted};
 use siloom_report::{Design, render_html_report};
 use siloom_sta::{SdcConstraints, SourceLoc, StaEngine, TimingPath};
@@ -16,7 +16,7 @@ pub(crate) fn print_timing_paths(
     pr: &PlacedRouted,
     sdc: &SdcConstraints,
     max_paths: usize,
-) -> FlowResult<()> {
+) -> CliResult<()> {
     let mut sta = StaEngine::default();
     let detailed = sta.full_analyze_detailed(db, arch, packed, pr, sdc, max_paths)?;
     println!(
@@ -90,7 +90,7 @@ pub(crate) fn write_html_report(
     packed: &PackedDesign,
     pr: &PlacedRouted,
     sdc: &SdcConstraints,
-) -> FlowResult<()> {
+) -> CliResult<()> {
     let design = Design::new(db, arch, packed.clone(), pr.clone(), sdc.clone())?;
     fs::write(out_path, render_html_report(&design, 10))?;
     println!("siloom: wrote HTML report to `{out_path}`");

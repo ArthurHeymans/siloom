@@ -1,5 +1,6 @@
 //! `siloom ice40`: Lattice iCE40 flow emitting IceStorm `.asc`.
 
+use crate::CliResult;
 use crate::args::{OptArgs, RunArgs, SourceArgs};
 use crate::preflight::{Constraints, check_board};
 use crate::run::{self, ArchiveUse, Target};
@@ -9,7 +10,6 @@ use siloom_arch_ice40::{
 };
 use siloom_archive::{LoadedArchive, fnv1a_bytes};
 use siloom_cli::targets::{ice40_boundary_map, ice40_frontend_options};
-use siloom_flow::FlowResult;
 use siloom_physdb::DeviceView;
 use siloom_verify::{Ice40BitDb, verify_ice40_asc};
 use std::fs;
@@ -64,7 +64,7 @@ fn open_archive(
     path: &str,
     digest: u64,
     device: &Ice40Device,
-) -> FlowResult<(LoadedArchive, ArchiveUse)> {
+) -> CliResult<(LoadedArchive, ArchiveUse)> {
     let loaded = LoadedArchive::from_file_with_digest(path, digest)
         .map_err(|e| e.to_string())
         .and_then(|a| {
@@ -96,7 +96,7 @@ fn open_archive(
     }
 }
 
-pub(crate) fn run(args: Ice40Args) -> FlowResult<()> {
+pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     args.source.validate()?;
     if let Some(board) = &args.run.board {
         check_board(board, &args.pcf, Constraints::Pcf, false)?;
