@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashSet;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
-use crate::TechLibrary;
 use crate::cone::{INPUTS, parse_lut};
 use crate::generic::{DffReset, GenericDff};
 use crate::mapper::is_keep_attr;
+use crate::{EquivalenceResult, TechLibrary};
 
 const MIN_GROUP_SIZE: usize = 4;
 /// Maximum LUT depth permitted for a factored `CE` or `RESET`/`SET` control net
@@ -766,14 +766,37 @@ fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usiz
     factored
 }
 
+/// Why [`check_dff_factoring`] rejected a factoring.
+enum DffCheckFailure {
+    /// The check hit a proof limit (support size, cone depth, missing net).
+    Inconclusive(String),
+    /// Factoring provably changed a flip-flop's behavior or structure.
+    Mismatch(String),
+}
+
 /// Exhaustively verify that [`factor_dff_controls`] preserved sequential
 /// next-state semantics, clock polarity, async reset, and power-up init state
 /// for every flip-flop in `after` relative to `before`.
+///
+/// Returns [`EquivalenceResult::Counterexample`] for a proven change and
+/// [`EquivalenceResult::NotVerified`] when a proof limit is hit.
 pub fn verify_dff_factoring(
     before: &Netlist,
     after: &Netlist,
     lib: &TechLibrary,
-) -> Result<(), String> {
+) -> EquivalenceResult {
+    match check_dff_factoring(before, after, lib) {
+        Ok(()) => EquivalenceResult::Verified,
+        Err(DffCheckFailure::Inconclusive(reason)) => EquivalenceResult::NotVerified(reason),
+        Err(DffCheckFailure::Mismatch(details)) => EquivalenceResult::Counterexample(details),
+    }
+}
+
+fn check_dff_factoring(
+    before: &Netlist,
+    after: &Netlist,
+    lib: &TechLibrary,
+) -> Result<(), DffCheckFailure> {
     const MAX_VERIFY_SUPPORT: usize = 12;
 
     let before_dffs: BTreeMap<&str, CellId> = before
@@ -789,11 +812,11 @@ pub fn verify_dff_factoring(
         .map(|c| (c.hier_name.as_str(), c.id))
         .collect();
     if before_dffs.len() != after_dffs.len() {
-        return Err(format!(
+        return Err(DffCheckFailure::Mismatch(format!(
             "DFF count mismatch after factoring: before {}, after {}",
             before_dffs.len(),
             after_dffs.len()
-        ));
+        )));
     }
 
     let before_net_names: FxHashSet<&str> =
@@ -990,23 +1013,37 @@ pub fn verify_dff_factoring(
 
     for (&name, &b_cid) in &before_dffs {
         let Some(&a_cid) = after_dffs.get(name) else {
-            return Err(format!("DFF `{name}` missing after factoring"));
+            return Err(DffCheckFailure::Mismatch(format!(
+                "DFF `{name}` missing after factoring"
+            )));
         };
         let b_kind = before.interner.resolve(before.cells[b_cid].kind);
         let a_kind = after.interner.resolve(after.cells[a_cid].kind);
-        let b_desc = GenericDff::parse(b_kind).ok_or_else(|| format!("bad DFF `{name}`"))?;
-        let a_desc = GenericDff::parse(a_kind).ok_or_else(|| format!("bad DFF `{name}`"))?;
+        let b_desc = GenericDff::parse(b_kind).ok_or_else(|| {
+            DffCheckFailure::Inconclusive(format!("DFF `{name}` has unknown kind `{b_kind}`"))
+        })?;
+        // The after-netlist only contains flip-flops whose kind parses (see
+        // `after_dffs`), so this cannot fail; a kind change is checked below.
+        let a_desc = GenericDff::parse(a_kind).ok_or_else(|| {
+            DffCheckFailure::Mismatch(format!("DFF `{name}` became unknown kind `{a_kind}`"))
+        })?;
 
         if b_desc.negedge != a_desc.negedge {
-            return Err(format!("DFF `{name}` clock polarity changed"));
+            return Err(DffCheckFailure::Mismatch(format!(
+                "DFF `{name}` clock polarity changed"
+            )));
         }
         if dff_init_is_one(b_desc) != dff_init_is_one(a_desc) {
-            return Err(format!("DFF `{name}` power-up init state changed"));
+            return Err(DffCheckFailure::Mismatch(format!(
+                "DFF `{name}` power-up init state changed"
+            )));
         }
         if is_async_reset(b_desc.reset) != is_async_reset(a_desc.reset)
             || (is_async_reset(b_desc.reset) && b_desc.reset != a_desc.reset)
         {
-            return Err(format!("DFF `{name}` async reset kind changed"));
+            return Err(DffCheckFailure::Mismatch(format!(
+                "DFF `{name}` async reset kind changed"
+            )));
         }
         fn net_name<'a>(nl: &'a Netlist, cid: CellId, p: &str) -> Option<&'a str> {
             port_net(nl, cid, p).map(|n| nl.nets[n].hier_name.as_str())
@@ -1014,12 +1051,29 @@ pub fn verify_dff_factoring(
         if net_name(before, b_cid, "CLK") != net_name(after, a_cid, "CLK")
             || net_name(before, b_cid, "Q") != net_name(after, a_cid, "Q")
         {
-            return Err(format!("DFF `{name}` CLK or Q net changed"));
+            return Err(DffCheckFailure::Mismatch(format!(
+                "DFF `{name}` CLK or Q net changed"
+            )));
+        }
+        // A control port the after-cell's kind requires but that is no longer
+        // connected is a structural change, not a proof limit.
+        let required = ["D"]
+            .into_iter()
+            .chain(a_desc.enable.then_some("CE"))
+            .chain(a_desc.reset.port());
+        for port in required {
+            if port_sig(after, a_cid, port).is_none() {
+                return Err(DffCheckFailure::Mismatch(format!(
+                    "DFF `{name}` lost its `{port}` connection"
+                )));
+            }
         }
         if is_async_reset(b_desc.reset) {
             let rp = b_desc.reset.port().unwrap();
             if net_name(before, b_cid, rp) != net_name(after, a_cid, rp) {
-                return Err(format!("DFF `{name}` async reset net changed"));
+                return Err(DffCheckFailure::Mismatch(format!(
+                    "DFF `{name}` async reset net changed"
+                )));
             }
         }
 
@@ -1075,15 +1129,16 @@ pub fn verify_dff_factoring(
                         &mut support,
                         &mut seen,
                         0,
-                    )?;
+                    )
+                    .map_err(DffCheckFailure::Inconclusive)?;
                 }
             }
         }
         if support.len() > MAX_VERIFY_SUPPORT {
-            return Err(format!(
+            return Err(DffCheckFailure::Inconclusive(format!(
                 "DFF `{name}` support size {} exceeds exhaustive verification limit {MAX_VERIFY_SUPPORT}",
                 support.len()
-            ));
+            )));
         }
 
         let mut env: BTreeMap<&str, bool> = BTreeMap::new();
@@ -1100,7 +1155,8 @@ pub fn verify_dff_factoring(
                 &before_net_names,
                 &b_expand,
                 &env,
-            )?;
+            )
+            .map_err(DffCheckFailure::Inconclusive)?;
             let a_next = eval_next_state(
                 after,
                 lib,
@@ -1109,11 +1165,12 @@ pub fn verify_dff_factoring(
                 &before_net_names,
                 &a_expand,
                 &env,
-            )?;
+            )
+            .map_err(DffCheckFailure::Inconclusive)?;
             if b_next != a_next {
-                return Err(format!(
+                return Err(DffCheckFailure::Mismatch(format!(
                     "DFF `{name}` next-state mismatch after factoring at assignment {mask:#x}: before={b_next}, after={a_next}"
-                ));
+                )));
             }
         }
     }
@@ -1204,6 +1261,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn verify_dff_factoring_classifies_mismatch_vs_proof_limit() {
+        let lib = gowin_like_lib();
+        let mut nl = Netlist::new("top");
+        let clk = nl.add_net("clk");
+        let d = nl.add_net("d");
+        let q = nl.add_net("q");
+        let f = nl.add_cell("f", "DFF");
+        nl.connect(f, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(f, "D", PortDir::Input, d).unwrap();
+        nl.connect(f, "Q", PortDir::Output, q).unwrap();
+        assert_eq!(
+            verify_dff_factoring(&nl, &nl.clone(), &lib),
+            EquivalenceResult::Verified
+        );
+
+        // A disconnected required port is a proven change.
+        let mut no_d = nl.clone();
+        no_d.cells[f]
+            .ports
+            .retain(|p| no_d.interner.resolve(p.port) != "D");
+        assert!(matches!(
+            verify_dff_factoring(&nl, &no_d, &lib),
+            EquivalenceResult::Counterexample(_)
+        ));
+
+        // A removed flip-flop is a proven change, not an inconclusive check.
+        let mut missing = nl.clone();
+        missing.remove_cells(|c| c.id == f);
+        assert!(matches!(
+            verify_dff_factoring(&nl, &missing, &lib),
+            EquivalenceResult::Counterexample(_)
+        ));
     }
 
     #[test]

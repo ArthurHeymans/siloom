@@ -1,7 +1,8 @@
 //! Command-line argument groups shared by the `ice40` and `gowin` subcommands.
 
+use crate::CliResult;
 use clap::{Args, ValueEnum};
-use siloom_flow::{Effort, FlowResult, OptFlags};
+use siloom_flow::{Effort, OptFlags};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum EffortArg {
@@ -54,7 +55,7 @@ impl SourceArgs {
     }
 
     /// Require exactly one of `--json` or SystemVerilog sources.
-    pub(crate) fn validate(&self) -> FlowResult<()> {
+    pub(crate) fn validate(&self) -> CliResult<()> {
         let has_sv =
             !(self.sv.is_empty() && self.filelist.is_empty() && self.rel_filelist.is_empty());
         match (self.json.is_some(), has_sv) {

@@ -1,6 +1,6 @@
 //! `siloom mock`: end-to-end smoke flow on the synthetic mock grid.
 
-use siloom_flow::FlowResult;
+use crate::CliResult;
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{MockPacker, Packer};
 use siloom_physdb::{ChipDb, MockArch, archcheck};
@@ -9,7 +9,7 @@ use siloom_route::{PathFinderRouter, Router};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
 
 /// `DFF -> LUT4 -> LUT4 -> DFF` pipeline.
-fn demo_netlist() -> FlowResult<Netlist> {
+fn demo_netlist() -> CliResult<Netlist> {
     let mut nl = Netlist::new("demo_pipe");
     let n_in = nl.add_net("in_q");
     let n_mid = nl.add_net("lut_mid");
@@ -29,7 +29,7 @@ fn demo_netlist() -> FlowResult<Netlist> {
     Ok(nl)
 }
 
-pub(crate) fn run() -> FlowResult<()> {
+pub(crate) fn run() -> CliResult<()> {
     let db = ChipDb::mock_grid(6, 6);
     let arch = MockArch;
     let packed = MockPacker.pack(&demo_netlist()?, &db)?;

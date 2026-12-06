@@ -19,7 +19,50 @@ use siloom_synth::{
     factor_dff_controls, verify_dff_factoring,
 };
 
-pub type FlowResult<T> = Result<T, Box<dyn std::error::Error>>;
+/// Failure of a flow stage.
+///
+/// Every stage error keeps its source type so embedding callers can match on
+/// it instead of parsing a message.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FlowError {
+    #[error(transparent)]
+    Place(#[from] siloom_place::PlaceError),
+    #[error(transparent)]
+    Route(#[from] siloom_route::RouteError),
+    #[error(transparent)]
+    Sta(#[from] siloom_sta::StaError),
+    #[error(transparent)]
+    ArchCheck(#[from] siloom_physdb::ArchCheckError),
+    #[error(transparent)]
+    Synth(#[from] siloom_synth::SynthError),
+    /// A logic transformation could not be proven equivalent, or was proven
+    /// to change behavior.
+    #[error("{stage} {verdict}")]
+    Verification {
+        stage: &'static str,
+        verdict: VerificationFailure,
+    },
+    /// Every placement tried, including `fresh_seeds` extra placement seeds,
+    /// failed; `last` is the final failure.
+    #[error("{last} (no placement routed, including {fresh_seeds} extra placement seed(s))")]
+    PlacementsExhausted {
+        fresh_seeds: u64,
+        last: Box<FlowError>,
+    },
+}
+
+/// Why a verified logic transformation was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum VerificationFailure {
+    #[error("could not be verified: {0}")]
+    NotVerified(String),
+    #[error("changed behavior: {0}")]
+    Counterexample(String),
+}
+
+pub type FlowResult<T> = Result<T, FlowError>;
 
 /// Optimization effort preset controlling how many PnR refinement passes run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -185,18 +228,20 @@ impl OptFlags {
             });
         }
         let verify_comb = |before: &Netlist, after: &Netlist| -> FlowResult<()> {
-            match ConeEquivOracle::default()
+            let verdict = match ConeEquivOracle::default()
                 .with_library(lib.clone())
                 .check_combinational(before, after)
             {
-                EquivalenceResult::Verified => Ok(()),
-                EquivalenceResult::NotVerified(reason) => {
-                    Err(format!("LUT optimization could not be verified: {reason}").into())
-                }
+                EquivalenceResult::Verified => return Ok(()),
+                EquivalenceResult::NotVerified(reason) => VerificationFailure::NotVerified(reason),
                 EquivalenceResult::Counterexample(details) => {
-                    Err(format!("LUT optimization changed behavior: {details}").into())
+                    VerificationFailure::Counterexample(details)
                 }
-            }
+            };
+            Err(FlowError::Verification {
+                stage: "LUT optimization",
+                verdict,
+            })
         };
         let original = self.verify.then(|| netlist.clone());
         let run_map = |nl: &mut Netlist| -> FlowResult<()> {
@@ -222,8 +267,21 @@ impl OptFlags {
         let factored = factor_dff_controls(&mut netlist, lib);
         if factored > 0 {
             if let Some(pre_factor) = pre_factor {
-                verify_dff_factoring(&pre_factor, &netlist, lib)
-                    .map_err(|e| format!("DFF control factoring could not be verified: {e}"))?;
+                let verdict = match verify_dff_factoring(&pre_factor, &netlist, lib) {
+                    EquivalenceResult::Verified => None,
+                    EquivalenceResult::NotVerified(reason) => {
+                        Some(VerificationFailure::NotVerified(reason))
+                    }
+                    EquivalenceResult::Counterexample(details) => {
+                        Some(VerificationFailure::Counterexample(details))
+                    }
+                };
+                if let Some(verdict) = verdict {
+                    return Err(FlowError::Verification {
+                        stage: "DFF control factoring",
+                        verdict,
+                    });
+                }
             }
             // Re-map once so newly simplified 1/2/3-input D-LUTs merge into upstream cones.
             let post_factor = self.verify.then(|| netlist.clone());
