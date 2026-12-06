@@ -14,7 +14,7 @@ siloom-pack.workspace = true
 siloom-synth.workspace = true
 
 [dev-dependencies]
-siloom-flow.workspace = true
+siloom-flow = { workspace = true, features = ["conformance"] }
 siloom-sta.workspace = true
 
 [lints]
