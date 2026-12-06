@@ -1747,3 +1747,41 @@ fn gowin_absorbs_inverted_clock_into_dffn() {
         "expected 0 LUT inverters on clock path, got {luts}"
     );
 }
+
+#[test]
+fn per_slice_ce_extracts_dffre_for_mixed_partial_and_full_word_writes() {
+    let sv = r#"
+        module slice_ce_top(
+            input  wire       clk,
+            input  wire       rst,
+            input  wire       en_lo,
+            input  wire       en_full,
+            input  wire [7:0] din,
+            output reg  [7:0] q
+        );
+            always @(posedge clk) begin
+                if (rst) begin
+                    q <= 8'd0;
+                end else begin
+                    if (en_lo)   q[3:0] <= din[3:0];
+                    if (en_full) q      <= din;
+                end
+            end
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        top: Some("slice_ce_top".into()),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    let nl = elaborate_sv_source("slice_ce_top.v", sv, &opts).expect("elaborate slice_ce_top");
+    let dffres = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "DFFRE")
+        .count();
+    assert_eq!(
+        dffres, 8,
+        "both lower partial-write lane and upper lane should extract DFFRE"
+    );
+}
