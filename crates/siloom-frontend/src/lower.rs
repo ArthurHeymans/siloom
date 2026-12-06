@@ -17,20 +17,26 @@ pub(crate) fn lower_sv_netlist_with_elab(
     active_blackboxes: &[String],
     opts: &FrontendOptions,
 ) -> Result<Netlist, FrontendError> {
-    let bsram_plans = if opts.target.infer_block_ram && !sv.memories.is_empty() {
-        bsram::analyze_sdp_bsrams(sv)
+    let bb_roots = collect_bb_input_roots(sv, elab, active_blackboxes);
+    // Prefer distributed `RAM16SDP4` for shallow (`depth <= 16`) writable
+    // memories so 18Kbit BSRAM blocks are reserved for deeper arrays.
+    let ram16_plans = if opts.target.infer_ram16 && !sv.memories.is_empty() {
+        let empty = FxHashSet::default();
+        bsram::analyze_ram16s(sv, &empty, &bb_roots)
     } else {
         Vec::new()
     };
     let mut inferred_mems: FxHashSet<svlang::netlist::MemId> =
-        bsram_plans.iter().map(|p| p.mem_id).collect();
-    let ram16_plans = if opts.target.infer_ram16 && !sv.memories.is_empty() {
-        let bb_roots = collect_bb_input_roots(sv, elab, active_blackboxes);
-        bsram::analyze_ram16s(sv, &inferred_mems, &bb_roots)
+        ram16_plans.iter().map(|p| p.mem_id).collect();
+    let bsram_plans = if opts.target.infer_block_ram && !sv.memories.is_empty() {
+        bsram::analyze_sdp_bsrams(sv)
+            .into_iter()
+            .filter(|p| !inferred_mems.contains(&p.mem_id))
+            .collect()
     } else {
         Vec::new()
     };
-    inferred_mems.extend(ram16_plans.iter().map(|p| p.mem_id));
+    inferred_mems.extend(bsram_plans.iter().map(|p| p.mem_id));
     if let Some(unhandled) = sv.memories.iter().find(|m| !inferred_mems.contains(&m.id)) {
         return Err(FrontendError::Unsupported(format!(
             "unblasted memory array `{}` ({}x{}) is not yet supported in bit-blasting",

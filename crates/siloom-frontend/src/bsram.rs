@@ -560,10 +560,10 @@ fn reachable_values(sv: &SvNetlist, extra_roots: &[ValueId]) -> Vec<bool> {
     live
 }
 
-/// Infer Gowin `RAM16SDP4` distributed SSRAMs from remaining small memories
-/// (`4 <= depth <= 16`, `1 <= width <= 64`, `width * depth >= 32`, 1 rising-edge
-/// write port, `1..=4` live read ports). Memories already claimed by BSRAM inference
-/// are skipped via `excluded`.
+/// Infer Gowin `RAM16SDP4` distributed SSRAMs from shallow memories
+/// (`4 <= depth <= 16`, `1 <= width <= 256`, `width * depth >= 32`, 1 rising-edge
+/// write port, `1..=4` live read ports). Memories already claimed are skipped via
+/// `excluded`.
 pub(crate) fn analyze_ram16s(
     sv: &SvNetlist,
     excluded: &FxHashSet<MemId>,
@@ -589,7 +589,7 @@ pub(crate) fn analyze_ram16s(
         }
         let total_bits = u64::from(mem.width).saturating_mul(u64::from(mem.depth));
         if !(4..=16).contains(&mem.depth)
-            || !(1..=64).contains(&mem.width)
+            || !(1..=256).contains(&mem.width)
             || total_bits < 32
             || mem.writes.len() != 1
         {
@@ -607,6 +607,12 @@ pub(crate) fn analyze_ram16s(
             continue;
         };
         if reads.is_empty() || reads.len() > 4 {
+            continue;
+        }
+        // Cap total distributed RAM tiles (`ceil(width / 4) * reads`) so very wide
+        // multi-read shallow memories stay on BSRAM instead of consuming excessive CFUs.
+        const MAX_RAM16_TILES: u32 = 32;
+        if mem.width.div_ceil(4).saturating_mul(reads.len() as u32) > MAX_RAM16_TILES {
             continue;
         }
         plans.push(InferredRam16 {
