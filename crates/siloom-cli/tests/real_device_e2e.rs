@@ -269,6 +269,11 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     )
     .expect("PnR inv_and");
     archcheck(&device, &arch, &outcome.packed, &outcome.pr).expect("archcheck inv_and");
+    assert!(
+        outcome.internal_errors.is_empty(),
+        "refinement caught internal errors: {:?}",
+        outcome.internal_errors
+    );
 
     // Equal-budget 1T vs 4T determinism on real UP5K device.
     let base_pr = PlacedRouted {
@@ -388,6 +393,11 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     )
     .expect("PnR SV counter12");
     archcheck(&device, &arch, &c12_sv_out.packed, &c12_sv_out.pr).expect("archcheck SV counter12");
+    assert!(
+        c12_sv_out.internal_errors.is_empty(),
+        "refinement caught internal errors: {:?}",
+        c12_sv_out.internal_errors
+    );
     let c12_sv_asc = emitter
         .emit_config(&device, &c12_sv_out.packed, &c12_sv_out.pr)
         .expect("emit SV counter12.asc");
@@ -456,6 +466,11 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         )
         .expect("PnR counter12");
         archcheck(&device, &arch, &c12_out.packed, &c12_out.pr).expect("archcheck counter12");
+        assert!(
+            c12_out.internal_errors.is_empty(),
+            "refinement caught internal errors: {:?}",
+            c12_out.internal_errors
+        );
         let c12_asc = emitter
             .emit_config(&device, &c12_out.packed, &c12_out.pr)
             .expect("emit counter12.asc");
@@ -534,6 +549,11 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     )
     .expect("PnR gowin inv_and");
     archcheck(&device, &arch, &inv_out.packed, &inv_out.pr).expect("archcheck gowin inv_and");
+    assert!(
+        inv_out.internal_errors.is_empty(),
+        "refinement caught internal errors: {:?}",
+        inv_out.internal_errors
+    );
     let inv_pnr_json = GowinEmitter { device: &device }
         .emit_config(&device, &inv_out.packed, &inv_out.pr)
         .expect("emit gowin inv_and PNR JSON");
@@ -572,6 +592,11 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
         place_route_and_refine(&device, &arch, st_packed, lib, &st_sdc, Effort::Default, 4)
             .expect("PnR tangnano9k_selftest");
     archcheck(&device, &arch, &st_out.packed, &st_out.pr).expect("archcheck tangnano9k_selftest");
+    assert!(
+        st_out.internal_errors.is_empty(),
+        "refinement caught internal errors: {:?}",
+        st_out.internal_errors
+    );
     assert!(
         st_out.report.wns_ps >= 0,
         "tangnano9k_selftest failed 27 MHz timing: wns={}ps",
@@ -708,6 +733,11 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
         )
         .unwrap_or_else(|e| panic!("PnR attosoc ({threads} threads): {e}"));
         archcheck(&device, &arch, &outcome.packed, &outcome.pr).expect("archcheck attosoc");
+        assert!(
+            outcome.internal_errors.is_empty(),
+            "refinement caught internal errors: {:?}",
+            outcome.internal_errors
+        );
 
         let asc = Ice40Emitter { device: &device }
             .emit_config(&device, &outcome.packed, &outcome.pr)
@@ -975,6 +1005,11 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let out = place_route_and_refine(&device, &arch, packed, lib, &sdc, Effort::Fast, 2)
         .expect("PnR ddr3_phy_smoke on GW2A-18C");
     archcheck(&device, &arch, &out.packed, &out.pr).expect("archcheck ddr3_phy_smoke");
+    assert!(
+        out.internal_errors.is_empty(),
+        "refinement caught internal errors: {:?}",
+        out.internal_errors
+    );
 
     let pnr_json = GowinEmitter { device: &device }
         .emit_config(&device, &out.packed, &out.pr)

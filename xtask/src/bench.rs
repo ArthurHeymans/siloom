@@ -670,6 +670,7 @@ pub fn run_real_bench(
                 4,
             )?;
             let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
             let asc = Ice40Emitter { device: &device }.emit_config(
                 &device,
@@ -765,6 +766,7 @@ pub fn run_real_bench(
                 4,
             )?;
             let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
             let asc = Ice40Emitter { device: &device }.emit_config(
                 &device,
@@ -900,6 +902,7 @@ pub fn run_real_bench(
                 4,
             )?;
             let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
             let asc = Ice40Emitter { device: &device }.emit_config(
                 &device,
@@ -1020,6 +1023,7 @@ pub fn run_real_bench(
                 4,
             )?;
             let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
             let _pnr_json = GowinEmitter { device: &device }.emit_config(
                 &device,
@@ -1094,4 +1098,19 @@ pub fn run_real_bench(
         }
     }
     Ok(())
+}
+
+/// Fail the real-device bench if refinement caught (and discarded) a router,
+/// placer, or STA bug, even though the final result is legal.
+fn ensure_no_internal_errors(
+    outcome: &siloom_flow::PnrOutcome,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if outcome.internal_errors.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "refinement caught internal errors: {:?}",
+        outcome.internal_errors
+    )
+    .into())
 }
