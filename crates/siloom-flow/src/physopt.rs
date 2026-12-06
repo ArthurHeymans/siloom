@@ -3,7 +3,7 @@
 //! ([`PhysicalLutRemapper`]).
 
 use crate::{FlowError, FlowResult, sta_rejects_candidate};
-use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
+use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal};
 use siloom_physdb::{
     Arch, BelId, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, TileCoord,
     WireId, archcheck,
@@ -364,8 +364,8 @@ impl PhysicalPinSwapper {
                     *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
                 }
                 if !delays[..n].iter().all(|&d| d == delays[0]) {
-                    let wires =
-                        INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin(cid, pin)));
+                    let wires = INPUTS
+                        .map(|pin| db.bel_pin_wire(bel, packed.physical_pin_by_name(cid, pin)));
                     let mut arrivals = [None; 4];
                     let mut net_ids = [None; 4];
                     for (slot, pin) in INPUTS[..n].iter().enumerate() {
@@ -534,7 +534,8 @@ impl PhysicalPinSwapper {
             let init_key = spec.init_param;
             let width = 1 << n;
             let mut table = gate.table;
-            let wires = INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin(id, pin)));
+            let wires =
+                INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin_by_name(id, pin)));
             for a in 0..n {
                 for b in a + 1..n {
                     if delays[a] == delays[b]
@@ -545,9 +546,10 @@ impl PhysicalPinSwapper {
                         continue;
                     }
                     let arrivals = INPUTS.map(|pin| {
-                        report
-                            .sink_arrival_max
-                            .get(&(id, pin.into()))
+                        packed
+                            .netlist
+                            .pin_key(id, pin)
+                            .and_then(|key| report.sink_arrival_max.get(&key))
                             .map(|d| i64::from(d.0))
                     });
                     let local_max = |arrivals: [Option<i64>; 4]| {
@@ -709,7 +711,8 @@ impl PhysicalPinSwapper {
                         let crit = if is_ep {
                             INPUTS[..n]
                                 .iter()
-                                .filter_map(|pin| report.sink_criticality.get(&(id, (*pin).into())))
+                                .filter_map(|pin| packed.netlist.pin_key(id, pin))
+                                .filter_map(|key| report.sink_criticality.get(&key))
                                 .copied()
                                 .max()
                                 .unwrap_or(0)
@@ -738,11 +741,13 @@ impl PhysicalPinSwapper {
                 if delays[..n].iter().all(|&delay| delay == delays[0]) {
                     continue;
                 }
-                let wires = INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin(id, pin)));
+                let wires =
+                    INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin_by_name(id, pin)));
                 let arrivals = INPUTS.map(|pin| {
-                    report
-                        .sink_arrival_max
-                        .get(&(id, pin.into()))
+                    packed
+                        .netlist
+                        .pin_key(id, pin)
+                        .and_then(|key| report.sink_arrival_max.get(&key))
                         .map(|d| i64::from(d.0))
                 });
                 let net_ids = INPUTS.map(|pin| {
@@ -879,7 +884,8 @@ impl PhysicalPinSwapper {
             let mut has_dup_net = false;
             let mut has_clock_in = false;
             for i in (0..n).rev() {
-                let Some(w) = db.bel_pin_wire(bel, packed.physical_pin(id, INPUTS[i])) else {
+                let Some(w) = db.bel_pin_wire(bel, packed.physical_pin_by_name(id, INPUTS[i]))
+                else {
                     continue;
                 };
                 if let Some(pin) = InputPin::find(&packed.netlist, id, INPUTS[i]) {
@@ -913,25 +919,30 @@ impl PhysicalPinSwapper {
                     .collect()
             };
 
+            // Used (connected) pins always exist in the interner.
+            let used_key = |idx: usize| packed.netlist.pin_key(id, INPUTS[idx]);
             if out_crit >= full_perm_crit && used.len() + free.len() >= 2 {
                 let mut all_pins: Vec<(usize, WireId)> =
                     used.iter().map(|&(i, w, _)| (i, w)).collect();
                 all_pins.extend_from_slice(&free);
                 let list = build_list(&all_pins);
                 for &(u_idx, _, _) in &used {
-                    out.insert((id, INPUTS[u_idx].to_owned()), list.clone());
+                    if let Some(key) = used_key(u_idx) {
+                        out.insert(key, list.clone());
+                    }
                 }
             } else if !free.is_empty() {
                 if used.len() == 1 {
                     let mut all_pins = vec![(used[0].0, used[0].1)];
                     all_pins.extend_from_slice(&free);
-                    out.insert((id, INPUTS[used[0].0].to_owned()), build_list(&all_pins));
+                    if let Some(key) = used_key(used[0].0) {
+                        out.insert(key, build_list(&all_pins));
+                    }
                 } else {
                     for (&(u_idx, uw, _), &(f_idx, fw)) in used.iter().zip(free.iter()) {
-                        out.insert(
-                            (id, INPUTS[u_idx].to_owned()),
-                            build_list(&[(u_idx, uw), (f_idx, fw)]),
-                        );
+                        if let Some(key) = used_key(u_idx) {
+                            out.insert(key, build_list(&[(u_idx, uw), (f_idx, fw)]));
+                        }
                     }
                 }
             }
@@ -944,17 +955,18 @@ impl PhysicalPinSwapper {
     pub fn apply_chosen_pin_moves(
         &self,
         packed: &mut PackedDesign,
-        moves: &BTreeMap<(CellId, String), String>,
+        moves: &BTreeMap<PinKey, String>,
     ) -> usize {
         if moves.is_empty() {
             return 0;
         }
-        let mut by_cell: BTreeMap<CellId, Vec<(&str, &str)>> = BTreeMap::new();
-        for ((cid, old_p), new_p) in moves {
-            by_cell
-                .entry(*cid)
-                .or_default()
-                .push((old_p.as_str(), new_p.as_str()));
+        // Resolve names up front: the loop below mutates `packed.netlist`.
+        let mut by_cell: BTreeMap<CellId, Vec<(String, &str)>> = BTreeMap::new();
+        for (&(cid, old_p), new_p) in moves {
+            by_cell.entry(cid).or_default().push((
+                packed.netlist.interner.resolve(old_p).to_owned(),
+                new_p.as_str(),
+            ));
         }
         let mut total = 0usize;
         for (cid, cell_moves) in by_cell {
@@ -975,7 +987,8 @@ impl PhysicalPinSwapper {
 
             let mut old_to_new: [Option<usize>; 4] = [None; 4];
             let mut valid = true;
-            for (old_p, new_p) in cell_moves {
+            for (old_p, new_p) in &cell_moves {
+                let (old_p, new_p) = (old_p.as_str(), *new_p);
                 let (Some(a), Some(b)) = (
                     INPUTS[..n].iter().position(|&p| p == old_p),
                     INPUTS[..n].iter().position(|&p| p == new_p),
@@ -1234,8 +1247,13 @@ fn try_routed_swaps(
         let applied = apply_candidate_swaps(&mut cand_packed, cand, &mut dirty_nets);
         if applied > 0 {
             for &(a, b) in &cand.swaps {
-                let ka = (cand.cell_id, INPUTS[a].to_owned());
-                let kb = (cand.cell_id, INPUTS[b].to_owned());
+                // Both names are interned: the swap only touches existing ports.
+                let (Some(ka), Some(kb)) = (
+                    cand_packed.netlist.pin_key(cand.cell_id, INPUTS[a]),
+                    cand_packed.netlist.pin_key(cand.cell_id, INPUTS[b]),
+                ) else {
+                    continue;
+                };
                 let va = remapped_sink_crit.remove(&ka);
                 let vb = remapped_sink_crit.remove(&kb);
                 if let Some(v) = va {

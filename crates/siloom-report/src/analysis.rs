@@ -270,11 +270,17 @@ struct TimingAnalysisState {
     endpoints: Vec<ConstrainedEndpoint>,
 }
 
-fn wire_delay_for_sink(report: &TimingReport, net_id: NetId, cell_id: CellId, port: &str) -> i32 {
+fn wire_delay_for_sink(
+    nl: &Netlist,
+    report: &TimingReport,
+    net_id: NetId,
+    cell_id: CellId,
+    port: &str,
+) -> i32 {
     let full_drv = report.driver_arrival_max.get(&net_id).map_or(0, |d| d.0);
-    let full_sink = report
-        .sink_arrival_max
-        .get(&(cell_id, port.to_owned()))
+    let full_sink = nl
+        .pin_key(cell_id, port)
+        .and_then(|key| report.sink_arrival_max.get(&key))
         .map_or(full_drv, |d| d.0);
     (full_sink - full_drv).max(0)
 }
@@ -328,7 +334,7 @@ fn propagate_arrivals(
                     && let Some(in_info) = &arrs[in_nid.0 as usize]
                 {
                     let in_port = nl.interner.resolve(p.port);
-                    let wire_d = wire_delay_for_sink(report, in_nid, dcell.id, in_port);
+                    let wire_d = wire_delay_for_sink(nl, report, in_nid, dcell.id, in_port);
                     let in_sink_arr = in_info.drv_arr + wire_d;
                     let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
                     let cand = in_sink_arr + cd;
@@ -361,7 +367,7 @@ fn propagate_arrivals(
                     let in_port = nl.interner.resolve(p.port);
                     let in_sink_arr = report
                         .sink_arrival_max
-                        .get(&(dcell.id, in_port.to_owned()))
+                        .get(&(dcell.id, p.port))
                         .map_or(0, |d| d.0);
                     let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
                     let cand = in_sink_arr + cd;
@@ -474,7 +480,7 @@ fn analyze_constrained_endpoints(
                 continue;
             };
             let setup = arch.setup_time(kind, pname).0;
-            let wire_d = wire_delay_for_sink(report, nid, cell.id, pname);
+            let wire_d = wire_delay_for_sink(nl, report, nid, cell.id, pname);
 
             if !is_io && let Some(reg_info) = &reg_arrs[nid.0 as usize] {
                 let arrival_ps = reg_info.drv_arr + wire_d;
@@ -491,7 +497,7 @@ fn analyze_constrained_endpoints(
 
             let arrival_ps = report
                 .sink_arrival_max
-                .get(&(cell.id, pname.to_owned()))
+                .get(&(cell.id, p.port))
                 .map_or(0, |d| d.0);
             let slack_ps = period - (arrival_ps + setup);
             all_endpoints.push(ConstrainedEndpoint {
@@ -605,7 +611,7 @@ fn backtrace_path(
             break;
         };
         let wire_d = if state.reg_only {
-            wire_delay_for_sink(report, cur_net_id, cur_sink_cell, &cur_sink_port)
+            wire_delay_for_sink(nl, report, cur_net_id, cur_sink_cell, &cur_sink_port)
         } else {
             cur_sink_arr - net_info.drv_arr
         };
@@ -867,13 +873,13 @@ impl CongestionAcc {
             let Some(&drv_bel) = pr.cell_to_bel.get(&drv.cell) else {
                 continue;
             };
-            let drv_port = packed.physical_pin(drv.cell, nl.interner.resolve(drv.port));
+            let drv_port = packed.physical_pin(drv.cell, drv.port);
             let Some(drv_wire) = db.bel_pin_wire(drv_bel, drv_port) else {
                 continue;
             };
             let has_direct_sink = net.users.iter().any(|u| {
                 pr.cell_to_bel.get(&u.cell).is_some_and(|&sink_bel| {
-                    let sink_port = packed.physical_pin(u.cell, nl.interner.resolve(u.port));
+                    let sink_port = packed.physical_pin(u.cell, u.port);
                     db.bel_pin_wire(sink_bel, sink_port) == Some(drv_wire)
                 })
             });

@@ -3,7 +3,7 @@
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use siloom_ir::{CellId, NetId, Netlist};
+use siloom_ir::{CellId, NetId, Netlist, PinKey, SymId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -648,8 +648,9 @@ pub struct PackedDesign {
     pub netlist: Netlist,
     pub fixed_bels: BTreeMap<CellId, BelId>,
     pub clusters: Vec<RelativeCluster>,
-    /// Optional logical-port -> physical-BEL-pin overrides per cell.
-    pub pin_map: BTreeMap<(CellId, String), String>,
+    /// Optional logical-port -> physical-BEL-pin overrides per cell, keyed by
+    /// `(cell, interned logical port)` in `netlist`'s interner.
+    pub pin_map: BTreeMap<PinKey, String>,
 }
 
 impl PackedDesign {
@@ -662,12 +663,24 @@ impl PackedDesign {
         }
     }
 
-    pub fn physical_pin<'a>(&'a self, cell: CellId, logical_port: &'a str) -> &'a str {
+    /// Physical BEL pin for `cell`'s interned logical port `port`.
+    pub fn physical_pin(&self, cell: CellId, port: SymId) -> &str {
+        if let Some(phys) = self.pin_map.get(&(cell, port)) {
+            return phys;
+        }
+        self.netlist.interner.resolve(port)
+    }
+
+    /// Like [`Self::physical_pin`], for a logical port given by name (which
+    /// need not be interned, e.g. an unused LUT input).
+    pub fn physical_pin_by_name<'a>(&'a self, cell: CellId, logical_port: &'a str) -> &'a str {
         if self.pin_map.is_empty() {
             return logical_port;
         }
-        self.pin_map
-            .get(&(cell, logical_port.to_owned()))
+        self.netlist
+            .interner
+            .get(logical_port)
+            .and_then(|port| self.pin_map.get(&(cell, port)))
             .map_or(logical_port, String::as_str)
     }
 }
@@ -890,7 +903,7 @@ pub fn archcheck(
             continue;
         }
         let drv_bel = pr.cell_to_bel[&driver.cell];
-        let drv_port = packed.physical_pin(driver.cell, netlist.interner.resolve(driver.port));
+        let drv_port = packed.physical_pin(driver.cell, driver.port);
         let drv_wire =
             db.bel_pin_wire(drv_bel, drv_port)
                 .ok_or_else(|| ArchCheckError::MissingBelPin {
@@ -953,7 +966,7 @@ pub fn archcheck(
 
         for user in &net.users {
             let u_bel = pr.cell_to_bel[&user.cell];
-            let u_port = packed.physical_pin(user.cell, netlist.interner.resolve(user.port));
+            let u_port = packed.physical_pin(user.cell, user.port);
             let u_wire =
                 db.bel_pin_wire(u_bel, u_port)
                     .ok_or_else(|| ArchCheckError::MissingBelPin {

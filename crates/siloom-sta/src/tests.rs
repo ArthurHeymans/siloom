@@ -235,8 +235,8 @@ fn branched_route_gives_sink_specific_delays_and_inc_matches_full_on_inc_and_dec
         .full_analyze_detailed(&db, &arch, &packed, &pr, &sdc, 4)
         .unwrap();
 
-    let arr_near = rep.report.sink_arrival_max[&(dff_near, "D".into())].0;
-    let arr_far = rep.report.sink_arrival_max[&(dff_far, "D".into())].0;
+    let arr_near = rep.report.sink_arrival_max[&packed.netlist.pin_key(dff_near, "D").unwrap()].0;
+    let arr_far = rep.report.sink_arrival_max[&packed.netlist.pin_key(dff_far, "D").unwrap()].0;
     assert!(arr_far > arr_near);
 
     pr.net_pips.insert(n0, p_near);
@@ -294,7 +294,10 @@ fn clock_propagates_through_ibuf_to_dff_endpoints() {
     assert_eq!(rep.unconstrained_endpoints, 0);
     assert!(rep.wns_ps > 0 && rep.wns_ps < 10_000);
     assert!(rep.reg_to_reg_fmax_mhz > 0);
-    assert!(rep.sink_slack_ps.contains_key(&(d1, "D".into())));
+    assert!(
+        rep.sink_slack_ps
+            .contains_key(&packed.netlist.pin_key(d1, "D").unwrap())
+    );
     assert!(rep.net_criticality.contains_key(&n_q));
 }
 
@@ -462,7 +465,10 @@ fn loose_clock_criticality_not_masked_by_unconstrained_io() {
     let sdc = SdcConstraints::parse_subset("create_clock -period 50.0 clk").unwrap();
     let mut sta = StaEngine::default();
     let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
-    assert_eq!(rep.sink_criticality[&(d1, "D".into())], 1000);
+    assert_eq!(
+        rep.sink_criticality[&packed.netlist.pin_key(d1, "D").unwrap()],
+        1000
+    );
 }
 
 #[test]
@@ -532,8 +538,8 @@ fn negative_slack_criticality_ranks_worst_path_above_less_negative_paths() {
     let rep = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
 
     assert!(rep.wns_ps < 0);
-    let c_long = rep.sink_criticality[&(d_long, "D".into())];
-    let c_short = rep.sink_criticality[&(d_short, "D".into())];
+    let c_long = rep.sink_criticality[&packed.netlist.pin_key(d_long, "D").unwrap()];
+    let c_short = rep.sink_criticality[&packed.netlist.pin_key(d_short, "D").unwrap()];
     assert_eq!(c_long, 1000);
     assert!(
         c_short < c_long,
@@ -586,8 +592,14 @@ fn unconstrained_io_launch_does_not_pollute_reg_wns_or_criticality() {
         "unconstrained I/O-launched path must not make reg-to-reg wns_ps negative: {}",
         rep.wns_ps
     );
-    assert_eq!(rep.sink_criticality[&(d1, "D".into())], 1000);
-    assert!(!rep.sink_criticality.contains_key(&(d_io, "D".into())));
+    assert_eq!(
+        rep.sink_criticality[&packed.netlist.pin_key(d1, "D").unwrap()],
+        1000
+    );
+    assert!(
+        !rep.sink_criticality
+            .contains_key(&packed.netlist.pin_key(d_io, "D").unwrap())
+    );
 }
 
 #[test]
@@ -667,7 +679,10 @@ fn input_and_output_delays_include_iob_delay_for_setup_and_hold() {
     assert_eq!(det.details.hold_wns_ps, -340);
     assert_eq!(det.details.hold_tns_ps, -540);
     // Output IOB stage must include its 500 ps / 400 ps cell delay.
-    assert_eq!(det.report.sink_slack_ps[&(iob_out, "I".into())], -200);
+    assert_eq!(
+        det.report.sink_slack_ps[&packed.netlist.pin_key(iob_out, "I").unwrap()],
+        -200
+    );
     assert_eq!(
         det.details.hold_paths[0]
             .stages
@@ -1332,7 +1347,9 @@ fn hold_only_input_does_not_suppress_fallback_setup_path_or_criticality() {
     assert_eq!(det.report.wns_ps, 1000 - (200 + 350));
     assert_eq!(det.details.setup_paths.len(), 1);
     assert_eq!(
-        det.report.sink_criticality.get(&(d_cap, "D".into())),
+        det.report
+            .sink_criticality
+            .get(&packed.netlist.pin_key(d_cap, "D").unwrap()),
         Some(&1000)
     );
     // Hold check from `-min` input still fires independently.
@@ -1466,7 +1483,9 @@ fn fallback_clocked_io_path_keeps_criticality_despite_unrelated_unclocked_regs()
     assert_eq!(det.report.wns_ps, 1000);
     assert_eq!(det.details.setup_paths.len(), 1);
     assert_eq!(
-        det.report.sink_criticality.get(&(d_cap, "D".into())),
+        det.report
+            .sink_criticality
+            .get(&packed.netlist.pin_key(d_cap, "D").unwrap()),
         Some(&1000)
     );
 }
@@ -1594,7 +1613,9 @@ fn i64_max_required_time_propagates_backward_criticality() {
         .unwrap();
     assert_eq!(det.details.setup_paths.len(), 1);
     assert_eq!(
-        det.report.sink_criticality.get(&(lut, "I0".into())),
+        det.report
+            .sink_criticality
+            .get(&packed.netlist.pin_key(lut, "I0").unwrap()),
         Some(&1000)
     );
 }

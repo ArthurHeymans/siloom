@@ -25,7 +25,7 @@ pub use sdc::{
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal, SymId};
+use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal};
 use siloom_physdb::{Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId};
 use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
@@ -49,8 +49,13 @@ pub enum StaError {
     InvalidClock(String),
 }
 
-/// Sink pin key: `(cell, logical_port_name)`.
-pub type SinkPinKey = (CellId, String);
+/// Sink pin key: `(cell, interned logical port)`; see [`siloom_ir::PinKey`].
+pub type SinkPinKey = PinKey;
+
+/// Timing endpoint key used in [`TimingDetails`] and worst-path reports:
+/// `(cell, port name)`, or `(CellId(u32::MAX), net name)` for a constrained
+/// top-level output without a capturing cell.
+pub type EndpointKey = (CellId, String);
 
 /// Per-clock same-domain timing summary (`launch_clock == capture_clock`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +116,14 @@ pub struct TimingReport {
     pub driver_arrival_max: BTreeMap<NetId, DelayPs>,
     /// Raw physical arrival time at each sink pin (max corner, ps, SDC-independent)
     /// including sink-specific route delay.
+    ///
+    /// All `sink_*` maps are keyed by [`SinkPinKey`], whose port [`SymId`] is
+    /// only meaningful with the interner of the netlist that was analyzed, or
+    /// of a clone made from it after the analysis (interners only grow): look
+    /// keys up with that netlist's `Netlist::pin_key`, never with a sibling
+    /// clone or a re-packed or re-synthesized netlist.
+    ///
+    /// [`SymId`]: siloom_ir::SymId
     pub sink_arrival_max: BTreeMap<SinkPinKey, DelayPs>,
     /// Raw physical arrival time at each sink pin (min corner, ps, SDC-independent).
     pub sink_arrival_min: BTreeMap<SinkPinKey, DelayPs>,
@@ -145,8 +158,8 @@ pub trait TimingEngine {
     ) -> Result<TimingReport, StaError>;
 }
 
-/// Internal zero-allocation sink pin key using interned port [`Sym`].
-type SymPinKey = (CellId, SymId);
+/// Internal alias kept for the STA's interned per-pin maps.
+type SymPinKey = PinKey;
 
 /// Reference STA engine computing sink-specific routed-tree delays and
 /// supporting incremental dirty-cone updates (both delay increases & decreases).
@@ -246,7 +259,7 @@ impl StaEngine {
         let Some(&drv_bel) = pr.cell_to_bel.get(&drv.cell) else {
             return Ok(FxHashMap::default());
         };
-        let drv_port = packed.physical_pin(drv.cell, netlist.interner.resolve(drv.port));
+        let drv_port = packed.physical_pin(drv.cell, drv.port);
         let drv_wire =
             db.bel_pin_wire(drv_bel, drv_port)
                 .ok_or_else(|| StaError::MissingBelPin {
@@ -467,8 +480,7 @@ impl StaEngine {
 
             let wire_delays = Self::routed_wire_delays(db, packed, pr, nid)?;
             for user in &netlist.nets[nid].users {
-                let lport = netlist.interner.resolve(user.port);
-                let pport = packed.physical_pin(user.cell, lport);
+                let pport = packed.physical_pin(user.cell, user.port);
                 let route_d = if let Some(&u_bel) = pr.cell_to_bel.get(&user.cell) {
                     let u_wire =
                         db.bel_pin_wire(u_bel, pport)
@@ -486,9 +498,8 @@ impl StaEngine {
                 self.sink_route_delay_sym.insert(sym_key, route_d);
                 self.sink_arrival_max_sym.insert(sym_key, arr_max);
                 self.sink_arrival_min_sym.insert(sym_key, arr_min);
-                let key = (user.cell, lport.to_owned());
-                self.sink_arrival_max.insert(key.clone(), arr_max);
-                self.sink_arrival_min.insert(key, arr_min);
+                self.sink_arrival_max.insert(sym_key, arr_max);
+                self.sink_arrival_min.insert(sym_key, arr_min);
             }
         }
 
