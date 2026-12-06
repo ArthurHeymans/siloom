@@ -169,6 +169,8 @@ fn map(
     };
     let remap1 = aig.sweep();
     let fam = remap_families(&origins, remap1, aig.nodes().len());
+    let remap1b = aig.fraig();
+    let fam = remap_families(&fam, remap1b, aig.nodes().len());
     let remap2 = aig.rewrite_ex(false, true);
     let fam = remap_families(&fam, remap2, aig.nodes().len());
     let remap3 = aig.refactor(false, true);
@@ -195,6 +197,8 @@ fn map(
     let fam = remap_families(&fam, remap12, aig.nodes().len());
     let remap13 = aig.refactor(false, true);
     let fam = remap_families(&fam, remap13, aig.nodes().len());
+    let remap13b = aig.fraig();
+    let fam = remap_families(&fam, remap13b, aig.nodes().len());
     let remap14 = aig.balance();
     let families = remap_families(&fam, remap14, aig.nodes().len());
     let cover = best_cuts(&aig, arrivals_ps, lut_delay_ps);
