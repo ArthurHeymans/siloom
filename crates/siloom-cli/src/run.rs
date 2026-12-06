@@ -129,6 +129,9 @@ pub(crate) fn implement(
     for msg in &outcome.diagnostics {
         eprintln!("siloom: {msg}");
     }
+    for msg in &outcome.internal_errors {
+        eprintln!("siloom: internal error (please report): {msg}");
+    }
     let config = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
     fs::write(output, &config)?;
     Ok(Implemented {

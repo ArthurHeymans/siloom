@@ -2,8 +2,8 @@
 
 use crate::physopt::PhysicalPinSwapper;
 use crate::{
-    Effort, FlowResult, PnrOutcome, StageTimings, primary_wns, td_candidate_better,
-    timing_not_worse,
+    Effort, FlowError, FlowResult, PnrOutcome, StageTimings, primary_wns, sta_rejects_candidate,
+    td_candidate_better, timing_not_worse,
 };
 use siloom_ir::{CellId, NetId};
 use siloom_physdb::{Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck};
@@ -12,7 +12,7 @@ use siloom_place::{
     placement_wns_and_period_with_delay,
 };
 use siloom_route::RouterCtx;
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
+use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingEngine, TimingReport};
 use siloom_synth::TechLibrary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -38,9 +38,48 @@ struct RefineSession<'a> {
     td_place: bool,
     td_passes: usize,
     diagnostics: Vec<String>,
+    internal_errors: Vec<String>,
 }
 
 impl<'a> RefineSession<'a> {
+    /// Record a bug caught by an independent check; see
+    /// [`PnrOutcome::internal_errors`].
+    fn internal(&mut self, what: std::fmt::Arguments<'_>) {
+        self.internal_errors.push(what.to_string());
+    }
+
+    /// STA failed on a legal candidate: a bug unless the failure is specific
+    /// to that candidate (see [`sta_rejects_candidate`]), which is an
+    /// ordinary rejection.
+    fn candidate_sta_failed(&mut self, what: &str, err: &StaError) {
+        if !sta_rejects_candidate(err) {
+            self.internal(format_args!("STA failed on {what} ({err})"));
+        }
+    }
+
+    /// A refinement step returned an error after the design was legal.
+    fn candidate_step_failed(&mut self, what: &str, err: &FlowError) {
+        if !matches!(err, FlowError::Sta(sta) if sta_rejects_candidate(sta)) {
+            self.internal(format_args!("{what} failed ({err})"));
+        }
+    }
+
+    /// Re-sync the shared STA cache with `best_pr` after rejecting a candidate
+    /// that was analyzed with it.
+    fn resync_sta(&mut self, after: &str) {
+        if let Err(err) = self.sta.full_analyze(
+            self.view,
+            self.arch,
+            &self.best_packed,
+            &self.best_pr,
+            self.sdc,
+        ) {
+            self.internal(format_args!(
+                "STA failed re-analyzing the accepted design after {after} ({err})"
+            ));
+        }
+    }
+
     /// Speculatively run `reroute_fn` on `pr`, using the router's complete
     /// changed-net delta (including any neighbouring nets displaced by
     /// congestion) for both incremental STA and O(1) exact rollback on rejection.
@@ -63,27 +102,48 @@ impl<'a> RefineSession<'a> {
         if changed_nets.is_empty() {
             return false;
         }
-        if archcheck(self.view, self.arch, packed, pr).is_ok()
-            && let Ok(cand_report) = self.sta.incremental_update(
+        if let Err(err) = archcheck(self.view, self.arch, packed, pr) {
+            self.internal(format_args!(
+                "incremental reroute reported success but failed archcheck ({err})"
+            ));
+        } else {
+            match self.sta.incremental_update(
                 self.view,
                 self.arch,
                 packed,
                 pr,
                 self.sdc,
                 &changed_nets,
-            )
-            && td_candidate_better(&cand_report, pr.total_pips(), 0, report, prev_pips_count, 0)
-        {
-            *report = cand_report;
-            return true;
+            ) {
+                Ok(cand_report)
+                    if td_candidate_better(
+                        &cand_report,
+                        pr.total_pips(),
+                        0,
+                        report,
+                        prev_pips_count,
+                        0,
+                    ) =>
+                {
+                    *report = cand_report;
+                    return true;
+                }
+                Ok(_) => {}
+                Err(err) => self.candidate_sta_failed("a legal incremental reroute", &err),
+            }
         }
         if let Some(prev) = prev_pips_map {
             pr.net_pips = prev;
         }
         // Restore STA's cached physical cone for every net touched by the trial.
-        let _ =
+        if let Err(err) =
             self.sta
-                .incremental_update(self.view, self.arch, packed, pr, self.sdc, &changed_nets);
+                .incremental_update(self.view, self.arch, packed, pr, self.sdc, &changed_nets)
+        {
+            self.internal(format_args!(
+                "STA failed restoring the design after a rejected reroute ({err})"
+            ));
+        }
         false
     }
 
@@ -238,7 +298,7 @@ impl<'a> RefineSession<'a> {
     }
 
     /// Run post-route arrival-aware LUT pin swapping, accepting only on strict gain.
-    fn try_post_route_pin_swap(&mut self, record_diags: bool) -> bool {
+    fn try_post_route_pin_swap(&mut self) -> bool {
         let mut post_packed = self.best_packed.clone();
         let mut post_pr = self.best_pr.clone();
         let mut post_sta = StaEngine::default();
@@ -253,44 +313,42 @@ impl<'a> RefineSession<'a> {
         ) {
             Ok(routed_swaps) if routed_swaps > 0 => {
                 if let Err(err) = archcheck(self.view, self.arch, &post_packed, &post_pr) {
-                    if record_diags {
-                        self.diagnostics
-                            .push(format!("post-route pin swap failed archcheck ({err})"));
-                    }
+                    self.internal(format_args!(
+                        "post-route pin swap produced a design that failed archcheck ({err})"
+                    ));
                     return false;
                 }
-                if let Ok(post_report) =
-                    post_sta.full_analyze(self.view, self.arch, &post_packed, &post_pr, self.sdc)
-                    && td_candidate_better(
-                        &post_report,
-                        post_pr.total_pips(),
-                        self.best_hpwl,
-                        &self.report,
-                        self.best_pr.total_pips(),
-                        self.best_hpwl,
-                    )
+                match post_sta.full_analyze(self.view, self.arch, &post_packed, &post_pr, self.sdc)
                 {
-                    self.best_packed = post_packed;
-                    self.best_pr = post_pr;
-                    self.report = post_report;
-                    *self.sta = post_sta;
-                    self.best_pin_swaps += routed_swaps;
-                    return true;
+                    Ok(post_report)
+                        if td_candidate_better(
+                            &post_report,
+                            post_pr.total_pips(),
+                            self.best_hpwl,
+                            &self.report,
+                            self.best_pr.total_pips(),
+                            self.best_hpwl,
+                        ) =>
+                    {
+                        self.best_packed = post_packed;
+                        self.best_pr = post_pr;
+                        self.report = post_report;
+                        *self.sta = post_sta;
+                        self.best_pin_swaps += routed_swaps;
+                        return true;
+                    }
+                    Ok(_) => {}
+                    Err(err) => self.candidate_sta_failed("a legal post-route pin swap", &err),
                 }
             }
             Ok(_) => {}
-            Err(err) => {
-                if record_diags {
-                    self.diagnostics
-                        .push(format!("post-route pin swap failed ({err})"));
-                }
-            }
+            Err(err) => self.candidate_step_failed("post-route pin swap", &err),
         }
         false
     }
 
     /// Full timing-driven reroute pass (used in `Effort::High`).
-    fn run_full_timing_refine(&mut self, max_passes: usize) -> FlowResult<()> {
+    fn run_full_timing_refine(&mut self, max_passes: usize) {
         for _ in 0..max_passes {
             if self.report.reg_to_reg_fmax_mhz == 0 || self.report.net_criticality.is_empty() {
                 break;
@@ -311,22 +369,27 @@ impl<'a> RefineSession<'a> {
                 break;
             }
             if let Err(err) = archcheck(self.view, self.arch, &self.best_packed, &cand) {
-                self.diagnostics
-                    .push(format!("full TD refine failed archcheck ({err})"));
+                self.internal(format_args!(
+                    "full TD refine route reported success but failed archcheck ({err})"
+                ));
                 break;
             }
-            let cand_report =
-                self.sta
-                    .full_analyze(self.view, self.arch, &self.best_packed, &cand, self.sdc)?;
+            let cand_report = match self.sta.full_analyze(
+                self.view,
+                self.arch,
+                &self.best_packed,
+                &cand,
+                self.sdc,
+            ) {
+                Ok(report) => report,
+                Err(err) => {
+                    self.candidate_sta_failed("a legal full TD refine route", &err);
+                    self.resync_sta("a failed full TD refine analysis");
+                    break;
+                }
+            };
             if !timing_not_worse(&cand_report, &self.report) {
-                // Re-sync STA with `best_pr`.
-                let _ = self.sta.full_analyze(
-                    self.view,
-                    self.arch,
-                    &self.best_packed,
-                    &self.best_pr,
-                    self.sdc,
-                );
+                self.resync_sta("a rejected full TD refine");
                 break;
             }
             let unchanged = cand.net_pips == self.best_pr.net_pips;
@@ -337,7 +400,6 @@ impl<'a> RefineSession<'a> {
                 break;
             }
         }
-        Ok(())
     }
 
     fn run_default_effort(&mut self) {
@@ -359,7 +421,7 @@ impl<'a> RefineSession<'a> {
             && primary_wns(&self.report) < TIGHT_MARGIN_PIN_SWAP_PS;
 
         if (primary_wns(&self.report) < 0 || auto_tighten || tight_margin)
-            && self.try_post_route_pin_swap(false)
+            && self.try_post_route_pin_swap()
             && (primary_wns(&self.report) < TIGHT_MARGIN_PIN_SWAP_PS || auto_tighten)
         {
             self.run_incremental_repair();
@@ -379,7 +441,7 @@ impl<'a> RefineSession<'a> {
             {
                 break;
             }
-            let Ok(cand_state) = self.placer.refine_timing_with_delay(
+            let cand_state = match self.placer.refine_timing_with_delay(
                 self.view,
                 self.arch,
                 &self.best_packed,
@@ -389,8 +451,12 @@ impl<'a> RefineSession<'a> {
                 &self.report.sink_criticality,
                 self.clock_periods,
                 self.delay_table,
-            ) else {
-                break;
+            ) {
+                Ok(state) => state,
+                Err(err) => {
+                    self.internal(format_args!("TD refine placement failed ({err})"));
+                    break;
+                }
             };
             let mut cand_packed = self.best_packed.clone();
             let mut cand_pr = cand_state.to_placed_routed();
@@ -447,14 +513,21 @@ impl<'a> RefineSession<'a> {
                         12,
                     )
                     .is_ok()
-                    && archcheck(self.view, self.arch, &cand_packed, &inc_pr).is_ok()
                 {
-                    cand_pr = inc_pr;
-                    routed_ok = true;
+                    match archcheck(self.view, self.arch, &cand_packed, &inc_pr) {
+                        Ok(()) => {
+                            cand_pr = inc_pr;
+                            routed_ok = true;
+                        }
+                        Err(err) => self.internal(format_args!(
+                            "TD refine incremental reroute reported success but failed \
+                             archcheck ({err})"
+                        )),
+                    }
                 }
             }
-            if !routed_ok {
-                routed_ok = self
+            if !routed_ok
+                && self
                     .router_ctx
                     .route_with_sink_criticality_and_free_pins(
                         self.view,
@@ -468,29 +541,43 @@ impl<'a> RefineSession<'a> {
                         self.parallel,
                     )
                     .is_ok()
-                    && {
-                        let chosen = self.router_ctx.take_pin_moves();
-                        let _ = self
-                            .pin_swapper
-                            .apply_chosen_pin_moves(&mut cand_packed, &chosen);
-                        archcheck(self.view, self.arch, &cand_packed, &cand_pr).is_ok()
-                    };
+            {
+                let chosen = self.router_ctx.take_pin_moves();
+                self.pin_swapper
+                    .apply_chosen_pin_moves(&mut cand_packed, &chosen);
+                match archcheck(self.view, self.arch, &cand_packed, &cand_pr) {
+                    Ok(()) => routed_ok = true,
+                    Err(err) => self.internal(format_args!(
+                        "TD refine route reported success but failed archcheck ({err})"
+                    )),
+                }
             }
 
             let mut accepted_round = false;
             let mut cand_sta = StaEngine::default();
-            if routed_ok
-                && let Ok(mut cand_report) =
-                    cand_sta.full_analyze(self.view, self.arch, &cand_packed, &cand_pr, self.sdc)
-            {
+            let cand_report = if routed_ok {
+                match cand_sta.full_analyze(self.view, self.arch, &cand_packed, &cand_pr, self.sdc)
+                {
+                    Ok(report) => Some(report),
+                    Err(err) => {
+                        self.candidate_sta_failed("a legal TD refine candidate", &err);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(mut cand_report) = cand_report {
                 let mut cand_swaps = 0usize;
+                // A pin-swap step that corrupts the candidate leaves it with a
+                // stale report, so the whole round must be rejected.
+                let mut cand_valid = true;
                 let within_strike = self.report.worst_reg_period_ps > 0
                     && cand_report.worst_reg_period_ps
                         <= self.report.worst_reg_period_ps
                             + (self.report.worst_reg_period_ps / 8).max(1_000);
-                if self.best_pin_swaps > 0
-                    && within_strike
-                    && let Ok(rs) = self.pin_swapper.run_routed_aware_with_ctx(
+                if self.best_pin_swaps > 0 && within_strike {
+                    match self.pin_swapper.run_routed_aware_with_ctx(
                         self.view,
                         self.arch,
                         &mut cand_packed,
@@ -498,29 +585,56 @@ impl<'a> RefineSession<'a> {
                         self.sdc,
                         &mut cand_sta,
                         self.router_ctx,
-                    )
-                    && rs > 0
-                    && archcheck(self.view, self.arch, &cand_packed, &cand_pr).is_ok()
-                    && let Ok(swapped_rep) = cand_sta.full_analyze(
-                        self.view,
-                        self.arch,
-                        &cand_packed,
-                        &cand_pr,
-                        self.sdc,
-                    )
-                {
-                    cand_swaps += rs;
-                    cand_report = swapped_rep;
+                    ) {
+                        Ok(rs) if rs > 0 => {
+                            if let Err(err) =
+                                archcheck(self.view, self.arch, &cand_packed, &cand_pr)
+                            {
+                                cand_valid = false;
+                                self.internal(format_args!(
+                                    "TD refine pin swap produced a design that failed \
+                                     archcheck ({err})"
+                                ));
+                            } else {
+                                match cand_sta.full_analyze(
+                                    self.view,
+                                    self.arch,
+                                    &cand_packed,
+                                    &cand_pr,
+                                    self.sdc,
+                                ) {
+                                    Ok(swapped_rep) => {
+                                        cand_swaps += rs;
+                                        cand_report = swapped_rep;
+                                    }
+                                    Err(err) => {
+                                        cand_valid = false;
+                                        self.candidate_sta_failed(
+                                            "a legal TD refine pin swap",
+                                            &err,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            cand_valid = false;
+                            self.candidate_step_failed("TD refine pin swap", &err);
+                        }
+                    }
                 }
                 let cand_hpwl = cand_state.hpwl(self.view, &cand_packed.netlist);
-                if td_candidate_better(
-                    &cand_report,
-                    cand_pr.total_pips(),
-                    cand_hpwl,
-                    &self.report,
-                    self.best_pr.total_pips(),
-                    self.best_hpwl,
-                ) {
+                if cand_valid
+                    && td_candidate_better(
+                        &cand_report,
+                        cand_pr.total_pips(),
+                        cand_hpwl,
+                        &self.report,
+                        self.best_pr.total_pips(),
+                        self.best_hpwl,
+                    )
+                {
                     self.best_state = cand_state;
                     self.best_packed = cand_packed;
                     self.best_pr = cand_pr;
@@ -538,12 +652,12 @@ impl<'a> RefineSession<'a> {
         }
 
         if self.td_place && (primary_wns(&self.report) < TIGHT_MARGIN_PIN_SWAP_PS || auto_tighten) {
-            self.try_post_route_pin_swap(false);
+            self.try_post_route_pin_swap();
             self.run_incremental_repair();
         }
     }
 
-    fn run_high_effort(&mut self) -> FlowResult<()> {
+    fn run_high_effort(&mut self) {
         if primary_wns(&self.report) < 0 {
             self.run_incremental_repair();
         }
@@ -563,7 +677,7 @@ impl<'a> RefineSession<'a> {
                 ) {
                     Ok(s) => s,
                     Err(err) => {
-                        self.diagnostics.push(format!("TD refine failed ({err})"));
+                        self.internal(format_args!("TD refine placement failed ({err})"));
                         break;
                     }
                 };
@@ -597,8 +711,9 @@ impl<'a> RefineSession<'a> {
                     .pin_swapper
                     .apply_chosen_pin_moves(&mut cand_packed, &chosen);
                 if let Err(err) = archcheck(self.view, self.arch, &cand_packed, &cand_pr) {
-                    self.diagnostics
-                        .push(format!("TD refine archcheck failed ({err})"));
+                    self.internal(format_args!(
+                        "TD refine route reported success but failed archcheck ({err})"
+                    ));
                     break;
                 }
                 let mut cand_report = match self.sta.full_analyze(
@@ -610,15 +725,8 @@ impl<'a> RefineSession<'a> {
                 ) {
                     Ok(r) => r,
                     Err(err) => {
-                        self.diagnostics
-                            .push(format!("TD refine STA failed ({err})"));
-                        let _ = self.sta.full_analyze(
-                            self.view,
-                            self.arch,
-                            &self.best_packed,
-                            &self.best_pr,
-                            self.sdc,
-                        );
+                        self.candidate_sta_failed("a legal TD refine candidate", &err);
+                        self.resync_sta("a failed TD refine analysis");
                         break;
                     }
                 };
@@ -652,21 +760,14 @@ impl<'a> RefineSession<'a> {
                         break;
                     }
                 } else {
-                    let _ = self.sta.full_analyze(
-                        self.view,
-                        self.arch,
-                        &self.best_packed,
-                        &self.best_pr,
-                        self.sdc,
-                    );
+                    self.resync_sta("a rejected TD refine candidate");
                     break;
                 }
             }
         }
 
-        self.run_full_timing_refine(1)?;
-        self.try_post_route_pin_swap(true);
-        Ok(())
+        self.run_full_timing_refine(1);
+        self.try_post_route_pin_swap();
     }
 
     fn finish(
@@ -691,6 +792,7 @@ impl<'a> RefineSession<'a> {
             timings,
             route_stats,
             diagnostics: self.diagnostics,
+            internal_errors: self.internal_errors,
         }
     }
 }
@@ -806,6 +908,20 @@ impl<P> SeedSource<P> {
                 last: Box::new(last),
             }
         }
+    }
+}
+
+/// Error for the last placement seed failing to route. If an earlier seed's
+/// route passed the router but failed `archcheck`, that bug must not be
+/// hidden behind the final (possibly ordinary) error.
+fn terminal_seed_error(last: FlowError, internal_errors: &[String]) -> FlowError {
+    if internal_errors.is_empty() {
+        last
+    } else {
+        FlowError::Internal(format!(
+            "{}; last placement seed failed: {last}",
+            internal_errors.join("; ")
+        ))
     }
 }
 
@@ -927,6 +1043,7 @@ pub fn place_route_and_refine(
             &delay_table,
         )
     };
+    let mut internal_errors = Vec::new();
     let best_pr;
     let preroute_swaps;
     let best_hpwl;
@@ -983,10 +1100,18 @@ pub fn place_route_and_refine(
                         break;
                     }
                     Err(err) => {
+                        internal_errors.push(format!(
+                            "initial route reported success but failed archcheck ({err}); \
+                             trying the next placement seed"
+                        ));
                         let failure = format!("failed archcheck ({err})");
                         match seeds.next(&failure, true, &mut place_seed) {
                             Some(next) => best_state = next,
-                            None => return Err(seeds.exhausted(err.into())),
+                            None => {
+                                internal_errors.pop();
+                                let last = terminal_seed_error(err.into(), &internal_errors);
+                                return Err(seeds.exhausted(last));
+                            }
                         }
                     }
                 }
@@ -997,7 +1122,10 @@ pub fn place_route_and_refine(
                 let failure = format!("did not route ({err})");
                 match seeds.next(&failure, reseed, &mut place_seed) {
                     Some(next) => best_state = next,
-                    None => return Err(seeds.exhausted(err.into())),
+                    None => {
+                        let last = terminal_seed_error(err.into(), &internal_errors);
+                        return Err(seeds.exhausted(last));
+                    }
                 }
             }
         }
@@ -1030,6 +1158,7 @@ pub fn place_route_and_refine(
             timings,
             route_stats,
             diagnostics: seed_diagnostics,
+            internal_errors,
         });
     }
 
@@ -1054,11 +1183,12 @@ pub fn place_route_and_refine(
         td_place: false,
         td_passes: 0,
         diagnostics: seed_diagnostics,
+        internal_errors,
     };
 
     match effort {
         Effort::Default => session.run_default_effort(),
-        Effort::High => session.run_high_effort()?,
+        Effort::High => session.run_high_effort(),
         Effort::Fast => unreachable!(),
     }
 

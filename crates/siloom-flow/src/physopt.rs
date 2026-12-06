@@ -2,7 +2,7 @@
 //! ([`PhysicalPinSwapper`]) and critical-cone LUT remapping
 //! ([`PhysicalLutRemapper`]).
 
-use crate::FlowResult;
+use crate::{FlowError, FlowResult, sta_rejects_candidate};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{
     Arch, BelId, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, TileCoord,
@@ -609,7 +609,8 @@ impl PhysicalPinSwapper {
                             report = next;
                             continue;
                         }
-                        Some(Err(err)) => Some(err),
+                        // A swap that breaks an SDC pin selector is a rejected trial.
+                        Some(Err(err)) if !sta_rejects_candidate(&err) => Some(err),
                         _ => None,
                     };
                     swap_inputs(&mut packed.netlist, id, pin_a, pin_b);
@@ -782,7 +783,7 @@ impl PhysicalPinSwapper {
 
             // Tier 1: apply all critical candidates in one batch + single partial reroute.
             if let Some((cand_packed, cand_pr, cand_report, next_sta, swaps)) =
-                try_routed_swaps(db, arch, packed, pr, sdc, &report, &candidates, router_ctx)
+                try_routed_swaps(db, arch, packed, pr, sdc, &report, &candidates, router_ctx)?
             {
                 *packed = cand_packed;
                 *pr = cand_pr;
@@ -810,7 +811,7 @@ impl PhysicalPinSwapper {
                             &report,
                             std::slice::from_ref(cand),
                             router_ctx,
-                        )
+                        )?
                     {
                         *packed = cand_packed;
                         *pr = cand_pr;
@@ -1204,6 +1205,15 @@ fn apply_candidate_swaps(
     applied
 }
 
+/// An accepted routed pin-swap batch: `(packed, pr, report, sta, swaps)`.
+type RoutedSwapTrial = (PackedDesign, PlacedRouted, TimingReport, StaEngine, usize);
+
+/// Apply `cands` to copies of the design, reroute the swapped nets, and keep the
+/// result only if routed timing improves.
+///
+/// Returns `Ok(None)` for an ordinary rejection (illegal swap, unroutable, a
+/// pin selector the swap invalidates, or no gain) and [`FlowError::Internal`] when the router reports success on a design
+/// that then fails `archcheck` or STA.
 #[allow(clippy::too_many_arguments)]
 fn try_routed_swaps(
     db: &dyn DeviceView,
@@ -1214,7 +1224,7 @@ fn try_routed_swaps(
     prev_report: &TimingReport,
     cands: &[LutSwapCandidate],
     router_ctx: &mut RouterCtx,
-) -> Option<(PackedDesign, PlacedRouted, TimingReport, StaEngine, usize)> {
+) -> FlowResult<Option<RoutedSwapTrial>> {
     let mut cand_packed = packed.clone();
     let mut cand_pr = pr.clone();
     let mut dirty_nets = BTreeSet::new();
@@ -1239,16 +1249,16 @@ fn try_routed_swaps(
         total_swaps += applied;
     }
     if total_swaps == 0 || dirty_nets.is_empty() {
-        return None;
+        return Ok(None);
     }
     if arch
         .check_placement_legality(db, &cand_packed, &cand_pr.cell_to_bel)
         .is_err()
     {
-        return None;
+        return Ok(None);
     }
     let dirty_vec: Vec<NetId> = dirty_nets.into_iter().collect();
-    router_ctx
+    if router_ctx
         .reroute_nets(
             db,
             arch,
@@ -1259,19 +1269,34 @@ fn try_routed_swaps(
             &remapped_sink_crit,
             8,
         )
-        .ok()?;
-    archcheck(db, arch, &cand_packed, &cand_pr).ok()?;
+        .is_err()
+    {
+        return Ok(None);
+    }
+    archcheck(db, arch, &cand_packed, &cand_pr).map_err(|err| {
+        FlowError::Internal(format!(
+            "pin-swap reroute reported success but failed archcheck ({err})"
+        ))
+    })?;
     let mut trial_sta = StaEngine::default();
-    let cand_report = trial_sta
-        .full_analyze(db, arch, &cand_packed, &cand_pr, sdc)
-        .ok()?;
-    routed_timing_improved(&cand_report, prev_report).then_some((
-        cand_packed,
-        cand_pr,
-        cand_report,
-        trial_sta,
-        total_swaps,
-    ))
+    let cand_report = match trial_sta.full_analyze(db, arch, &cand_packed, &cand_pr, sdc) {
+        Ok(report) => report,
+        Err(err) if sta_rejects_candidate(&err) => return Ok(None),
+        Err(err) => {
+            return Err(FlowError::Internal(format!(
+                "STA failed on a legal pin-swap reroute ({err})"
+            )));
+        }
+    };
+    Ok(
+        routed_timing_improved(&cand_report, prev_report).then_some((
+            cand_packed,
+            cand_pr,
+            cand_report,
+            trial_sta,
+            total_swaps,
+        )),
+    )
 }
 
 fn worst_arrival(report: &TimingReport) -> i32 {
