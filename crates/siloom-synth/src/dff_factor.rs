@@ -313,7 +313,13 @@ pub fn factor_dff_controls(nl: &mut Netlist, lib: &TechLibrary) -> usize {
     }
     let mut total_factored = 0usize;
     let mut counter = 0usize;
-    total_factored += factor_nested_ce(nl, lib, &mut counter);
+    for _ in 0..4 {
+        let n = factor_nested_ce(nl, lib, &mut counter);
+        total_factored += n;
+        if n == 0 {
+            break;
+        }
+    }
     total_factored += factor_sync_reset_set(nl, lib, &mut counter);
     total_factored
 }

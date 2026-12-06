@@ -11,18 +11,32 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::rewrite::{add_and_strash, compute_req_levels, deref_iter, ref_iter, resolve_lit};
 use crate::{Aig, AigLit, AigNode};
 
-const MAX_DIVISORS: usize = 32;
-const MAX_MFFC_NODES: usize = 24;
-const MAX_VERIFY_LEAVES: usize = 6;
+const MAX_DIVISORS: usize = 48;
+const MAX_MFFC_NODES: usize = 32;
+const MAX_VERIFY_LEAVES: usize = 8;
 
-const VAR_TTS_6: [u64; 6] = [
-    0xAAAA_AAAA_AAAA_AAAA,
-    0xCCCC_CCCC_CCCC_CCCC,
-    0xF0F0_F0F0_F0F0_F0F0,
-    0xFF00_FF00_FF00_FF00,
-    0xFFFF_0000_FFFF_0000,
-    0xFFFF_FFFF_0000_0000,
+type Tt8 = [u64; 4];
+
+const VAR_TTS_8: [Tt8; 8] = [
+    [0xAAAA_AAAA_AAAA_AAAA; 4],
+    [0xCCCC_CCCC_CCCC_CCCC; 4],
+    [0xF0F0_F0F0_F0F0_F0F0; 4],
+    [0xFF00_FF00_FF00_FF00; 4],
+    [0xFFFF_0000_FFFF_0000; 4],
+    [0xFFFF_FFFF_0000_0000; 4],
+    [0, !0, 0, !0],
+    [0, 0, !0, !0],
 ];
+
+#[inline]
+fn tt8_not(t: Tt8) -> Tt8 {
+    [!t[0], !t[1], !t[2], !t[3]]
+}
+
+#[inline]
+fn tt8_and(a: Tt8, b: Tt8) -> Tt8 {
+    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
+}
 
 /// Deterministic splitmix64 PRNG for repeatable 64-bit simulation patterns.
 #[inline]
@@ -33,7 +47,8 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Collect the MFFC of `root` (starting from `a`, `b`) and return `(mffc_set, boundary_leaves)`.
+/// Collect a reconvergence-driven MFFC cut of `root` (starting from `a`, `b`)
+/// up to `MAX_VERIFY_LEAVES` (8) leaves and return `(mffc_set, boundary_leaves)`.
 /// Restores `fanout` before returning.
 fn collect_mffc_and_leaves(
     nodes: &[AigNode],
@@ -46,41 +61,72 @@ fn collect_mffc_and_leaves(
     undo.clear();
     let mut mffc: FxHashSet<usize> = FxHashSet::default();
     mffc.insert(root);
-    let mut stack = vec![a.node_index(), b.node_index()];
-    while let Some(idx) = stack.pop() {
-        if idx == 0 {
-            continue;
+    let mut cut: Vec<usize> = Vec::with_capacity(MAX_VERIFY_LEAVES + 2);
+    for ch in [a.node_index(), b.node_index()] {
+        if ch != 0 {
+            debug_assert!(fanout[ch] > 0);
+            fanout[ch] -= 1;
+            undo.push(ch);
+            if !cut.contains(&ch) {
+                cut.push(ch);
+            }
         }
-        debug_assert!(fanout[idx] > 0);
-        fanout[idx] -= 1;
-        undo.push(idx);
-        if fanout[idx] == 0
-            && mffc.len() < MAX_MFFC_NODES
-            && let AigNode::And(l, r) = nodes[idx]
-            && mffc.insert(idx)
-        {
-            stack.push(l.node_index());
-            stack.push(r.node_index());
+    }
+    while mffc.len() < MAX_MFFC_NODES {
+        let mut best_pos: Option<usize> = None;
+        let mut best_cost: isize = isize::MAX;
+        for (pos, &u) in cut.iter().enumerate() {
+            if fanout[u] != 0 {
+                continue;
+            }
+            if let AigNode::And(l, r) = nodes[u] {
+                let li = l.node_index();
+                let ri = r.node_index();
+                let mut added = 0usize;
+                if li != 0 && !mffc.contains(&li) && !cut.contains(&li) {
+                    added += 1;
+                }
+                if ri != 0 && ri != li && !mffc.contains(&ri) && !cut.contains(&ri) {
+                    added += 1;
+                }
+                let new_len = cut.len() - 1 + added;
+                if new_len <= MAX_VERIFY_LEAVES {
+                    let cost = added as isize - 1;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_pos = Some(pos);
+                        if cost < 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(pos) = best_pos else {
+            break;
+        };
+        let u = cut.swap_remove(pos);
+        mffc.insert(u);
+        if let AigNode::And(l, r) = nodes[u] {
+            for ch in [l.node_index(), r.node_index()] {
+                if ch != 0 {
+                    debug_assert!(fanout[ch] > 0);
+                    fanout[ch] -= 1;
+                    undo.push(ch);
+                    if !mffc.contains(&ch) && !cut.contains(&ch) {
+                        cut.push(ch);
+                    }
+                }
+            }
         }
     }
     for idx in undo.drain(..) {
         fanout[idx] += 1;
     }
-
-    let mut leaves: Vec<usize> = Vec::with_capacity(MAX_VERIFY_LEAVES);
-    for &u in &mffc {
-        if let AigNode::And(l, r) = nodes[u] {
-            for ch in [l.node_index(), r.node_index()] {
-                if ch != 0 && !mffc.contains(&ch) && !leaves.contains(&ch) {
-                    if leaves.len() >= MAX_VERIFY_LEAVES {
-                        return None;
-                    }
-                    leaves.push(ch);
-                }
-            }
-        }
+    if cut.len() > MAX_VERIFY_LEAVES {
+        return None;
     }
-    Some((mffc, leaves))
+    Some((mffc, cut))
 }
 
 /// Collect candidate divisors supported ONLY on `leaves` (up to `MAX_DIVISORS`),
@@ -137,18 +183,24 @@ fn collect_supported_divisors(
     divs
 }
 
-/// Evaluate exact `u64` truth tables over `leaves` (`<= 6`) for `root` and all `divs`.
-fn eval_tt6(nodes: &[AigNode], u: usize, cache: &mut FxHashMap<usize, u64>) -> u64 {
+/// Evaluate exact 256-bit `Tt8` truth tables over `leaves` (`<= 8`) for `root` and all `divs`.
+fn eval_tt8(nodes: &[AigNode], u: usize, cache: &mut FxHashMap<usize, Tt8>) -> Tt8 {
     if let Some(&v) = cache.get(&u) {
         return v;
     }
     let v = match nodes[u] {
         AigNode::And(a, b) => {
-            let va = eval_tt6(nodes, a.node_index(), cache) ^ if a.is_inverted() { !0 } else { 0 };
-            let vb = eval_tt6(nodes, b.node_index(), cache) ^ if b.is_inverted() { !0 } else { 0 };
-            va & vb
+            let mut va = eval_tt8(nodes, a.node_index(), cache);
+            if a.is_inverted() {
+                va = tt8_not(va);
+            }
+            let mut vb = eval_tt8(nodes, b.node_index(), cache);
+            if b.is_inverted() {
+                vb = tt8_not(vb);
+            }
+            tt8_and(va, vb)
         }
-        _ => 0,
+        _ => [0; 4],
     };
     cache.insert(u, v);
     v
@@ -270,30 +322,30 @@ impl Aig {
                         );
                         if !divs.is_empty() {
                             // Lazy exact truth-table cache (built only on a 64-bit sim hit!).
-                            let mut tt_cache: Option<(u64, FxHashMap<usize, u64>)> = None;
+                            let mut tt_cache: Option<(Tt8, FxHashMap<usize, Tt8>)> = None;
                             let get_tt = |nodes: &[AigNode],
                                           node_u: usize,
-                                          cache_opt: &mut Option<(u64, FxHashMap<usize, u64>)>|
-                             -> (u64, u64) {
+                                          cache_opt: &mut Option<(Tt8, FxHashMap<usize, Tt8>)>|
+                             -> (Tt8, Tt8) {
                                 let (root_tt, map) = cache_opt.get_or_insert_with(|| {
-                                    let mut m: FxHashMap<usize, u64> = FxHashMap::default();
-                                    m.insert(0, 0);
+                                    let mut m: FxHashMap<usize, Tt8> = FxHashMap::default();
+                                    m.insert(0, [0; 4]);
                                     for (li, &leaf) in leaves.iter().enumerate() {
-                                        m.insert(leaf, VAR_TTS_6[li]);
+                                        m.insert(leaf, VAR_TTS_8[li]);
                                     }
-                                    let r = eval_tt6(nodes, i, &mut m);
+                                    let r = eval_tt8(nodes, i, &mut m);
                                     (r, m)
                                 });
-                                let du = eval_tt6(nodes, node_u, map);
+                                let du = eval_tt8(nodes, node_u, map);
                                 (*root_tt, du)
                             };
 
                             // 0-resub: check constant or single divisor.
                             if si == 0 || si == !0 {
                                 let (root_tt, _) = get_tt(&self.nodes, 0, &mut tt_cache);
-                                if root_tt == 0 {
+                                if root_tt == [0; 4] {
                                     replacement = Some(AigLit::FALSE);
-                                } else if root_tt == !0 {
+                                } else if root_tt == [!0; 4] {
                                     replacement = Some(AigLit::TRUE);
                                 }
                             }
@@ -304,7 +356,7 @@ impl Aig {
                                         if dt == root_tt {
                                             replacement = Some(AigLit((d as u32) << 1));
                                             break;
-                                        } else if dt == !root_tt {
+                                        } else if dt == tt8_not(root_tt) {
                                             replacement = Some(AigLit(((d as u32) << 1) | 1));
                                             break;
                                         }
@@ -343,15 +395,13 @@ impl Aig {
                                                 get_tt(&self.nodes, d1, &mut tt_cache);
                                             let (_, t2_raw) =
                                                 get_tt(&self.nodes, d2, &mut tt_cache);
-                                            let t1 = if inv1 { !t1_raw } else { t1_raw };
-                                            let t2 = if inv2 { !t2_raw } else { t2_raw };
-                                            if (t1 & t2) == root_tt {
+                                            let t1 = if inv1 { tt8_not(t1_raw) } else { t1_raw };
+                                            let t2 = if inv2 { tt8_not(t2_raw) } else { t2_raw };
+                                            if tt8_and(t1, t2) == root_tt {
                                                 let l1 =
                                                     AigLit(((d1 as u32) << 1) | u32::from(inv1));
                                                 let l2 =
                                                     AigLit(((d2 as u32) << 1) | u32::from(inv2));
-                                                // Skip if `strash` would hit a dead node whose
-                                                // revived cone would not strictly shrink MFFC.
                                                 let (ka, kb) =
                                                     if l1 <= l2 { (l1, l2) } else { (l2, l1) };
                                                 if let Some(&hit) = self.strash.get(&(ka, kb))
@@ -387,9 +437,11 @@ impl Aig {
                                                     get_tt(&self.nodes, d1, &mut tt_cache);
                                                 let (_, t2_raw) =
                                                     get_tt(&self.nodes, d2, &mut tt_cache);
-                                                let t1 = if inv1 { !t1_raw } else { t1_raw };
-                                                let t2 = if inv2 { !t2_raw } else { t2_raw };
-                                                if (t1 & t2) == !root_tt {
+                                                let t1 =
+                                                    if inv1 { tt8_not(t1_raw) } else { t1_raw };
+                                                let t2 =
+                                                    if inv2 { tt8_not(t2_raw) } else { t2_raw };
+                                                if tt8_and(t1, t2) == tt8_not(root_tt) {
                                                     let l1 = AigLit(
                                                         ((d1 as u32) << 1) | u32::from(inv1),
                                                     );
@@ -417,6 +469,222 @@ impl Aig {
                                                     }
                                                     replacement = Some(lit.inv());
                                                     break 'outer_neg;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // 2-resub (when MFFC >= 3): 3-input AND (`d1 & d2 & d3`) or
+                                // 3-input OR (`!(d1 & d2 & d3)`).
+                                if replacement.is_none() && mffc.len() >= 3 && max_lvl >= 2 {
+                                    let max_inner_lvl = max_lvl - 2;
+                                    'tri_pos: for idx1 in 0..pos_unate.len() {
+                                        let (d1, inv1, s1) = pos_unate[idx1];
+                                        if levels[d1] > max_inner_lvl {
+                                            continue;
+                                        }
+                                        for idx2 in (idx1 + 1)..pos_unate.len() {
+                                            let (d2, inv2, s2) = pos_unate[idx2];
+                                            if levels[d2] > max_inner_lvl {
+                                                continue;
+                                            }
+                                            let s12 = s1 & s2;
+                                            if s12 == s1 || s12 == s2 {
+                                                continue;
+                                            }
+                                            for &(d3, inv3, s3) in &pos_unate[(idx2 + 1)..] {
+                                                if (s12 & s3) == si {
+                                                    let (root_tt, t1_raw) =
+                                                        get_tt(&self.nodes, d1, &mut tt_cache);
+                                                    let (_, t2_raw) =
+                                                        get_tt(&self.nodes, d2, &mut tt_cache);
+                                                    let (_, t3_raw) =
+                                                        get_tt(&self.nodes, d3, &mut tt_cache);
+                                                    let t1 =
+                                                        if inv1 { tt8_not(t1_raw) } else { t1_raw };
+                                                    let t2 =
+                                                        if inv2 { tt8_not(t2_raw) } else { t2_raw };
+                                                    let t3 =
+                                                        if inv3 { tt8_not(t3_raw) } else { t3_raw };
+                                                    if tt8_and(tt8_and(t1, t2), t3) == root_tt {
+                                                        let l1 = AigLit(
+                                                            ((d1 as u32) << 1) | u32::from(inv1),
+                                                        );
+                                                        let l2 = AigLit(
+                                                            ((d2 as u32) << 1) | u32::from(inv2),
+                                                        );
+                                                        let l3 = AigLit(
+                                                            ((d3 as u32) << 1) | u32::from(inv3),
+                                                        );
+                                                        let (ka, kb) = if l1 <= l2 {
+                                                            (l1, l2)
+                                                        } else {
+                                                            (l2, l1)
+                                                        };
+                                                        if let Some(&hit) =
+                                                            self.strash.get(&(ka, kb))
+                                                            && fanout[hit as usize] == 0
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let prev1 = self.nodes.len();
+                                                        let l12 = add_and_strash(self, l1, l2);
+                                                        if self.nodes.len() > prev1 {
+                                                            let nid = prev1;
+                                                            fanout.push(0);
+                                                            remap.push(l12);
+                                                            levels.push(
+                                                                levels[d1].max(levels[d2]) + 1,
+                                                            );
+                                                            sim.push(s12);
+                                                            fanout_list.push(Vec::new());
+                                                            fanout_list[d1].push(nid);
+                                                            fanout_list[d2].push(nid);
+                                                        }
+                                                        let (kc, kd) = if l12 <= l3 {
+                                                            (l12, l3)
+                                                        } else {
+                                                            (l3, l12)
+                                                        };
+                                                        if let Some(&hit) =
+                                                            self.strash.get(&(kc, kd))
+                                                            && fanout[hit as usize] == 0
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let prev2 = self.nodes.len();
+                                                        let lit = add_and_strash(self, l12, l3);
+                                                        if self.nodes.len() > prev2 {
+                                                            let nid = prev2;
+                                                            fanout.push(0);
+                                                            remap.push(lit);
+                                                            levels.push(
+                                                                levels[l12.node_index()]
+                                                                    .max(levels[d3])
+                                                                    + 1,
+                                                            );
+                                                            sim.push(si);
+                                                            fanout_list.push(Vec::new());
+                                                            fanout_list[l12.node_index()].push(nid);
+                                                            fanout_list[d3].push(nid);
+                                                        }
+                                                        replacement = Some(lit);
+                                                        break 'tri_pos;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if replacement.is_none() {
+                                        'tri_neg: for idx1 in 0..neg_unate.len() {
+                                            let (d1, inv1, s1) = neg_unate[idx1];
+                                            if levels[d1] > max_inner_lvl {
+                                                continue;
+                                            }
+                                            for idx2 in (idx1 + 1)..neg_unate.len() {
+                                                let (d2, inv2, s2) = neg_unate[idx2];
+                                                if levels[d2] > max_inner_lvl {
+                                                    continue;
+                                                }
+                                                let s12 = s1 & s2;
+                                                if s12 == s1 || s12 == s2 {
+                                                    continue;
+                                                }
+                                                for &(d3, inv3, s3) in &neg_unate[(idx2 + 1)..] {
+                                                    if (s12 & s3) == !si {
+                                                        let (root_tt, t1_raw) =
+                                                            get_tt(&self.nodes, d1, &mut tt_cache);
+                                                        let (_, t2_raw) =
+                                                            get_tt(&self.nodes, d2, &mut tt_cache);
+                                                        let (_, t3_raw) =
+                                                            get_tt(&self.nodes, d3, &mut tt_cache);
+                                                        let t1 = if inv1 {
+                                                            tt8_not(t1_raw)
+                                                        } else {
+                                                            t1_raw
+                                                        };
+                                                        let t2 = if inv2 {
+                                                            tt8_not(t2_raw)
+                                                        } else {
+                                                            t2_raw
+                                                        };
+                                                        let t3 = if inv3 {
+                                                            tt8_not(t3_raw)
+                                                        } else {
+                                                            t3_raw
+                                                        };
+                                                        if tt8_and(tt8_and(t1, t2), t3)
+                                                            == tt8_not(root_tt)
+                                                        {
+                                                            let l1 = AigLit(
+                                                                ((d1 as u32) << 1)
+                                                                    | u32::from(inv1),
+                                                            );
+                                                            let l2 = AigLit(
+                                                                ((d2 as u32) << 1)
+                                                                    | u32::from(inv2),
+                                                            );
+                                                            let l3 = AigLit(
+                                                                ((d3 as u32) << 1)
+                                                                    | u32::from(inv3),
+                                                            );
+                                                            let (ka, kb) = if l1 <= l2 {
+                                                                (l1, l2)
+                                                            } else {
+                                                                (l2, l1)
+                                                            };
+                                                            if let Some(&hit) =
+                                                                self.strash.get(&(ka, kb))
+                                                                && fanout[hit as usize] == 0
+                                                            {
+                                                                continue;
+                                                            }
+                                                            let prev1 = self.nodes.len();
+                                                            let l12 = add_and_strash(self, l1, l2);
+                                                            if self.nodes.len() > prev1 {
+                                                                let nid = prev1;
+                                                                fanout.push(0);
+                                                                remap.push(l12);
+                                                                levels.push(
+                                                                    levels[d1].max(levels[d2]) + 1,
+                                                                );
+                                                                sim.push(s12);
+                                                                fanout_list.push(Vec::new());
+                                                                fanout_list[d1].push(nid);
+                                                                fanout_list[d2].push(nid);
+                                                            }
+                                                            let (kc, kd) = if l12 <= l3 {
+                                                                (l12, l3)
+                                                            } else {
+                                                                (l3, l12)
+                                                            };
+                                                            if let Some(&hit) =
+                                                                self.strash.get(&(kc, kd))
+                                                                && fanout[hit as usize] == 0
+                                                            {
+                                                                continue;
+                                                            }
+                                                            let prev2 = self.nodes.len();
+                                                            let lit = add_and_strash(self, l12, l3);
+                                                            if self.nodes.len() > prev2 {
+                                                                let nid = prev2;
+                                                                fanout.push(0);
+                                                                remap.push(lit);
+                                                                levels.push(
+                                                                    levels[l12.node_index()]
+                                                                        .max(levels[d3])
+                                                                        + 1,
+                                                                );
+                                                                sim.push(!si);
+                                                                fanout_list.push(Vec::new());
+                                                                fanout_list[l12.node_index()]
+                                                                    .push(nid);
+                                                                fanout_list[d3].push(nid);
+                                                            }
+                                                            replacement = Some(lit.inv());
+                                                            break 'tri_neg;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

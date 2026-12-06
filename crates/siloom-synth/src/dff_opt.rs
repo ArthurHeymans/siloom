@@ -158,6 +158,258 @@ fn cofactor_tt(tt: u16, arity: usize, var: usize, val: bool) -> u16 {
     out
 }
 
+const MAX_SEQ_DC_LEAVES: usize = 10;
+type Tt10 = [u64; 16];
+
+const VAR_TT_6_DC: [u64; 6] = [
+    0xAAAA_AAAA_AAAA_AAAA,
+    0xCCCC_CCCC_CCCC_CCCC,
+    0xF0F0_F0F0_F0F0_F0F0,
+    0xFF00_FF00_FF00_FF00,
+    0xFFFF_0000_FFFF_0000,
+    0xFFFF_FFFF_0000_0000,
+];
+
+fn seq_var_tt10(v: usize) -> Tt10 {
+    let mut t = [0u64; 16];
+    match v {
+        0..=5 => t.fill(VAR_TT_6_DC[v]),
+        6..=9 => {
+            let bit = 1usize << (v - 6);
+            for (i, slot) in t.iter_mut().enumerate() {
+                if (i & bit) != 0 {
+                    *slot = u64::MAX;
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    t
+}
+
+fn seq_eval_lut10(table: u16, arity: usize, in_tts: &[Tt10]) -> Tt10 {
+    let mut out = [0u64; 16];
+    for row in 0..(1usize << arity) {
+        if ((table >> row) & 1) == 0 {
+            continue;
+        }
+        let mut prod = [u64::MAX; 16];
+        for (bit, tt) in in_tts.iter().take(arity).enumerate() {
+            let pos = ((row >> bit) & 1) != 0;
+            for w in 0..16 {
+                prod[w] &= if pos { tt[w] } else { !tt[w] };
+            }
+        }
+        for w in 0..16 {
+            out[w] |= prod[w];
+        }
+    }
+    out
+}
+
+fn seq_fit_under_care(f_tt: &Tt10, care: &Tt10, cand_tts: &[Tt10]) -> Option<u16> {
+    let k = cand_tts.len();
+    let mut table = 0u16;
+    for row in 0..(1usize << k) {
+        let mut mask = *care;
+        for (bit, tt) in cand_tts.iter().enumerate() {
+            let pos = ((row >> bit) & 1) != 0;
+            for w in 0..16 {
+                mask[w] &= if pos { tt[w] } else { !tt[w] };
+            }
+        }
+        let mut has_one = false;
+        let mut has_zero = false;
+        for w in 0..16 {
+            if (mask[w] & f_tt[w]) != 0 {
+                has_one = true;
+            }
+            if (mask[w] & !f_tt[w]) != 0 {
+                has_zero = true;
+            }
+        }
+        if has_one && has_zero {
+            return None;
+        }
+        if has_one {
+            table |= 1u16 << row;
+        }
+    }
+    Some(table)
+}
+
+/// Windowed `<= 10`-leaf care-set (`CE = 1 ∧ sync_RESET = 0`) pin-removal for a
+/// single-fanout D-LUT whose `CE`/`RESET` cone shares upstream support with `D`.
+fn try_windowed_seq_dc(
+    nl: &Netlist,
+    lib: &TechLibrary,
+    d_cell: CellId,
+    d_inputs: &[Signal],
+    d_tt: u16,
+    ce_net: Option<NetId>,
+    rst_net: Option<NetId>,
+) -> Option<(Vec<Signal>, u16)> {
+    if d_inputs.is_empty() {
+        return None;
+    }
+    let mut w_leaves: Vec<Signal> = Vec::with_capacity(MAX_SEQ_DC_LEAVES);
+    for &s in d_inputs {
+        if matches!(s, Signal::Const(ConstBit::Zero | ConstBit::One)) {
+            continue;
+        }
+        if matches!(s, Signal::Const(_)) {
+            return None;
+        }
+        if !w_leaves.contains(&s) {
+            if w_leaves.len() >= MAX_SEQ_DC_LEAVES {
+                return None;
+            }
+            w_leaves.push(s);
+        }
+    }
+    for ctrl in [ce_net, rst_net].into_iter().flatten() {
+        let cs = Signal::Net(ctrl);
+        if !w_leaves.contains(&cs) {
+            if w_leaves.len() >= MAX_SEQ_DC_LEAVES {
+                return None;
+            }
+            w_leaves.push(cs);
+        }
+    }
+
+    // Expand `ce_net` / `rst_net` and up to 6 shared TFI LUTs within the 10-leaf cap.
+    let mut expanded_luts: Vec<(NetId, crate::cone::Gate)> = Vec::new();
+    let mut expanded_set: FxHashSet<NetId> = FxHashSet::default();
+    let priority_nets: [Option<NetId>; 2] = [ce_net, rst_net];
+    for step in 0..8 {
+        let mut best: Option<(usize, NetId, crate::cone::Gate, isize)> = None;
+        for (pos, &sig) in w_leaves.iter().enumerate() {
+            let Signal::Net(nid) = sig else { continue };
+            if expanded_set.contains(&nid) {
+                continue;
+            }
+            // First 2 steps prioritize expanding `ce_net` and `rst_net` directly.
+            if step < 2 && !priority_nets.contains(&Some(nid)) {
+                continue;
+            }
+            let Some(drv) = nl.nets[nid].driver.as_ref() else {
+                continue;
+            };
+            if drv.cell == d_cell {
+                continue;
+            }
+            let Ok(Some((_, g))) = parse_lut(nl, &nl.cells[drv.cell], lib) else {
+                continue;
+            };
+            let mut added = 0usize;
+            let mut valid = true;
+            for &inp in &g.inputs {
+                if matches!(inp, Signal::Const(ConstBit::Zero | ConstBit::One)) {
+                    continue;
+                }
+                if matches!(inp, Signal::Const(_)) {
+                    valid = false;
+                    break;
+                }
+                if !w_leaves.contains(&inp) {
+                    added += 1;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            if w_leaves.len() - 1 + added <= MAX_SEQ_DC_LEAVES {
+                let cost = added as isize - 1;
+                if best.as_ref().is_none_or(|b| cost < b.3) {
+                    best = Some((pos, nid, g, cost));
+                }
+            }
+        }
+        let Some((pos, nid, g, _)) = best else {
+            if step < 2 {
+                continue;
+            }
+            break;
+        };
+        w_leaves.swap_remove(pos);
+        expanded_set.insert(nid);
+        for &inp in &g.inputs {
+            if !matches!(inp, Signal::Const(_)) && !w_leaves.contains(&inp) {
+                w_leaves.push(inp);
+            }
+        }
+        expanded_luts.push((nid, g));
+    }
+
+    if expanded_luts.is_empty() {
+        return None;
+    }
+
+    let mut sig_tts: FxHashMap<Signal, Tt10> = FxHashMap::default();
+    sig_tts.insert(Signal::Const(ConstBit::Zero), [0u64; 16]);
+    sig_tts.insert(Signal::Const(ConstBit::One), [u64::MAX; 16]);
+    for (vi, &leaf) in w_leaves.iter().enumerate() {
+        sig_tts.insert(leaf, seq_var_tt10(vi));
+    }
+    for (nid, g) in expanded_luts.iter().rev() {
+        let in_tts: Vec<Tt10> = g
+            .inputs
+            .iter()
+            .map(|s| sig_tts.get(s).copied().unwrap_or([0u64; 16]))
+            .collect();
+        let tt = seq_eval_lut10(g.table, g.inputs.len(), &in_tts);
+        sig_tts.insert(Signal::Net(*nid), tt);
+    }
+
+    let mut care = [u64::MAX; 16];
+    if let Some(ce) = ce_net {
+        let ce_tt = sig_tts.get(&Signal::Net(ce)).copied()?;
+        for w in 0..16 {
+            care[w] &= ce_tt[w];
+        }
+    }
+    if let Some(rst) = rst_net {
+        let rst_tt = sig_tts.get(&Signal::Net(rst)).copied()?;
+        for w in 0..16 {
+            care[w] &= !rst_tt[w];
+        }
+    }
+
+    let d_in_tts: Vec<Tt10> = d_inputs
+        .iter()
+        .map(|s| sig_tts.get(s).copied())
+        .collect::<Option<Vec<_>>>()?;
+    let d_tt10 = seq_eval_lut10(d_tt, d_inputs.len(), &d_in_tts);
+
+    let mut cur_in: Vec<Signal> = d_inputs.to_vec();
+    let mut cur_tts: Vec<Tt10> = d_in_tts;
+    let mut cur_table = d_tt;
+    let mut dropped = false;
+    loop {
+        let mut found_drop = false;
+        for drop_idx in 0..cur_in.len() {
+            let sub_tts: Vec<Tt10> = cur_tts
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != drop_idx)
+                .map(|(_, &t)| t)
+                .collect();
+            if let Some(new_tt) = seq_fit_under_care(&d_tt10, &care, &sub_tts) {
+                cur_in.remove(drop_idx);
+                cur_tts.remove(drop_idx);
+                cur_table = new_tt;
+                dropped = true;
+                found_drop = true;
+                break;
+            }
+        }
+        if !found_drop || cur_in.is_empty() {
+            break;
+        }
+    }
+    dropped.then_some((cur_in, cur_table))
+}
+
 /// Simplify single-fanout `D`-input LUTs using active-high `CE` and synchronous
 /// `RESET`/`SET` don't-cares (`CE == 1`, `RESET/SET == 0`).
 pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
@@ -220,6 +472,16 @@ pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             } else {
                 i += 1;
             }
+        }
+        // Also run windowed `<= 10`-leaf `CE=1 ∧ RESET=0` care-set pin removal
+        // to catch shared-support CE/RESET cones (e.g. reset register arrays).
+        if !cur_inputs.is_empty()
+            && let Some((win_in, win_tt)) =
+                try_windowed_seq_dc(nl, lib, drv_cell, &cur_inputs, cur_tt, ce_net, rst_net)
+        {
+            cur_inputs = win_in;
+            cur_tt = win_tt;
+            changed = true;
         }
         if !changed {
             continue;

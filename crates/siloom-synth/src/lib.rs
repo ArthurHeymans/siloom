@@ -13,6 +13,7 @@ mod fraig;
 pub mod generic;
 mod lut_pack;
 mod mapper;
+mod npn4_lib;
 mod refactor;
 mod resub;
 mod rewrite;

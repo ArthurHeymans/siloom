@@ -170,49 +170,77 @@ fn map(
     let remap1 = aig.sweep();
     let fam = remap_families(&origins, remap1, aig.nodes().len());
     let remap1b = aig.fraig();
-    let fam = remap_families(&fam, remap1b, aig.nodes().len());
-    let remap2 = aig.rewrite_ex(false, true);
-    let fam = remap_families(&fam, remap2, aig.nodes().len());
-    let remap3 = aig.refactor(false, true);
-    let fam = remap_families(&fam, remap3, aig.nodes().len());
-    let remap4 = aig.balance();
-    let fam = remap_families(&fam, remap4, aig.nodes().len());
-    let remap4b = aig.resub(true);
-    let fam = remap_families(&fam, remap4b, aig.nodes().len());
-    let remap5 = aig.rewrite_ex(false, true);
-    let fam = remap_families(&fam, remap5, aig.nodes().len());
-    let remap6 = aig.refactor(false, true);
-    let fam = remap_families(&fam, remap6, aig.nodes().len());
-    let remap7 = aig.balance();
-    let fam = remap_families(&fam, remap7, aig.nodes().len());
-    let remap8 = aig.rewrite_ex(true, true);
-    let fam = remap_families(&fam, remap8, aig.nodes().len());
-    let remap9 = aig.refactor(true, true);
-    let fam = remap_families(&fam, remap9, aig.nodes().len());
-    let remap10 = aig.balance();
-    let fam = remap_families(&fam, remap10, aig.nodes().len());
-    let remap11 = aig.resub(true);
-    let fam = remap_families(&fam, remap11, aig.nodes().len());
-    let remap12 = aig.rewrite_ex(false, true);
-    let fam = remap_families(&fam, remap12, aig.nodes().len());
-    let remap13 = aig.refactor(false, true);
-    let fam = remap_families(&fam, remap13, aig.nodes().len());
-    let remap13b = aig.fraig();
-    let fam = remap_families(&fam, remap13b, aig.nodes().len());
-    let remap14 = aig.balance();
-    let families = remap_families(&fam, remap14, aig.nodes().len());
-    let cover = best_cuts(&aig, arrivals_ps, lut_delay_ps);
-    emit_cover(&mut out, &aig, &roots, &families, &cover)?;
+    let fam0 = remap_families(&fam, remap1b, aig.nodes().len());
+    let snap0 = aig.clone();
+
+    // Build Snapshot 1 (unconstrained area) and Snapshot 2 (depth-balanced) in parallel.
+    let ((snap1, fam1), (snap2, fam2)) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            let mut snap1 = snap0.clone();
+            let mut fam1 = fam0.clone();
+            let r = snap1.rewrite_ex(false, false);
+            fam1 = remap_families(&fam1, r, snap1.nodes().len());
+            let r = snap1.refactor(false, false);
+            fam1 = remap_families(&fam1, r, snap1.nodes().len());
+            let r = snap1.resub(false);
+            fam1 = remap_families(&fam1, r, snap1.nodes().len());
+            let r = snap1.rewrite_ex(true, false);
+            fam1 = remap_families(&fam1, r, snap1.nodes().len());
+            let r = snap1.refactor(true, false);
+            fam1 = remap_families(&fam1, r, snap1.nodes().len());
+            let r = snap1.resub(false);
+            fam1 = remap_families(&fam1, r, snap1.nodes().len());
+            let r = snap1.rewrite_ex(false, false);
+            fam1 = remap_families(&fam1, r, snap1.nodes().len());
+            let r = snap1.refactor(false, false);
+            fam1 = remap_families(&fam1, r, snap1.nodes().len());
+            let r = snap1.fraig();
+            fam1 = remap_families(&fam1, r, snap1.nodes().len());
+            (snap1, fam1)
+        });
+        let h2 = s.spawn(|| {
+            let mut snap2 = snap0.clone();
+            let mut fam2 = fam0.clone();
+            let r = snap2.rewrite_ex(false, true);
+            fam2 = remap_families(&fam2, r, snap2.nodes().len());
+            let r = snap2.refactor(false, true);
+            fam2 = remap_families(&fam2, r, snap2.nodes().len());
+            let r = snap2.balance();
+            fam2 = remap_families(&fam2, r, snap2.nodes().len());
+            let r = snap2.resub(true);
+            fam2 = remap_families(&fam2, r, snap2.nodes().len());
+            let r = snap2.rewrite_ex(true, true);
+            fam2 = remap_families(&fam2, r, snap2.nodes().len());
+            let r = snap2.refactor(true, true);
+            fam2 = remap_families(&fam2, r, snap2.nodes().len());
+            let r = snap2.balance();
+            fam2 = remap_families(&fam2, r, snap2.nodes().len());
+            let r = snap2.fraig();
+            fam2 = remap_families(&fam2, r, snap2.nodes().len());
+            let r = snap2.balance();
+            fam2 = remap_families(&fam2, r, snap2.nodes().len());
+            (snap2, fam2)
+        });
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+
+    let cg = crate::fraig::build_choice_graph(
+        &[(&snap0, &fam0), (&snap1, &fam1), (&snap2, &fam2)],
+        default_family,
+    );
+    let cover = best_cuts(&cg, arrivals_ps, lut_delay_ps);
+    emit_cover(&mut out, &cg, &roots, &cover)?;
     Ok(Some(out.nl))
 }
 
 fn emit_cover(
     out: &mut Emitter<'_>,
-    aig: &Aig,
+    cg: &crate::fraig::ChoiceGraph,
     roots: &[(NetId, CellId, usize)],
-    families: &[usize],
     cover: &[Option<Cut>],
 ) -> Result<(), String> {
+    let aig = &cg.aig;
+    let families = &cg.families;
     // A positive AND already emitted at a boundary can also implement a
     // shared internal cover node. Boundary aliases and inverted outputs still
     // get their own drivers, so no fixed cell or external port is rewired.
@@ -243,7 +271,10 @@ fn emit_cover(
             _ => None,
         })
         .collect();
-    for i in needed {
+    for &i in &cg.topo_reps {
+        if !needed.contains(&i) {
+            continue;
+        }
         let (net, source, family) = if let Some(&(net, source, family)) = anchors.get(&i) {
             (net, Some(source), family)
         } else {
@@ -301,6 +332,33 @@ impl CutLeaves {
     fn as_slice(&self) -> &[u32] {
         &self.leaves[..self.len as usize]
     }
+
+    #[inline]
+    fn is_subset_of(&self, other: &Self) -> bool {
+        if self.len > other.len {
+            return false;
+        }
+        let sa = self.as_slice();
+        let sb = other.as_slice();
+        let (mut ia, mut ib) = (0usize, 0usize);
+        while ia < sa.len() && ib < sb.len() {
+            if sa[ia] == sb[ib] {
+                ia += 1;
+                ib += 1;
+            } else if sa[ia] > sb[ib] {
+                ib += 1;
+            } else {
+                return false;
+            }
+        }
+        ia == sa.len()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CutWithTt {
+    leaves: CutLeaves,
+    table: u16,
 }
 
 struct Cut {
@@ -310,76 +368,232 @@ struct Cut {
     area_flow: f64,
 }
 
-const MAX_STORED_CUTS: usize = 24;
+const MAX_STORED_CUTS: usize = 32;
 
-fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -> Vec<Option<Cut>> {
-    let mut arrivals = vec![0i64; aig.nodes().len()];
-    let mut min_area_flows = vec![0.0f64; aig.nodes().len()];
-    let mut cuts: Vec<Vec<CutLeaves>> = Vec::with_capacity(aig.nodes().len());
-    let mut choices: Vec<Vec<Cut>> = Vec::with_capacity(aig.nodes().len());
-    let mut fanout = vec![0; aig.nodes().len()];
-    for node in aig.nodes() {
-        if let AigNode::And(a, b) = *node {
-            fanout[a.node_index()] += 1;
-            fanout[b.node_index()] += 1;
+/// Merge two 4-feasible cuts with O(1) truth-table composition and inline
+/// redundant-support reduction.
+#[inline]
+fn merge_cut_with_tt(a: CutWithTt, inv_a: bool, b: CutWithTt, inv_b: bool) -> Option<CutWithTt> {
+    let sa = a.leaves.as_slice();
+    let sb = b.leaves.as_slice();
+    let (mut ia, mut ib) = (0usize, 0usize);
+    let mut leaves = [0u32; 4];
+    let mut pos_a = [0u8; 4];
+    let mut pos_b = [0u8; 4];
+    let mut len = 0usize;
+    while ia < sa.len() || ib < sb.len() {
+        if len == 4 {
+            return None;
+        }
+        let next = if ia < sa.len() && ib < sb.len() {
+            if sa[ia] == sb[ib] {
+                pos_a[ia] = len as u8;
+                pos_b[ib] = len as u8;
+                let v = sa[ia];
+                ia += 1;
+                ib += 1;
+                v
+            } else if sa[ia] < sb[ib] {
+                pos_a[ia] = len as u8;
+                let v = sa[ia];
+                ia += 1;
+                v
+            } else {
+                pos_b[ib] = len as u8;
+                let v = sb[ib];
+                ib += 1;
+                v
+            }
+        } else if ia < sa.len() {
+            pos_a[ia] = len as u8;
+            let v = sa[ia];
+            ia += 1;
+            v
+        } else {
+            pos_b[ib] = len as u8;
+            let v = sb[ib];
+            ib += 1;
+            v
+        };
+        leaves[len] = next;
+        len += 1;
+    }
+    let ka = sa.len();
+    let kb = sb.len();
+    let inv_a_bit = u16::from(inv_a);
+    let inv_b_bit = u16::from(inv_b);
+    let mut table = 0u16;
+    for m in 0..(1usize << len) {
+        let mut ma = 0usize;
+        for (j, &p) in pos_a[..ka].iter().enumerate() {
+            ma |= ((m >> p) & 1) << j;
+        }
+        let mut mb = 0usize;
+        for (j, &p) in pos_b[..kb].iter().enumerate() {
+            mb |= ((m >> p) & 1) << j;
+        }
+        let va = ((a.table >> ma) & 1) ^ inv_a_bit;
+        let vb = ((b.table >> mb) & 1) ^ inv_b_bit;
+        table |= (va & vb) << m;
+    }
+    // Inline support reduction so collapsed leaves never pollute downstream cuts.
+    for bit in (0..len).rev() {
+        let stride = 1usize << bit;
+        let mut compact = 0u16;
+        let mut redundant = true;
+        for i in 0..(1usize << (len - 1)) {
+            let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
+            let v = (table >> low) & 1;
+            if ((table >> (low | stride)) & 1) != v {
+                redundant = false;
+                break;
+            }
+            compact |= v << i;
+        }
+        if redundant {
+            for k in bit..(len - 1) {
+                leaves[k] = leaves[k + 1];
+            }
+            len -= 1;
+            leaves[len] = 0;
+            table = compact;
+        }
+    }
+    Some(CutWithTt {
+        leaves: CutLeaves {
+            len: len as u8,
+            leaves,
+        },
+        table,
+    })
+}
+
+fn enumerate_cuts(
+    cg: &crate::fraig::ChoiceGraph,
+    arrivals_ps: &BTreeMap<NetId, i32>,
+    lut_delay_ps: i32,
+    est_refs: Option<&[f64]>,
+    required: Option<&[i64]>,
+    seed_delay_cuts: Option<&[Vec<Cut>]>,
+) -> (Vec<Vec<Cut>>, Vec<i64>) {
+    let aig = &cg.aig;
+    let n = aig.nodes().len();
+    let mut arrivals = vec![0i64; n];
+    let mut min_area_flows = vec![0.0f64; n];
+    let mut cuts: Vec<Vec<CutWithTt>> = vec![Vec::new(); n];
+    let mut choices: Vec<Vec<Cut>> = (0..n).map(|_| Vec::new()).collect();
+    let mut fanout = vec![0u32; n];
+    for &r in &cg.topo_reps {
+        if let AigNode::And(a, b) = aig.nodes()[r] {
+            fanout[cg.rep_of[a.node_index()].node_index()] += 1;
+            fanout[cg.rep_of[b.node_index()].node_index()] += 1;
         }
     }
     for &lit in &aig.pos {
         fanout[lit.node_index()] += 1;
     }
-    let mut merged: Vec<CutLeaves> = Vec::with_capacity(512);
-    for (i, node) in aig.nodes().iter().enumerate() {
-        if let AigNode::And(a, b) = *node {
+    let area_mode = est_refs.is_some();
+    let mut merged: Vec<CutWithTt> = Vec::with_capacity(1024);
+    for &i in &cg.topo_reps {
+        if matches!(aig.nodes()[i], AigNode::And(..)) {
             merged.clear();
-            for &ca in &cuts[a.node_index()] {
-                for &cb in &cuts[b.node_index()] {
-                    if let Some(cut) = merge_cut(ca, cb) {
-                        merged.push(cut);
+            for &(m, inv_m) in &cg.members[i] {
+                if let AigNode::And(a, b) = aig.nodes()[m] {
+                    let ra = cg.rep_of[a.node_index()];
+                    let rb = cg.rep_of[b.node_index()];
+                    let ia = ra.node_index();
+                    let ib = rb.node_index();
+                    let inv_a = a.is_inverted() ^ ra.is_inverted();
+                    let inv_b = b.is_inverted() ^ rb.is_inverted();
+                    for &ca in &cuts[ia] {
+                        for &cb in &cuts[ib] {
+                            if let Some(mut cut) = merge_cut_with_tt(ca, inv_a, cb, inv_b) {
+                                if inv_m {
+                                    cut.table ^= truth_mask(cut.leaves.len as usize);
+                                }
+                                merged.push(cut);
+                            }
+                        }
                     }
                 }
             }
-            merged.sort_unstable();
-            merged.dedup();
+            // Also include seed delay-optimal cut (if any) during area re-enumeration
+            // so timing can never regress.
+            if let Some(seeds) = seed_delay_cuts
+                && let Some(c0) = seeds[i].first()
+            {
+                let mut larr = [0u32; 4];
+                for (k, &v) in c0.leaves.iter().enumerate() {
+                    larr[k] = v as u32;
+                }
+                merged.push(CutWithTt {
+                    leaves: CutLeaves {
+                        len: c0.leaves.len() as u8,
+                        leaves: larr,
+                    },
+                    table: c0.table,
+                });
+            }
+            // Sort by leaf count ascending for deduplication and dominance pruning:
+            // if cut `c1` is a subset of `c2` for the same node, `c1` strictly dominates `c2`.
+            merged.sort_unstable_by(|x, y| {
+                (x.leaves.len, x.leaves.leaves, x.table).cmp(&(
+                    y.leaves.len,
+                    y.leaves.leaves,
+                    y.table,
+                ))
+            });
+            merged.dedup_by(|x, y| x.leaves == y.leaves && x.table == y.table);
+            let mut undominated: Vec<CutWithTt> = Vec::with_capacity(merged.len());
+            for &c in &merged {
+                if !undominated.iter().any(|u| u.leaves.is_subset_of(&c.leaves)) {
+                    undominated.push(c);
+                }
+            }
+
             let mut min_arrival = i64::MAX;
             let mut min_af = f64::INFINITY;
-            let mut candidates: Vec<(Cut, CutLeaves)> = Vec::with_capacity(merged.len());
-            for &raw_leaves in &merged {
-                let raw_slice = raw_leaves.as_slice();
-                let mut lits = [AigLit::FALSE; 4];
-                for (k, &j) in raw_slice.iter().enumerate() {
-                    lits[k] = AigLit(j << 1);
-                }
-                let table = aig
-                    .truth_table(AigLit((i as u32) << 1), &lits[..raw_slice.len()])
-                    .unwrap();
-                let raw_vec: Vec<usize> = raw_slice.iter().map(|&j| j as usize).collect();
-                let (leaves, table) = reduce_support(raw_vec, table);
+            let req_i = required.map_or(i64::MAX, |r| r[i]);
+            let mut candidates: Vec<(Cut, CutWithTt)> = Vec::with_capacity(undominated.len());
+            for c in undominated {
+                let leaves: Vec<usize> = c.leaves.as_slice().iter().map(|&j| j as usize).collect();
                 let arrival = leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0)
                     + i64::from(lut_delay_ps);
-                // Fractional area counts a mapped LUT once across an estimate
-                // of its fanouts, using each leaf's best area-flow cut.
                 let mut area_flow = 1.0;
                 for &j in &leaves {
                     if !choices[j].is_empty() {
-                        area_flow += min_area_flows[j] / f64::from(fanout[j].max(1));
+                        let denom = if let Some(er) = est_refs {
+                            er[j].max(1.0)
+                        } else {
+                            f64::from(fanout[j].max(1))
+                        };
+                        area_flow += min_area_flows[j] / denom;
                     }
                 }
                 min_arrival = min_arrival.min(arrival);
-                min_af = min_af.min(area_flow);
+                if arrival <= req_i {
+                    min_af = min_af.min(area_flow);
+                }
                 candidates.push((
                     Cut {
                         leaves,
-                        table,
+                        table: c.table,
                         arrival,
                         area_flow,
                     },
-                    raw_leaves,
+                    c,
                 ));
+            }
+            if !min_af.is_finite() {
+                min_af = candidates
+                    .iter()
+                    .map(|(c, _)| c.area_flow)
+                    .fold(f64::INFINITY, f64::min);
             }
             arrivals[i] = min_arrival;
             min_area_flows[i] = if min_af.is_finite() { min_af } else { 0.0 };
-            // Keep priority cuts sorted by arrival first, then area flow, while
-            // also retaining the best area-flow cuts for slack-aware recovery.
+
+            // Keep slot 0 arrival-optimal; prioritize area-flow for remaining slots.
             candidates.sort_by(|(a, _), (b, _)| {
                 a.arrival
                     .cmp(&b.arrival)
@@ -392,19 +606,27 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
                         ))
                     })
             });
-            candidates.dedup_by(|(a, _), (b, _)| a.leaves == b.leaves && a.table == b.table);
             if candidates.len() > MAX_STORED_CUTS {
-                // Keep the top delay-optimal cuts plus the lowest area-flow cuts.
                 let mut by_area: Vec<usize> = (0..candidates.len()).collect();
                 by_area.sort_by(|&a, &b| {
-                    candidates[a]
-                        .0
-                        .area_flow
-                        .total_cmp(&candidates[b].0.area_flow)
+                    let fa = candidates[a].0.arrival > req_i;
+                    let fb = candidates[b].0.arrival > req_i;
+                    fa.cmp(&fb)
+                        .then_with(|| {
+                            candidates[a]
+                                .0
+                                .area_flow
+                                .total_cmp(&candidates[b].0.area_flow)
+                        })
                         .then_with(|| candidates[a].0.arrival.cmp(&candidates[b].0.arrival))
                 });
+                let delay_quota = if area_mode {
+                    (MAX_STORED_CUTS / 6).max(2)
+                } else {
+                    MAX_STORED_CUTS / 4
+                };
                 let mut keep = BTreeSet::new();
-                for idx in 0..(MAX_STORED_CUTS / 3).min(candidates.len()) {
+                for idx in 0..delay_quota.min(candidates.len()) {
                     keep.insert(idx);
                 }
                 for idx in by_area {
@@ -421,28 +643,88 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
                 }
                 candidates = pruned;
             }
-            let mut stored_cuts: Vec<CutLeaves> = Vec::with_capacity(candidates.len() + 1);
+            let mut stored_cuts: Vec<CutWithTt> = Vec::with_capacity(candidates.len() + 1);
             let mut node_choices: Vec<Cut> = Vec::with_capacity(candidates.len());
-            for (cut, raw_leaves) in candidates {
-                stored_cuts.push(raw_leaves);
+            for (cut, cwt) in candidates {
+                stored_cuts.push(cwt);
                 node_choices.push(cut);
             }
-            stored_cuts.push(CutLeaves::unit(i)); // Unit cut for fanouts, never for this LUT.
-            cuts.push(stored_cuts);
-            choices.push(node_choices);
+            stored_cuts.push(CutWithTt {
+                leaves: CutLeaves::unit(i),
+                table: 0b10,
+            });
+            cuts[i] = stored_cuts;
+            choices[i] = node_choices;
         } else {
-            if let AigNode::Pi(net) = *node {
+            if let AigNode::Pi(net) = aig.nodes()[i] {
                 arrivals[i] = i64::from(arrivals_ps.get(&NetId(net)).copied().unwrap_or(0));
             }
-            cuts.push(vec![if i == 0 {
-                CutLeaves::empty()
+            cuts[i] = vec![if i == 0 {
+                CutWithTt {
+                    leaves: CutLeaves::empty(),
+                    table: 0,
+                }
             } else {
-                CutLeaves::unit(i)
-            }]);
-            choices.push(Vec::new());
+                CutWithTt {
+                    leaves: CutLeaves::unit(i),
+                    table: 0b10,
+                }
+            }];
+            choices[i] = Vec::new();
         }
     }
-    let selected = recover_area(aig, &choices, &arrivals, lut_delay_ps);
+    (choices, arrivals)
+}
+
+fn best_cuts(
+    cg: &crate::fraig::ChoiceGraph,
+    arrivals_ps: &BTreeMap<NetId, i32>,
+    lut_delay_ps: i32,
+) -> Vec<Option<Cut>> {
+    // Round 1: delay-first priority cut enumeration + area recovery.
+    let (choices1, arrivals1) = enumerate_cuts(cg, arrivals_ps, lut_delay_ps, None, None, None);
+    let (sel1, est_refs, required) =
+        recover_area_with_state(cg, &choices1, &arrivals1, lut_delay_ps);
+
+    // Round 2: area-flow cut re-enumeration using mapped `est_refs` and `required` times,
+    // retaining Round 1's delay-optimal cut as slot 0.
+    let (choices2, arrivals2) = enumerate_cuts(
+        cg,
+        arrivals_ps,
+        lut_delay_ps,
+        Some(&est_refs),
+        Some(&required),
+        Some(&choices1),
+    );
+    let (sel2, _, _) = recover_area_with_state(cg, &choices2, &arrivals2, lut_delay_ps);
+
+    // Pick whichever cover uses fewer active LUTs (keeping timing constraints satisfied).
+    let count_luts = |choices: &[Vec<Cut>], sel: &[usize]| -> usize {
+        let mut refs = vec![0usize; choices.len()];
+        let mut roots = vec![false; choices.len()];
+        for &lit in &cg.aig.pos {
+            roots[lit.node_index()] = true;
+        }
+        for &i in cg.topo_reps.iter().rev() {
+            if (roots[i] || refs[i] != 0)
+                && let Some(cut) = choices[i].get(sel[i])
+            {
+                for &leaf in &cut.leaves {
+                    refs[leaf] += 1;
+                }
+            }
+        }
+        cg.topo_reps
+            .iter()
+            .filter(|&&i| (roots[i] || refs[i] != 0) && !choices[i].is_empty())
+            .count()
+    };
+
+    let (choices, selected) = if count_luts(&choices2, &sel2) <= count_luts(&choices1, &sel1) {
+        (choices2, sel2)
+    } else {
+        (choices1, sel1)
+    };
     choices
         .into_iter()
         .zip(selected)
@@ -469,12 +751,13 @@ fn po_required_time(arrival: i64, delay: i64, max_po_arrival: i64) -> i64 {
     }
 }
 
-fn recover_area(
-    aig: &Aig,
+fn recover_area_with_state(
+    cg: &crate::fraig::ChoiceGraph,
     choices: &[Vec<Cut>],
     arrivals: &[i64],
     lut_delay_ps: i32,
-) -> Vec<usize> {
+) -> (Vec<usize>, Vec<f64>, Vec<i64>) {
+    let aig = &cg.aig;
     let mut selected = vec![0; choices.len()];
     let mut refs = vec![0; choices.len()];
     let mut roots = vec![false; choices.len()];
@@ -486,7 +769,7 @@ fn recover_area(
         anchored[idx] |= !lit.is_inverted();
         max_po_arrival = max_po_arrival.max(arrivals[idx]);
     }
-    for i in (0..choices.len()).rev() {
+    for &i in cg.topo_reps.iter().rev() {
         if (roots[i] || refs[i] != 0)
             && let Some(cut) = choices[i].first()
         {
@@ -541,7 +824,7 @@ fn recover_area(
             required[idx] =
                 required[idx].min(po_required_time(arrivals[idx], delay, max_po_arrival));
         }
-        for i in (0..choices.len()).rev() {
+        for &i in cg.topo_reps.iter().rev() {
             if (!roots[i] && refs[i] == 0) || choices[i].is_empty() {
                 continue;
             }
@@ -551,14 +834,14 @@ fn recover_area(
             }
         }
         if af_pass > 0 {
-            for i in 0..choices.len() {
+            for &i in &cg.topo_reps {
                 let actual = (refs[i] + usize::from(roots[i])).max(1) as f64;
                 est_refs[i] = (2.0 * est_refs[i] + actual) / 3.0;
             }
         }
         let mut dyn_af = vec![0.0f64; choices.len()];
         let mut dyn_arr = arrivals.to_vec();
-        for i in 0..choices.len() {
+        for &i in &cg.topo_reps {
             if choices[i].is_empty() {
                 continue;
             }
@@ -605,7 +888,7 @@ fn recover_area(
             }
         }
         refs.fill(0);
-        for i in (0..choices.len()).rev() {
+        for &i in cg.topo_reps.iter().rev() {
             if (roots[i] || refs[i] != 0)
                 && let Some(cut) = choices[i].get(selected[i])
             {
@@ -632,7 +915,7 @@ fn recover_area(
             required[idx] =
                 required[idx].min(po_required_time(arrivals[idx], delay, max_po_arrival));
         }
-        for i in (0..choices.len()).rev() {
+        for &i in cg.topo_reps.iter().rev() {
             if !roots[i] && refs[i] == 0 {
                 continue;
             }
@@ -671,72 +954,27 @@ fn recover_area(
             }
         }
     }
-    selected
-}
-
-fn merge_cut(a: CutLeaves, b: CutLeaves) -> Option<CutLeaves> {
-    let sa = a.as_slice();
-    let sb = b.as_slice();
-    let (mut ia, mut ib) = (0usize, 0usize);
-    let mut leaves = [0u32; 4];
-    let mut len = 0usize;
-    while ia < sa.len() || ib < sb.len() {
-        if len == 4 {
-            return None;
-        }
-        let next = if ia < sa.len() && ib < sb.len() {
-            if sa[ia] == sb[ib] {
-                let v = sa[ia];
-                ia += 1;
-                ib += 1;
-                v
-            } else if sa[ia] < sb[ib] {
-                let v = sa[ia];
-                ia += 1;
-                v
-            } else {
-                let v = sb[ib];
-                ib += 1;
-                v
-            }
-        } else if ia < sa.len() {
-            let v = sa[ia];
-            ia += 1;
-            v
-        } else {
-            let v = sb[ib];
-            ib += 1;
-            v
-        };
-        leaves[len] = next;
-        len += 1;
+    let mut final_required = vec![i64::MAX; choices.len()];
+    for &lit in &aig.pos {
+        let idx = lit.node_index();
+        final_required[idx] =
+            final_required[idx].min(po_required_time(arrivals[idx], delay, max_po_arrival));
     }
-    Some(CutLeaves {
-        len: len as u8,
-        leaves,
-    })
-}
-
-fn reduce_support(mut leaves: Vec<usize>, mut table: u16) -> (Vec<usize>, u16) {
-    for bit in (0..leaves.len()).rev() {
-        let stride = 1 << bit;
-        let mut compact = 0;
-        let mut redundant = true;
-        for i in 0..(1 << (leaves.len() - 1)) {
-            let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
-            let v = (table >> low) & 1;
-            if (table >> (low | stride)) & 1 != v {
-                redundant = false;
-                break;
+    for &i in cg.topo_reps.iter().rev() {
+        if (roots[i] || refs[i] != 0)
+            && let Some(cut) = choices[i].get(selected[i])
+        {
+            let leaf_req = final_required[i].saturating_sub(delay);
+            for &leaf in &cut.leaves {
+                final_required[leaf] = final_required[leaf].min(leaf_req);
             }
-            compact |= v << i;
-        }
-        if redundant {
-            leaves.remove(bit);
-            table = compact;
         }
     }
-    (leaves, table)
+    for i in 0..choices.len() {
+        let actual = (refs[i] + usize::from(roots[i])).max(1) as f64;
+        est_refs[i] = (2.0 * est_refs[i] + actual) / 3.0;
+    }
+    (selected, est_refs, final_required)
 }
 
 struct Emitter<'a> {

@@ -393,6 +393,318 @@ impl Aig {
     }
 }
 
+/// Multi-snapshot choice AIG (`&dch`-style): combines structurally diverse AIG
+/// snapshots into one strashed graph, proves cross-snapshot functional
+/// equivalences via simulation + budgeted CDCL SAT, and builds an acyclic
+/// quotient DAG of equivalence classes for choice-aware K-LUT mapping.
+pub(crate) struct ChoiceGraph {
+    pub(crate) aig: Aig,
+    /// Maps every node `i` in `aig` to its class representative literal `(rep << 1) | inv`.
+    pub(crate) rep_of: Vec<AigLit>,
+    /// For each representative `r`, all equivalent nodes `(node_idx, inv_rel_to_r)`.
+    /// Empty for non-representatives.
+    pub(crate) members: Vec<Vec<(usize, bool)>>,
+    /// Acyclic topological order of all representative nodes.
+    pub(crate) topo_reps: Vec<usize>,
+    /// Family ID per node in `aig` (taken from the snapshot that created it).
+    pub(crate) families: Vec<usize>,
+}
+
+/// Combine multiple functionally equivalent AIG snapshots (sharing the same PI
+/// NetIds and PO order) into a verified acyclic `ChoiceGraph`.
+pub(crate) fn build_choice_graph(
+    snapshots: &[(&Aig, &[usize])],
+    default_family: usize,
+) -> ChoiceGraph {
+    assert!(!snapshots.is_empty());
+    let mut combined = Aig::default();
+    let mut pi_map: FxHashMap<u32, AigLit> = FxHashMap::default();
+    let mut families: Vec<usize> = vec![default_family]; // node 0 = Const0
+    let mut snap_pos: Vec<Vec<AigLit>> = Vec::with_capacity(snapshots.len());
+
+    for &(snap, snap_fam) in snapshots {
+        let mut node_map = vec![AigLit::FALSE; snap.nodes.len()];
+        for (i, node) in snap.nodes.iter().enumerate() {
+            match *node {
+                AigNode::Const0 => node_map[i] = AigLit::FALSE,
+                AigNode::Pi(id) => {
+                    let lit = *pi_map.entry(id).or_insert_with(|| {
+                        let l = combined.add_pi(id);
+                        while families.len() < combined.nodes.len() {
+                            families.push(snap_fam.get(i).copied().unwrap_or(default_family));
+                        }
+                        l
+                    });
+                    node_map[i] = lit;
+                }
+                AigNode::And(a, b) => {
+                    let la = node_map[a.node_index()];
+                    let lb = node_map[b.node_index()];
+                    let la = if a.is_inverted() { la.inv() } else { la };
+                    let lb = if b.is_inverted() { lb.inv() } else { lb };
+                    let lit = combined.add_and(la, lb);
+                    while families.len() < combined.nodes.len() {
+                        families.push(snap_fam.get(i).copied().unwrap_or(default_family));
+                    }
+                    node_map[i] = lit;
+                }
+            }
+        }
+        let pos: Vec<AigLit> = snap
+            .pos
+            .iter()
+            .map(|&lit| {
+                let m = node_map[lit.node_index()];
+                if lit.is_inverted() { m.inv() } else { m }
+            })
+            .collect();
+        snap_pos.push(pos);
+    }
+    combined.pos = snap_pos.last().unwrap().clone();
+
+    let n = combined.nodes.len();
+    let mut levels = vec![0u32; n];
+    let mut sims = vec![[0u64; SIM_WORDS]; n];
+    for (i, node) in combined.nodes.iter().enumerate() {
+        match *node {
+            AigNode::Const0 => {}
+            AigNode::Pi(pi_id) => {
+                let base = u64::from(pi_id).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7;
+                for (w, slot) in sims[i].iter_mut().enumerate() {
+                    *slot = splitmix64(base.wrapping_add((w as u64 + 1) * 0xBF58_476D));
+                }
+            }
+            AigNode::And(a, b) => {
+                levels[i] = levels[a.node_index()].max(levels[b.node_index()]) + 1;
+                let sa = eval_lit_sim(&sims, a);
+                let sb = eval_lit_sim(&sims, b);
+                for w in 0..SIM_WORDS {
+                    sims[i][w] = sa[w] & sb[w];
+                }
+            }
+        }
+    }
+
+    let mut subst: Vec<Option<AigLit>> = vec![None; n];
+
+    // Seed exact PO equivalences across snapshots (guaranteed equivalent by construction).
+    let num_pos = combined.pos.len();
+    for po_idx in 0..num_pos {
+        let mut group: Vec<AigLit> = snap_pos.iter().map(|p| p[po_idx]).collect();
+        group.sort_unstable_by_key(|l| (levels[l.node_index()], l.node_index()));
+        let rep_lit = group[0];
+        let rep_idx = rep_lit.node_index();
+        for &other in &group[1..] {
+            let o_idx = other.node_index();
+            if o_idx == rep_idx || subst[o_idx].is_some() {
+                continue;
+            }
+            // Only attach And nodes as choices (never redirect Const0/Pi).
+            if matches!(combined.nodes[o_idx], AigNode::And(..)) {
+                let inv = rep_lit.is_inverted() ^ other.is_inverted();
+                let target = AigLit((rep_idx as u32) << 1);
+                subst[o_idx] = Some(if inv { target.inv() } else { target });
+            }
+        }
+    }
+
+    // Bucket all nodes by canonical 256-bit simulation signature and prove equivalences.
+    let mut buckets: FxHashMap<[u64; SIM_WORDS], Vec<(usize, bool)>> = FxHashMap::default();
+    for (i, &sig) in sims.iter().enumerate() {
+        let (canon, inv) = canonical_sig(sig);
+        buckets.entry(canon).or_default().push((i, inv));
+    }
+    let mut classes: Vec<Vec<(usize, bool)>> =
+        buckets.into_values().filter(|v| v.len() >= 2).collect();
+    for cls in &mut classes {
+        cls.sort_unstable_by_key(|&(idx, _)| (levels[idx], idx));
+    }
+    classes.sort_unstable_by_key(|cls| (levels[cls[0].0], cls[0].0));
+
+    let mut cex_sigs: Vec<u64> = vec![0u64; n];
+    let mut cex_mask: u64 = 0;
+    let mut cex_count: usize = 0;
+
+    for cls in classes {
+        let mut reps: Vec<(usize, bool)> = Vec::new();
+        for &(cand, cand_inv) in &cls {
+            if subst[cand].is_some() {
+                // Already proven (e.g. via PO equivalence); still add its rep to `reps` if absent.
+                let r = resolve_subst(&subst, AigLit((cand as u32) << 1));
+                let r_entry = (r.node_index(), cand_inv ^ r.is_inverted());
+                if reps.len() < MAX_BUCKET_CHECKS && !reps.contains(&r_entry) {
+                    reps.push(r_entry);
+                }
+                continue;
+            }
+            let mut matched = false;
+            let mut checks = 0usize;
+            for &(rep, rep_inv) in &reps {
+                let expected_inv = rep_inv ^ cand_inv;
+                if cex_mask != 0 {
+                    let r_cex = cex_sigs[rep];
+                    let c_cex = if expected_inv {
+                        !cex_sigs[cand]
+                    } else {
+                        cex_sigs[cand]
+                    };
+                    if ((r_cex ^ c_cex) & cex_mask) != 0 {
+                        continue;
+                    }
+                }
+                if checks >= MAX_BUCKET_CHECKS {
+                    break;
+                }
+                checks += 1;
+                match prove_equiv(&combined.nodes, &subst, rep, cand, expected_inv) {
+                    Ok(None) => {
+                        let rep_lit = resolve_subst(&subst, AigLit((rep as u32) << 1));
+                        let target = if expected_inv { rep_lit.inv() } else { rep_lit };
+                        if target.node_index() != cand
+                            && matches!(combined.nodes[cand], AigNode::And(..))
+                        {
+                            subst[cand] = Some(target);
+                        }
+                        matched = true;
+                        break;
+                    }
+                    Ok(Some(pi_vals)) => {
+                        if cex_count < MAX_CEX_SIMS && !pi_vals.is_empty() {
+                            let bit = 1u64 << cex_count;
+                            cex_mask |= bit;
+                            cex_count += 1;
+                            for &(p_idx, val) in &pi_vals {
+                                if val {
+                                    cex_sigs[p_idx] |= bit;
+                                }
+                            }
+                            for idx in 1..n {
+                                if let AigNode::And(a, b) = combined.nodes[idx] {
+                                    let va = (cex_sigs[a.node_index()] & bit)
+                                        ^ if a.is_inverted() { bit } else { 0 };
+                                    let vb = (cex_sigs[b.node_index()] & bit)
+                                        ^ if b.is_inverted() { bit } else { 0 };
+                                    if (va & vb) != 0 {
+                                        cex_sigs[idx] |= bit;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(()) => {}
+                }
+            }
+            if !matched && reps.len() < MAX_BUCKET_CHECKS {
+                reps.push((cand, cand_inv));
+            }
+        }
+    }
+
+    // Build quotient DAG and ensure 100% acyclicity via Kahn's topological sort.
+    // Any rare cyclic equivalence class is split back into singletons.
+    let (rep_of, members, topo_reps) = loop {
+        let mut rep_of = vec![AigLit::FALSE; n];
+        let mut members: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
+        for (i, slot) in rep_of.iter_mut().enumerate().take(n) {
+            let r = resolve_subst(&subst, AigLit((i as u32) << 1));
+            *slot = r;
+            members[r.node_index()].push((i, r.is_inverted()));
+        }
+        let mut is_rep = vec![false; n];
+        let mut rep_count = 0usize;
+        for r in 0..n {
+            if !members[r].is_empty() {
+                is_rep[r] = true;
+                rep_count += 1;
+            }
+        }
+        // Build unique quotient edges `dep -> r` and in-degrees.
+        let mut indeg = vec![0u32; n];
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut self_loop_members: Vec<usize> = Vec::new();
+        for r in 0..n {
+            if !is_rep[r] {
+                continue;
+            }
+            let mut deps: Vec<usize> = Vec::new();
+            for &(m, _) in &members[r] {
+                if let AigNode::And(a, b) = combined.nodes[m] {
+                    let da = rep_of[a.node_index()].node_index();
+                    let db = rep_of[b.node_index()].node_index();
+                    if da == r || db == r {
+                        if m != r {
+                            self_loop_members.push(m);
+                        }
+                        continue;
+                    }
+                    deps.push(da);
+                    deps.push(db);
+                }
+            }
+            deps.sort_unstable();
+            deps.dedup();
+            indeg[r] = deps.len() as u32;
+            for d in deps {
+                adj[d].push(r);
+            }
+        }
+        if !self_loop_members.is_empty() {
+            for m in self_loop_members {
+                subst[m] = None;
+            }
+            continue;
+        }
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        for r in 0..n {
+            if is_rep[r] && indeg[r] == 0 {
+                queue.push_back(r);
+            }
+        }
+        let mut topo_reps = Vec::with_capacity(rep_count);
+        let mut visited = vec![false; n];
+        while let Some(u) = queue.pop_front() {
+            visited[u] = true;
+            topo_reps.push(u);
+            for &v in &adj[u] {
+                indeg[v] -= 1;
+                if indeg[v] == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+        if topo_reps.len() == rep_count {
+            break (rep_of, members, topo_reps);
+        }
+        // Break any remaining cycles by detaching non-rep choices from unvisited classes.
+        let mut detached = false;
+        for r in 0..n {
+            if is_rep[r] && !visited[r] {
+                for &(m, _) in &members[r] {
+                    if m != r {
+                        subst[m] = None;
+                        detached = true;
+                    }
+                }
+            }
+        }
+        assert!(detached, "cycle in acyclic snapshot AIG");
+    };
+
+    // Rewrite combined POs to point directly to their class representatives.
+    for po in &mut combined.pos {
+        let r = rep_of[po.node_index()];
+        *po = if po.is_inverted() { r.inv() } else { r };
+    }
+
+    ChoiceGraph {
+        aig: combined,
+        rep_of,
+        members,
+        topo_reps,
+        families,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
