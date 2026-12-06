@@ -44,10 +44,10 @@ fn parallel_router_is_bit_exact_across_1_and_4_threads() {
     let mut pr4 = pr1.clone();
 
     PathFinderRouter::parallel(1)
-        .route(&db, &arch, &packed, &mut pr1)
+        .route(RouteTarget::new(&db, &arch, &packed), &mut pr1)
         .unwrap();
     PathFinderRouter::parallel(4)
-        .route(&db, &arch, &packed, &mut pr4)
+        .route(RouteTarget::new(&db, &arch, &packed), &mut pr4)
         .unwrap();
 
     archcheck(&db, &arch, &packed, &pr1).unwrap();
@@ -157,13 +157,13 @@ fn parallel_router_breaks_cross_quadrant_equal_cost_symmetry() {
         max_iters: 8,
         ..PathFinderRouter::parallel(1)
     }
-    .route(&db, &MockArch, &packed, &mut pr1)
+    .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr1)
     .unwrap();
     PathFinderRouter {
         max_iters: 8,
         ..PathFinderRouter::parallel(4)
     }
-    .route(&db, &MockArch, &packed, &mut pr4)
+    .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr4)
     .unwrap();
     archcheck(&db, &MockArch, &packed, &pr1).unwrap();
     assert_eq!(pr1.net_pips, pr4.net_pips);
@@ -280,13 +280,17 @@ fn critical_net_wins_the_short_path_over_a_low_criticality_net() {
     // Baseline (no criticality): negotiation hands `S` to n1, n0 detours.
     let mut base = pr0.clone();
     PathFinderRouter::default()
-        .route(&db, &MockArch, &packed, &mut base)
+        .route(RouteTarget::new(&db, &MockArch, &packed), &mut base)
         .unwrap();
     assert!(uses_short(&base, n1) && !uses_short(&base, n0));
     // An empty criticality map is exactly `Router::route`.
     let mut empty = pr0.clone();
     PathFinderRouter::default()
-        .route_with_criticality(&db, &MockArch, &packed, &mut empty, &BTreeMap::new())
+        .route_timing_driven(
+            RouteTarget::new(&db, &MockArch, &packed),
+            &mut empty,
+            Criticality::NONE,
+        )
         .unwrap();
     assert_eq!(empty.net_pips, base.net_pips);
 
@@ -295,7 +299,11 @@ fn critical_net_wins_the_short_path_over_a_low_criticality_net() {
         let crit = BTreeMap::from([(hi, CRITICALITY_SCALE), (lo, 50)]);
         let mut serial = pr0.clone();
         PathFinderRouter::default()
-            .route_with_criticality(&db, &MockArch, &packed, &mut serial, &crit)
+            .route_timing_driven(
+                RouteTarget::new(&db, &MockArch, &packed),
+                &mut serial,
+                Criticality::nets(&crit),
+            )
             .unwrap();
         archcheck(&db, &MockArch, &packed, &serial).unwrap();
         assert!(uses_short(&serial, hi) && !uses_short(&serial, lo));
@@ -304,7 +312,11 @@ fn critical_net_wins_the_short_path_over_a_low_criticality_net() {
         for threads in [1, 4] {
             let mut par = pr0.clone();
             PathFinderRouter::parallel(threads)
-                .route_with_criticality(&db, &MockArch, &packed, &mut par, &crit)
+                .route_timing_driven(
+                    RouteTarget::new(&db, &MockArch, &packed),
+                    &mut par,
+                    Criticality::nets(&crit),
+                )
                 .unwrap();
             assert_eq!(par.net_pips, serial.net_pips, "threads={threads}");
         }
@@ -366,7 +378,11 @@ fn criticality_routing_is_bit_exact_across_1_and_4_threads() {
 
     let mut serial = pr0.clone();
     PathFinderRouter::default()
-        .route_with_criticality(&db, &arch, &packed, &mut serial, &crit)
+        .route_timing_driven(
+            RouteTarget::new(&db, &arch, &packed),
+            &mut serial,
+            Criticality::nets(&crit),
+        )
         .unwrap();
     archcheck(&db, &arch, &packed, &serial).unwrap();
 
@@ -374,7 +390,11 @@ fn criticality_routing_is_bit_exact_across_1_and_4_threads() {
     for threads in [1, 4, 1, 4] {
         let mut pr = pr0.clone();
         PathFinderRouter::parallel(threads)
-            .route_with_criticality(&db, &arch, &packed, &mut pr, &crit)
+            .route_timing_driven(
+                RouteTarget::new(&db, &arch, &packed),
+                &mut pr,
+                Criticality::nets(&crit),
+            )
             .unwrap();
         archcheck(&db, &arch, &packed, &pr).unwrap();
         results.push(pr.net_pips);
@@ -391,14 +411,22 @@ fn criticality_routing_is_bit_exact_across_1_and_4_threads() {
     }
     let mut serial = pr0.clone();
     PathFinderRouter::default()
-        .route_with_sink_criticality(&db, &arch, &packed, &mut serial, &crit, &sink_crit)
+        .route_timing_driven(
+            RouteTarget::new(&db, &arch, &packed),
+            &mut serial,
+            Criticality::new(&crit, &sink_crit),
+        )
         .unwrap();
     archcheck(&db, &arch, &packed, &serial).unwrap();
     let mut results = Vec::new();
     for threads in [1, 4, 1, 4] {
         let mut pr = pr0.clone();
         PathFinderRouter::parallel(threads)
-            .route_with_sink_criticality(&db, &arch, &packed, &mut pr, &BTreeMap::new(), &sink_crit)
+            .route_timing_driven(
+                RouteTarget::new(&db, &arch, &packed),
+                &mut pr,
+                Criticality::sinks(&sink_crit),
+            )
             .unwrap();
         archcheck(&db, &arch, &packed, &pr).unwrap();
         results.push(pr.net_pips);
@@ -518,25 +546,19 @@ fn critical_sink_branches_near_driver_instead_of_tapping_far_branch() {
     let route = |sink_crit: &BTreeMap<SinkCritKey, u32>, threads: usize| {
         let mut serial = pr0.clone();
         PathFinderRouter::default()
-            .route_with_sink_criticality(
-                &db,
-                &MockArch,
-                &packed,
+            .route_timing_driven(
+                RouteTarget::new(&db, &MockArch, &packed),
                 &mut serial,
-                &BTreeMap::new(),
-                sink_crit,
+                Criticality::sinks(sink_crit),
             )
             .unwrap();
         archcheck(&db, &MockArch, &packed, &serial).unwrap();
         let mut par = pr0.clone();
         PathFinderRouter::parallel(threads)
-            .route_with_sink_criticality(
-                &db,
-                &MockArch,
-                &packed,
+            .route_timing_driven(
+                RouteTarget::new(&db, &MockArch, &packed),
                 &mut par,
-                &BTreeMap::new(),
-                sink_crit,
+                Criticality::sinks(sink_crit),
             )
             .unwrap();
         assert_eq!(par.net_pips, serial.net_pips, "threads={threads}");
@@ -546,7 +568,7 @@ fn critical_sink_branches_near_driver_instead_of_tapping_far_branch() {
     // Plain routing (and a 0-criticality s2) reuses the far branch end `b3`.
     let mut plain = pr0.clone();
     PathFinderRouter::default()
-        .route(&db, &MockArch, &packed, &mut plain)
+        .route(RouteTarget::new(&db, &MockArch, &packed), &mut plain)
         .unwrap();
     assert_eq!(s2_src(&plain), b3);
     for threads in [1, 4] {
@@ -610,7 +632,9 @@ fn reroute_nets_updates_only_dirty_nets_and_stays_legal() {
     pr.cell_to_bel.insert(l3, lut_at(5, 2, 0));
 
     let router = PathFinderRouter::default();
-    router.route(&db, &arch, &packed, &mut pr).unwrap();
+    router
+        .route(RouteTarget::new(&db, &arch, &packed), &mut pr)
+        .unwrap();
     archcheck(&db, &arch, &packed, &pr).unwrap();
 
     let saved_n0 = pr.net_pips[&n0].clone();
@@ -623,13 +647,10 @@ fn reroute_nets_updates_only_dirty_nets_and_stays_legal() {
 
     router
         .reroute_nets(
-            &db,
-            &arch,
-            &packed,
+            RouteTarget::new(&db, &arch, &packed),
             &mut pr,
             &[n2],
-            &BTreeMap::new(),
-            &BTreeMap::new(),
+            Criticality::NONE,
         )
         .unwrap();
     archcheck(&db, &arch, &packed, &pr).unwrap();
@@ -683,17 +704,17 @@ fn high_fanout_wave_is_legal_and_bit_exact_across_1_and_4_threads() {
 
     let mut serial = pr0.clone();
     PathFinderRouter::default()
-        .route(&db, &arch, &packed, &mut serial)
+        .route(RouteTarget::new(&db, &arch, &packed), &mut serial)
         .unwrap();
     archcheck(&db, &arch, &packed, &serial).unwrap();
 
     let mut pr1 = pr0.clone();
     PathFinderRouter::parallel(1)
-        .route(&db, &arch, &packed, &mut pr1)
+        .route(RouteTarget::new(&db, &arch, &packed), &mut pr1)
         .unwrap();
     let mut pr4 = pr0.clone();
     PathFinderRouter::parallel(4)
-        .route(&db, &arch, &packed, &mut pr4)
+        .route(RouteTarget::new(&db, &arch, &packed), &mut pr4)
         .unwrap();
     archcheck(&db, &arch, &packed, &pr1).unwrap();
     assert_eq!(pr1.net_pips, pr4.net_pips);
@@ -796,7 +817,7 @@ fn high_fanout_fallback_reaches_omitted_tree_tap() {
     }
     let packed = PackedDesign::from_netlist(nl);
     PathFinderRouter::default()
-        .route(&db, &MockArch, &packed, &mut pr)
+        .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr)
         .unwrap();
     archcheck(&db, &MockArch, &packed, &pr).unwrap();
 }
@@ -896,7 +917,7 @@ fn two_clocks_sharing_low_delay_bottleneck_resolve_via_fabric_detour() {
     let packed = PackedDesign::from_netlist(nl);
 
     PathFinderRouter::default()
-        .route(&db, &MockArch, &packed, &mut pr)
+        .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr)
         .unwrap();
     archcheck(&db, &MockArch, &packed, &pr).unwrap();
 }
@@ -999,7 +1020,7 @@ fn two_clocks_resolve_conflict_on_alternate_clock_branch_before_fabric() {
     let packed = PackedDesign::from_netlist(nl);
 
     PathFinderRouter::default()
-        .route(&db, &MockArch, &packed, &mut pr)
+        .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr)
         .unwrap();
     archcheck(&db, &MockArch, &packed, &pr).unwrap();
     for &pid in &pr.net_pips[&c1] {
@@ -1098,16 +1119,11 @@ fn multi_target_free_pin_astar_avoids_detour_and_reports_move() {
     free_pins.insert(i3_key, vec![("I3".into(), i3, 0), ("I2".into(), i2, 90)]);
 
     let mut ctx = RouterCtx::new(&db, &MockArch, 1);
-    ctx.route_with_sink_criticality_and_free_pins(
-        &db,
-        &MockArch,
-        &packed,
+    ctx.route(
+        RouteTarget::new(&db, &MockArch, &packed),
         &mut pr,
-        &BTreeMap::from([(net, 1000)]),
-        &BTreeMap::new(),
-        &free_pins,
-        8,
-        false,
+        Criticality::nets(&BTreeMap::from([(net, 1000)])),
+        RouteOptions::new(8).free_pins(&free_pins),
     )
     .unwrap();
     let moves = ctx.take_pin_moves();
@@ -1292,27 +1308,19 @@ fn deterministic_fuzz_random_netlists_route_legal_and_1t_4t_bit_exact() {
         let mut pr_1t = pr_base.clone();
         let mut pr_4t = pr_base;
         RouterCtx::new(&db, &arch, 1)
-            .route_with_sink_criticality(
-                &db,
-                &arch,
-                &packed,
+            .route(
+                RouteTarget::new(&db, &arch, &packed),
                 &mut pr_1t,
-                &Default::default(),
-                &Default::default(),
-                64,
-                true,
+                Criticality::NONE,
+                RouteOptions::new(64).parallel(true),
             )
             .expect("1T route must succeed");
         RouterCtx::new(&db, &arch, 4)
-            .route_with_sink_criticality(
-                &db,
-                &arch,
-                &packed,
+            .route(
+                RouteTarget::new(&db, &arch, &packed),
                 &mut pr_4t,
-                &Default::default(),
-                &Default::default(),
-                64,
-                true,
+                Criticality::NONE,
+                RouteOptions::new(64).parallel(true),
             )
             .expect("4T route must succeed");
 

@@ -8,7 +8,7 @@ use siloom_physdb::{
     Arch, BelId, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, TileCoord,
     WireId, archcheck,
 };
-use siloom_route::{FreePinAlts, RouterCtx};
+use siloom_route::{Criticality, FreePinAlts, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
 use siloom_synth::{
     AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut,
@@ -1278,13 +1278,10 @@ fn try_routed_swaps(
     let dirty_vec: Vec<NetId> = dirty_nets.into_iter().collect();
     if router_ctx
         .reroute_nets(
-            db,
-            arch,
-            &cand_packed,
+            RouteTarget::new(db, arch, &cand_packed),
             &mut cand_pr,
             &dirty_vec,
-            &prev_report.net_criticality,
-            &remapped_sink_crit,
+            Criticality::new(&prev_report.net_criticality, &remapped_sink_crit),
             8,
         )
         .is_err()

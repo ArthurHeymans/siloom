@@ -14,7 +14,7 @@ use siloom_physdb::{
     PlacedRouted, RelativeCluster, TileCoord, WireId, WireInfo,
 };
 use siloom_place::{BaselinePlacer, Placer};
-use siloom_route::RouterCtx;
+use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::SdcConstraints;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -124,15 +124,11 @@ fn timing_report_handles_mixed_io_reg_launch_and_unconstrained_endpoints() {
     let mut pr = state.to_placed_routed();
     let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
-        .route_with_sink_criticality(
-            &*db,
-            &*arch,
-            &packed,
+        .route(
+            RouteTarget::new(&*db, &*arch, &packed),
             &mut pr,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            64,
-            false,
+            Criticality::NONE,
+            RouteOptions::new(64),
         )
         .unwrap();
     let sdc = SdcConstraints::parse_subset("create_clock -period 5.0 clk").unwrap();
@@ -186,15 +182,11 @@ fn timing_report_fallback_without_reg_to_reg_matches_wns() {
     let mut pr = state.to_placed_routed();
     let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
-        .route_with_sink_criticality(
-            &*db,
-            &*arch,
-            &packed,
+        .route(
+            RouteTarget::new(&*db, &*arch, &packed),
             &mut pr,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            64,
-            false,
+            Criticality::NONE,
+            RouteOptions::new(64),
         )
         .unwrap();
     let sdc = SdcConstraints::parse_subset("create_clock -period 1.0 clk").unwrap();
@@ -527,15 +519,11 @@ fn what_if_move_excludes_sinkless_nets_from_rerouted_nets() {
     let mut pr = state.to_placed_routed();
     let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
-        .route_with_sink_criticality(
-            &*db,
-            &*arch,
-            &packed,
+        .route(
+            RouteTarget::new(&*db, &*arch, &packed),
             &mut pr,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            32,
-            false,
+            Criticality::NONE,
+            RouteOptions::new(32),
         )
         .unwrap();
     // Explicit empty net_pips entry on a sinkless net must survive reroute_nets
@@ -682,15 +670,11 @@ fn html_report_is_self_contained_xss_safe_and_uses_strict_csp_hashes() {
     let mut pr = state.to_placed_routed();
     let mut router = RouterCtx::new(&*db, &*arch, 1);
     router
-        .route_with_sink_criticality(
-            &*db,
-            &*arch,
-            &packed,
+        .route(
+            RouteTarget::new(&*db, &*arch, &packed),
             &mut pr,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            64,
-            false,
+            Criticality::NONE,
+            RouteOptions::new(64),
         )
         .unwrap();
     let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();

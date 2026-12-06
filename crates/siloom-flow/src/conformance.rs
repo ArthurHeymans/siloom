@@ -13,7 +13,7 @@ use crate::{Effort, place_route_and_refine};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{Arch, DeviceView, PlacedRouted, archcheck};
-use siloom_route::RouterCtx;
+use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
 use siloom_synth::TechLibrary;
 
@@ -86,27 +86,19 @@ pub fn assert_arch_conformance(
     let mut ctx_1t = RouterCtx::new(db, arch, 1);
     let mut ctx_4t = RouterCtx::new(db, arch, 4);
     ctx_1t
-        .route_with_sink_criticality(
-            db,
-            arch,
-            &run_a.packed,
+        .route(
+            RouteTarget::new(db, arch, &run_a.packed),
             &mut pr_1t,
-            &Default::default(),
-            &Default::default(),
-            64,
-            true,
+            Criticality::NONE,
+            RouteOptions::new(64).parallel(true),
         )
         .expect("conformance: 1-thread quadrant router failed");
     ctx_4t
-        .route_with_sink_criticality(
-            db,
-            arch,
-            &run_a.packed,
+        .route(
+            RouteTarget::new(db, arch, &run_a.packed),
             &mut pr_4t,
-            &Default::default(),
-            &Default::default(),
-            64,
-            true,
+            Criticality::NONE,
+            RouteOptions::new(64).parallel(true),
         )
         .expect("conformance: 4-thread quadrant router failed");
     assert_eq!(
