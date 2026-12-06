@@ -718,6 +718,98 @@ fn empty_report() -> TimingReport {
     }
 }
 
+/// Fresh placement seeds [`place_route_and_refine`] may try after every
+/// initially placed seed fails. A single placement can be too congested to
+/// route (e.g. PicoRV32 on iCE40-8K with one thread, where only one seed is
+/// placed up front), so a few more are tried before giving up.
+const MAX_FALLBACK_SEEDS: u64 = 3;
+
+/// Placements to try, in order: the ranked initial placements, then up to
+/// `max_fallback` fresh seeds numbered after the initial `1..=num_seeds`, so
+/// the retry sequence is deterministic and never repeats a seed.
+struct SeedSource<P> {
+    ranked: std::collections::VecDeque<P>,
+    next_seed: u64,
+    last_seed: u64,
+    /// Fresh seeds placed so far (including ones that failed to place).
+    fresh_seeds: u64,
+    fallback_place: std::time::Duration,
+    diagnostics: Vec<String>,
+}
+
+impl<P> SeedSource<P> {
+    fn new(ranked: Vec<P>, num_seeds: u64, max_fallback: u64) -> Self {
+        Self {
+            ranked: ranked.into(),
+            next_seed: num_seeds + 1,
+            last_seed: num_seeds + max_fallback,
+            fresh_seeds: 0,
+            fallback_place: std::time::Duration::ZERO,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// The best-ranked initial placement.
+    fn first(&mut self) -> P {
+        self.ranked
+            .pop_front()
+            .expect("at least one initial placement")
+    }
+
+    /// The placement to try after the current one hit `failure`: the next
+    /// ranked placement, else (if `reseed`; false for failures no placement
+    /// can fix) a freshly placed seed. A fresh seed that fails to place is
+    /// recorded and skipped. `None` once the budget is spent.
+    fn next<E: std::fmt::Display>(
+        &mut self,
+        failure: &str,
+        reseed: bool,
+        place: &mut impl FnMut(u64) -> Result<P, E>,
+    ) -> Option<P> {
+        if let Some(next) = self.ranked.pop_front() {
+            self.diagnostics.push(format!(
+                "placement {failure}; trying the next-ranked placement"
+            ));
+            return Some(next);
+        }
+        if !reseed {
+            return None;
+        }
+        while self.next_seed <= self.last_seed {
+            let seed = self.next_seed;
+            self.next_seed += 1;
+            self.fresh_seeds += 1;
+            self.diagnostics.push(format!(
+                "placement {failure}; retrying with placement seed {seed}"
+            ));
+            let t = Instant::now();
+            let placed = place(seed);
+            self.fallback_place += t.elapsed();
+            match placed {
+                Ok(state) => return Some(state),
+                Err(err) => self
+                    .diagnostics
+                    .push(format!("placement seed {seed} failed ({err})")),
+            }
+        }
+        None
+    }
+
+    /// The error to return once no placement is left: `last`, noting how many
+    /// fresh seeds were tried so a slow failure is explained.
+    fn exhausted(&self, last: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        if self.fresh_seeds == 0 {
+            last
+        } else {
+            format!(
+                "{last} (no placement routed, including {} extra placement seed(s))",
+                self.fresh_seeds
+            )
+            .into()
+        }
+    }
+}
+
 /// Place, route, analyze, and refine using a single persistent [`RouterCtx`].
 pub fn place_route_and_refine(
     view: &dyn DeviceView,
@@ -748,7 +840,7 @@ pub fn place_route_and_refine(
     } else {
         1
     };
-    let mut ranked_seeds: Vec<PhysState> = if num_seeds == 1 {
+    let ranked_seeds: Vec<PhysState> = if num_seeds == 1 {
         vec![placer.place_with_options_and_delay(
             view,
             arch,
@@ -823,52 +915,18 @@ pub fn place_route_and_refine(
 
     let t_route = Instant::now();
     let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
-    let mut best_state = ranked_seeds.remove(0);
-    // If every placement above fails, place further seeds before giving up. A
-    // single placement can be too congested to route (e.g. PicoRV32 on
-    // iCE40-8K with one thread), and the serial flow places only one seed up
-    // front. Fallback seeds are numbered after the initial ones, so the retry
-    // sequence is deterministic; a seed that fails to place is skipped and
-    // still counts against the budget. Total attempts are bounded by
-    // `num_seeds + MAX_FALLBACK_SEEDS`.
-    const MAX_FALLBACK_SEEDS: u64 = 3;
-    let mut next_seed = num_seeds as u64 + 1;
-    let mut seed_diagnostics: Vec<String> = Vec::new();
-    let mut fallback_place = std::time::Duration::ZERO;
-    // `reseed` is false for failures a different placement cannot fix.
-    let mut next_placement = |failure: String,
-                              reseed: bool,
-                              ranked: &mut Vec<PhysState>|
-     -> Option<PhysState> {
-        if !ranked.is_empty() {
-            return Some(ranked.remove(0));
-        }
-        if !reseed {
-            return None;
-        }
-        while next_seed <= num_seeds as u64 + MAX_FALLBACK_SEEDS {
-            let seed = next_seed;
-            next_seed += 1;
-            seed_diagnostics.push(format!(
-                "placement {failure}; retrying with placement seed {seed}"
-            ));
-            let t = Instant::now();
-            let placed = placer.place_with_options_and_delay(
-                view,
-                arch,
-                &best_packed,
-                seed,
-                &BTreeMap::new(),
-                &clock_periods,
-                &delay_table,
-            );
-            fallback_place += t.elapsed();
-            match placed {
-                Ok(state) => return Some(state),
-                Err(err) => seed_diagnostics.push(format!("placement seed {seed} failed ({err})")),
-            }
-        }
-        None
+    let mut seeds = SeedSource::new(ranked_seeds, num_seeds as u64, MAX_FALLBACK_SEEDS);
+    let mut best_state = seeds.first();
+    let mut place_seed = |seed: u64| {
+        placer.place_with_options_and_delay(
+            view,
+            arch,
+            &best_packed,
+            seed,
+            &BTreeMap::new(),
+            &clock_periods,
+            &delay_table,
+        )
     };
     let best_pr;
     let preroute_swaps;
@@ -927,9 +985,9 @@ pub fn place_route_and_refine(
                     }
                     Err(err) => {
                         let failure = format!("failed archcheck ({err})");
-                        match next_placement(failure, true, &mut ranked_seeds) {
+                        match seeds.next(&failure, true, &mut place_seed) {
                             Some(next) => best_state = next,
-                            None => return Err(err.into()),
+                            None => return Err(seeds.exhausted(err.into())),
                         }
                     }
                 }
@@ -938,16 +996,20 @@ pub fn place_route_and_refine(
                 // A missing BEL pin is a property of the netlist, not of the placement.
                 let reseed = !matches!(err, siloom_route::RouteError::MissingPin { .. });
                 let failure = format!("did not route ({err})");
-                match next_placement(failure, reseed, &mut ranked_seeds) {
+                match seeds.next(&failure, reseed, &mut place_seed) {
                     Some(next) => best_state = next,
-                    None => return Err(err.into()),
+                    None => return Err(seeds.exhausted(err.into())),
                 }
             }
         }
     }
     // Fallback seed placement counts as placement, not routing.
-    timings.place_ms += fallback_place.as_millis();
-    timings.route_ms = t_route.elapsed().saturating_sub(fallback_place).as_millis();
+    timings.place_ms += seeds.fallback_place.as_millis();
+    timings.route_ms = t_route
+        .elapsed()
+        .saturating_sub(seeds.fallback_place)
+        .as_millis();
+    let seed_diagnostics = seeds.diagnostics;
     let route_stats = router_ctx.last_stats();
 
     let t_sta = Instant::now();
@@ -1002,4 +1064,72 @@ pub fn place_route_and_refine(
     }
 
     Ok(session.finish(initial_reg_fmax, initial_wns, t_ref, timings))
+}
+
+#[cfg(test)]
+mod seed_source_tests {
+    use super::SeedSource;
+
+    /// Fake placer: "places" seed `s` as `s * 10`, failing for seeds in `bad`.
+    fn placer(bad: &'static [u64], calls: &mut Vec<u64>) -> impl FnMut(u64) -> Result<u64, String> {
+        move |seed| {
+            calls.push(seed);
+            if bad.contains(&seed) {
+                Err(format!("no sites for seed {seed}"))
+            } else {
+                Ok(seed * 10)
+            }
+        }
+    }
+
+    #[test]
+    fn ranked_placements_are_used_before_any_fresh_seed() {
+        let mut calls = Vec::new();
+        let mut place = placer(&[], &mut calls);
+        let mut seeds = SeedSource::new(vec![30, 10, 20], 3, 3);
+        assert_eq!(seeds.first(), 30);
+        assert_eq!(seeds.next("did not route", true, &mut place), Some(10));
+        assert_eq!(seeds.next("did not route", true, &mut place), Some(20));
+        // Fresh seeds continue after the initial `1..=3`.
+        assert_eq!(seeds.next("did not route", true, &mut place), Some(40));
+        drop(place);
+        assert_eq!(calls, [4]);
+    }
+
+    #[test]
+    fn fresh_seeds_are_bounded_skip_failed_placements_and_explain_exhaustion() {
+        let mut calls = Vec::new();
+        let mut place = placer(&[3], &mut calls);
+        let mut seeds = SeedSource::new(vec![10], 1, 3);
+        assert_eq!(seeds.first(), 10);
+        assert_eq!(seeds.next("did not route", true, &mut place), Some(20));
+        // Seed 3 fails to place: skipped, but it counts against the budget.
+        assert_eq!(seeds.next("did not route", true, &mut place), Some(40));
+        assert_eq!(seeds.next("did not route", true, &mut place), None);
+        assert_eq!(seeds.next("did not route", true, &mut place), None);
+        drop(place);
+        assert_eq!(calls, [2, 3, 4]);
+        assert_eq!(seeds.diagnostics.len(), 4, "{:?}", seeds.diagnostics);
+        assert!(seeds.diagnostics[2].contains("placement seed 3 failed"));
+        let err = seeds.exhausted("failed to route net".into()).to_string();
+        assert!(err.contains("including 3 extra placement seed(s)"), "{err}");
+    }
+
+    #[test]
+    fn no_fresh_seeds_for_failures_no_placement_can_fix() {
+        let mut calls = Vec::new();
+        let mut place = placer(&[], &mut calls);
+        let mut seeds = SeedSource::new(vec![10, 20], 2, 3);
+        seeds.first();
+        // Already-placed ranked seeds are still tried.
+        assert_eq!(seeds.next("missing pin", false, &mut place), Some(20));
+        assert_eq!(seeds.next("missing pin", false, &mut place), None);
+        drop(place);
+        assert!(calls.is_empty());
+        // Without fresh seeds the original error is returned unchanged.
+        assert_eq!(
+            seeds.exhausted("missing pin".into()).to_string(),
+            "missing pin"
+        );
+    }
 }

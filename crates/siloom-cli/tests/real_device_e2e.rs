@@ -629,13 +629,20 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
         find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K"),
         find_attosoc_dir(),
     ) else {
+        if require_real_db() {
+            panic!(
+                "SILOOM_REQUIRE_REAL_DB=1 but chipdb-8k.txt or the attosoc smoketest is missing"
+            );
+        }
         return;
     };
-    if !tool_in_path("yosys")
-        || !tool_in_path("icebox_vlog")
-        || !tool_in_path("iverilog")
-        || !tool_in_path("vvp")
+    if let Some(tool) = ["yosys", "yosys-config", "icebox_vlog", "iverilog", "vvp"]
+        .into_iter()
+        .find(|t| !tool_in_path(t))
     {
+        if require_real_db() {
+            panic!("SILOOM_REQUIRE_REAL_DB=1 but `{tool}` is not in PATH");
+        }
         return;
     }
 
