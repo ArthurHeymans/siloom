@@ -81,6 +81,93 @@ fn ff_control_set(nl: &Netlist, cell: CellId) -> SliceControlSet {
 pub struct InterchangeArch;
 
 impl InterchangeArch {
+    /// Timing arc delay: `Ok` when the arc is listed (all Interchange values
+    /// are estimates), otherwise `Err` with the fallback [`Arch::cell_delay`]
+    /// has always used.
+    fn arc_delay(
+        &self,
+        cell_kind: &str,
+        in_port: &str,
+        out_port: &str,
+    ) -> Result<DelayPair, DelayPair> {
+        Ok(match cell_kind {
+            k if is_interchange_lut(k) => match in_port {
+                "I0" => DelayPair {
+                    min: DelayPs(95),
+                    max: DelayPs(140),
+                },
+                "I1" => DelayPair {
+                    min: DelayPs(90),
+                    max: DelayPs(135),
+                },
+                "I2" => DelayPair {
+                    min: DelayPs(85),
+                    max: DelayPs(128),
+                },
+                "I3" => DelayPair {
+                    min: DelayPs(78),
+                    max: DelayPs(118),
+                },
+                "I4" => DelayPair {
+                    min: DelayPs(70),
+                    max: DelayPs(108),
+                },
+                "I5" => DelayPair {
+                    min: DelayPs(62),
+                    max: DelayPs(95),
+                },
+                _ => {
+                    return Err(DelayPair {
+                        min: DelayPs(80),
+                        max: DelayPs(120),
+                    });
+                }
+            },
+            k if is_interchange_ff(k) => DelayPair {
+                min: DelayPs(115),
+                max: DelayPs(165),
+            },
+            k if is_interchange_bufg(k) => DelayPair {
+                min: DelayPs(65),
+                max: DelayPs(95),
+            },
+            k if is_interchange_io(k) => DelayPair {
+                min: DelayPs(340),
+                max: DelayPs(490),
+            },
+            k if is_interchange_carry(k) => match (in_port, out_port) {
+                ("CI", "CO") => DelayPair {
+                    min: DelayPs(22),
+                    max: DelayPs(36),
+                },
+                ("CI", _) => DelayPair {
+                    min: DelayPs(105),
+                    max: DelayPs(150),
+                },
+                // Select (`S*`) and data (`DI*`) inputs.
+                (p, _) if p.starts_with('S') || p.starts_with("DI") => DelayPair {
+                    min: DelayPs(120),
+                    max: DelayPs(175),
+                },
+                _ => {
+                    return Err(DelayPair {
+                        min: DelayPs(120),
+                        max: DelayPs(175),
+                    });
+                }
+            },
+            "RAMB36E2" => DelayPair {
+                min: DelayPs(420),
+                max: DelayPs(620),
+            },
+            "URAM288" => DelayPair {
+                min: DelayPs(480),
+                max: DelayPs(710),
+            },
+            _ => return Err(DelayPair::uniform(150)),
+        })
+    }
+
     /// Setup time (ps) required at a flip-flop capture pin.
     pub fn dff_setup_ps(&self, cell_kind: &str, port: &str) -> DelayPs {
         if is_interchange_ff(cell_kind) {
@@ -164,73 +251,11 @@ impl Arch for InterchangeArch {
     }
 
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-        match cell_kind {
-            k if is_interchange_lut(k) => match in_port {
-                "I0" => DelayPair {
-                    min: DelayPs(95),
-                    max: DelayPs(140),
-                },
-                "I1" => DelayPair {
-                    min: DelayPs(90),
-                    max: DelayPs(135),
-                },
-                "I2" => DelayPair {
-                    min: DelayPs(85),
-                    max: DelayPs(128),
-                },
-                "I3" => DelayPair {
-                    min: DelayPs(78),
-                    max: DelayPs(118),
-                },
-                "I4" => DelayPair {
-                    min: DelayPs(70),
-                    max: DelayPs(108),
-                },
-                "I5" => DelayPair {
-                    min: DelayPs(62),
-                    max: DelayPs(95),
-                },
-                _ => DelayPair {
-                    min: DelayPs(80),
-                    max: DelayPs(120),
-                },
-            },
-            k if is_interchange_ff(k) => DelayPair {
-                min: DelayPs(115),
-                max: DelayPs(165),
-            },
-            k if is_interchange_bufg(k) => DelayPair {
-                min: DelayPs(65),
-                max: DelayPs(95),
-            },
-            k if is_interchange_io(k) => DelayPair {
-                min: DelayPs(340),
-                max: DelayPs(490),
-            },
-            k if is_interchange_carry(k) => match (in_port, out_port) {
-                ("CI", "CO") => DelayPair {
-                    min: DelayPs(22),
-                    max: DelayPs(36),
-                },
-                ("CI", _) => DelayPair {
-                    min: DelayPs(105),
-                    max: DelayPs(150),
-                },
-                _ => DelayPair {
-                    min: DelayPs(120),
-                    max: DelayPs(175),
-                },
-            },
-            "RAMB36E2" => DelayPair {
-                min: DelayPs(420),
-                max: DelayPs(620),
-            },
-            "URAM288" => DelayPair {
-                min: DelayPs(480),
-                max: DelayPs(710),
-            },
-            _ => DelayPair::uniform(150),
-        }
+        self.arc_delay(cell_kind, in_port, out_port)
+            .unwrap_or_else(|guess| guess)
+    }
+    fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
+        self.arc_delay(cell_kind, in_port, out_port).ok()
     }
 
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {

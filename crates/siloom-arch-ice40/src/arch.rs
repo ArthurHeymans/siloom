@@ -7,6 +7,10 @@ use siloom_ir::{CellId, NetId, Netlist, Signal, param};
 use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileCoord, WireId};
 use std::collections::BTreeMap;
 
+/// Delay [`Arch::cell_delay`] assumes for a cell kind the iCE40 timing model
+/// does not know ([`Arch::timing_arc`] returns `None`).
+const UNMODELED_KIND_DELAY: DelayPair = DelayPair::uniform(400);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TileControlSet {
     clk: Option<NetId>,
@@ -63,6 +67,74 @@ pub struct Ice40Arch {
 }
 
 impl Ice40Arch {
+    /// Timing arc delay: `Ok` when the arc is listed (possibly as an estimate),
+    /// otherwise `Err` with the fallback [`Arch::cell_delay`] has always used.
+    ///
+    /// Timing analysis and the placer query every connected input against
+    /// each output, so arcs without a physical path (e.g. LC `I0 -> COUT`)
+    /// are listed with the value they have always had.
+    fn arc_delay(
+        &self,
+        cell_kind: &str,
+        in_port: &str,
+        out_port: &str,
+    ) -> Result<DelayPair, DelayPair> {
+        let t = self.timing();
+        let p = Ice40Timing::pair;
+        Ok(match cell_kind {
+            "ICESTORM_LC" if in_port == "CLK" => p(t.lc_clk_to_q),
+            "ICESTORM_LC" if out_port == "COUT" => match in_port {
+                "I1" => p(t.lc_i1_to_cout),
+                "I2" => p(t.lc_i2_to_cout),
+                // In carry mode `I3` is fed from the carry-in.
+                "CIN" | "I3" => p(t.lc_cin_to_cout),
+                // No physical `I0 -> COUT` path, but a fused carry LUT can use `I0`.
+                "I0" => p(t.lc_cin_to_cout),
+                _ => return Err(p(t.lc_cin_to_cout)),
+            },
+            "ICESTORM_LC" if out_port == "LO" => match in_port {
+                "I0" => p(t.lc_in_to_lo[0]),
+                "I1" => p(t.lc_in_to_lo[1]),
+                "I2" => p(t.lc_in_to_lo[2]),
+                // `CIN` reaches the LUT through `I3`.
+                "I3" | "CIN" => p(t.lc_in_to_lo[3]),
+                _ => return Err(p(t.lc_in_to_lo[3])),
+            },
+            "ICESTORM_LC" => {
+                let d = match in_port {
+                    "I0" => p(t.lc_in_to_o[0]),
+                    "I1" => p(t.lc_in_to_o[1]),
+                    "I2" => p(t.lc_in_to_o[2]),
+                    "I3" | "CIN" => p(t.lc_in_to_o[3]),
+                    _ => return Err(p(t.lc_in_to_o[3])),
+                };
+                if out_port != "O" {
+                    return Err(d);
+                }
+                d
+            }
+            "SB_IO" => match (in_port, out_port) {
+                (_, "D_IN_0" | "D_IN_1") => p(t.io_in),
+                ("OUTPUT_ENABLE", _) => p(t.io_oe),
+                ("D_OUT_0" | "D_OUT_1", _) => p(t.io_out),
+                // Registered/latched IO controls: not characterized, estimated
+                // with the output path delay.
+                ("CLOCK_ENABLE" | "LATCH_INPUT_VALUE" | "INPUT_CLK" | "OUTPUT_CLK", _) => {
+                    p(t.io_out)
+                }
+                _ => return Err(p(t.io_out)),
+            },
+            "SB_GB" | "SB_GB_IO" => p(t.gb_delay),
+            "ICESTORM_RAM" => p(t.ram_clk_to_rdata),
+            "SB_SPRAM256KA" => p(t.spram_clk_to_out),
+            "SB_MAC16" if in_port == "CLK" => p(t.mac16_clk_to_o),
+            "SB_MAC16" => p(t.mac16_comb),
+            "ICESTORM_PLL" => p(t.pll_clk_out),
+            "SB_HFOSC" | "SB_LFOSC" => p(t.osc_out),
+            _ => return Err(UNMODELED_KIND_DELAY),
+        })
+    }
+
     /// Construct an `Ice40Arch` with an explicit speed grade (`Hx`, `Lp`, `Up5k`).
     pub const fn new(speed: Ice40SpeedGrade) -> Self {
         Self { speed }
@@ -295,52 +367,11 @@ impl Arch for Ice40Arch {
     }
 
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-        let t = self.timing();
-        match cell_kind {
-            "ICESTORM_LC" => {
-                if in_port == "CLK" {
-                    Ice40Timing::pair(t.lc_clk_to_q)
-                } else if out_port == "COUT" {
-                    match in_port {
-                        "I1" => Ice40Timing::pair(t.lc_i1_to_cout),
-                        "I2" => Ice40Timing::pair(t.lc_i2_to_cout),
-                        _ => Ice40Timing::pair(t.lc_cin_to_cout),
-                    }
-                } else if out_port == "LO" {
-                    match in_port {
-                        "I0" => Ice40Timing::pair(t.lc_in_to_lo[0]),
-                        "I1" => Ice40Timing::pair(t.lc_in_to_lo[1]),
-                        "I2" => Ice40Timing::pair(t.lc_in_to_lo[2]),
-                        _ => Ice40Timing::pair(t.lc_in_to_lo[3]),
-                    }
-                } else {
-                    match in_port {
-                        "I0" => Ice40Timing::pair(t.lc_in_to_o[0]),
-                        "I1" => Ice40Timing::pair(t.lc_in_to_o[1]),
-                        "I2" => Ice40Timing::pair(t.lc_in_to_o[2]),
-                        _ => Ice40Timing::pair(t.lc_in_to_o[3]),
-                    }
-                }
-            }
-            "SB_IO" => match (in_port, out_port) {
-                (_, "D_IN_0" | "D_IN_1") => Ice40Timing::pair(t.io_in),
-                ("OUTPUT_ENABLE", _) => Ice40Timing::pair(t.io_oe),
-                _ => Ice40Timing::pair(t.io_out),
-            },
-            "SB_GB" | "SB_GB_IO" => Ice40Timing::pair(t.gb_delay),
-            "ICESTORM_RAM" => Ice40Timing::pair(t.ram_clk_to_rdata),
-            "SB_SPRAM256KA" => Ice40Timing::pair(t.spram_clk_to_out),
-            "SB_MAC16" => {
-                if in_port == "CLK" {
-                    Ice40Timing::pair(t.mac16_clk_to_o)
-                } else {
-                    Ice40Timing::pair(t.mac16_comb)
-                }
-            }
-            "ICESTORM_PLL" => Ice40Timing::pair(t.pll_clk_out),
-            "SB_HFOSC" | "SB_LFOSC" => Ice40Timing::pair(t.osc_out),
-            _ => DelayPair::uniform(400),
-        }
+        self.arc_delay(cell_kind, in_port, out_port)
+            .unwrap_or_else(|guess| guess)
+    }
+    fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
+        self.arc_delay(cell_kind, in_port, out_port).ok()
     }
 
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
