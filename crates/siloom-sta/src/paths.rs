@@ -1,6 +1,6 @@
 //! Detailed timing paths, hold-time metrics, and HDL provenance resolution.
 
-use crate::{SinkPinKey, TimingReport};
+use crate::{EndpointKey, TimingReport};
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, NetId, Netlist, SpanId};
 use std::collections::BTreeMap;
@@ -69,7 +69,7 @@ pub struct TimingDetails {
     /// Total negative hold slack across constrained endpoints (ps; `<= 0`).
     pub hold_tns_ps: i64,
     /// Worst hold slack (ps) at each constrained capture sink pin.
-    pub sink_hold_slack_ps: BTreeMap<SinkPinKey, i32>,
+    pub sink_hold_slack_ps: BTreeMap<EndpointKey, i32>,
     /// Worst setup paths (sorted worst-slack first, up to `max_paths`).
     pub setup_paths: Vec<TimingPath>,
     /// Worst hold paths (sorted worst-slack first, up to `max_paths`).

@@ -13,8 +13,8 @@ use crate::paths::{CheckKind, TimingDetails};
 use crate::reconstruct::build_worst_paths;
 use crate::sdc::{ExceptionKind, SdcConstraints};
 use crate::{
-    ClockDomainTiming, DEFAULT_HOLD_TIME_PS, SinkPinKey, StaEngine, StaError, SymPinKey,
-    TimingReport,
+    ClockDomainTiming, DEFAULT_HOLD_TIME_PS, EndpointKey, SinkPinKey, StaEngine, StaError,
+    SymPinKey, TimingReport,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
@@ -385,7 +385,7 @@ struct CaptureEval {
     clock_domains: BTreeMap<String, ClockDomainTiming>,
     hold_wns_ps: i32,
     hold_tns_ps: i64,
-    sink_hold_slack_ps: BTreeMap<SinkPinKey, i32>,
+    sink_hold_slack_ps: BTreeMap<EndpointKey, i32>,
     unconstrained: usize,
     setup_candidates: Vec<PathCandidate>,
     hold_candidates: Vec<PathCandidate>,
@@ -1047,7 +1047,7 @@ impl StaEngine {
         let mut worst_hold_slack: Option<i64> = None;
         let mut unconstrained = 0usize;
 
-        let mut ep_hold_slack_i64: BTreeMap<SinkPinKey, i64> = BTreeMap::new();
+        let mut ep_hold_slack_i64: BTreeMap<EndpointKey, i64> = BTreeMap::new();
         let mut setup_candidates: Vec<PathCandidate> = Vec::new();
         let mut hold_candidates: Vec<PathCandidate> = Vec::new();
         struct DomainAcc {
@@ -1345,7 +1345,7 @@ impl StaEngine {
         } else {
             0
         };
-        let sink_hold_slack_ps: BTreeMap<SinkPinKey, i32> = if need_details {
+        let sink_hold_slack_ps: BTreeMap<EndpointKey, i32> = if need_details {
             ep_hold_slack_i64
                 .into_iter()
                 .map(|(k, s)| (k, clamp_i64_to_i32(s)))
@@ -1640,9 +1640,8 @@ impl StaEngine {
                 crit = crit.max(compute_crit_for(same_slack, same_floor));
             }
             sink_crit_sym.insert(skey, crit);
-            let str_key = (skey.0, netlist.interner.resolve(skey.1).to_owned());
-            sink_criticality.insert(str_key.clone(), crit);
-            sink_slack_ps.insert(str_key, clamp_i64_to_i32(slack));
+            sink_criticality.insert(skey, crit);
+            sink_slack_ps.insert(skey, clamp_i64_to_i32(slack));
         }
 
         let mut net_criticality: BTreeMap<NetId, u32> = BTreeMap::new();

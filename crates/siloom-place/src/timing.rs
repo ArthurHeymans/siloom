@@ -5,12 +5,12 @@
 //! physical placement without cloning `BTreeMap`s or calling full routed STA.
 
 use crate::PhysState;
-use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
+use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal, SymId};
 use siloom_physdb::{Arch, DelayTable, TileCoord};
 use std::collections::{BTreeMap, VecDeque};
 
 type CritEdge = (CellId, CellId, u32);
-type SinkCritMap = BTreeMap<(CellId, String), u32>;
+type SinkCritMap = BTreeMap<PinKey, u32>;
 
 struct CombFanin {
     in_net: NetId,
@@ -21,7 +21,7 @@ struct CombFanin {
 
 struct NetSink {
     cell: CellId,
-    port: String,
+    port: SymId,
     is_reg_ep: bool,
     setup_ps: i32,
     period_ps: Option<i32>,
@@ -30,7 +30,7 @@ struct NetSink {
 
 struct CombSink {
     cell: CellId,
-    port: String,
+    port: SymId,
     out_net: NetId,
     cell_arc_ps: i32,
     dedicated: bool,
@@ -166,7 +166,7 @@ impl PlacementTiming {
                             });
                             net_comb_sinks[in_nid.0 as usize].push(CombSink {
                                 cell: dcell.id,
-                                port: in_port.to_owned(),
+                                port: p.port,
                                 out_net: net.id,
                                 cell_arc_ps: cd,
                                 dedicated,
@@ -212,7 +212,7 @@ impl PlacementTiming {
                 }
                 net_sinks[ni].push(NetSink {
                     cell: u.cell,
-                    port: uport.to_owned(),
+                    port: u.port,
                     is_reg_ep,
                     setup_ps: setup,
                     period_ps: period,
@@ -474,7 +474,7 @@ impl PlacementTiming {
         want_sinks: bool,
     ) -> (
         BTreeMap<NetId, u32>,
-        BTreeMap<(CellId, String), u32>,
+        SinkCritMap,
         Vec<(CellId, CellId, u32)>,
         TimingSnapshot,
     ) {
@@ -600,7 +600,7 @@ impl PlacementTiming {
                         let crit = slack_to_crit(s_slack);
                         if crit > 0 {
                             sink_out
-                                .entry((s.cell, s.port.clone()))
+                                .entry((s.cell, s.port))
                                 .and_modify(|c: &mut u32| *c = (*c).max(crit))
                                 .or_insert(crit);
                             if !s.dedicated
@@ -621,7 +621,7 @@ impl PlacementTiming {
                         let crit = slack_to_crit(s_slack);
                         if crit > 0 {
                             sink_out
-                                .entry((cs.cell, cs.port.clone()))
+                                .entry((cs.cell, cs.port))
                                 .and_modify(|c: &mut u32| *c = (*c).max(crit))
                                 .or_insert(crit);
                             if !cs.dedicated

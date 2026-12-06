@@ -120,9 +120,11 @@ fn fixture(kind: &str, n: usize, init: u16, tied_path: bool) -> Fixture {
         pr.cell_to_bel.insert(tied, BelId(1));
     }
     let mut packed = PackedDesign::from_netlist(nl);
-    packed.pin_map.insert((lut, "I1".into()), "ALT_I1".into());
+    let i1 = packed.netlist.pin_key(lut, "I1").unwrap();
+    packed.pin_map.insert(i1, "ALT_I1".into());
     if kind == "CUSTOM_LUT4" {
-        packed.pin_map.insert((lut, "O".into()), "F".into());
+        let o = packed.netlist.pin_key(lut, "O").unwrap();
+        packed.pin_map.insert(o, "F".into());
     }
     let sdc = SdcConstraints::parse_subset("create_clock -period 0.6 clk").unwrap();
     Fixture {
@@ -646,12 +648,54 @@ fn apply_chosen_pin_moves_preserves_truth_table_across_full_4pin_cycle() {
 
     let mut packed = siloom_physdb::PackedDesign::from_netlist(nl);
     let mut moves = std::collections::BTreeMap::new();
-    moves.insert((cid, "I0".to_owned()), "I1".to_owned());
-    moves.insert((cid, "I1".to_owned()), "I2".to_owned());
-    moves.insert((cid, "I2".to_owned()), "I3".to_owned());
-    moves.insert((cid, "I3".to_owned()), "I0".to_owned());
+    for (old, new) in [("I0", "I1"), ("I1", "I2"), ("I2", "I3"), ("I3", "I0")] {
+        let key = packed.netlist.pin_key(cid, old).unwrap();
+        moves.insert(key, new.to_owned());
+    }
 
     let applied = PhysicalPinSwapper::default().apply_chosen_pin_moves(&mut packed, &moves);
     assert_eq!(applied, 4);
     assert_eq!(compare(&orig, &packed.netlist), EquivalenceResult::Verified);
+}
+
+/// A pin move can make an SDC pin selector match nothing. STA reports that
+/// (correctly) as `UnmatchedConstraint`; refinement must treat it as an
+/// ordinary candidate rejection, not as an internal error.
+#[test]
+fn pin_move_that_breaks_an_sdc_pin_selector_is_a_candidate_rejection() {
+    let (mut nl, x) = input_design(3);
+    let lut = nl.add_cell("u0", "LUT4");
+    nl.cells[lut]
+        .params
+        .insert("INIT".into(), "0110100110010110".into());
+    for (i, &net) in x.iter().enumerate() {
+        nl.connect(lut, &format!("I{i}"), PortDir::Input, net)
+            .unwrap();
+    }
+    let y = nl.add_net("y");
+    nl.connect(lut, "F", PortDir::Output, y).unwrap();
+    add_top_port(&mut nl, "y", PortDir::Output, &[y]);
+
+    let db = ChipDb::mock_grid(4, 4);
+    let arch = siloom_physdb::MockArch;
+    let pr = PlacedRouted::default();
+    let sdc = SdcConstraints::parse_subset("set_false_path -to [get_pins u0/I0]").unwrap();
+    let mut packed = PackedDesign::from_netlist(nl);
+    StaEngine::default()
+        .full_analyze(&db, &arch, &packed, &pr, &sdc)
+        .expect("selector matches before the move");
+
+    let mut moves = std::collections::BTreeMap::new();
+    moves.insert(packed.netlist.pin_key(lut, "I0").unwrap(), "I3".to_owned());
+    assert_eq!(
+        PhysicalPinSwapper::default().apply_chosen_pin_moves(&mut packed, &moves),
+        1
+    );
+    let err = StaEngine::default()
+        .full_analyze(&db, &arch, &packed, &pr, &sdc)
+        .expect_err("`u0/I0` no longer exists after the move");
+    assert!(
+        crate::sta_rejects_candidate(&err),
+        "candidate-specific SDC failure classified as a bug: {err}"
+    );
 }

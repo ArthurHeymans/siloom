@@ -1,5 +1,5 @@
 use super::*;
-use siloom_ir::{Netlist, PortDir};
+use siloom_ir::{CellId, Netlist, PortDir};
 use siloom_physdb::{BelId, ChipDb, MockArch, archcheck};
 
 #[test]
@@ -386,8 +386,7 @@ fn criticality_routing_is_bit_exact_across_1_and_4_threads() {
     let mut sink_crit: BTreeMap<SinkCritKey, u32> = BTreeMap::new();
     for (i, net) in packed.netlist.nets.iter().enumerate() {
         for (j, u) in net.users.iter().enumerate() {
-            let port = packed.netlist.interner.resolve(u.port).to_owned();
-            sink_crit.insert((u.cell, port), [0, 1000, 400, 999, 50][(i + 3 * j) % 5]);
+            sink_crit.insert((u.cell, u.port), [0, 1000, 400, 999, 50][(i + 3 * j) % 5]);
         }
     }
     let mut serial = pr0.clone();
@@ -551,19 +550,28 @@ fn critical_sink_branches_near_driver_instead_of_tapping_far_branch() {
         .unwrap();
     assert_eq!(s2_src(&plain), b3);
     for threads in [1, 4] {
-        let slack_rich = BTreeMap::from([((cf, "I0".into()), 1000), ((cs, "I0".into()), 0)]);
+        let slack_rich = BTreeMap::from([
+            (packed.netlist.pin_key(cf, "I0").unwrap(), 1000),
+            (packed.netlist.pin_key(cs, "I0").unwrap(), 0),
+        ]);
         let pr = route(&slack_rich, threads);
         assert_eq!(s2_src(&pr), b3);
         assert_eq!(pr.net_pips[&net].len(), 6);
 
         // A fully critical s2 (tied with `far`, so routed second) branches at the driver.
-        let critical = BTreeMap::from([((cf, "I0".into()), 1000), ((cs, "I0".into()), 1000)]);
+        let critical = BTreeMap::from([
+            (packed.netlist.pin_key(cf, "I0").unwrap(), 1000),
+            (packed.netlist.pin_key(cs, "I0").unwrap(), 1000),
+        ]);
         let pr = route(&critical, threads);
         assert_eq!(s2_src(&pr), x);
         assert_eq!(pr.net_pips[&net].len(), 7);
 
         // A more critical s2 routes first and also takes the direct path.
-        let first = BTreeMap::from([((cf, "I0".into()), 10), ((cs, "I0".into()), 900)]);
+        let first = BTreeMap::from([
+            (packed.netlist.pin_key(cf, "I0").unwrap(), 10),
+            (packed.netlist.pin_key(cs, "I0").unwrap(), 900),
+        ]);
         assert_eq!(s2_src(&route(&first, threads)), x);
     }
 }
@@ -1086,10 +1094,8 @@ fn multi_target_free_pin_astar_avoids_detour_and_reports_move() {
     let packed = PackedDesign::from_netlist(nl);
 
     let mut free_pins = FreePinAlts::new();
-    free_pins.insert(
-        (c_sink, "I3".into()),
-        vec![("I3".into(), i3, 0), ("I2".into(), i2, 90)],
-    );
+    let i3_key = packed.netlist.pin_key(c_sink, "I3").unwrap();
+    free_pins.insert(i3_key, vec![("I3".into(), i3, 0), ("I2".into(), i2, 90)]);
 
     let mut ctx = RouterCtx::new(&db, &MockArch, 1);
     ctx.route_with_sink_criticality_and_free_pins(
@@ -1105,10 +1111,7 @@ fn multi_target_free_pin_astar_avoids_detour_and_reports_move() {
     )
     .unwrap();
     let moves = ctx.take_pin_moves();
-    assert_eq!(
-        moves.get(&(c_sink, "I3".into())).map(String::as_str),
-        Some("I2")
-    );
+    assert_eq!(moves.get(&i3_key).map(String::as_str), Some("I2"));
     assert!(pr.net_pips[&net].iter().any(|&p| db.pip_dst(p) == Some(i2)));
 }
 
