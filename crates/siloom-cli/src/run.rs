@@ -1,8 +1,9 @@
 //! Steps shared by the `ice40` and `gowin` flows: design loading, place and
 //! route with optional physical remapping, emission, and the summary line.
 
+use crate::CliResult;
 use crate::args::{OptArgs, SourceArgs};
-use siloom_flow::{FlowResult, OptFlags, PnrOutcome, maybe_phys_remap, place_route_and_refine};
+use siloom_flow::{OptFlags, PnrOutcome, maybe_phys_remap, place_route_and_refine};
 use siloom_frontend::FrontendOptions;
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
@@ -38,7 +39,7 @@ pub(crate) fn load_design(
     src: &SourceArgs,
     opt: &OptArgs,
     frontend: FrontendOptions,
-) -> FlowResult<Netlist> {
+) -> CliResult<Netlist> {
     load_design_with_protected(src, opt, frontend, &[])
 }
 
@@ -47,7 +48,7 @@ pub(crate) fn load_design_with_protected(
     opt: &OptArgs,
     frontend: FrontendOptions,
     protected_instances: &[String],
-) -> FlowResult<Netlist> {
+) -> CliResult<Netlist> {
     let lib = frontend.lib.clone();
     let raw = match &src.json {
         Some(path) => Netlist::from_yosys_json(&fs::read_to_string(path)?, None)?,
@@ -74,7 +75,7 @@ pub(crate) fn load_design_with_protected(
 }
 
 /// Parse `--sdc`, or use empty constraints.
-pub(crate) fn load_sdc(path: Option<&str>) -> FlowResult<SdcConstraints> {
+pub(crate) fn load_sdc(path: Option<&str>) -> CliResult<SdcConstraints> {
     Ok(match path {
         Some(p) => SdcConstraints::parse_subset(&fs::read_to_string(p)?)?,
         None => SdcConstraints::default(),
@@ -108,7 +109,7 @@ pub(crate) fn implement(
     sdc: &SdcConstraints,
     opt: &OptArgs,
     output: &str,
-) -> FlowResult<Implemented> {
+) -> CliResult<Implemented> {
     let t_pnr = Instant::now();
     let Target {
         view,

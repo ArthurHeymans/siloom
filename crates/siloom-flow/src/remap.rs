@@ -2,7 +2,8 @@
 
 use crate::physopt::PhysicalLutRemapper;
 use crate::{
-    Effort, FlowResult, OptFlags, PnrOutcome, place_route_and_refine, td_candidate_better,
+    Effort, FlowError, FlowResult, OptFlags, PnrOutcome, VerificationFailure,
+    place_route_and_refine, td_candidate_better,
 };
 use siloom_ir::Netlist;
 use siloom_pack::Packer;
@@ -79,7 +80,10 @@ pub fn maybe_phys_remap(
                 return Ok(false);
             }
             EquivalenceResult::Counterexample(details) => {
-                return Err(format!("physical LUT remapping changed behavior: {details}").into());
+                return Err(FlowError::Verification {
+                    stage: "physical LUT remapping",
+                    verdict: VerificationFailure::Counterexample(details),
+                });
             }
         }
     }

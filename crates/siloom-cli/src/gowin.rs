@@ -1,5 +1,6 @@
 //! `siloom gowin`: Gowin flow emitting `gowin_pack`-compatible PNR JSON.
 
+use crate::CliResult;
 use crate::args::{OptArgs, RunArgs, SourceArgs};
 use crate::preflight::{Constraints, check_board};
 use crate::run::{self, ArchiveUse, Target};
@@ -10,7 +11,6 @@ use siloom_arch_gowin::{
 };
 use siloom_archive::fnv1a_bytes;
 use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver};
-use siloom_flow::FlowResult;
 use siloom_physdb::DeviceView;
 use siloom_verify::verify_gowin_pnr_json;
 use std::fs;
@@ -81,7 +81,7 @@ impl LoadedDevice {
 
 impl GowinArgs {
     /// Family code: `--family`, else the Apycula DB file name, else `GW1N-9C`.
-    fn family_code(&self) -> FlowResult<String> {
+    fn family_code(&self) -> CliResult<String> {
         let inferred = Path::new(&self.db)
             .file_name()
             .and_then(|s| s.to_str())
@@ -98,11 +98,11 @@ impl GowinArgs {
     }
 
     /// Load the device from `--db`, going through the `--archive` cache if given.
-    fn load_device(&self) -> FlowResult<(LoadedDevice, ArchiveUse)> {
+    fn load_device(&self) -> CliResult<(LoadedDevice, ArchiveUse)> {
         let is_apycula = self.db.ends_with(APYCULA_SUFFIX);
         let family = self.family_code()?;
         let raw = fs::read(&self.db)?;
-        let parse = || -> FlowResult<GowinDevice> {
+        let parse = || -> CliResult<GowinDevice> {
             Ok(if is_apycula {
                 GowinDevice::from_apycula_msgpack_xz(&raw, &family, &self.part, None)?
             } else {
@@ -128,7 +128,7 @@ impl GowinArgs {
     }
 }
 
-pub(crate) fn run(args: GowinArgs) -> FlowResult<()> {
+pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     args.source.validate()?;
     if let Some(board) = &args.run.board {
         check_board(board, &args.cst, Constraints::Cst, false)?;

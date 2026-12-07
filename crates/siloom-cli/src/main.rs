@@ -15,7 +15,9 @@ mod run;
 mod verify;
 
 use clap::{Parser, Subcommand};
-use siloom_flow::FlowResult;
+
+/// Result of a CLI subcommand: any stage, I/O, or parse error, reported by `main`.
+pub(crate) type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,13 +43,24 @@ enum Command {
     Verify(verify::VerifyArgs),
 }
 
-fn main() -> FlowResult<()> {
-    match Cli::parse().command {
+fn run(command: Command) -> CliResult<()> {
+    match command {
         Command::Mock => mock::run(),
         Command::Ice40(args) => ice40::run(args),
         Command::Gowin(args) => gowin::run(args),
         Command::Preflight(args) => preflight::run(args),
         Command::Verify(args) => verify::run(args),
+    }
+}
+
+/// Report errors with their `Display` text (not `Debug`) and exit with 1.
+fn main() -> std::process::ExitCode {
+    match run(Cli::parse().command) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 
