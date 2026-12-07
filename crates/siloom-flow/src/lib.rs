@@ -51,6 +51,10 @@ pub enum FlowError {
         fresh_seeds: u64,
         last: Box<FlowError>,
     },
+    /// A stage reported success but its result failed an independent check
+    /// (`archcheck` or STA). Always a bug, never a QoR rejection.
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 /// Why a verified logic transformation was rejected.
@@ -366,7 +370,29 @@ pub struct PnrOutcome {
     pub td_passes: usize,
     pub timings: StageTimings,
     pub route_stats: RouteStats,
+    /// Informational messages about rejected or skipped refinement steps.
     pub diagnostics: Vec<String>,
+    /// Bugs caught by an independent check during refinement: a stage
+    /// reported success but its result failed `archcheck` or STA. The
+    /// offending candidate was discarded, so the outcome is still legal, but
+    /// any entry here is a defect in the router, placer, or timing engine and
+    /// should be reported. Empty on a healthy run.
+    pub internal_errors: Vec<String>,
+}
+
+/// Whether an STA failure on an otherwise legal candidate is a property of
+/// that candidate rather than a bug.
+///
+/// The incumbent design was analyzed with the same SDC, so a constraint that
+/// no longer resolves was broken by the candidate itself. A move of a
+/// connection to a different LUT pin can leave a `get_pins u_lut/I0` selector
+/// matching nothing (`UnmatchedConstraint`), or make two clocks resolve to the
+/// same net (`InvalidClock`). Such candidates are rejected, not reported.
+pub(crate) fn sta_rejects_candidate(err: &siloom_sta::StaError) -> bool {
+    matches!(
+        err,
+        siloom_sta::StaError::UnmatchedConstraint(_) | siloom_sta::StaError::InvalidClock(_)
+    )
 }
 
 /// Primary setup WNS for optimization: uses `fixable_wns_ps` when clock domains
