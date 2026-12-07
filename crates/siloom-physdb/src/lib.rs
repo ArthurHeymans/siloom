@@ -506,7 +506,26 @@ pub trait Arch: Send + Sync {
     ) -> Vec<(&'static str, &'static str, u64, u64)> {
         Vec::new()
     }
+    /// Delay of the timing arc `in_port -> out_port` through a `cell_kind`
+    /// cell (for sequential cells, `CLK -> output` is the clock-to-out arc).
+    ///
+    /// Implementations may fall back to an estimate for arcs their model does
+    /// not list; [`Arch::timing_arc`] reports those gaps.
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair;
+
+    /// Like [`Arch::cell_delay`], but `None` for an arc the timing model does
+    /// not list instead of a fallback delay.
+    ///
+    /// `Some` means the arc is listed explicitly, not that it is
+    /// characterized: listed values may be estimates, and some cell kinds list
+    /// every arc with one delay. `None` catches what nobody listed: unknown
+    /// cell kinds and unexpected pins. Architectures should implement this
+    /// and derive `cell_delay` from it, so tests can fail closed on unlisted
+    /// arcs (see `siloom_testkit::arch::StrictTimingArch`). The default lists
+    /// every arc.
+    fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
+        Some(self.cell_delay(cell_kind, in_port, out_port))
+    }
     /// Setup time required at capture pin `port` of `cell_kind` (default 0 ps).
     fn setup_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {
         DelayPs(0)

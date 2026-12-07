@@ -4,10 +4,14 @@ use crate::device::GowinDb;
 use crate::legality::{
     check_gowin_move_legality, check_gowin_placement_legality, is_registered_dsp,
 };
-use crate::timing::GowinTiming;
+use crate::timing::{EST_DSP, EST_IO_BUF, EST_IOLOGIC, EST_RAM16_CLK_Q, GowinTiming};
 use siloom_ir::{CellId, Netlist};
 use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileBelIndex};
 use std::collections::BTreeMap;
+
+/// Estimate [`Arch::cell_delay`] uses for a cell kind the Gowin timing model
+/// does not list ([`Arch::timing_arc`] returns `None`).
+const UNMODELED_KIND_DELAY: DelayPair = DelayPair::uniform(350);
 
 /// Whether `kind` is one of Gowin's flip-flop primitives, which are exactly
 /// the generic flip-flops of [`siloom_synth::generic::GenericDff`].
@@ -124,6 +128,62 @@ pub struct GowinArch {
 }
 
 impl GowinArch {
+    /// Timing arc delay: `Ok` when the arc is listed (possibly as an estimate),
+    /// otherwise `Err` with the fallback [`Arch::cell_delay`] has always used.
+    fn arc_delay(
+        &self,
+        cell_kind: &str,
+        in_port: &str,
+        out_port: &str,
+    ) -> Result<DelayPair, DelayPair> {
+        let t = &self.timing;
+        let p = GowinTiming::pair;
+        Ok(match cell_kind {
+            "LUT1" | "LUT2" | "LUT3" | "LUT4" => match in_port {
+                "I0" => p(t.lut_i[0]),
+                "I1" => p(t.lut_i[1]),
+                "I2" => p(t.lut_i[2]),
+                "I3" => p(t.lut_i[3]),
+                _ => return Err(p(t.lut_i[0])),
+            },
+            "ALU" => match (in_port, out_port) {
+                ("CIN", "COUT") => p(t.alu_cin_cout),
+                ("CIN", "SUM") => p(t.alu_cin_sum),
+                ("I0", "COUT") => p(t.alu_i_cout[0]),
+                ("I1", "COUT") => p(t.alu_i_cout[1]),
+                ("I3", "COUT") => p(t.alu_i_cout[2]),
+                ("I0", "SUM") => p(t.alu_i_sum[0]),
+                ("I1", "SUM") => p(t.alu_i_sum[1]),
+                ("I3", "SUM") => p(t.alu_i_sum[2]),
+                // Apycula has no `I2` ALU arc, but the packer connects `I2`;
+                // until it is characterized it uses the `I1 -> SUM` delay.
+                ("I2", "COUT" | "SUM") => p(t.alu_i_sum[1]),
+                _ => return Err(p(t.alu_i_sum[1])),
+            },
+            "VCC" | "GND" => DelayPair::uniform(0),
+            k if gowin_mux_level(k).is_some() && in_port == "S0" => p(t.mux_sel),
+            k if gowin_mux_level(k).is_some() => p(t.mux_in),
+            k if is_gowin_dff(k) => p(t.dff_clk_q),
+            "IBUF" | "OBUF" | "IOBUF" | "TBUF" => p(EST_IO_BUF),
+            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" => p(t.bram_clk_q),
+            "RAM16SDP4" => match in_port {
+                "CLK" => p(EST_RAM16_CLK_Q),
+                p_ if p_.starts_with("RAD0") => p(t.lut_i[0]),
+                p_ if p_.starts_with("RAD1") => p(t.lut_i[1]),
+                p_ if p_.starts_with("RAD2") => p(t.lut_i[2]),
+                p_ if p_.starts_with("RAD3") => p(t.lut_i[3]),
+                _ => return Err(p(t.lut_i[0])),
+            },
+            k if is_gowin_dsp(k) => p(EST_DSP),
+            "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "DHCEN" | "PINCFG" | "GSR" | "BUFG" => {
+                DelayPair::uniform(0)
+            }
+            k if is_gowin_iologic(k) => p(EST_IOLOGIC),
+            k if is_gowin_osc(k) => DelayPair::uniform(0),
+            _ => return Err(UNMODELED_KIND_DELAY),
+        })
+    }
+
     /// Construct a `GowinArch` loaded with the device's speed-grade timing table.
     pub fn from_device(db: &dyn GowinDb) -> Self {
         Self {
@@ -415,62 +475,11 @@ impl Arch for GowinArch {
         }
     }
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-        let t = &self.timing;
-        match cell_kind {
-            "LUT1" | "LUT2" | "LUT3" | "LUT4" => match in_port {
-                "I0" => GowinTiming::pair(t.lut_i[0]),
-                "I1" => GowinTiming::pair(t.lut_i[1]),
-                "I2" => GowinTiming::pair(t.lut_i[2]),
-                "I3" => GowinTiming::pair(t.lut_i[3]),
-                _ => GowinTiming::pair(t.lut_i[0]),
-            },
-            "ALU" => match (in_port, out_port) {
-                ("CIN", "COUT") => GowinTiming::pair(t.alu_cin_cout),
-                ("CIN", "SUM") => GowinTiming::pair(t.alu_cin_sum),
-                ("I0", "COUT") => GowinTiming::pair(t.alu_i_cout[0]),
-                ("I1", "COUT") => GowinTiming::pair(t.alu_i_cout[1]),
-                ("I3", "COUT") => GowinTiming::pair(t.alu_i_cout[2]),
-                ("I0", "SUM") => GowinTiming::pair(t.alu_i_sum[0]),
-                ("I1", "SUM") => GowinTiming::pair(t.alu_i_sum[1]),
-                ("I3", "SUM") => GowinTiming::pair(t.alu_i_sum[2]),
-                _ => GowinTiming::pair(t.alu_i_sum[1]),
-            },
-            "VCC" | "GND" => DelayPair::uniform(0),
-            k if gowin_mux_level(k).is_some() && in_port == "S0" => GowinTiming::pair(t.mux_sel),
-            k if gowin_mux_level(k).is_some() => GowinTiming::pair(t.mux_in),
-            k if is_gowin_dff(k) => GowinTiming::pair(t.dff_clk_q),
-            "IBUF" | "OBUF" | "IOBUF" | "TBUF" => DelayPair {
-                min: DelayPs(700),
-                max: DelayPs(1000),
-            },
-            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" => {
-                GowinTiming::pair(t.bram_clk_q)
-            }
-            "RAM16SDP4" => match in_port {
-                "CLK" => DelayPair {
-                    min: DelayPs(450),
-                    max: DelayPs(700),
-                },
-                p if p.starts_with("RAD0") => GowinTiming::pair(t.lut_i[0]),
-                p if p.starts_with("RAD1") => GowinTiming::pair(t.lut_i[1]),
-                p if p.starts_with("RAD2") => GowinTiming::pair(t.lut_i[2]),
-                p if p.starts_with("RAD3") => GowinTiming::pair(t.lut_i[3]),
-                _ => GowinTiming::pair(t.lut_i[0]),
-            },
-            k if is_gowin_dsp(k) => DelayPair {
-                min: DelayPs(1200),
-                max: DelayPs(1800),
-            },
-            "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "DHCEN" | "PINCFG" | "GSR" | "BUFG" => {
-                DelayPair::uniform(0)
-            }
-            k if is_gowin_iologic(k) => DelayPair {
-                min: DelayPs(300),
-                max: DelayPs(500),
-            },
-            k if is_gowin_osc(k) => DelayPair::uniform(0),
-            _ => DelayPair::uniform(350),
-        }
+        self.arc_delay(cell_kind, in_port, out_port)
+            .unwrap_or_else(|guess| guess)
+    }
+    fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
+        self.arc_delay(cell_kind, in_port, out_port).ok()
     }
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
         match (bel_kind, cell_kind) {

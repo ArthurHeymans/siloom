@@ -243,7 +243,7 @@ IOB_1.PINTYPE_5 B0[11]
     let sdc = siloom_sta::SdcConstraints::default();
     siloom_flow::conformance::assert_arch_conformance(
         &dev,
-        &arch,
+        &siloom_testkit::arch::StrictTimingArch::new(&arch),
         &packer,
         &emitter,
         &nl,
@@ -1262,4 +1262,32 @@ CarryInSet B1[10]
             assert_eq!(got, expected, "wrong folded LUT bit for I1={i1} I2={i2}");
         }
     }
+}
+
+/// Timing analysis and the placer query every connected input against each
+/// output, including arcs with no physical path. Those queries must stay
+/// listed so strict (fail-closed) test flows don't panic on valid designs.
+#[test]
+fn strict_timing_lists_arcs_queried_for_valid_lc_and_io_cells() {
+    use siloom_testkit::arch::StrictTimingArch;
+    let arch = Ice40Arch::new(Ice40SpeedGrade::Up5k);
+    let strict = StrictTimingArch::new(&arch);
+    for (kind, in_port, out_port) in [
+        // Fused carry LUT with a live `I0` and no DFF.
+        ("ICESTORM_LC", "I0", "COUT"),
+        ("ICESTORM_LC", "CIN", "LO"),
+        ("ICESTORM_LC", "CIN", "O"),
+        // Registered / latched SB_IO controls against the pad.
+        ("SB_IO", "OUTPUT_CLK", "PACKAGE_PIN"),
+        ("SB_IO", "INPUT_CLK", "PACKAGE_PIN"),
+        ("SB_IO", "CLOCK_ENABLE", "PACKAGE_PIN"),
+        ("SB_IO", "LATCH_INPUT_VALUE", "PACKAGE_PIN"),
+    ] {
+        assert_eq!(
+            strict.cell_delay(kind, in_port, out_port),
+            arch.cell_delay(kind, in_port, out_port),
+            "{kind} {in_port} -> {out_port}"
+        );
+    }
+    assert!(arch.timing_arc("SB_WARMBOOT", "BOOT", "S0").is_none());
 }

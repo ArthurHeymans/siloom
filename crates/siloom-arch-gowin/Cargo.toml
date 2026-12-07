@@ -21,6 +21,7 @@ rmpv.workspace = true
 
 [dev-dependencies]
 siloom-flow = { workspace = true, features = ["conformance"] }
+siloom-testkit.workspace = true
 siloom-frontend.workspace = true
 siloom-place.workspace = true
 siloom-route.workspace = true
