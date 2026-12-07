@@ -755,6 +755,17 @@ fn ashenhurst_decompose_2lut(
     None
 }
 
+fn is_mux5_data_net(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>, net: NetId) -> bool {
+    nl.nets[net].users.iter().any(|u| {
+        if dead.contains(&u.cell) || !matches!(nl.interner.resolve(u.port), "I0" | "I1") {
+            return false;
+        }
+        let k = nl.interner.resolve(nl.cells[u.cell].kind);
+        lib.mux5_kind == Some(k)
+            || matches!(k, "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8")
+    })
+}
+
 /// Collapse 2-LUT pairs, perform exact local 1/2-divisor resubstitution,
 /// re-decompose 3-LUT MFFCs into 2 LUTs via Ashenhurst-Curtis decomposition,
 /// and merge exact duplicate LUTs. Returns total LUTs eliminated.
@@ -777,7 +788,10 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             let Ok(Some((spec_idx, gate))) = parse_lut(nl, &nl.cells[cid], lib) else {
                 continue;
             };
-            if top_nets.contains(&gate.output) || has_inout_user(nl, &dead, gate.output) {
+            if top_nets.contains(&gate.output)
+                || has_inout_user(nl, &dead, gate.output)
+                || is_mux5_data_net(nl, lib, &dead, gate.output)
+            {
                 continue;
             }
             let family = lib.luts[spec_idx].family;

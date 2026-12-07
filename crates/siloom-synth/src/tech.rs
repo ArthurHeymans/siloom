@@ -90,6 +90,15 @@ pub struct TechLibrary {
     pub boundary_output_arrivals_ps: Vec<(&'static str, i32)>,
     /// Optional carry-chain timing descriptor for pre-PnR arrival propagation.
     pub carry_chain_timing: Option<CarryChainTiming>,
+    /// Optional hard 5-input wide-mux primitive kind (e.g. `"MUX2_LUT5"` on Gowin)
+    /// driven by two 4-LUTs (`I0`, `I1`) and a select pin (`S0`) with output `O`.
+    /// Recognized by `lut_pack` and `mapper` to protect existing hard-mux leaves
+    /// even when `mux5_enabled` is `false`.
+    pub mux5_kind: Option<&'static str>,
+    /// Whether `AigLutMapper` should actively enumerate K=5 cuts and emit
+    /// `mux5_kind` cells. Separated from `mux5_kind` so Pass 1 can map to K=4
+    /// while still protecting pre-existing hard-mux leaves.
+    pub mux5_enabled: bool,
 }
 
 impl Default for TechLibrary {
@@ -201,6 +210,8 @@ impl TechLibrary {
             lut_delay_ps: 600,
             boundary_output_arrivals_ps: Vec::new(),
             carry_chain_timing: None,
+            mux5_kind: None,
+            mux5_enabled: false,
         }
     }
 

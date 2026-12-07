@@ -14,7 +14,7 @@ use siloom_physdb::{PackedDesign, PlacedRouted};
 use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass, TechLibrary,
+    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, TechLibrary,
     factor_dff_controls, optimize_dffs_with_protected, pack_luts, simplify_dff_d_dont_cares,
     verify_dff_factoring,
 };
@@ -213,26 +213,41 @@ impl OptFlags {
                 }
             }
         };
+        let protected_set: std::collections::BTreeSet<&str> =
+            protected_instances.iter().map(String::as_str).collect();
         let original = self.verify.then(|| netlist.clone());
-        let run_map = |nl: &mut Netlist| -> FlowResult<()> {
-            let arrivals = estimate_boundary_arrivals_ps(nl, lib);
-            if arrivals.is_empty() {
-                AigLutMapper::with_library(lib.clone()).run(nl)?;
+        let run_map = |nl: &mut Netlist, map_lib: &TechLibrary| -> FlowResult<()> {
+            let arrivals = estimate_boundary_arrivals_ps(nl, map_lib);
+            let mask: Option<Vec<bool>> = (!protected_set.is_empty()).then(|| {
+                nl.cells
+                    .iter()
+                    .map(|c| !protected_set.contains(c.hier_name.as_str()))
+                    .collect()
+            });
+            let mapper = AigLutMapper::with_library(map_lib.clone());
+            let delay = if arrivals.is_empty() {
+                1
             } else {
-                AigLutMapper::with_library(lib.clone()).map_with_arrivals(
-                    nl,
-                    &arrivals,
-                    lib.lut_delay_ps,
-                )?;
+                map_lib.lut_delay_ps
+            };
+            if let Some(mapped) =
+                mapper.map_with_arrivals_masked(nl, &arrivals, delay, mask.as_deref())?
+            {
+                *nl = mapped;
             }
-            let _ = pack_luts(nl, lib);
+            let _ = pack_luts(nl, map_lib);
             Ok(())
         };
         if !self.verify {
             let _ = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
             let _ = simplify_dff_d_dont_cares(&mut netlist, lib);
         }
-        run_map(&mut netlist)?;
+        // Keep Pass 1 in pure K=4 LUTs so DFF control factoring, care-set
+        // simplification, and Pass 2 AIG optimization see an unfragmented graph,
+        // while keeping `mux5_kind` intact so `pack_luts` protects pre-existing mux leaves.
+        let mut k4_lib = lib.clone();
+        k4_lib.mux5_enabled = false;
+        run_map(&mut netlist, &k4_lib)?;
         let mut verified = false;
         if let Some(original) = original {
             verify_comb(&original, &netlist)?;
@@ -247,14 +262,16 @@ impl OptFlags {
         } else {
             0
         };
-        if factored > 0 || seq_after > 0 {
-            if let Some(pre_factor) = pre_factor {
+        if factored > 0 || seq_after > 0 || (lib.mux5_enabled && lib.mux5_kind.is_some()) {
+            if factored > 0
+                && let Some(pre_factor) = pre_factor
+            {
                 verify_dff_factoring(&pre_factor, &netlist, lib)
                     .map_err(|e| format!("DFF control factoring could not be verified: {e}"))?;
             }
-            // Re-map once so newly simplified 1/2/3-input D-LUTs merge into upstream cones.
+            // Final map: merge simplified D-LUTs and emit native K=5 wide muxes (if supported).
             let post_factor = self.verify.then(|| netlist.clone());
-            run_map(&mut netlist)?;
+            run_map(&mut netlist, lib)?;
             if let Some(post_factor) = post_factor {
                 verify_comb(&post_factor, &netlist)?;
             }

@@ -1,5 +1,5 @@
 use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
-use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, TechLibrary, truth_mask};
+use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, TechLibrary};
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, ProvenanceTable, Signal, SpanId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -126,17 +126,24 @@ fn map(
         }
     }
     let mut out = Emitter::new(nl, lib);
+    let mut fixed_mux_data_nets: BTreeSet<NetId> = BTreeSet::new();
     for cell in &nl.cells {
         if by_cell[cell.id.0 as usize].is_none() {
             let kind = nl.interner.resolve(cell.kind);
+            let is_wide_mux = lib.mux5_kind == Some(kind)
+                || matches!(kind, "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8");
             let id = out.add_cell(Some(cell.id), kind);
             for pin in &cell.ports {
+                let pname = nl.interner.resolve(pin.port);
                 if pin.dir != PortDir::Output
                     && let Signal::Net(net) = pin.signal
                 {
                     roots.insert(net);
+                    if is_wide_mux && matches!(pname, "I0" | "I1") {
+                        fixed_mux_data_nets.insert(net);
+                    }
                 }
-                out.connect(id, nl.interner.resolve(pin.port), pin.dir, pin.signal)?;
+                out.connect(id, pname, pin.dir, pin.signal)?;
             }
         }
     }
@@ -228,8 +235,21 @@ fn map(
         &[(&snap0, &fam0), (&snap1, &fam1), (&snap2, &fam2)],
         default_family,
     );
-    let cover = best_cuts(&cg, arrivals_ps, lut_delay_ps);
-    emit_cover(&mut out, &cg, &roots, &cover)?;
+    let max_k = if lib.mux5_enabled && lib.mux5_kind.is_some() {
+        5
+    } else {
+        4
+    };
+    let mut k4_only_nodes = vec![false; cg.aig.nodes().len()];
+    if max_k > 4 && !fixed_mux_data_nets.is_empty() {
+        for (&lit, &(net, _, _)) in cg.aig.pos.iter().zip(&roots) {
+            if fixed_mux_data_nets.contains(&net) {
+                k4_only_nodes[lit.node_index()] = true;
+            }
+        }
+    }
+    let (cover, node_arrivals) = best_cuts(&cg, arrivals_ps, lut_delay_ps, max_k, &k4_only_nodes);
+    emit_cover(&mut out, &cg, &roots, &cover, &node_arrivals, lut_delay_ps)?;
     Ok(Some(out.nl))
 }
 
@@ -238,6 +258,8 @@ fn emit_cover(
     cg: &crate::fraig::ChoiceGraph,
     roots: &[(NetId, CellId, usize)],
     cover: &[Option<Cut>],
+    node_arrivals: &[i64],
+    lut_delay_ps: i32,
 ) -> Result<(), String> {
     let aig = &cg.aig;
     let families = &cg.families;
@@ -281,7 +303,16 @@ fn emit_cover(
             (out.new_net(), None, families[i])
         };
         let cut = cover[i].as_ref().unwrap();
-        out.lut(family, source, net, &cut.leaves, &nets, cut.table)?;
+        out.lut(
+            family,
+            source,
+            net,
+            &cut.leaves,
+            &nets,
+            cut.table,
+            node_arrivals,
+            i64::from(lut_delay_ps),
+        )?;
         nets[i] = Some(net);
     }
     for (&lit, &(net, source, family)) in aig.pos.iter().zip(roots) {
@@ -296,19 +327,155 @@ fn emit_cover(
         };
         let table = table
             ^ if lit.is_inverted() {
-                truth_mask(leaves.len())
+                truth_mask32(leaves.len())
             } else {
                 0
             };
-        out.lut(family, Some(source), net, leaves, &nets, table)?;
+        out.lut(
+            family,
+            Some(source),
+            net,
+            leaves,
+            &nets,
+            table,
+            node_arrivals,
+            i64::from(lut_delay_ps),
+        )?;
     }
     Ok(())
+}
+
+#[inline]
+fn truth_mask32(k: usize) -> u32 {
+    if k >= 5 {
+        u32::MAX
+    } else {
+        (1u32 << (1usize << k)) - 1
+    }
+}
+
+#[inline]
+fn cut_lut_count(len: usize) -> usize {
+    if len <= 4 { 1 } else { 2 }
+}
+
+#[inline]
+fn cut_area_cost(len: usize) -> f64 {
+    if len <= 4 { 1.0 } else { 2.4 }
+}
+
+struct K5Split {
+    s_idx: usize,
+    l0: Vec<usize>,
+    t0: u16,
+    l1: Vec<usize>,
+    t1: u16,
+    is_const_split: bool,
+    arrival: i64,
+}
+
+/// Choose the timing-optimal Shannon split for a 5-input cut:
+/// 1. Prefer non-constant cofactors (hard `MUX2_LUT5`) over constant cofactors (`LUT4 -> LUT2`).
+/// 2. Among non-constant splits, place the latest-arriving leaf on `S0` (which bypasses the
+///    leaf LUT4: `arr = max(max_{k!=s} arr[k] + delay + delay/4, arr[s] + delay/4)`).
+/// 3. Constant-cofactor fallback is costed as two full LUT stages (`max arr + 2*delay`).
+fn select_k5_split(leaves: &[usize], table: u32, arrivals: &[i64], delay: i64) -> K5Split {
+    let cofactor4 = |tt: u32, var: usize, val: usize| -> u16 {
+        let mut out = 0u16;
+        for m in 0..16usize {
+            let low = m & ((1 << var) - 1);
+            let high = (m >> var) << (var + 1);
+            let idx = high | (val << var) | low;
+            out |= (((tt >> idx) & 1) as u16) << m;
+        }
+        out
+    };
+    let reduce4 = |mut lvs: Vec<usize>, mut tt: u16| -> (Vec<usize>, u16) {
+        for bit in (0..lvs.len()).rev() {
+            let stride = 1usize << bit;
+            let mut compact = 0u16;
+            let mut redundant = true;
+            for i in 0..(1usize << (lvs.len() - 1)) {
+                let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
+                let v = (tt >> low) & 1;
+                if ((tt >> (low | stride)) & 1) != v {
+                    redundant = false;
+                    break;
+                }
+                compact |= v << i;
+            }
+            if redundant {
+                lvs.remove(bit);
+                tt = compact;
+            }
+        }
+        (lvs, tt)
+    };
+    let d_mux = delay / 4;
+    let mut best: Option<K5Split> = None;
+    for s_idx in 0..5usize {
+        let rem: Vec<usize> = leaves
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &l)| (k != s_idx).then_some(l))
+            .collect();
+        let (l0, t0) = reduce4(rem.clone(), cofactor4(table, s_idx, 0));
+        let (l1, t1) = reduce4(rem, cofactor4(table, s_idx, 1));
+        let is_const_split = l0.is_empty() || l1.is_empty();
+        let s_arr = arrivals[leaves[s_idx]];
+        let other_max = leaves
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &l)| (k != s_idx).then_some(arrivals[l]))
+            .max()
+            .unwrap_or(0);
+        let arrival = if is_const_split {
+            s_arr.max(other_max) + 2 * delay
+        } else {
+            (other_max + delay + d_mux).max(s_arr + d_mux)
+        };
+        let key = (is_const_split, arrival, l0.len() + l1.len(), s_idx);
+        let better = best.as_ref().is_none_or(|b| {
+            key < (
+                b.is_const_split,
+                b.arrival,
+                b.l0.len() + b.l1.len(),
+                b.s_idx,
+            )
+        });
+        if better {
+            best = Some(K5Split {
+                s_idx,
+                l0,
+                t0,
+                l1,
+                t1,
+                is_const_split,
+                arrival,
+            });
+        }
+    }
+    best.expect("5-input cut always has 5 select candidates")
+}
+
+#[inline]
+fn cut_arrival_ps(leaves: &[usize], table: u32, arrivals: &[i64], delay: i64) -> i64 {
+    if leaves.len() <= 4 {
+        leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0) + delay
+    } else {
+        select_k5_split(leaves, table, arrivals, delay).arrival
+    }
+}
+
+#[inline]
+fn cut_delay_ps(len: usize, delay: i64) -> i64 {
+    if len <= 4 { delay } else { delay + delay / 4 }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CutLeaves {
     len: u8,
-    leaves: [u32; 4],
+    leaves: [u32; 5],
 }
 
 impl CutLeaves {
@@ -316,7 +483,7 @@ impl CutLeaves {
     fn empty() -> Self {
         Self {
             len: 0,
-            leaves: [0; 4],
+            leaves: [0; 5],
         }
     }
 
@@ -324,7 +491,7 @@ impl CutLeaves {
     fn unit(i: usize) -> Self {
         Self {
             len: 1,
-            leaves: [i as u32, 0, 0, 0],
+            leaves: [i as u32, 0, 0, 0, 0],
         }
     }
 
@@ -358,31 +525,37 @@ impl CutLeaves {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CutWithTt {
     leaves: CutLeaves,
-    table: u16,
+    table: u32,
 }
 
 struct Cut {
     leaves: Vec<usize>,
-    table: u16,
+    table: u32,
     arrival: i64,
     area_flow: f64,
 }
 
 const MAX_STORED_CUTS: usize = 32;
 
-/// Merge two 4-feasible cuts with O(1) truth-table composition and inline
-/// redundant-support reduction.
+/// Merge two `max_k`-feasible cuts (`max_k <= 5`) with O(1) truth-table
+/// composition and inline redundant-support reduction.
 #[inline]
-fn merge_cut_with_tt(a: CutWithTt, inv_a: bool, b: CutWithTt, inv_b: bool) -> Option<CutWithTt> {
+fn merge_cut_with_tt(
+    a: CutWithTt,
+    inv_a: bool,
+    b: CutWithTt,
+    inv_b: bool,
+    max_k: usize,
+) -> Option<CutWithTt> {
     let sa = a.leaves.as_slice();
     let sb = b.leaves.as_slice();
     let (mut ia, mut ib) = (0usize, 0usize);
-    let mut leaves = [0u32; 4];
-    let mut pos_a = [0u8; 4];
-    let mut pos_b = [0u8; 4];
+    let mut leaves = [0u32; 5];
+    let mut pos_a = [0u8; 5];
+    let mut pos_b = [0u8; 5];
     let mut len = 0usize;
     while ia < sa.len() || ib < sb.len() {
-        if len == 4 {
+        if len == max_k {
             return None;
         }
         let next = if ia < sa.len() && ib < sb.len() {
@@ -420,9 +593,9 @@ fn merge_cut_with_tt(a: CutWithTt, inv_a: bool, b: CutWithTt, inv_b: bool) -> Op
     }
     let ka = sa.len();
     let kb = sb.len();
-    let inv_a_bit = u16::from(inv_a);
-    let inv_b_bit = u16::from(inv_b);
-    let mut table = 0u16;
+    let inv_a_bit = u32::from(inv_a);
+    let inv_b_bit = u32::from(inv_b);
+    let mut table = 0u32;
     for m in 0..(1usize << len) {
         let mut ma = 0usize;
         for (j, &p) in pos_a[..ka].iter().enumerate() {
@@ -439,7 +612,7 @@ fn merge_cut_with_tt(a: CutWithTt, inv_a: bool, b: CutWithTt, inv_b: bool) -> Op
     // Inline support reduction so collapsed leaves never pollute downstream cuts.
     for bit in (0..len).rev() {
         let stride = 1usize << bit;
-        let mut compact = 0u16;
+        let mut compact = 0u32;
         let mut redundant = true;
         for i in 0..(1usize << (len - 1)) {
             let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
@@ -468,10 +641,13 @@ fn merge_cut_with_tt(a: CutWithTt, inv_a: bool, b: CutWithTt, inv_b: bool) -> Op
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enumerate_cuts(
     cg: &crate::fraig::ChoiceGraph,
     arrivals_ps: &BTreeMap<NetId, i32>,
     lut_delay_ps: i32,
+    max_k: usize,
+    k4_only_nodes: &[bool],
     est_refs: Option<&[f64]>,
     required: Option<&[i64]>,
     seed_delay_cuts: Option<&[Vec<Cut>]>,
@@ -497,6 +673,7 @@ fn enumerate_cuts(
     for &i in &cg.topo_reps {
         if matches!(aig.nodes()[i], AigNode::And(..)) {
             merged.clear();
+            let node_max_k = if k4_only_nodes[i] { 4 } else { max_k };
             for &(m, inv_m) in &cg.members[i] {
                 if let AigNode::And(a, b) = aig.nodes()[m] {
                     let ra = cg.rep_of[a.node_index()];
@@ -507,9 +684,11 @@ fn enumerate_cuts(
                     let inv_b = b.is_inverted() ^ rb.is_inverted();
                     for &ca in &cuts[ia] {
                         for &cb in &cuts[ib] {
-                            if let Some(mut cut) = merge_cut_with_tt(ca, inv_a, cb, inv_b) {
+                            if let Some(mut cut) =
+                                merge_cut_with_tt(ca, inv_a, cb, inv_b, node_max_k)
+                            {
                                 if inv_m {
-                                    cut.table ^= truth_mask(cut.leaves.len as usize);
+                                    cut.table ^= truth_mask32(cut.leaves.len as usize);
                                 }
                                 merged.push(cut);
                             }
@@ -522,7 +701,7 @@ fn enumerate_cuts(
             if let Some(seeds) = seed_delay_cuts
                 && let Some(c0) = seeds[i].first()
             {
-                let mut larr = [0u32; 4];
+                let mut larr = [0u32; 5];
                 for (k, &v) in c0.leaves.iter().enumerate() {
                     larr[k] = v as u32;
                 }
@@ -554,12 +733,12 @@ fn enumerate_cuts(
             let mut min_arrival = i64::MAX;
             let mut min_af = f64::INFINITY;
             let req_i = required.map_or(i64::MAX, |r| r[i]);
-            let mut candidates: Vec<(Cut, CutWithTt)> = Vec::with_capacity(undominated.len());
+            let mut k4_cands: Vec<(Cut, CutWithTt)> = Vec::with_capacity(undominated.len());
+            let mut k5_cands: Vec<(Cut, CutWithTt)> = Vec::new();
             for c in undominated {
                 let leaves: Vec<usize> = c.leaves.as_slice().iter().map(|&j| j as usize).collect();
-                let arrival = leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0)
-                    + i64::from(lut_delay_ps);
-                let mut area_flow = 1.0;
+                let arrival = cut_arrival_ps(&leaves, c.table, &arrivals, i64::from(lut_delay_ps));
+                let mut area_flow = cut_area_cost(leaves.len());
                 for &j in &leaves {
                     if !choices[j].is_empty() {
                         let denom = if let Some(er) = est_refs {
@@ -570,11 +749,13 @@ fn enumerate_cuts(
                         area_flow += min_area_flows[j] / denom;
                     }
                 }
-                min_arrival = min_arrival.min(arrival);
+                if leaves.len() <= 4 {
+                    min_arrival = min_arrival.min(arrival);
+                }
                 if arrival <= req_i {
                     min_af = min_af.min(area_flow);
                 }
-                candidates.push((
+                let entry = (
                     Cut {
                         leaves,
                         table: c.table,
@@ -582,19 +763,29 @@ fn enumerate_cuts(
                         area_flow,
                     },
                     c,
-                ));
+                );
+                if c.leaves.len <= 4 {
+                    k4_cands.push(entry);
+                } else {
+                    k5_cands.push(entry);
+                }
+            }
+            if min_arrival == i64::MAX {
+                min_arrival = k5_cands.iter().map(|(c, _)| c.arrival).min().unwrap_or(0);
             }
             if !min_af.is_finite() {
-                min_af = candidates
+                min_af = k4_cands
                     .iter()
+                    .chain(k5_cands.iter())
                     .map(|(c, _)| c.area_flow)
                     .fold(f64::INFINITY, f64::min);
             }
             arrivals[i] = min_arrival;
             min_area_flows[i] = if min_af.is_finite() { min_af } else { 0.0 };
 
-            // Keep slot 0 arrival-optimal; prioritize area-flow for remaining slots.
-            candidates.sort_by(|(a, _), (b, _)| {
+            // Keep slot 0 K<=4 arrival-optimal; prioritize area-flow for remaining K<=4 slots,
+            // and append up to 8 best K=5 cuts without ever evicting a K<=4 cut.
+            k4_cands.sort_by(|(a, _), (b, _)| {
                 a.arrival
                     .cmp(&b.arrival)
                     .then_with(|| a.area_flow.total_cmp(&b.area_flow))
@@ -606,19 +797,14 @@ fn enumerate_cuts(
                         ))
                     })
             });
-            if candidates.len() > MAX_STORED_CUTS {
-                let mut by_area: Vec<usize> = (0..candidates.len()).collect();
+            if k4_cands.len() > MAX_STORED_CUTS {
+                let mut by_area: Vec<usize> = (0..k4_cands.len()).collect();
                 by_area.sort_by(|&a, &b| {
-                    let fa = candidates[a].0.arrival > req_i;
-                    let fb = candidates[b].0.arrival > req_i;
+                    let fa = k4_cands[a].0.arrival > req_i;
+                    let fb = k4_cands[b].0.arrival > req_i;
                     fa.cmp(&fb)
-                        .then_with(|| {
-                            candidates[a]
-                                .0
-                                .area_flow
-                                .total_cmp(&candidates[b].0.area_flow)
-                        })
-                        .then_with(|| candidates[a].0.arrival.cmp(&candidates[b].0.arrival))
+                        .then_with(|| k4_cands[a].0.area_flow.total_cmp(&k4_cands[b].0.area_flow))
+                        .then_with(|| k4_cands[a].0.arrival.cmp(&k4_cands[b].0.arrival))
                 });
                 let delay_quota = if area_mode {
                     (MAX_STORED_CUTS / 6).max(2)
@@ -626,7 +812,7 @@ fn enumerate_cuts(
                     MAX_STORED_CUTS / 4
                 };
                 let mut keep = BTreeSet::new();
-                for idx in 0..delay_quota.min(candidates.len()) {
+                for idx in 0..delay_quota.min(k4_cands.len()) {
                     keep.insert(idx);
                 }
                 for idx in by_area {
@@ -636,16 +822,30 @@ fn enumerate_cuts(
                     keep.insert(idx);
                 }
                 let mut pruned = Vec::with_capacity(keep.len());
-                for (idx, item) in candidates.into_iter().enumerate() {
+                for (idx, item) in k4_cands.into_iter().enumerate() {
                     if keep.contains(&idx) {
                         pruned.push(item);
                     }
                 }
-                candidates = pruned;
+                k4_cands = pruned;
             }
-            let mut stored_cuts: Vec<CutWithTt> = Vec::with_capacity(candidates.len() + 1);
-            let mut node_choices: Vec<Cut> = Vec::with_capacity(candidates.len());
-            for (cut, cwt) in candidates {
+            // Keep up to 8 best K=5 cuts (strictly by area-flow within required time).
+            k5_cands.sort_by(|(a, _), (b, _)| {
+                (a.arrival > req_i)
+                    .cmp(&(b.arrival > req_i))
+                    .then_with(|| a.area_flow.total_cmp(&b.area_flow))
+                    .then_with(|| a.arrival.cmp(&b.arrival))
+            });
+            k5_cands.truncate(8);
+
+            let mut stored_cuts: Vec<CutWithTt> =
+                Vec::with_capacity(k4_cands.len() + k5_cands.len() + 1);
+            let mut node_choices: Vec<Cut> = Vec::with_capacity(k4_cands.len() + k5_cands.len());
+            for (cut, cwt) in k4_cands {
+                stored_cuts.push(cwt);
+                node_choices.push(cut);
+            }
+            for (cut, cwt) in k5_cands {
                 stored_cuts.push(cwt);
                 node_choices.push(cut);
             }
@@ -680,9 +880,20 @@ fn best_cuts(
     cg: &crate::fraig::ChoiceGraph,
     arrivals_ps: &BTreeMap<NetId, i32>,
     lut_delay_ps: i32,
-) -> Vec<Option<Cut>> {
+    max_k: usize,
+    k4_only_nodes: &[bool],
+) -> (Vec<Option<Cut>>, Vec<i64>) {
     // Round 1: delay-first priority cut enumeration + area recovery.
-    let (choices1, arrivals1) = enumerate_cuts(cg, arrivals_ps, lut_delay_ps, None, None, None);
+    let (choices1, arrivals1) = enumerate_cuts(
+        cg,
+        arrivals_ps,
+        lut_delay_ps,
+        max_k,
+        k4_only_nodes,
+        None,
+        None,
+        None,
+    );
     let (sel1, est_refs, required) =
         recover_area_with_state(cg, &choices1, &arrivals1, lut_delay_ps);
 
@@ -692,6 +903,8 @@ fn best_cuts(
         cg,
         arrivals_ps,
         lut_delay_ps,
+        max_k,
+        k4_only_nodes,
         Some(&est_refs),
         Some(&required),
         Some(&choices1),
@@ -716,20 +929,30 @@ fn best_cuts(
         }
         cg.topo_reps
             .iter()
-            .filter(|&&i| (roots[i] || refs[i] != 0) && !choices[i].is_empty())
-            .count()
+            .filter_map(|&i| {
+                (roots[i] || refs[i] != 0)
+                    .then(|| {
+                        choices[i]
+                            .get(sel[i])
+                            .map(|c| cut_lut_count(c.leaves.len()))
+                    })
+                    .flatten()
+            })
+            .sum()
     };
 
-    let (choices, selected) = if count_luts(&choices2, &sel2) <= count_luts(&choices1, &sel1) {
-        (choices2, sel2)
-    } else {
-        (choices1, sel1)
-    };
-    choices
+    let (choices, selected, final_arrivals) =
+        if count_luts(&choices2, &sel2) <= count_luts(&choices1, &sel1) {
+            (choices2, sel2, arrivals2)
+        } else {
+            (choices1, sel1, arrivals1)
+        };
+    let cover = choices
         .into_iter()
         .zip(selected)
         .map(|(mut cuts, i)| (!cuts.is_empty()).then(|| cuts.swap_remove(i)))
-        .collect()
+        .collect();
+    (cover, final_arrivals)
 }
 
 /// Refine the arrival-optimal cover using slack-aware exact marginal LUT area
@@ -792,7 +1015,9 @@ fn recover_area_with_state(
                 refs[i] == 0
             };
             if transition && let Some(cut) = choices[i].get(selected[i]) {
-                area += usize::from(!anchored[i]);
+                if !anchored[i] {
+                    area += cut_lut_count(cut.leaves.len());
+                }
                 if !roots[i] {
                     stack.extend_from_slice(&cut.leaves);
                 }
@@ -809,14 +1034,22 @@ fn recover_area_with_state(
         .enumerate()
         .map(|(i, &r)| (r + usize::from(roots[i])).max(1) as f64)
         .collect();
-    let count_active_luts = |refs: &[usize]| -> usize {
+    let count_active_luts = |refs: &[usize], selected: &[usize]| -> usize {
         (0..choices.len())
-            .filter(|&i| (roots[i] || refs[i] != 0) && !choices[i].is_empty())
-            .count()
+            .filter_map(|i| {
+                (roots[i] || refs[i] != 0)
+                    .then(|| {
+                        choices[i]
+                            .get(selected[i])
+                            .map(|c| cut_lut_count(c.leaves.len()))
+                    })
+                    .flatten()
+            })
+            .sum()
     };
     let mut best_selected = selected.clone();
     let mut best_refs = refs.clone();
-    let mut best_luts = count_active_luts(&refs);
+    let mut best_luts = count_active_luts(&refs, &selected);
     for af_pass in 0..2 {
         let mut required = vec![i64::MAX; choices.len()];
         for &lit in &aig.pos {
@@ -828,8 +1061,9 @@ fn recover_area_with_state(
             if (!roots[i] && refs[i] == 0) || choices[i].is_empty() {
                 continue;
             }
-            let leaf_req = required[i].saturating_sub(delay);
-            for &leaf in &choices[i][selected[i]].leaves {
+            let cut = &choices[i][selected[i]];
+            let leaf_req = required[i].saturating_sub(cut_delay_ps(cut.leaves.len(), delay));
+            for &leaf in &cut.leaves {
                 required[leaf] = required[leaf].min(leaf_req);
             }
         }
@@ -851,11 +1085,12 @@ fn recover_area_with_state(
             let mut best_arr = i64::MAX;
             let mut best_len = usize::MAX;
             for (j, cut) in choices[i].iter().enumerate() {
-                let arr = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0) + delay;
+                let arr = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0)
+                    + cut_delay_ps(cut.leaves.len(), delay);
                 if arr > req_i {
                     continue;
                 }
-                let mut af = 1.0;
+                let mut af = cut_area_cost(cut.leaves.len());
                 for &l in &cut.leaves {
                     if !choices[l].is_empty() {
                         af += dyn_af[l] / est_refs[l];
@@ -877,8 +1112,9 @@ fn recover_area_with_state(
                 dyn_arr[i] = best_arr;
             } else {
                 let cut = &choices[i][selected[i]];
-                dyn_arr[i] = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0) + delay;
-                let mut af = 1.0;
+                dyn_arr[i] = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0)
+                    + cut_delay_ps(cut.leaves.len(), delay);
+                let mut af = cut_area_cost(cut.leaves.len());
                 for &l in &cut.leaves {
                     if !choices[l].is_empty() {
                         af += dyn_af[l] / est_refs[l];
@@ -897,7 +1133,7 @@ fn recover_area_with_state(
                 }
             }
         }
-        let cur_luts = count_active_luts(&refs);
+        let cur_luts = count_active_luts(&refs, &selected);
         if cur_luts <= best_luts {
             best_luts = cur_luts;
             best_selected = selected.clone();
@@ -922,7 +1158,8 @@ fn recover_area_with_state(
             let req_i = required[i];
             if choices[i].len() > 1 {
                 let cur = selected[i];
-                let mut best_area = update(&mut refs, &selected, &choices[i][cur].leaves, false);
+                let mut best_area = cut_lut_count(choices[i][cur].leaves.len())
+                    + update(&mut refs, &selected, &choices[i][cur].leaves, false);
                 let mut best = cur;
                 let mut best_infeasible = choices[i][cur].arrival > req_i;
                 let mut best_arr = choices[i][cur].arrival;
@@ -931,10 +1168,13 @@ fn recover_area_with_state(
                     if j == cur || cut.arrival > req_i {
                         continue;
                     }
-                    let area = update(&mut refs, &selected, &cut.leaves, true);
+                    let area = cut_lut_count(cut.leaves.len())
+                        + update(&mut refs, &selected, &cut.leaves, true);
                     update(&mut refs, &selected, &cut.leaves, false);
-                    if (false, area, cut.arrival, cut.leaves.len())
-                        < (best_infeasible, best_area, best_arr, best_len)
+                    let cur_k = cut_lut_count(choices[i][best].leaves.len());
+                    let cand_k = cut_lut_count(cut.leaves.len());
+                    if (false, area, cand_k, cut.arrival, cut.leaves.len())
+                        < (best_infeasible, best_area, cur_k, best_arr, best_len)
                     {
                         best = j;
                         best_infeasible = false;
@@ -947,7 +1187,7 @@ fn recover_area_with_state(
                 update(&mut refs, &selected, &choices[i][best].leaves, true);
             }
             if let Some(cut) = choices[i].get(selected[i]) {
-                let leaf_req = req_i.saturating_sub(delay);
+                let leaf_req = req_i.saturating_sub(cut_delay_ps(cut.leaves.len(), delay));
                 for &leaf in &cut.leaves {
                     required[leaf] = required[leaf].min(leaf_req);
                 }
@@ -964,7 +1204,7 @@ fn recover_area_with_state(
         if (roots[i] || refs[i] != 0)
             && let Some(cut) = choices[i].get(selected[i])
         {
-            let leaf_req = final_required[i].saturating_sub(delay);
+            let leaf_req = final_required[i].saturating_sub(cut_delay_ps(cut.leaves.len(), delay));
             for &leaf in &cut.leaves {
                 final_required[leaf] = final_required[leaf].min(leaf_req);
             }
@@ -1062,6 +1302,7 @@ impl<'a> Emitter<'a> {
             .map_err(|err| err.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lut(
         &mut self,
         spec_idx: usize,
@@ -1069,8 +1310,104 @@ impl<'a> Emitter<'a> {
         output: NetId,
         leaves: &[usize],
         nets: &[Option<NetId>],
-        table: u16,
+        table: u32,
+        arrivals: &[i64],
+        delay: i64,
     ) -> Result<(), String> {
+        if leaves.len() == 5 {
+            let mux_kind = self
+                .lib
+                .mux5_kind
+                .ok_or("5-input cut emitted without mux5_kind in TechLibrary")?;
+            let split = select_k5_split(leaves, table, arrivals, delay);
+            let s_net = nets[leaves[split.s_idx]].ok_or_else(|| {
+                format!("missing net for K=5 select leaf {}", leaves[split.s_idx])
+            })?;
+            // If every split has a constant cofactor (0-input), emit 1 LUT for the
+            // non-constant cofactor plus a 2-input LUT combining it with `s`.
+            if split.is_const_split {
+                let (non_const_l, non_const_t, const_val, const_is_i0) = if split.l0.is_empty() {
+                    (split.l1, split.t1, (split.t0 & 1) != 0, true)
+                } else {
+                    (split.l0, split.t0, (split.t1 & 1) != 0, false)
+                };
+                let nc_net = self.new_net();
+                self.lut(
+                    spec_idx,
+                    None,
+                    nc_net,
+                    &non_const_l,
+                    nets,
+                    u32::from(non_const_t),
+                    arrivals,
+                    delay,
+                )?;
+                let mut comb_tt = 0u32;
+                for m in 0..4usize {
+                    let s_bit = (m & 1) != 0;
+                    let nc_bit = ((m >> 1) & 1) != 0;
+                    let out_bit = if const_is_i0 {
+                        if s_bit { nc_bit } else { const_val }
+                    } else if s_bit {
+                        const_val
+                    } else {
+                        nc_bit
+                    };
+                    if out_bit {
+                        comb_tt |= 1 << m;
+                    }
+                }
+                let spec = self.lib.select_lut(spec_idx, 2);
+                let pin_count = spec.arity;
+                let id = self.add_cell(source, spec.kind);
+                let width = 1 << pin_count;
+                let mut init = 0u32;
+                for i in 0..width {
+                    init |= ((comb_tt >> (i & 3)) & 1) << i;
+                }
+                self.nl.cells[id]
+                    .params
+                    .insert(spec.init_param.into(), format!("{init:0width$b}"));
+                let comb_sigs = [Signal::Net(s_net), Signal::Net(nc_net)];
+                for (i, pin) in INPUTS[..pin_count].iter().enumerate() {
+                    let sig = comb_sigs
+                        .get(i)
+                        .copied()
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    self.connect(id, pin, PortDir::Input, sig)?;
+                }
+                return self.connect(id, spec.output_port, PortDir::Output, Signal::Net(output));
+            }
+            let n0 = self.new_net();
+            let n1 = self.new_net();
+            self.lut(
+                spec_idx,
+                None,
+                n0,
+                &split.l0,
+                nets,
+                u32::from(split.t0),
+                arrivals,
+                delay,
+            )?;
+            self.lut(
+                spec_idx,
+                None,
+                n1,
+                &split.l1,
+                nets,
+                u32::from(split.t1),
+                arrivals,
+                delay,
+            )?;
+            let mux_id = self.add_cell(source, mux_kind);
+            // Wide mux primitives carry no parameters; clear any inherited LUT params.
+            self.nl.cells[mux_id].params.clear();
+            self.connect(mux_id, "I0", PortDir::Input, Signal::Net(n0))?;
+            self.connect(mux_id, "I1", PortDir::Input, Signal::Net(n1))?;
+            self.connect(mux_id, "S0", PortDir::Input, Signal::Net(s_net))?;
+            return self.connect(mux_id, "O", PortDir::Output, Signal::Net(output));
+        }
         let spec = self.lib.select_lut(spec_idx, leaves.len());
         let pin_count = spec.arity;
         if pin_count < leaves.len() {
@@ -1082,7 +1419,7 @@ impl<'a> Emitter<'a> {
         }
         let id = self.add_cell(source, spec.kind);
         let width = 1 << pin_count;
-        let mut init = 0;
+        let mut init = 0u32;
         for i in 0..width {
             let row = i & ((1 << leaves.len()) - 1);
             init |= ((table >> row) & 1) << i;
@@ -1091,9 +1428,12 @@ impl<'a> Emitter<'a> {
             .params
             .insert(spec.init_param.into(), format!("{init:0width$b}"));
         for (i, pin) in INPUTS[..pin_count].iter().enumerate() {
-            let sig = leaves.get(i).map_or(Signal::Const(ConstBit::Zero), |&j| {
-                Signal::Net(nets[j].unwrap())
-            });
+            let sig = match leaves.get(i) {
+                None => Signal::Const(ConstBit::Zero),
+                Some(&j) => {
+                    Signal::Net(nets[j].ok_or_else(|| format!("missing net for LUT leaf {j}"))?)
+                }
+            };
             self.connect(id, pin, PortDir::Input, sig)?;
         }
         self.connect(id, spec.output_port, PortDir::Output, Signal::Net(output))

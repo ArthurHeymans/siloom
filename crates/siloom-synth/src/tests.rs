@@ -557,3 +557,127 @@ fn oracle_checks_box_configuration_and_input_cones() {
         EquivalenceResult::NotVerified(_)
     ));
 }
+
+#[test]
+fn k5_mux5_mapping_emits_mux2_lut5_and_verifies_with_oracle() {
+    // 5-input mux of two disjoint 4-input functions:
+    // y = s ? (x0 ^ x1 ^ x2 ^ x3) : ((x0 & x1) | (x2 & x3) | (x0 & x2))
+    let (mut nl, x) = input_design(5);
+    let (_, f0) = add_lut(&mut nl, "f0", &[x[0], x[1], x[2], x[3]], "1111111011101000");
+    let (_, f1) = add_lut(&mut nl, "f1", &[x[0], x[1], x[2], x[3]], "0110100110010110");
+    let (_, y) = add_lut(&mut nl, "y", &[f0, f1, x[4]], "11001010");
+    add_top_port(&mut nl, "y", PortDir::Output, &[y]);
+
+    let mut lib = TechLibrary::generic();
+    lib.mux5_kind = Some("MUX2_LUT5");
+    lib.mux5_enabled = true;
+    lib.comb_cells.push(CombCellSpec {
+        kind: "MUX2_LUT5",
+        inputs: &["I0", "I1", "S0"],
+        output: "O",
+        table: 0xCA,
+    });
+
+    let before = nl.clone();
+    // Make x[4] the latest-arriving input so timing-aware Shannon split puts x[4] on S0.
+    let mut arrivals = std::collections::BTreeMap::new();
+    arrivals.insert(x[4], 1000);
+    AigLutMapper::with_library(lib.clone())
+        .map_with_arrivals(&mut nl, &arrivals, 600)
+        .unwrap();
+
+    let mux_cells: Vec<_> = nl
+        .cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == "MUX2_LUT5")
+        .collect();
+    let lut_count = nl
+        .cells
+        .iter()
+        .filter(|c| lib.is_lut_kind(nl.interner.resolve(c.kind)))
+        .count();
+    assert_eq!(
+        mux_cells.len(),
+        1,
+        "expected 1 native MUX2_LUT5 from K=5 cut"
+    );
+    assert_eq!(lut_count, 2, "expected 2 leaf LUTs instead of 3 LUT4s");
+    assert!(
+        mux_cells[0].params.is_empty(),
+        "MUX2_LUT5 must have no params"
+    );
+    let s0_net = mux_cells[0]
+        .ports
+        .iter()
+        .find_map(|p| (nl.interner.resolve(p.port) == "S0").then_some(p.signal))
+        .unwrap();
+    assert_eq!(
+        s0_net,
+        Signal::Net(x[4]),
+        "late-arriving leaf should drive S0"
+    );
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(lib)
+            .check_combinational(&before, &nl),
+        EquivalenceResult::Verified
+    );
+}
+
+#[test]
+fn k5_mapper_protects_existing_mux5_data_pins_and_pack_luts_preserves_distinct_leaves() {
+    // Existing MUX2_LUT5 whose I0 is driven by a 5-input cone and whose I1 is driven by a LUT
+    // identical to another LUT. Neither pass may place a MUX2_LUT5 on I0/I1 or merge the leaves.
+    let (mut nl, x) = input_design(6);
+    let (_, a0) = add_lut(&mut nl, "a0", &[x[0], x[1], x[2], x[3]], "1111111011101000");
+    let (_, a1) = add_lut(&mut nl, "a1", &[x[0], x[1], x[2], x[3]], "0110100110010110");
+    let (_, i0_5var) = add_lut(&mut nl, "i0_5var", &[a0, a1, x[4]], "11001010");
+    let (_, i1_leaf) = add_lut(&mut nl, "i1_leaf", &[x[0], x[1]], "1000");
+    let (_, dup_leaf) = add_lut(&mut nl, "dup_leaf", &[x[0], x[1]], "1000");
+
+    let mux_out = nl.add_net("mux_out");
+    let mux = nl.add_cell("u_existing_mux", "MUX2_LUT5");
+    nl.connect(mux, "I0", PortDir::Input, i0_5var).unwrap();
+    nl.connect(mux, "I1", PortDir::Input, i1_leaf).unwrap();
+    nl.connect(mux, "S0", PortDir::Input, x[5]).unwrap();
+    nl.connect(mux, "O", PortDir::Output, mux_out).unwrap();
+    add_top_port(&mut nl, "y", PortDir::Output, &[mux_out, dup_leaf]);
+
+    let mut lib = TechLibrary::generic();
+    lib.mux5_kind = Some("MUX2_LUT5");
+    lib.mux5_enabled = false;
+    lib.comb_cells.push(CombCellSpec {
+        kind: "MUX2_LUT5",
+        inputs: &["I0", "I1", "S0"],
+        output: "O",
+        table: 0xCA,
+    });
+
+    // Pass 1 (mux5_enabled = false): pack_luts must NOT merge i1_leaf with dup_leaf.
+    let before = nl.clone();
+    let _ = crate::pack_luts(&mut nl, &lib);
+    let i1_drv = nl.nets[i1_leaf].driver.as_ref().unwrap().cell;
+    let dup_drv = nl.nets[dup_leaf].driver.as_ref().unwrap().cell;
+    assert_ne!(
+        i1_drv, dup_drv,
+        "pack_luts must not merge a MUX2_LUT5 data leaf"
+    );
+
+    // Pass 2 (mux5_enabled = true): mapper must NOT emit a MUX2_LUT5 driving u_existing_mux.I0.
+    lib.mux5_enabled = true;
+    AigLutMapper::with_library(lib.clone())
+        .run(&mut nl)
+        .unwrap();
+    let i0_drv = nl.nets[i0_5var].driver.as_ref().unwrap().cell;
+    assert!(
+        lib.is_lut_kind(nl.interner.resolve(nl.cells[i0_drv].kind)),
+        "fixed MUX2_LUT5.I0 must remain driven by a LUT, got {}",
+        nl.interner.resolve(nl.cells[i0_drv].kind)
+    );
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(lib)
+            .check_combinational(&before, &nl),
+        EquivalenceResult::Verified
+    );
+}
