@@ -241,13 +241,12 @@ impl<'a> RefineSession<'a> {
                 continue;
             }
             for u in &net.users {
-                let port = packed.netlist.interner.resolve(u.port);
-                if let Some(&c) = report.sink_criticality.get(&(u.cell, port.to_owned()))
+                if let Some(&c) = report.sink_criticality.get(&(u.cell, u.port))
                     && c >= 900
                     && let Some(&bel) = pr.cell_to_bel.get(&u.cell)
                     && let Some(wire) = self
                         .view
-                        .bel_pin_wire(bel, packed.physical_pin(u.cell, port))
+                        .bel_pin_wire(bel, packed.physical_pin(u.cell, u.port))
                 {
                     hf_sinks.push((c, net.id, wire));
                 }

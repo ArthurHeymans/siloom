@@ -32,6 +32,14 @@ pub struct SpanId(pub u32);
 #[repr(transparent)]
 pub struct CellId(pub u32);
 
+/// A cell pin: `(cell, interned port name)`.
+///
+/// The [`SymId`] is only meaningful together with the owning netlist's
+/// [`StringInterner`]; use [`Netlist::pin_key`] to build one from a name.
+/// Unlike `(CellId, String)`, building or looking up a `PinKey` never
+/// allocates, so timing and routing maps keyed by it stay cheap.
+pub type PinKey = (CellId, SymId);
+
 /// Dense per-revision net handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -352,6 +360,12 @@ impl Netlist {
             top_module: top_module.into(),
             ..Self::default()
         }
+    }
+
+    /// [`PinKey`] for `cell`'s port `port`, or `None` if no port of that name
+    /// has ever been interned in this netlist.
+    pub fn pin_key(&self, cell: CellId, port: &str) -> Option<PinKey> {
+        self.interner.get(port).map(|sym| (cell, sym))
     }
 
     pub fn add_net(&mut self, hier_name: impl Into<String>) -> NetId {

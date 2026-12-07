@@ -61,7 +61,7 @@ impl BitstreamEmitter for InterchangeEmitter<'_> {
         for net in &nl.nets {
             let driver_val = if let Some(drv) = &net.driver {
                 let drv_cell = &nl.cells[drv.cell.0 as usize];
-                let drv_port = packed.physical_pin(drv.cell, nl.interner.resolve(drv.port));
+                let drv_port = packed.physical_pin(drv.cell, drv.port);
                 let bel_id = pr.cell_to_bel.get(&drv.cell).copied().ok_or_else(|| {
                     EmitError::Failed(format!(
                         "driver cell `{}` of net `{}` is unplaced",
@@ -96,7 +96,7 @@ impl BitstreamEmitter for InterchangeEmitter<'_> {
             let mut sinks_val = Vec::with_capacity(net.users.len());
             for u in &net.users {
                 let u_cell = &nl.cells[u.cell.0 as usize];
-                let u_port = packed.physical_pin(u.cell, nl.interner.resolve(u.port));
+                let u_port = packed.physical_pin(u.cell, u.port);
                 let bel_id = pr.cell_to_bel.get(&u.cell).copied().ok_or_else(|| {
                     EmitError::Failed(format!(
                         "sink cell `{}` of net `{}` is unplaced",

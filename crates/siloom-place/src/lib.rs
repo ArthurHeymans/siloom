@@ -170,7 +170,7 @@ impl AnalyticalPlacer {
         state: &PhysState,
         seed: u64,
         net_crits: &BTreeMap<NetId, u32>,
-        sink_crits: &BTreeMap<(CellId, String), u32>,
+        sink_crits: &BTreeMap<siloom_ir::PinKey, u32>,
         clock_periods: &BTreeMap<NetId, i32>,
     ) -> Result<PhysState, PlaceError> {
         let delay_table = DelayTable::build(db, arch);
@@ -197,7 +197,7 @@ impl AnalyticalPlacer {
         state: &PhysState,
         seed: u64,
         net_crits: &BTreeMap<NetId, u32>,
-        sink_crits: &BTreeMap<(CellId, String), u32>,
+        sink_crits: &BTreeMap<siloom_ir::PinKey, u32>,
         clock_periods: &BTreeMap<NetId, i32>,
         delay_table: &DelayTable,
     ) -> Result<PhysState, PlaceError> {
@@ -220,8 +220,7 @@ impl AnalyticalPlacer {
                 if u.cell == drv.cell {
                     continue;
                 }
-                let port = packed.netlist.interner.resolve(u.port);
-                if let Some(&c) = sink_crits.get(&(u.cell, port.to_owned()))
+                if let Some(&c) = sink_crits.get(&(u.cell, u.port))
                     && c >= 850
                 {
                     ext_edges.push((drv.cell, u.cell, c));
@@ -285,10 +284,7 @@ pub fn placement_sink_criticality_with_clocks(
     packed: &PackedDesign,
     state: &PhysState,
     clock_periods: &BTreeMap<NetId, i32>,
-) -> (
-    BTreeMap<NetId, u32>,
-    BTreeMap<(siloom_ir::CellId, String), u32>,
-) {
+) -> (BTreeMap<NetId, u32>, BTreeMap<siloom_ir::PinKey, u32>) {
     let delay_table = DelayTable::build(db, arch);
     placement_sink_criticality_with_clocks_and_delay(
         db,
@@ -309,10 +305,7 @@ pub fn placement_sink_criticality_with_clocks_and_delay(
     state: &PhysState,
     clock_periods: &BTreeMap<NetId, i32>,
     delay_table: &DelayTable,
-) -> (
-    BTreeMap<NetId, u32>,
-    BTreeMap<(siloom_ir::CellId, String), u32>,
-) {
+) -> (BTreeMap<NetId, u32>, BTreeMap<siloom_ir::PinKey, u32>) {
     let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
         .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
         .collect();

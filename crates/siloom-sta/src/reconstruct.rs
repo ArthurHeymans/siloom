@@ -1,6 +1,6 @@
 //! Worst-path reconstruction with HDL provenance.
 
-use crate::SinkPinKey;
+use crate::EndpointKey;
 use crate::clocks::clamp_i64_to_i32;
 use crate::filters::{ClassKey, ClassNetArrival, PathCandidate, PredArc, class_arrival_get};
 use crate::paths::{CheckKind, PathStage, TimingPath, resolve_stage_sources};
@@ -23,7 +23,7 @@ pub(crate) fn build_worst_paths(
             .then_with(|| a.sink_key.cmp(&b.sink_key))
             .then_with(|| a.class_id.cmp(&b.class_id))
     });
-    let mut seen_ep: FxHashSet<SinkPinKey> = FxHashSet::default();
+    let mut seen_ep: FxHashSet<EndpointKey> = FxHashSet::default();
     let mut out = Vec::new();
     for cand in cands {
         if !seen_ep.insert(cand.sink_key.clone()) {
