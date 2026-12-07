@@ -28,7 +28,8 @@ use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
 use siloom_route::RouterCtx;
 use siloom_sta::SdcConstraints;
 use siloom_testkit::devices::{
-    find_apycula_db, find_attosoc_dir, find_ice40_chipdb, repo_root, require_real_db, tool_in_path,
+    env_flag, find_apycula_db, find_attosoc_dir, find_ice40_chipdb, repo_root, require_real_db,
+    skip_or_fail, tool_in_path,
 };
 use siloom_verify::{Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
 use std::fs;
@@ -79,9 +80,7 @@ fn assert_device_graph_integrity(view: &dyn DeviceView) {
 #[test]
 fn ice40_real_chipdb_graph_integrity_and_archive_roundtrip() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
-        if require_real_db() {
-            panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
-        }
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
         return;
     };
 
@@ -126,9 +125,7 @@ fn ice40_real_chipdb_graph_integrity_and_archive_roundtrip() {
 #[test]
 fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
     let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
-        if require_real_db() {
-            panic!("SILOOM_REQUIRE_REAL_DB=1 but GW1N-9C.msgpack.xz not found");
-        }
+        skip_or_fail(require_real_db(), "GW1N-9C.msgpack.xz not found");
         return;
     };
 
@@ -179,9 +176,7 @@ fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
 #[test]
 fn ice40_real_verify_internal_registers_with_boundary_map() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
-        if require_real_db() {
-            panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
-        }
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
         return;
     };
     let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
@@ -239,9 +234,7 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
 #[test]
 fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
-        if require_real_db() {
-            panic!("SILOOM_REQUIRE_REAL_DB=1 but iCE40 chipdb-5k.txt not found");
-        }
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
         return;
     };
 
@@ -341,8 +334,8 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
             "icebox_vlog failed: {}",
             String::from_utf8_lossy(&status.stderr)
         );
-    } else if require_real_db() {
-        panic!("SILOOM_REQUIRE_REAL_DB=1 but icebox_vlog not in PATH");
+    } else {
+        skip_or_fail(require_real_db(), "icebox_vlog not in PATH");
     }
     if tool_in_path("icetime") {
         let status = Command::new("icetime")
@@ -354,6 +347,8 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
             "icetime failed: {}",
             String::from_utf8_lossy(&status.stderr)
         );
+    } else {
+        skip_or_fail(require_real_db(), "icetime not in PATH");
     }
 
     // 2. Pure-Rust SV frontend -> iCE40 UP5K counter12.v -> PnR -> archcheck -> Full ASC verify!
@@ -479,6 +474,11 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
                 .expect("run icebox_vlog on counter12");
             assert!(status.status.success(), "icebox_vlog failed on counter12");
         }
+    } else {
+        skip_or_fail(
+            require_real_db(),
+            "yosys not in PATH (counter12 Yosys flow)",
+        );
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -502,9 +502,7 @@ fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
 #[test]
 fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
-        if require_real_db() {
-            panic!("SILOOM_REQUIRE_REAL_DB=1 but GW1N-9C.msgpack.xz not found");
-        }
+        skip_or_fail(require_real_db(), "GW1N-9C.msgpack.xz not found");
         return;
     };
 
@@ -618,31 +616,32 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
             "gowin_pack produced empty bitstream"
         );
         let _ = fs::remove_dir_all(&tmp_dir);
-    } else if require_real_db() {
-        panic!("gowin_pack not in PATH for the Tang Nano 9K self-test bitstream check");
+    } else {
+        skip_or_fail(
+            require_real_db(),
+            "gowin_pack not in PATH (Tang Nano 9K self-test bitstream check)",
+        );
     }
 }
 
 #[test]
 fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
-    let (Some(chipdb_8k), Some(attosoc_dir)) = (
-        find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K"),
-        find_attosoc_dir(),
-    ) else {
-        if require_real_db() {
-            panic!(
-                "SILOOM_REQUIRE_REAL_DB=1 but chipdb-8k.txt or the attosoc smoketest is missing"
-            );
-        }
+    let Some(chipdb_8k) = find_ice40_chipdb("8k", "SILOOM_ICE40_CHIPDB_8K") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-8k.txt not found");
+        return;
+    };
+    let Some(attosoc_dir) = find_attosoc_dir() else {
+        skip_or_fail(
+            require_real_db(),
+            "PicoRV32 attosoc not found (set SILOOM_ATTOSOC_DIR or check out nextpnr next to the repo)",
+        );
         return;
     };
     if let Some(tool) = ["yosys", "yosys-config", "icebox_vlog", "iverilog", "vvp"]
         .into_iter()
         .find(|t| !tool_in_path(t))
     {
-        if require_real_db() {
-            panic!("SILOOM_REQUIRE_REAL_DB=1 but `{tool}` is not in PATH");
-        }
+        skip_or_fail(require_real_db(), &format!("{tool} not in PATH"));
         return;
     }
 
@@ -784,17 +783,13 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
 }
 
 fn require_ddr3_db() -> bool {
-    std::env::var("SILOOM_REQUIRE_DDR3_DB")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    env_flag("SILOOM_REQUIRE_DDR3_DB")
 }
 
 #[test]
 fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let Some(db_path) = find_apycula_db("GW2A-18C", "SILOOM_GOWIN_DB_2A18C") else {
-        if require_ddr3_db() {
-            panic!("SILOOM_REQUIRE_DDR3_DB=1 but GW2A-18C.msgpack.xz not found");
-        }
+        skip_or_fail(require_ddr3_db(), "GW2A-18C.msgpack.xz not found");
         return;
     };
     let raw = fs::read(&db_path).expect("read GW2A-18C.msgpack.xz");
@@ -804,12 +799,10 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     // Published PyPI Apycula <= 0.36 does not yet include DQS byte-lane metadata or DLL/DQS
     // fuse handlers; skip unless a DQS-capable DB is present or `SILOOM_REQUIRE_DDR3_DB=1`.
     if !device.has_dqs_metadata() {
-        if require_ddr3_db() {
-            panic!(
-                "SILOOM_REQUIRE_DDR3_DB=1 but {} lacks DQS byte-lane metadata",
-                db_path.display()
-            );
-        }
+        skip_or_fail(
+            require_ddr3_db(),
+            &format!("{} lacks DQS byte-lane metadata", db_path.display()),
+        );
         return;
     }
 
@@ -1013,8 +1006,11 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
                 .unwrap_or(false),
             "gowin_pack produced empty GW2A-18C bitstream"
         );
-    } else if require_ddr3_db() || require_real_db() {
-        panic!("gowin_pack not in PATH for GW2A-18C DDR3 bitstream check");
+    } else {
+        skip_or_fail(
+            require_ddr3_db() || require_real_db(),
+            "gowin_pack not in PATH (GW2A-18C DDR3 bitstream check)",
+        );
     }
     let _ = fs::remove_dir_all(&tmp_dir);
 }
