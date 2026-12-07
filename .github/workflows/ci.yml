@@ -47,11 +47,22 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # `yosys-config` (used to locate `cells_sim.v`) ships in `yosys-dev`.
       - name: Install IceStorm, Yosys, Icarus Verilog & Apycula
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fpga-icestorm fpga-icestorm-chipdb yosys iverilog python3-pip
+          sudo apt-get install -y --no-install-recommends fpga-icestorm fpga-icestorm-chipdb yosys yosys-dev iverilog python3-pip
           pip install --break-system-packages apycula
+      - name: Fetch nextpnr PicoRV32 attosoc smoketest (pinned)
+        env:
+          NEXTPNR_REV: ff473630dce6f4bd4859f1bdff397eec428ab160
+        run: |
+          git init -q "$RUNNER_TEMP/nextpnr"
+          git -C "$RUNNER_TEMP/nextpnr" remote add origin https://github.com/YosysHQ/nextpnr.git
+          git -C "$RUNNER_TEMP/nextpnr" sparse-checkout set ice40/smoketest/attosoc
+          git -C "$RUNNER_TEMP/nextpnr" fetch -q --depth 1 --filter=blob:none origin "$NEXTPNR_REV"
+          git -C "$RUNNER_TEMP/nextpnr" checkout -q FETCH_HEAD
+          echo "SILOOM_ATTOSOC_DIR=$RUNNER_TEMP/nextpnr/ice40/smoketest/attosoc" >> "$GITHUB_ENV"
       - name: Run real-device DB integrity & E2E verification
         run: cargo test --locked --release -p siloom-cli --test real_device_e2e
       - name: Run real-device QoR benchmark suite
