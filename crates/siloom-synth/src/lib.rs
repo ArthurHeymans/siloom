@@ -18,6 +18,7 @@ mod refactor;
 mod resub;
 mod rewrite;
 mod sat;
+mod scorr;
 pub mod tech;
 
 pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};
@@ -27,6 +28,7 @@ pub use equiv::ConeEquivOracle;
 pub use lut_pack::pack_luts;
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;
+pub use scorr::scorr_dffs_with_protected;
 pub use tech::{CombCellSpec, FlopSchema, LutSpec, TechLibrary};
 
 #[cfg(test)]

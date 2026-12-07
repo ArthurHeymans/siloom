@@ -15,8 +15,8 @@ use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, TechLibrary,
-    factor_dff_controls, optimize_dffs_with_protected, pack_luts, simplify_dff_d_dont_cares,
-    verify_dff_factoring,
+    factor_dff_controls, optimize_dffs_with_protected, pack_luts, scorr_dffs_with_protected,
+    simplify_dff_d_dont_cares, verify_dff_factoring,
 };
 
 pub type FlowResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -240,6 +240,7 @@ impl OptFlags {
         };
         if !self.verify {
             let _ = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
+            let _ = scorr_dffs_with_protected(&mut netlist, lib, protected_instances);
             let _ = simplify_dff_d_dont_cares(&mut netlist, lib);
         }
         // Keep Pass 1 in pure K=4 LUTs so DFF control factoring, care-set
