@@ -140,17 +140,20 @@ pub(crate) fn run(args: GowinArgs) -> FlowResult<()> {
     let view: &dyn DeviceView = device;
     let t_db = t0.elapsed();
 
-    let mut frontend = gowin_frontend_options(Some(view));
-    frontend.lib.ff_d_direct_from_routing = args.ff_d_from_sel;
-    let lib = frontend.lib.clone();
-    let mut netlist = run::load_design(&args.source, &args.opt, frontend)?;
-    if args.auto_bufg {
-        promote_global_clocks(device, &mut netlist)?;
-    }
     let mut cst = GowinCst::parse(&fs::read_to_string(&args.cst)?)?;
     cst.i2c_as_gpio = args.i2c_as_gpio;
     cst.sspi_as_gpio = args.sspi_as_gpio;
     cst.ff_d_from_sel = args.ff_d_from_sel;
+    let protected_insts: Vec<String> = cst.ins_locs.keys().cloned().collect();
+
+    let mut frontend = gowin_frontend_options(Some(view));
+    frontend.lib.ff_d_direct_from_routing = args.ff_d_from_sel;
+    let lib = frontend.lib.clone();
+    let mut netlist =
+        run::load_design_with_protected(&args.source, &args.opt, frontend, &protected_insts)?;
+    if args.auto_bufg {
+        promote_global_clocks(device, &mut netlist)?;
+    }
     let sdc = run::load_sdc(args.run.sdc.as_deref())?;
 
     let arch = GowinArch::from_device(device);

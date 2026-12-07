@@ -476,11 +476,23 @@ pub trait GowinDb: DeviceView {
     fn is_gw5a(&self) -> bool {
         self.family_code().starts_with("GW5A")
     }
+    /// True if the device supports direct `OF{i} -> DI{i} -> XD{i}` wide-mux-to-DFF
+    /// routing (GW1N / GW2A silicon).
+    fn has_of_to_di(&self) -> bool {
+        false
+    }
 }
 
 impl GowinDb for GowinDevice {
     fn family_code(&self) -> &str {
         &self.family_code
+    }
+    fn has_of_to_di(&self) -> bool {
+        !self.is_gw5a()
+            && self
+                .pips
+                .iter()
+                .any(|p| p.dst_local == "DI0" && p.src_local == "OF0")
     }
     fn pin_bel(&self, pin: &str) -> Result<BelId, GowinError> {
         GowinDevice::pin_bel(self, pin)

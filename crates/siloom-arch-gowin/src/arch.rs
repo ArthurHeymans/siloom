@@ -82,6 +82,14 @@ pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
     let mut lib = siloom_synth::TechLibrary::generic();
     lib.supports_dff_control_factoring = true;
     lib.ff_d_pairable_drivers = vec![("ALU", "SUM")];
+    lib.mux5_kind = Some("MUX2_LUT5");
+    lib.mux5_enabled = true;
+    lib.comb_cells.push(siloom_synth::CombCellSpec {
+        kind: "MUX2_LUT5",
+        inputs: &["I0", "I1", "S0"],
+        output: "O",
+        table: 0xCA,
+    });
     lib.lut_delay_ps = 600;
     // Synchronous Gowin BSRAM read outputs (`CLK -> DO`) are slower than `DFF.Q`.
     // (Async `RAM16SDP4` is excluded since its delay is `RAD -> DO`, not `CLK -> Q`.)

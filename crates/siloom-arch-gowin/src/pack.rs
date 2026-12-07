@@ -413,7 +413,8 @@ impl Packer for GowinPacker<'_> {
         let mut clusters: Vec<RelativeCluster> = Vec::new();
         let mut matched_cst: FxHashSet<String> = FxHashSet::default();
 
-        let use_ff_d_from_sel = self.cst.ff_d_from_sel;
+        let use_ff_d_from_sel = self.cst.ff_d_from_sel && self.device.is_gw5a();
+        let has_of_to_di = self.device.has_of_to_di();
 
         // Collect `INS_LOC`-locked cells BEFORE wide-mux / Shannon inference so
         // locked LUTs (including internal cone cells) are never rewritten or absorbed.
@@ -442,7 +443,11 @@ impl Packer for GowinPacker<'_> {
 
         // Infer hardwired `MUX2_LUT5..7` from 2:1 mux LUTs and Shannon-decomposable
         // cones BEFORE collecting CellIds so dead-cell compaction preserves indices.
-        infer_gowin_wide_muxes(&mut packed_nl, &locked_cells, use_ff_d_from_sel)?;
+        infer_gowin_wide_muxes(
+            &mut packed_nl,
+            &locked_cells,
+            use_ff_d_from_sel || has_of_to_di,
+        )?;
         promote_small_luts_to_fast_pins(&mut packed_nl)?;
 
         // Map top-port net -> (top-port name, direction) for matching IBUF/OBUF to CST IO_LOC.
@@ -1093,7 +1098,7 @@ impl Packer for GowinPacker<'_> {
                 .collect();
         }
         // Wide-LUT `MUX2_LUT5..8` trees (rooted at the widest mux, LUT4 leaves).
-        let wide_pos = pack_wide_luts(&packed_nl, &mut clusters)?;
+        let (wide_pos, wide_mux_roots) = pack_wide_luts(&packed_nl, &mut clusters)?;
 
         // ALU carry chains (may create `$PACKER_VCC` and carry-in/out/dummy ALUs).
         let alu_pos = pack_alu_chains(&mut packed_nl, &mut consts, &alu_cells, &mut clusters)?;
@@ -1195,7 +1200,42 @@ impl Packer for GowinPacker<'_> {
         // to a pass-through LUT1 (as does a DFF fed by a mux `O`, which has no `XD` path).
         let mut paired_luts: FxHashSet<CellId> = FxHashSet::default();
         let mut wide_cls_sigs: FxHashMap<(usize, i16, i16), DffSig> = FxHashMap::default();
+        let mut wide_dff_slots: FxHashSet<(usize, i16, i16)> = FxHashSet::default();
         for dff_id in remaining_dffs {
+            // On GW1N/GW2A, a DFF fed directly by a `MUX2_LUT5/6/7` root `O` can pair
+            // at `(dx=0, dy=0, dz=-15)` using the hardware `OF{i} -> DI{i} -> XD{i}` path
+            // (`REG{i%2}_SD = 0`), avoiding a pass-through LUT1.
+            if has_of_to_di
+                && let Some((mux_id, cluster_idx, lvl)) = packed_nl
+                    .port_net(dff_id, "D")
+                    .and_then(|d| packed_nl.nets[d].driver.as_ref())
+                    .filter(|drv| packed_nl.interner.resolve(drv.port) == "O")
+                    .and_then(|drv| {
+                        wide_mux_roots
+                            .get(&drv.cell)
+                            .map(|&(c, l)| (drv.cell, c, l))
+                    })
+                    .filter(|(m, _, _)| !paired_luts.contains(m))
+            {
+                let dff_dz = -15i16;
+                let canon_dff_z = match lvl {
+                    5 => 1i16,
+                    6 => 3i16,
+                    _ => 7i16,
+                };
+                let sig = dff_sig(&packed_nl, &packed_nl.cells[dff_id]);
+                let cls_key = (cluster_idx, 0i16, canon_dff_z / 4);
+                let slot_key = (cluster_idx, 0i16, dff_dz);
+                if !wide_dff_slots.contains(&slot_key)
+                    && wide_cls_sigs.get(&cls_key).is_none_or(|prev| prev == &sig)
+                {
+                    wide_cls_sigs.insert(cls_key, sig);
+                    wide_dff_slots.insert(slot_key);
+                    paired_luts.insert(mux_id);
+                    clusters[cluster_idx].members.push((dff_id, 0, 0, dff_dz));
+                    continue;
+                }
+            }
             let wide = packed_nl
                 .port_net(dff_id, "D")
                 .and_then(|d| packed_nl.nets[d].driver.as_ref())
@@ -1205,8 +1245,12 @@ impl Packer for GowinPacker<'_> {
             if let Some((lut, p)) = wide {
                 let sig = dff_sig(&packed_nl, &packed_nl.cells[dff_id]);
                 let key = (p.cluster, p.dx, p.canon_z / 4);
-                if wide_cls_sigs.get(&key).is_none_or(|prev| prev == &sig) {
+                let slot_key = (p.cluster, p.dx, p.dz + 1);
+                if !wide_dff_slots.contains(&slot_key)
+                    && wide_cls_sigs.get(&key).is_none_or(|prev| prev == &sig)
+                {
                     wide_cls_sigs.insert(key, sig);
+                    wide_dff_slots.insert(slot_key);
                     paired_luts.insert(lut);
                     clusters[p.cluster]
                         .members

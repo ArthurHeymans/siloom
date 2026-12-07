@@ -914,8 +914,9 @@ impl GowinDevice {
                                     is_clock: false,
                                 });
                             }
+                            // Only GW5A (Arora V) has a `SEL{idx} -> XD{idx}` direct-to-DFF bypass.
                             let sel_name = format!("SEL{idx}");
-                            if t.pips.contains_key(&sel_name) {
+                            if family_code.starts_with("GW5A") && t.pips.contains_key(&sel_name) {
                                 let sel_w = get_wire(r, c, &sel_name);
                                 if sel_w != xd_w && seen_pips.insert((sel_w, xd_w)) {
                                     pips.push(GowinPip {
@@ -927,6 +928,27 @@ impl GowinDevice {
                                         },
                                         dst_local: format!("XD{idx}"),
                                         src_local: sel_name,
+                                        delay: DelayPair::uniform(0),
+                                        is_clock: false,
+                                    });
+                                }
+                            }
+                            // On GW1N/GW2A, `OF{idx} -> DI{idx}` routes a wide-mux output
+                            // directly into `DFF{idx}.D` (`REG{idx%2}_SD = 0`); bridge the
+                            // internal `DI{idx} -> XD{idx}` pin connection here.
+                            let di_name = format!("DI{idx}");
+                            if !family_code.starts_with("GW5A") && t.pips.contains_key(&di_name) {
+                                let di_w = get_wire(r, c, &di_name);
+                                if di_w != xd_w && seen_pips.insert((di_w, xd_w)) {
+                                    pips.push(GowinPip {
+                                        src: di_w,
+                                        dst: xd_w,
+                                        tile: TileCoord {
+                                            x: c as u16,
+                                            y: r as u16,
+                                        },
+                                        dst_local: format!("XD{idx}"),
+                                        src_local: di_name,
                                         delay: DelayPair::uniform(0),
                                         is_clock: false,
                                     });

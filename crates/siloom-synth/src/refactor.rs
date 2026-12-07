@@ -13,8 +13,9 @@ use crate::rewrite::{
 };
 use crate::{Aig, AigLit, AigNode};
 
-const MAX_REFACTOR_LEAVES: usize = 6;
+const MAX_REFACTOR_LEAVES: usize = 8;
 const MAX_MFFC_NODES: usize = 64;
+const TEMP_GATE_BASE: usize = MAX_REFACTOR_LEAVES + 1;
 
 const VAR_TTS_6: [u64; 6] = [
     0xAAAA_AAAA_AAAA_AAAA,
@@ -24,6 +25,195 @@ const VAR_TTS_6: [u64; 6] = [
     0xFFFF_0000_FFFF_0000,
     0xFFFF_FFFF_0000_0000,
 ];
+
+type Tt8 = [u64; 4];
+
+const VAR_TTS_8: [Tt8; 8] = [
+    [VAR_TTS_6[0]; 4],
+    [VAR_TTS_6[1]; 4],
+    [VAR_TTS_6[2]; 4],
+    [VAR_TTS_6[3]; 4],
+    [VAR_TTS_6[4]; 4],
+    [VAR_TTS_6[5]; 4],
+    [0, !0, 0, !0],
+    [0, 0, !0, !0],
+];
+
+#[inline]
+fn tt8_not(t: Tt8) -> Tt8 {
+    [!t[0], !t[1], !t[2], !t[3]]
+}
+
+#[inline]
+fn tt8_and(a: Tt8, b: Tt8) -> Tt8 {
+    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
+}
+
+#[inline]
+fn tt8_cofactor0(t: Tt8, v: usize) -> Tt8 {
+    match v {
+        0..=5 => [
+            cofactor0(t[0], v),
+            cofactor0(t[1], v),
+            cofactor0(t[2], v),
+            cofactor0(t[3], v),
+        ],
+        6 => [t[0], t[0], t[2], t[2]],
+        7 => [t[0], t[1], t[0], t[1]],
+        _ => unreachable!(),
+    }
+}
+
+#[inline]
+fn tt8_cofactor1(t: Tt8, v: usize) -> Tt8 {
+    match v {
+        0..=5 => [
+            cofactor1(t[0], v),
+            cofactor1(t[1], v),
+            cofactor1(t[2], v),
+            cofactor1(t[3], v),
+        ],
+        6 => [t[1], t[1], t[3], t[3]],
+        7 => [t[2], t[3], t[2], t[3]],
+        _ => unreachable!(),
+    }
+}
+
+#[inline]
+fn tt8_support_mask(t: Tt8) -> u8 {
+    let mut mask = 0u8;
+    for v in 0..8 {
+        if tt8_cofactor0(t, v) != tt8_cofactor1(t, v) {
+            mask |= 1 << v;
+        }
+    }
+    mask
+}
+
+/// Compact a tiled 8-variable truth table whose support has `<= 4` active variables
+/// into a tiled 4-variable `u16` truth table.
+fn compact_tt8_to_u16(t: Tt8, active_vars: &[usize]) -> u16 {
+    let k = active_vars.len();
+    let mut out = 0u16;
+    for m in 0..(1usize << k) {
+        let mut idx = 0usize;
+        for (bit, &v) in active_vars.iter().enumerate() {
+            if ((m >> bit) & 1) != 0 {
+                idx |= 1 << v;
+            }
+        }
+        let val = ((t[idx >> 6] >> (idx & 63)) & 1) as u16;
+        out |= val << m;
+    }
+    tile_truth_table(out, k)
+}
+
+/// Synthesize a tiled 8-variable truth table `tt` into `temp` using `leaf_lits`
+/// (each `((leaf_idx + 1) << 1)` for `leaf_idx in 0..8`).
+fn synth_tt8(temp: &mut TempAig, tt: Tt8, leaf_levels: &[u32], budget: usize) -> Option<u16> {
+    if tt == [0; 4] {
+        return Some(0);
+    }
+    if tt == [!0; 4] {
+        return Some(1);
+    }
+    if temp.gates.len() > budget {
+        return None;
+    }
+    let sup = tt8_support_mask(tt);
+    let mut active = [0usize; 8];
+    let mut k = 0usize;
+    for v in 0..8 {
+        if (sup & (1 << v)) != 0 {
+            active[k] = v;
+            k += 1;
+        }
+    }
+    if k <= 4 {
+        let tt16 = compact_tt8_to_u16(tt, &active[..k]);
+        let lib = rewrite_lib();
+        let e = lib.npn[tt16 as usize];
+        let sgs = &lib.subgraphs[e.class as usize];
+        if let Some(sg) = sgs.first() {
+            let perm = PERMS[e.perm as usize];
+            let mut vals = [0u16; 24];
+            vals[0] = 0;
+            for j in 0..4 {
+                let p = perm[j] as usize;
+                let base = if p < k {
+                    ((active[p] as u16) + 1) << 1
+                } else {
+                    0
+                };
+                vals[1 + j] = base ^ u16::from((e.in_neg >> j) & 1);
+            }
+            for (idx, &(a, b)) in sg.gates.iter().enumerate() {
+                let la = vals[(a >> 1) as usize] ^ u16::from(a & 1);
+                let lb = vals[(b >> 1) as usize] ^ u16::from(b & 1);
+                vals[5 + idx] = temp.add_and(la, lb);
+            }
+            return Some(vals[(sg.out >> 1) as usize] ^ u16::from((sg.out & 1) ^ e.out_neg));
+        }
+    }
+    if (sup & 0xC0) == 0 {
+        return synth_tt6(temp, tt[0], leaf_levels, budget);
+    }
+    // 1-var AND/OR/XOR factoring on active vars (preferring highest-level var).
+    let mut ordered = active[..k].to_vec();
+    ordered.sort_by(|&a, &b| {
+        leaf_levels
+            .get(b)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&leaf_levels.get(a).copied().unwrap_or(0))
+    });
+    for &v in &ordered {
+        let f0 = tt8_cofactor0(tt, v);
+        let f1 = tt8_cofactor1(tt, v);
+        let vl = ((v as u16) + 1) << 1;
+        if f0 == [0; 4] {
+            let sub = synth_tt8(temp, f1, leaf_levels, budget)?;
+            return Some(temp.add_and(vl, sub));
+        }
+        if f1 == [0; 4] {
+            let sub = synth_tt8(temp, f0, leaf_levels, budget)?;
+            return Some(temp.add_and(vl ^ 1, sub));
+        }
+        if f0 == [!0; 4] {
+            let sub = synth_tt8(temp, tt8_not(f1), leaf_levels, budget)?;
+            return Some(temp.add_and(vl, sub) ^ 1);
+        }
+        if f1 == [!0; 4] {
+            let sub = synth_tt8(temp, tt8_not(f0), leaf_levels, budget)?;
+            return Some(temp.add_and(vl ^ 1, sub) ^ 1);
+        }
+        if f1 == tt8_not(f0) {
+            let sub = synth_tt8(temp, f0, leaf_levels, budget)?;
+            let a = temp.add_and(vl, sub ^ 1);
+            let b = temp.add_and(vl ^ 1, sub);
+            return Some(temp.add_and(a ^ 1, b ^ 1) ^ 1);
+        }
+    }
+    // Pick best Shannon split variable minimizing cofactor support sum (tie-break: highest level).
+    let mut best_v = ordered[0];
+    let mut best_score = (usize::MAX, 0u32);
+    for &v in &ordered {
+        let f0 = tt8_cofactor0(tt, v);
+        let f1 = tt8_cofactor1(tt, v);
+        let s = (tt8_support_mask(f0).count_ones() + tt8_support_mask(f1).count_ones()) as usize;
+        let lvl = leaf_levels.get(v).copied().unwrap_or(0);
+        if s < best_score.0 || (s == best_score.0 && lvl > best_score.1) {
+            best_score = (s, lvl);
+            best_v = v;
+        }
+    }
+    let f0 = tt8_cofactor0(tt, best_v);
+    let f1 = tt8_cofactor1(tt, best_v);
+    let vl = ((best_v as u16) + 1) << 1;
+    let l0 = synth_tt8(temp, f0, leaf_levels, budget)?;
+    let l1 = synth_tt8(temp, f1, leaf_levels, budget)?;
+    Some(temp.add_mux(vl, l1, l0))
+}
 
 /// Compact local AIG built during refactoring before dry-running against the
 /// main AIG's `strash`.
@@ -58,7 +248,7 @@ impl TempAig {
         if let Some(&id) = self.strash.get(&(a, b)) {
             return id << 1;
         }
-        let id = (7 + self.gates.len()) as u16;
+        let id = (TEMP_GATE_BASE + self.gates.len()) as u16;
         self.gates.push((a, b));
         self.strash.insert((a, b), id);
         id << 1
@@ -145,7 +335,7 @@ fn synth_tt6(temp: &mut TempAig, tt: u64, leaf_levels: &[u32], budget: usize) ->
         let sgs = &lib.subgraphs[e.class as usize];
         if let Some(sg) = sgs.first() {
             let perm = PERMS[e.perm as usize];
-            let mut vals = [0u16; 16];
+            let mut vals = [0u16; 24];
             vals[0] = 0;
             for j in 0..4 {
                 let p = perm[j] as usize;
@@ -236,11 +426,10 @@ fn synth_tt6(temp: &mut TempAig, tt: u64, leaf_levels: &[u32], budget: usize) ->
     Some(temp.add_mux(vl, l1, l0))
 }
 
-/// Collect the MFFC of `root` (starting from its children `a`, `b`) up to
-/// `MAX_REFACTOR_LEAVES` leaves and `MAX_MFFC_NODES` internal AND nodes.
-/// Temporarily decrements `fanout` of MFFC edges and records decrements in `undo`.
-/// Returns `Some((mffc_size, leaves, internal_nodes_in_topo_order))` or `None` if
-/// the MFFC exceeds the leaf/node limits (always restoring `fanout` on `None`).
+/// Collect a reconvergence-driven MFFC cut of `root` (starting from its children `a`, `b`)
+/// up to `MAX_REFACTOR_LEAVES` (8) leaves and `MAX_MFFC_NODES` internal AND nodes.
+/// Unlike full-MFFC collection, gracefully stops expanding once no MFFC leaf can be
+/// expanded within the 8-leaf cap instead of bailing out on wide cones.
 fn collect_mffc(
     nodes: &[AigNode],
     fanout: &mut [u32],
@@ -253,76 +442,107 @@ fn collect_mffc(
     let mut internal: Vec<usize> = vec![root];
     let mut internal_set: FxHashSet<usize> = FxHashSet::default();
     internal_set.insert(root);
-    let mut stack = vec![a.node_index(), b.node_index()];
-
-    while let Some(idx) = stack.pop() {
-        if idx == 0 {
-            continue;
-        }
-        debug_assert!(fanout[idx] > 0);
-        fanout[idx] -= 1;
-        undo.push(idx);
-        if fanout[idx] == 0
-            && internal.len() < MAX_MFFC_NODES
-            && let AigNode::And(l, r) = nodes[idx]
-        {
-            internal.push(idx);
-            internal_set.insert(idx);
-            stack.push(l.node_index());
-            stack.push(r.node_index());
+    let mut cut: Vec<usize> = Vec::with_capacity(MAX_REFACTOR_LEAVES + 2);
+    for ch in [a.node_index(), b.node_index()] {
+        if ch != 0 {
+            debug_assert!(fanout[ch] > 0);
+            fanout[ch] -= 1;
+            undo.push(ch);
+            if !cut.contains(&ch) {
+                cut.push(ch);
+            }
         }
     }
 
-    if internal.len() < 3 {
+    while internal.len() < MAX_MFFC_NODES {
+        // Pick an MFFC leaf (`fanout[u] == 0` and `And`) whose expansion adds the
+        // fewest new cut leaves while keeping `cut.len() <= MAX_REFACTOR_LEAVES`.
+        let mut best_pos: Option<usize> = None;
+        let mut best_cost: isize = isize::MAX;
+        for (pos, &u) in cut.iter().enumerate() {
+            if fanout[u] != 0 {
+                continue;
+            }
+            if let AigNode::And(l, r) = nodes[u] {
+                let li = l.node_index();
+                let ri = r.node_index();
+                let mut added = 0usize;
+                if li != 0 && !internal_set.contains(&li) && !cut.contains(&li) {
+                    added += 1;
+                }
+                if ri != 0 && ri != li && !internal_set.contains(&ri) && !cut.contains(&ri) {
+                    added += 1;
+                }
+                let new_len = cut.len() - 1 + added;
+                if new_len <= MAX_REFACTOR_LEAVES {
+                    let cost = added as isize - 1;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_pos = Some(pos);
+                        if cost < 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(pos) = best_pos else {
+            break;
+        };
+        let u = cut.swap_remove(pos);
+        internal.push(u);
+        internal_set.insert(u);
+        if let AigNode::And(l, r) = nodes[u] {
+            for ch in [l.node_index(), r.node_index()] {
+                if ch != 0 {
+                    debug_assert!(fanout[ch] > 0);
+                    fanout[ch] -= 1;
+                    undo.push(ch);
+                    if !internal_set.contains(&ch) && !cut.contains(&ch) {
+                        cut.push(ch);
+                    }
+                }
+            }
+        }
+    }
+
+    if internal.len() < 3 || cut.len() > MAX_REFACTOR_LEAVES {
         for idx in undo.drain(..) {
             fanout[idx] += 1;
         }
         return None;
     }
-
-    // Collect distinct external leaves (nodes referenced by `internal` that are not in `internal_set`).
-    let mut leaves: Vec<usize> = Vec::with_capacity(MAX_REFACTOR_LEAVES);
-    for &u in &internal {
-        if let AigNode::And(l, r) = nodes[u] {
-            for ch in [l.node_index(), r.node_index()] {
-                if ch != 0 && !internal_set.contains(&ch) && !leaves.contains(&ch) {
-                    if leaves.len() >= MAX_REFACTOR_LEAVES {
-                        for idx in undo.drain(..) {
-                            fanout[idx] += 1;
-                        }
-                        return None;
-                    }
-                    leaves.push(ch);
-                }
-            }
-        }
-    }
-    leaves.sort_unstable();
-    Some((internal.len(), leaves, internal))
+    cut.sort_unstable();
+    Some((internal.len(), cut, internal))
 }
 
-/// Evaluate exact `u64` truth table of `root` over `leaves` using DFS memoization
-/// (safe even when newly instantiated nodes have indices greater than `root`).
-fn eval_mffc_tt6(nodes: &[AigNode], leaves: &[usize], root: usize) -> u64 {
-    fn eval(nodes: &[AigNode], u: usize, vals: &mut FxHashMap<usize, u64>) -> u64 {
+/// Evaluate exact 256-bit `Tt8` truth table of `root` over `leaves` (`<= 8`).
+fn eval_mffc_tt8(nodes: &[AigNode], leaves: &[usize], root: usize) -> Tt8 {
+    fn eval(nodes: &[AigNode], u: usize, vals: &mut FxHashMap<usize, Tt8>) -> Tt8 {
         if let Some(&v) = vals.get(&u) {
             return v;
         }
         let v = match nodes[u] {
             AigNode::And(a, b) => {
-                let va = eval(nodes, a.node_index(), vals) ^ if a.is_inverted() { !0 } else { 0 };
-                let vb = eval(nodes, b.node_index(), vals) ^ if b.is_inverted() { !0 } else { 0 };
-                va & vb
+                let mut va = eval(nodes, a.node_index(), vals);
+                if a.is_inverted() {
+                    va = tt8_not(va);
+                }
+                let mut vb = eval(nodes, b.node_index(), vals);
+                if b.is_inverted() {
+                    vb = tt8_not(vb);
+                }
+                tt8_and(va, vb)
             }
-            _ => 0,
+            _ => [0; 4],
         };
         vals.insert(u, v);
         v
     }
-    let mut vals: FxHashMap<usize, u64> = FxHashMap::default();
-    vals.insert(0, 0);
+    let mut vals: FxHashMap<usize, Tt8> = FxHashMap::default();
+    vals.insert(0, [0; 4]);
     for (i, &leaf) in leaves.iter().enumerate() {
-        vals.insert(leaf, VAR_TTS_6[i]);
+        vals.insert(leaf, VAR_TTS_8[i]);
     }
     eval(nodes, root, &mut vals)
 }
@@ -336,7 +556,7 @@ fn dry_run_temp(
     out_lit: u16,
     leaves: &[usize],
 ) -> (usize, u32) {
-    let n_slots = 7 + temp.gates.len();
+    let n_slots = TEMP_GATE_BASE + temp.gates.len();
     let mut vals: Vec<Option<AigLit>> = vec![None; n_slots];
     let mut val_lvls: Vec<u32> = vec![0; n_slots];
     vals[0] = Some(AigLit::FALSE);
@@ -374,18 +594,18 @@ fn dry_run_temp(
         match (va, vb) {
             (Some(mut la), Some(mut lb)) => {
                 if la == AigLit::FALSE || lb == AigLit::FALSE || la == lb.inv() {
-                    vals[7 + idx] = Some(AigLit::FALSE);
-                    val_lvls[7 + idx] = 0;
+                    vals[TEMP_GATE_BASE + idx] = Some(AigLit::FALSE);
+                    val_lvls[TEMP_GATE_BASE + idx] = 0;
                     continue;
                 }
                 if la == AigLit::TRUE {
-                    vals[7 + idx] = Some(lb);
-                    val_lvls[7 + idx] = val_lvls[nb];
+                    vals[TEMP_GATE_BASE + idx] = Some(lb);
+                    val_lvls[TEMP_GATE_BASE + idx] = val_lvls[nb];
                     continue;
                 }
                 if lb == AigLit::TRUE || la == lb {
-                    vals[7 + idx] = Some(la);
-                    val_lvls[7 + idx] = val_lvls[na];
+                    vals[TEMP_GATE_BASE + idx] = Some(la);
+                    val_lvls[TEMP_GATE_BASE + idx] = val_lvls[na];
                     continue;
                 }
                 if la > lb {
@@ -394,18 +614,18 @@ fn dry_run_temp(
                 if let Some(&id) = aig.strash.get(&(la, lb)) {
                     let uid = id as usize;
                     added += count_revive(uid, &mut revived);
-                    vals[7 + idx] = Some(AigLit(id << 1));
-                    val_lvls[7 + idx] = levels[uid];
+                    vals[TEMP_GATE_BASE + idx] = Some(AigLit(id << 1));
+                    val_lvls[TEMP_GATE_BASE + idx] = levels[uid];
                 } else {
                     added += 1;
-                    vals[7 + idx] = None;
-                    val_lvls[7 + idx] = val_lvls[na].max(val_lvls[nb]) + 1;
+                    vals[TEMP_GATE_BASE + idx] = None;
+                    val_lvls[TEMP_GATE_BASE + idx] = val_lvls[na].max(val_lvls[nb]) + 1;
                 }
             }
             _ => {
                 added += 1;
-                vals[7 + idx] = None;
-                val_lvls[7 + idx] = val_lvls[na].max(val_lvls[nb]) + 1;
+                vals[TEMP_GATE_BASE + idx] = None;
+                val_lvls[TEMP_GATE_BASE + idx] = val_lvls[na].max(val_lvls[nb]) + 1;
             }
         }
     }
@@ -426,7 +646,7 @@ fn instantiate_temp(
     out_lit: u16,
     leaves: &[usize],
 ) -> AigLit {
-    let mut vals = vec![AigLit::FALSE; 7 + temp.gates.len()];
+    let mut vals = vec![AigLit::FALSE; TEMP_GATE_BASE + temp.gates.len()];
     for (i, &leaf) in leaves.iter().enumerate() {
         vals[1 + i] = AigLit((leaf as u32) << 1);
     }
@@ -453,7 +673,7 @@ fn instantiate_temp(
                 levels.push(0);
             }
         }
-        vals[7 + idx] = lit;
+        vals[TEMP_GATE_BASE + idx] = lit;
     }
     let out = vals[(out_lit >> 1) as usize];
     if (out_lit & 1) != 0 { out.inv() } else { out }
@@ -541,14 +761,14 @@ impl Aig {
                 if let Some((mffc_size, leaves, _internal)) =
                     collect_mffc(&self.nodes, &mut fanout, i, a, b, &mut undo)
                 {
-                    let tt = eval_mffc_tt6(&self.nodes, &leaves, i);
-                    let mut leaf_lvls = [0u32; 6];
+                    let tt = eval_mffc_tt8(&self.nodes, &leaves, i);
+                    let mut leaf_lvls = [0u32; MAX_REFACTOR_LEAVES];
                     for (idx, &leaf) in leaves.iter().enumerate() {
                         leaf_lvls[idx] = levels[leaf];
                     }
                     let mut temp = TempAig::new();
                     let accepted = if let Some(out_lit) =
-                        synth_tt6(&mut temp, tt, &leaf_lvls, mffc_size + 2)
+                        synth_tt8(&mut temp, tt, &leaf_lvls, mffc_size + 2)
                     {
                         let (added, out_lvl) =
                             dry_run_temp(self, &fanout, &levels, &temp, out_lit, &leaves);

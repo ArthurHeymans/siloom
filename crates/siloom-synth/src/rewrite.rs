@@ -8,12 +8,12 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use crate::{Aig, AigLit, AigNode};
 
-const MAX_REWRITE_CUTS: usize = 12;
-const MAX_SUBGRAPHS_PER_CLASS: usize = 10;
+const MAX_REWRITE_CUTS: usize = 16;
+#[cfg(test)]
 const VAR_TTS: [u16; 4] = [0xAAAA, 0xCCCC, 0xF0F0, 0xFF00];
 
 pub(crate) const PERMS: [[u8; 4]; 24] = [
@@ -90,8 +90,9 @@ fn eval_transform(canon_tt: u16, perm: [u8; 4], in_neg: u8, out_neg: u8) -> u16 
     out
 }
 
+#[cfg(test)]
 fn eval_subgraph(sg: &Subgraph) -> u16 {
-    let mut vals = [0u16; 16];
+    let mut vals = [0u16; 24];
     vals[0] = 0x0000;
     vals[1] = VAR_TTS[0];
     vals[2] = VAR_TTS[1];
@@ -103,94 +104,6 @@ fn eval_subgraph(sg: &Subgraph) -> u16 {
         vals[5 + idx] = va & vb;
     }
     vals[(sg.out >> 1) as usize] ^ if (sg.out & 1) != 0 { 0xFFFF } else { 0 }
-}
-
-/// Canonicalize a subgraph computing `tt` into one computing `canon_tt[e.class]`.
-fn canonicalize_subgraph(sg: &Subgraph, e: NpnEntry) -> Subgraph {
-    let perm = PERMS[e.perm as usize];
-    // `y_j = x_{perm[j]} ^ in_neg_j` => `x_{perm[j]} = y_j ^ in_neg_j`.
-    let mut input_map = [0u8; 4];
-    for (j, &p) in perm.iter().enumerate() {
-        let x_idx = p as usize;
-        let neg = (e.in_neg >> j) & 1;
-        input_map[x_idx] = (((j as u8) + 1) << 1) | neg;
-    }
-    let map_lit = |lit: u8| -> u8 {
-        let node = lit >> 1;
-        let inv = lit & 1;
-        if (1..=4).contains(&node) {
-            input_map[(node - 1) as usize] ^ inv
-        } else {
-            lit
-        }
-    };
-    let mut gates = Vec::with_capacity(sg.gates.len());
-    for &(a, b) in &sg.gates {
-        let mut ma = map_lit(a);
-        let mut mb = map_lit(b);
-        if ma > mb {
-            std::mem::swap(&mut ma, &mut mb);
-        }
-        gates.push((ma, mb));
-    }
-    let out = map_lit(sg.out) ^ e.out_neg;
-    Subgraph { gates, out }
-}
-
-/// Merge two subgraphs with a new top AND gate `(out1 ^ inv1) & (out2 ^ inv2)`,
-/// locally strashing shared gates so DAG sharing is preserved.
-fn combine_subgraphs(g1: &Subgraph, inv1: u8, g2: &Subgraph, inv2: u8) -> Option<Subgraph> {
-    let mut gates: Vec<(u8, u8)> = Vec::with_capacity(g1.gates.len() + g2.gates.len() + 1);
-    let mut strash: FxHashMap<(u8, u8), u8> = FxHashMap::default();
-    let mut add_gate = |mut a: u8, mut b: u8| -> u8 {
-        if a == 0 || b == 0 || a == (b ^ 1) {
-            return 0;
-        }
-        if a == 1 {
-            return b;
-        }
-        if b == 1 || a == b {
-            return a;
-        }
-        if a > b {
-            std::mem::swap(&mut a, &mut b);
-        }
-        if let Some(&id) = strash.get(&(a, b)) {
-            return id << 1;
-        }
-        let id = (5 + gates.len()) as u8;
-        gates.push((a, b));
-        strash.insert((a, b), id);
-        id << 1
-    };
-
-    let mut map1 = [0u8; 16];
-    for (i, slot) in map1.iter_mut().enumerate().take(5) {
-        *slot = (i as u8) << 1;
-    }
-    for (idx, &(a, b)) in g1.gates.iter().enumerate() {
-        let na = map1[(a >> 1) as usize] ^ (a & 1);
-        let nb = map1[(b >> 1) as usize] ^ (b & 1);
-        map1[5 + idx] = add_gate(na, nb);
-    }
-    let o1 = map1[(g1.out >> 1) as usize] ^ (g1.out & 1) ^ inv1;
-
-    let mut map2 = [0u8; 16];
-    for (i, slot) in map2.iter_mut().enumerate().take(5) {
-        *slot = (i as u8) << 1;
-    }
-    for (idx, &(a, b)) in g2.gates.iter().enumerate() {
-        let na = map2[(a >> 1) as usize] ^ (a & 1);
-        let nb = map2[(b >> 1) as usize] ^ (b & 1);
-        map2[5 + idx] = add_gate(na, nb);
-    }
-    let o2 = map2[(g2.out >> 1) as usize] ^ (g2.out & 1) ^ inv2;
-
-    let out = add_gate(o1, o2);
-    if gates.len() > 4 {
-        return None;
-    }
-    Some(Subgraph { gates, out })
 }
 
 fn build_rewrite_lib() -> RewriteLib {
@@ -229,108 +142,20 @@ fn build_rewrite_lib() -> RewriteLib {
         }
     }
 
-    let num_classes = canon_tts.len();
-    let mut subgraphs: Vec<Vec<Subgraph>> = vec![Vec::new(); num_classes];
-    let mut best_size: Vec<u8> = vec![u8::MAX; num_classes];
-
-    let mut register = |sg: Subgraph| {
-        let tt = eval_subgraph(&sg);
-        let e = npn[tt as usize];
-        let c = e.class as usize;
-        let sz = sg.gates.len() as u8;
-        if sz > best_size[c] {
-            return;
+    // 2. Load precomputed minimal AIG subgraphs for all 222 NPN-4 classes.
+    use crate::npn4_lib::{NPN4_CLASS_RANGES, NPN4_GATES, NPN4_SUBGRAPHS};
+    let mut subgraphs: Vec<Vec<Subgraph>> = Vec::with_capacity(canon_tts.len());
+    for &(start, end) in &NPN4_CLASS_RANGES {
+        let mut cls = Vec::with_capacity((end - start) as usize);
+        for &(gate_off, gate_len, out) in &NPN4_SUBGRAPHS[start as usize..end as usize] {
+            let off = gate_off as usize;
+            let len = gate_len as usize;
+            cls.push(Subgraph {
+                gates: NPN4_GATES[off..off + len].to_vec(),
+                out,
+            });
         }
-        let canon_sg = canonicalize_subgraph(&sg, e);
-        debug_assert_eq!(eval_subgraph(&canon_sg), canon_tts[c]);
-        if sz < best_size[c] {
-            best_size[c] = sz;
-            subgraphs[c].clear();
-            subgraphs[c].push(canon_sg);
-        } else if subgraphs[c].len() < MAX_SUBGRAPHS_PER_CLASS && !subgraphs[c].contains(&canon_sg)
-        {
-            subgraphs[c].push(canon_sg);
-        }
-    };
-
-    // Size 0: Const0 and inputs y0..y3.
-    register(Subgraph {
-        gates: Vec::new(),
-        out: 0,
-    });
-    let mut pool0: Vec<Subgraph> = Vec::with_capacity(4);
-    for i in 0..4u8 {
-        let sg = Subgraph {
-            gates: Vec::new(),
-            out: (i + 1) << 1,
-        };
-        register(sg.clone());
-        pool0.push(sg);
-    }
-
-    // Helper to build the next pool deduplicated by min(tt, !tt).
-    let mut seen_tt: FxHashSet<u16> = FxHashSet::default();
-    seen_tt.insert(0);
-    for &v in &VAR_TTS {
-        seen_tt.insert(v.min(!v));
-    }
-
-    let mut build_layer =
-        |left: &[Subgraph], right: &[Subgraph], same_pool: bool, target_size: usize| {
-            let mut layer: Vec<Subgraph> = Vec::new();
-            for (i, g1) in left.iter().enumerate() {
-                let start = if same_pool { i } else { 0 };
-                for (j, g2) in right.iter().enumerate().skip(start) {
-                    for inv1 in 0..2u8 {
-                        let inv2_start = if same_pool && i == j { inv1 } else { 0 };
-                        for inv2 in inv2_start..2u8 {
-                            let Some(sg) = combine_subgraphs(g1, inv1, g2, inv2) else {
-                                continue;
-                            };
-                            if sg.gates.len() != target_size {
-                                continue;
-                            }
-                            let tt = eval_subgraph(&sg);
-                            register(sg.clone());
-                            let key = tt.min(!tt);
-                            if seen_tt.insert(key) {
-                                layer.push(sg);
-                            }
-                        }
-                    }
-                }
-            }
-            layer
-        };
-
-    let pool1 = build_layer(&pool0, &pool0, true, 1);
-    let pool2 = build_layer(&pool1, &pool0, false, 2);
-    let mut pool3 = build_layer(&pool2, &pool0, false, 3);
-    pool3.extend(build_layer(&pool1, &pool1, true, 3));
-
-    // Size 4: populate `subgraphs` directly without retaining a size-4 pool.
-    // Including `(pool2, pool2)` captures 4-AND DAGs with a shared gate (e.g. `c ^ (a & b)`),
-    // covering all 21 realizable <=4-AND NPN-4 classes.
-    for (left, right, same_pool) in [
-        (pool3.as_slice(), pool0.as_slice(), false),
-        (pool2.as_slice(), pool1.as_slice(), false),
-        (pool2.as_slice(), pool2.as_slice(), true),
-    ] {
-        for (i, g1) in left.iter().enumerate() {
-            let start = if same_pool { i } else { 0 };
-            for (j, g2) in right.iter().enumerate().skip(start) {
-                for inv1 in 0..2u8 {
-                    let inv2_start = if same_pool && i == j { inv1 } else { 0 };
-                    for inv2 in inv2_start..2u8 {
-                        if let Some(sg) = combine_subgraphs(g1, inv1, g2, inv2)
-                            && sg.gates.len() == 4
-                        {
-                            register(sg);
-                        }
-                    }
-                }
-            }
-        }
+        subgraphs.push(cls);
     }
 
     RewriteLib {
@@ -413,7 +238,7 @@ fn compute_node_cuts(
         }
     }
     let mut list: Vec<Vec<usize>> = merged.into_iter().collect();
-    list.sort_by_key(|c| c.len());
+    list.sort_by_key(|c| std::cmp::Reverse(c.len()));
     list.truncate(MAX_REWRITE_CUTS);
     list.push(vec![node_id]);
     list
@@ -558,8 +383,8 @@ fn dry_run_added(
     cut: &[usize],
 ) -> (usize, u32) {
     let perm = PERMS[e.perm as usize];
-    let mut vals: [Option<AigLit>; 16] = [None; 16];
-    let mut val_lvls: [u32; 16] = [0; 16];
+    let mut vals: [Option<AigLit>; 24] = [None; 24];
+    let mut val_lvls: [u32; 24] = [0; 24];
     vals[0] = Some(AigLit::FALSE);
     for j in 0..4 {
         let leaf_idx = perm[j] as usize;
@@ -683,7 +508,7 @@ fn instantiate_subgraph(
     cut: &[usize],
 ) -> (AigLit, bool) {
     let perm = PERMS[e.perm as usize];
-    let mut vals = [AigLit::FALSE; 16];
+    let mut vals = [AigLit::FALSE; 24];
     vals[0] = AigLit::FALSE;
     for j in 0..4 {
         let leaf_idx = perm[j] as usize;
@@ -944,8 +769,8 @@ mod tests {
         }
         let covered = lib.subgraphs.iter().filter(|v| !v.is_empty()).count();
         assert_eq!(
-            covered, 21,
-            "expected all 21 realizable <=4-AND NPN-4 classes covered, got {covered}"
+            covered, 222,
+            "expected all 222 NPN-4 classes covered, got {covered}"
         );
         for (c, sgs) in lib.subgraphs.iter().enumerate() {
             for sg in sgs {

@@ -98,21 +98,46 @@ fn match_mux2_lut(kind: &str, init: &str) -> Option<Mux2Match> {
 }
 
 /// Whether a single-fanout `LUT1..4` or `MUX2_LUT*` subtree can have its output
-/// polarity inverted by flipping its leaf LUT `INIT` bits.
-fn can_invert_mux_subtree(nl: &Netlist, cid: CellId) -> bool {
+/// polarity inverted by flipping its leaf LUT `INIT` bits without disturbing
+/// any externally observed top-level port net or protected (`keep`/`INS_LOC`) cell.
+fn can_invert_mux_subtree(
+    nl: &Netlist,
+    cid: CellId,
+    locked_cells: &FxHashSet<CellId>,
+    top_port_nets: &FxHashSet<NetId>,
+) -> bool {
+    if locked_cells.contains(&cid) || siloom_synth::is_keep_attr(&nl.cells[cid]) {
+        return false;
+    }
     let cell = &nl.cells[cid];
     let kind = nl.interner.resolve(cell.kind);
     if is_gowin_lut(kind) {
+        if nl
+            .port_net(cid, "F")
+            .is_some_and(|n| top_port_nets.contains(&n))
+        {
+            return false;
+        }
         return cell
             .params
             .get("INIT")
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'1'));
     }
     if gowin_mux_level(kind).is_some() {
+        if nl
+            .port_net(cid, "O")
+            .is_some_and(|n| top_port_nets.contains(&n))
+        {
+            return false;
+        }
         let (Some(n0), Some(n1)) = (nl.port_net(cid, "I0"), nl.port_net(cid, "I1")) else {
             return false;
         };
-        if nl.nets[n0].users.len() != 1 || nl.nets[n1].users.len() != 1 {
+        if nl.nets[n0].users.len() != 1
+            || nl.nets[n1].users.len() != 1
+            || top_port_nets.contains(&n0)
+            || top_port_nets.contains(&n1)
+        {
             return false;
         }
         let (Some(d0), Some(d1)) = (
@@ -121,7 +146,8 @@ fn can_invert_mux_subtree(nl: &Netlist, cid: CellId) -> bool {
         ) else {
             return false;
         };
-        return can_invert_mux_subtree(nl, d0) && can_invert_mux_subtree(nl, d1);
+        return can_invert_mux_subtree(nl, d0, locked_cells, top_port_nets)
+            && can_invert_mux_subtree(nl, d1, locked_cells, top_port_nets);
     }
     false
 }
@@ -165,8 +191,31 @@ pub(super) fn infer_gowin_wide_muxes(
     locked_cells: &FxHashSet<CellId>,
     ff_d_from_sel: bool,
 ) -> Result<(), PackError> {
-    // Never promote or absorb `INS_LOC`-locked cells into hardwired `MUX2_LUT*` clusters.
+    let mut top_port_nets: FxHashSet<NetId> = FxHashSet::default();
+    for port in &nl.top_ports {
+        for &sig in &port.bits {
+            if let Signal::Net(n) = sig {
+                top_port_nets.insert(n);
+            }
+        }
+    }
+    // Never promote or absorb `INS_LOC`-locked cells or leaves already owned by
+    // pre-existing `MUX2_LUT5..8` cells (e.g. from native K=5 AIG mapping).
     let mut claimed: FxHashSet<CellId> = locked_cells.clone();
+    for cell in &nl.cells {
+        if matches!(
+            nl.interner.resolve(cell.kind),
+            "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8"
+        ) {
+            for p in ["I0", "I1"] {
+                if let Some(n) = nl.port_net(cell.id, p)
+                    && let Some(drv) = nl.nets[n].driver.as_ref()
+                {
+                    claimed.insert(drv.cell);
+                }
+            }
+        }
+    }
     // Without `ff_d_from_sel`, a `MUX2_LUT*` cannot drive `DFF.D` without a
     // `$pass_lut`, so skip promoting a root `LUT3` that directly feeds `DFF.D`.
     let mut dff_d_nets: FxHashSet<NetId> = FxHashSet::default();
@@ -236,8 +285,8 @@ pub(super) fn infer_gowin_wide_muxes(
             };
             if child_ok(d0)
                 && child_ok(d1)
-                && (!m.inv_d0 || can_invert_mux_subtree(nl, d0))
-                && (!m.inv_d1 || can_invert_mux_subtree(nl, d1))
+                && (!m.inv_d0 || can_invert_mux_subtree(nl, d0, locked_cells, &top_port_nets))
+                && (!m.inv_d1 || can_invert_mux_subtree(nl, d1, locked_cells, &top_port_nets))
             {
                 claimed.insert(d0);
                 claimed.insert(d1);
@@ -337,11 +386,19 @@ pub(crate) fn promote_small_luts_to_fast_pins(nl: &mut Netlist) -> Result<(), Pa
 
 /// Pack `MUX2_LUT5..8` trees into `RelativeCluster`s rooted at the widest mux
 /// (`LUT4`s -> `MUX2_LUT5` -> `MUX2_LUT6` -> `MUX2_LUT7` -> `MUX2_LUT8`).
+#[allow(clippy::type_complexity)]
 pub(super) fn pack_wide_luts(
     nl: &Netlist,
     clusters: &mut Vec<RelativeCluster>,
-) -> Result<FxHashMap<CellId, WideLutPos>, PackError> {
+) -> Result<
+    (
+        FxHashMap<CellId, WideLutPos>,
+        FxHashMap<CellId, (usize, u8)>,
+    ),
+    PackError,
+> {
     let mut leaves: FxHashMap<CellId, WideLutPos> = FxHashMap::default();
+    let mut mux_roots: FxHashMap<CellId, (usize, u8)> = FxHashMap::default();
     let mut clustered: FxHashSet<CellId> = FxHashSet::default();
     let mut roots: Vec<(std::cmp::Reverse<u8>, CellId)> = Vec::new();
     for cell in &nl.cells {
@@ -429,8 +486,11 @@ pub(super) fn pack_wide_luts(
             require_root_z: None,
             members,
         });
+        if (5..=7).contains(&level) {
+            mux_roots.insert(root, (cluster_idx, level));
+        }
     }
-    Ok(leaves)
+    Ok((leaves, mux_roots))
 }
 
 /// Position of a packed ALU inside its carry-chain cluster.

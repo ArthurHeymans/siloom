@@ -39,6 +39,15 @@ pub(crate) fn load_design(
     opt: &OptArgs,
     frontend: FrontendOptions,
 ) -> FlowResult<Netlist> {
+    load_design_with_protected(src, opt, frontend, &[])
+}
+
+pub(crate) fn load_design_with_protected(
+    src: &SourceArgs,
+    opt: &OptArgs,
+    frontend: FrontendOptions,
+    protected_instances: &[String],
+) -> FlowResult<Netlist> {
     let lib = frontend.lib.clone();
     let raw = match &src.json {
         Some(path) => Netlist::from_yosys_json(&fs::read_to_string(path)?, None)?,
@@ -54,7 +63,7 @@ pub(crate) fn load_design(
         enabled: opt.opt_flags().enabled || src.json.is_none(),
         ..opt.opt_flags()
     };
-    let out = flags.optimize(raw, &lib)?;
+    let out = flags.optimize_with_protected(raw, &lib, protected_instances)?;
     if flags.enabled {
         if out.verified {
             println!("siloom: LUT optimization equivalence verified");

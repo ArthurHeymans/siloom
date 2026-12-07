@@ -11,14 +11,105 @@ pub(crate) type FlattenedBitDff = (Signal, Option<Signal>);
 type AluMemoKey = (Vec<Signal>, Vec<Signal>, Signal, String);
 type AluMemoVal = (Vec<Signal>, Signal);
 
-/// Flatten a single-use next-state `NetOp::Mux` tree into mutually exclusive
+/// Flatten a single-use next-state `NetOp::Mux` tree (including independent
+/// `NetOp::Concat` / `NetOp::Slice` lanes) into mutually exclusive
 /// `(path_cond, leaf)` arms. Per bit `i`, leaves equal to `q_bits[i]` become
 /// hold regions folded into native `CE`, and selects whose entire sibling
-/// subtree holds the full state are pruned from `D` path conditions (never `CE`).
+/// subtree holds the lane are pruned from `D` path conditions (never `CE`).
 pub(crate) fn flatten_next_state_mux_tree(
     b: &mut Blaster<'_>,
     sv: &SvNetlist,
     next_vid: ValueId,
+    q_bits: &[Signal],
+    val_bits: &[Vec<Signal>],
+    val_uses: &[u32],
+) -> Result<Option<Vec<FlattenedBitDff>>, FrontendError> {
+    let w = q_bits.len();
+    if w == 0 || val_bits[next_vid.0 as usize].len() != w {
+        return Ok(None);
+    }
+
+    // Discover natural `Concat` lane boundaries in the single-use mux tree so
+    // partial-slice writes (e.g. `reg[31:0] <= ...` combined with `reg <= ...`)
+    // flatten per lane without Cartesian cross-product blowup across lanes.
+    const MAX_CONCAT_LANES: usize = 32;
+    let mut cuts = std::collections::BTreeSet::new();
+    cuts.insert(0usize);
+    cuts.insert(w);
+    {
+        let mut cstack: Vec<(ValueId, usize, usize, bool)> = vec![(next_vid, 0, w, true)];
+        let mut steps = 0usize;
+        while let Some((vid, off, len, is_root)) = cstack.pop() {
+            steps += 1;
+            if steps > 512 || cuts.len() > MAX_CONCAT_LANES + 1 {
+                cuts.clear();
+                cuts.insert(0);
+                cuts.insert(w);
+                break;
+            }
+            if !is_root && val_uses[vid.0 as usize] != 1 {
+                continue;
+            }
+            match &sv.values[vid.0 as usize].kind {
+                ValueKind::Op {
+                    op: NetOp::Mux,
+                    args,
+                } if args.len() == 3 && !val_bits[args[0].0 as usize].is_empty() => {
+                    cstack.push((args[1], off, len, false));
+                    cstack.push((args[2], off, len, false));
+                }
+                ValueKind::Op {
+                    op: NetOp::Concat,
+                    args,
+                } => {
+                    // `NetOp::Concat` args are MSB-first; walk LSB-first.
+                    let mut cur_off = off;
+                    for &a in args.iter().rev() {
+                        let aw = sv.values[a.0 as usize].width as usize;
+                        if cur_off + aw > off + len {
+                            break;
+                        }
+                        cuts.insert(cur_off);
+                        cuts.insert(cur_off + aw);
+                        cstack.push((a, cur_off, aw, false));
+                        cur_off += aw;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let cut_vec: Vec<usize> = cuts.into_iter().collect();
+    if cut_vec.len() <= 2 {
+        return flatten_slice_mux_tree(b, sv, next_vid, 0, w, q_bits, val_bits, val_uses);
+    }
+
+    let mut out = Vec::with_capacity(w);
+    let mut any_flat = false;
+    for win in cut_vec.windows(2) {
+        let (lo, hi) = (win[0], win[1]);
+        if let Some(lane_res) =
+            flatten_slice_mux_tree(b, sv, next_vid, lo, hi, &q_bits[lo..hi], val_bits, val_uses)?
+        {
+            out.extend(lane_res);
+            any_flat = true;
+        } else {
+            for &sig in &val_bits[next_vid.0 as usize][lo..hi] {
+                out.push((sig, None));
+            }
+        }
+    }
+    if any_flat { Ok(Some(out)) } else { Ok(None) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_slice_mux_tree(
+    b: &mut Blaster<'_>,
+    sv: &SvNetlist,
+    next_vid: ValueId,
+    lane_lo: usize,
+    lane_hi: usize,
     q_bits: &[Signal],
     val_bits: &[Vec<Signal>],
     val_uses: &[u32],
@@ -28,28 +119,62 @@ pub(crate) fn flatten_next_state_mux_tree(
     const MAX_FLAT_PATH_LITERALS: usize = 16_384;
     const MAX_ALL_HOLD_STEPS: usize = 256;
 
-    let w = q_bits.len();
+    let w = lane_hi - lane_lo;
     let shared_root = val_uses[next_vid.0 as usize] > 1;
-    let all_hold = |root: ValueId| -> bool {
-        let mut stack = vec![root];
+    let concat_cover =
+        |args: &[ValueId], lo: usize, hi: usize| -> Option<(ValueId, usize, usize)> {
+            let mut cur_off = 0usize;
+            for &a in args.iter().rev() {
+                let aw = sv.values[a.0 as usize].width as usize;
+                if cur_off <= lo && hi <= cur_off + aw {
+                    return Some((a, lo - cur_off, hi - cur_off));
+                }
+                cur_off += aw;
+            }
+            None
+        };
+
+    let all_hold = |root: ValueId, rlo: usize, rhi: usize| -> bool {
+        let mut stack = vec![(root, rlo, rhi)];
         let mut steps = 0usize;
-        while let Some(vid) = stack.pop() {
+        while let Some((vid, lo, hi)) = stack.pop() {
             steps += 1;
             if steps > MAX_ALL_HOLD_STEPS {
                 return false;
             }
             let v = &sv.values[vid.0 as usize];
-            if let ValueKind::Op {
-                op: NetOp::Mux,
-                args,
-            } = &v.kind
-                && args.len() == 3
-                && val_uses[vid.0 as usize] == 1
-                && !val_bits[args[0].0 as usize].is_empty()
-            {
-                stack.push(args[1]);
-                stack.push(args[2]);
-            } else if val_bits[vid.0 as usize].as_slice() != q_bits {
+            if val_uses[vid.0 as usize] == 1 {
+                match &v.kind {
+                    ValueKind::Op {
+                        op: NetOp::Mux,
+                        args,
+                    } if args.len() == 3 && !val_bits[args[0].0 as usize].is_empty() => {
+                        stack.push((args[1], lo, hi));
+                        stack.push((args[2], lo, hi));
+                        continue;
+                    }
+                    ValueKind::Op {
+                        op: NetOp::Concat,
+                        args,
+                    } => {
+                        if let Some((a, alo, ahi)) = concat_cover(args, lo, hi) {
+                            stack.push((a, alo, ahi));
+                            continue;
+                        }
+                    }
+                    ValueKind::Op {
+                        op: NetOp::Slice { lo: slo, .. },
+                        args,
+                    } if args.len() == 1 => {
+                        let slo = *slo as usize;
+                        stack.push((args[0], slo + lo, slo + hi));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let bits = &val_bits[vid.0 as usize];
+            if hi > bits.len() || &bits[lo..hi] != q_bits {
                 return false;
             }
         }
@@ -59,34 +184,35 @@ pub(crate) fn flatten_next_state_mux_tree(
     // Collect leaf paths before emitting any LUTs so we can bail cleanly on
     // hold-free mux trees (avoiding shared-root duplication) or depth/work caps.
     type PathLits = Vec<(Signal, bool)>;
-    let mut raw_leaves: Vec<(ValueId, PathLits, PathLits)> = Vec::new();
-    let mut stack: Vec<(ValueId, PathLits, PathLits, bool)> =
-        vec![(next_vid, Vec::new(), Vec::new(), true)];
+    let mut raw_leaves: Vec<(ValueId, usize, usize, PathLits, PathLits)> = Vec::new();
+    let mut stack: Vec<(ValueId, usize, usize, PathLits, PathLits, bool)> =
+        vec![(next_vid, lane_lo, lane_hi, Vec::new(), Vec::new(), true)];
     let mut total_literals = 0usize;
 
-    while let Some((vid, path, dpath, is_root)) = stack.pop() {
+    while let Some((vid, lo, hi, path, dpath, is_root)) = stack.pop() {
         if raw_leaves.len() + stack.len() > MAX_FLAT_LEAVES {
             return Ok(None);
         }
         let v = &sv.values[vid.0 as usize];
-        if let ValueKind::Op {
-            op: NetOp::Mux,
-            args,
-        } = &v.kind
+        let can_expand = is_root || val_uses[vid.0 as usize] == 1;
+        if can_expand
+            && let ValueKind::Op {
+                op: NetOp::Mux,
+                args,
+            } = &v.kind
             && args.len() == 3
-            && (is_root || val_uses[vid.0 as usize] == 1)
             && !val_bits[args[0].0 as usize].is_empty()
         {
             let sb = val_bits[args[0].0 as usize][0];
             match sb {
-                Signal::Const(ConstBit::One) => stack.push((args[1], path, dpath, false)),
-                Signal::Const(_) => stack.push((args[2], path, dpath, false)),
+                Signal::Const(ConstBit::One) => stack.push((args[1], lo, hi, path, dpath, false)),
+                Signal::Const(_) => stack.push((args[2], lo, hi, path, dpath, false)),
                 _ => {
                     if path.len() >= MAX_FLAT_DEPTH {
                         return Ok(None);
                     }
-                    let t_hold = all_hold(args[1]);
-                    let f_hold = all_hold(args[2]);
+                    let t_hold = all_hold(args[1], lo, hi);
+                    let f_hold = all_hold(args[2], lo, hi);
                     let mut pf = path.clone();
                     pf.push((sb, false));
                     let mut pt = path;
@@ -99,27 +225,44 @@ pub(crate) fn flatten_next_state_mux_tree(
                     if !f_hold {
                         dt.push((sb, true));
                     }
-                    stack.push((args[2], pf, df, false));
-                    stack.push((args[1], pt, dt, false));
+                    stack.push((args[2], lo, hi, pf, df, false));
+                    stack.push((args[1], lo, hi, pt, dt, false));
                 }
             }
+        } else if can_expand
+            && let ValueKind::Op {
+                op: NetOp::Concat,
+                args,
+            } = &v.kind
+            && let Some((a, alo, ahi)) = concat_cover(args, lo, hi)
+        {
+            stack.push((a, alo, ahi, path, dpath, false));
+        } else if can_expand
+            && let ValueKind::Op {
+                op: NetOp::Slice { lo: slo, .. },
+                args,
+            } = &v.kind
+            && args.len() == 1
+        {
+            let slo = *slo as usize;
+            stack.push((args[0], slo + lo, slo + hi, path, dpath, false));
         } else {
-            if val_bits[vid.0 as usize].len() != w {
+            if hi > val_bits[vid.0 as usize].len() {
                 return Ok(None);
             }
             total_literals += path.len() + dpath.len();
             if total_literals > MAX_FLAT_PATH_LITERALS {
                 return Ok(None);
             }
-            raw_leaves.push((vid, path, dpath));
+            raw_leaves.push((vid, lo, hi, path, dpath));
         }
     }
 
     if raw_leaves.len() < 2 {
         return Ok(None);
     }
-    let has_any_hold = raw_leaves.iter().any(|(lv, _, _)| {
-        val_bits[lv.0 as usize]
+    let has_any_hold = raw_leaves.iter().any(|&(lv, lo, hi, _, _)| {
+        val_bits[lv.0 as usize][lo..hi]
             .iter()
             .zip(q_bits)
             .any(|(&s, &q)| s == q)
@@ -128,7 +271,7 @@ pub(crate) fn flatten_next_state_mux_tree(
         return Ok(None);
     }
 
-    let mut leaves: Vec<(ValueId, Signal)> = Vec::with_capacity(raw_leaves.len());
+    let mut leaves: Vec<(ValueId, usize, Signal)> = Vec::with_capacity(raw_leaves.len());
     let mut dconds: Vec<Signal> = Vec::with_capacity(raw_leaves.len());
     let resolve_path =
         |b: &mut Blaster<'_>, lits: &[(Signal, bool)]| -> Result<Signal, FrontendError> {
@@ -138,10 +281,10 @@ pub(crate) fn flatten_next_state_mux_tree(
             }
             b.red_and(&sigs)
         };
-    for (vid, path, dpath) in &raw_leaves {
+    for (vid, lo, _hi, path, dpath) in &raw_leaves {
         let cond = resolve_path(b, path)?;
         if cond != Signal::Const(ConstBit::Zero) {
-            leaves.push((*vid, cond));
+            leaves.push((*vid, *lo, cond));
             dconds.push(resolve_path(b, dpath)?);
         }
     }
@@ -157,8 +300,8 @@ pub(crate) fn flatten_next_state_mux_tree(
         let mut taken: Vec<usize> = Vec::new();
         let mut groups: Vec<(Signal, Vec<usize>)> = Vec::new();
         let mut group_idx: FxHashMap<Signal, usize> = FxHashMap::default();
-        for (li, &(lv, _)) in leaves.iter().enumerate() {
-            let sig = val_bits[lv.0 as usize][i];
+        for (li, &(lv, lo, _)) in leaves.iter().enumerate() {
+            let sig = val_bits[lv.0 as usize][lo + i];
             if sig == q {
                 hold.push(li);
                 continue;
@@ -171,15 +314,15 @@ pub(crate) fn flatten_next_state_mux_tree(
                 groups.push((sig, vec![li]));
             }
         }
-        if hold.is_empty() && shared_root && val_bits[next_vid.0 as usize].len() == w {
-            res.push((val_bits[next_vid.0 as usize][i], None));
+        if hold.is_empty() && shared_root && lane_hi <= val_bits[next_vid.0 as usize].len() {
+            res.push((val_bits[next_vid.0 as usize][lane_lo + i], None));
             continue;
         }
         let mut or_ce = |b: &mut Blaster<'_>, idxs: &Vec<usize>| -> Result<Signal, FrontendError> {
             if let Some(&s) = ce_or_memo.get(idxs) {
                 return Ok(s);
             }
-            let conds: Vec<Signal> = idxs.iter().map(|&k| leaves[k].1).collect();
+            let conds: Vec<Signal> = idxs.iter().map(|&k| leaves[k].2).collect();
             let s = b.red_or(&conds)?;
             ce_or_memo.insert(idxs.clone(), s);
             Ok(s)
@@ -538,6 +681,75 @@ impl<'a> Blaster<'a> {
         Ok((out, carry))
     }
 
+    /// Emit a Gowin `ALU` carry chain of arbitrary width by splitting chains
+    /// wider than 48 bits into 32-bit segments (which fit comfortably in any
+    /// device column and maximize `alu_memo` reuse on low-32 prefixes).
+    pub(crate) fn alu_carry_chain_segmented(
+        &mut self,
+        a: &[Signal],
+        b: &[Signal],
+        mut carry: Signal,
+        alu_mode: &str,
+    ) -> Result<(Vec<Signal>, Signal), FrontendError> {
+        if a.len() <= 48 {
+            return self.alu_carry_chain(a, b, carry, alu_mode);
+        }
+        let mut out = Vec::with_capacity(a.len());
+        let mut offset = 0usize;
+        while offset < a.len() {
+            let rem = a.len() - offset;
+            let chunk = if rem > 48 { 32 } else { rem };
+            let (seg_out, seg_cout) = self.alu_carry_chain(
+                &a[offset..offset + chunk],
+                &b[offset..offset + chunk],
+                carry,
+                alu_mode,
+            )?;
+            out.extend(seg_out);
+            carry = seg_cout;
+            offset += chunk;
+        }
+        Ok((out, carry))
+    }
+
+    pub(crate) fn supports_addsub(&self, width: usize) -> bool {
+        self.alu_carry_chains
+            && (self.alu_min_width..=48).contains(&width)
+            && self.lib.luts.iter().any(|l| l.kind == "LUT4")
+    }
+
+    /// Emit a Gowin dynamic `ADDSUB` carry chain (`ALU_MODE = "2"`):
+    /// `is_add = 1` computes `a + b` (`CIN = 0`), `is_add = 0` computes `a - b` (`CIN = 1`).
+    pub(crate) fn alu_addsub_chain(
+        &mut self,
+        a: &[Signal],
+        b: &[Signal],
+        is_add: Signal,
+    ) -> Result<Vec<Signal>, FrontendError> {
+        let mut carry = self.not1(is_add)?;
+        let mut out = Vec::with_capacity(a.len());
+        for (&ab, &bb) in a.iter().zip(b.iter()) {
+            let cname = self.fresh_name("alu");
+            let sum_name = self.fresh_name("sum");
+            let cout_name = self.fresh_name("cout");
+            let sum_net = self.nl.add_net(sum_name);
+            let cout_net = self.nl.add_net(cout_name);
+            let cid = self.nl.add_cell(cname, "ALU");
+            self.nl.cells[cid]
+                .params
+                .insert("ALU_MODE".into(), "2".into());
+            self.connect(cid, "I0", PortDir::Input, ab)?;
+            self.connect(cid, "I1", PortDir::Input, bb)?;
+            self.connect(cid, "I3", PortDir::Input, is_add)?;
+            self.connect(cid, "CIN", PortDir::Input, carry)?;
+            self.connect(cid, "SUM", PortDir::Output, Signal::Net(sum_net))?;
+            self.connect(cid, "COUT", PortDir::Output, Signal::Net(cout_net))?;
+            out.push(Signal::Net(sum_net));
+            carry = Signal::Net(cout_net);
+        }
+        Ok(out)
+    }
+
     pub(crate) fn is_two_state_const(bits: &[Signal]) -> bool {
         bits.iter()
             .all(|s| matches!(s, Signal::Const(ConstBit::Zero | ConstBit::One)))
@@ -595,7 +807,7 @@ impl<'a> Blaster<'a> {
     }
 
     pub(crate) fn use_alu_for(&self, a: &[Signal], b: &[Signal]) -> bool {
-        if !self.alu_carry_chains || !(self.alu_min_width..=48).contains(&a.len()) {
+        if !self.alu_carry_chains || a.len() < self.alu_min_width {
             return false;
         }
         let non_const = a
@@ -649,6 +861,18 @@ impl<'a> Blaster<'a> {
         let last = a.len() - 1;
         let a_msb = a[last];
         let b_msb = b[last];
+        if !Self::is_two_state_const(a)
+            && !Self::is_two_state_const(b)
+            && self.use_alu_for_cmp(a, b)
+        {
+            // Full-width `ripple_sub` shares the carry chain via `alu_memo`
+            // with `Sub` and `ULt`. For two's-complement `a - b` with borrow
+            // `!cout`: `a_s < b_s` iff `!cout ^ a_msb ^ b_msb`.
+            let (_, cout) = self.ripple_sub(a, b)?;
+            let ncout = self.not1(cout)?;
+            let sign_diff = self.xor2(a_msb, b_msb)?;
+            return self.xor2(ncout, sign_diff);
+        }
         let lt_low = self.cmp_unsigned_lt(&a[..last], &b[..last])?;
         // Signed a < b iff (a_msb & !b_msb) | (a_msb == b_msb & lt_low).
         let nb = self.not1(b_msb)?;
@@ -656,6 +880,70 @@ impl<'a> Blaster<'a> {
         let same_sign = self.xnor2(a_msb, b_msb)?;
         let low_term = self.and2(same_sign, lt_low)?;
         self.or2(neg_lt_pos, low_term)
+    }
+
+    /// If `sig` is driven by a 1-input inverter LUT (`not1`), return its uninverted input.
+    /// For two-state constants, returns the complemented constant.
+    fn unwrap_not_signal(&self, sig: Signal) -> Option<(Signal, bool)> {
+        match sig {
+            Signal::Const(ConstBit::Zero) => Some((Signal::Const(ConstBit::One), false)),
+            Signal::Const(ConstBit::One) => Some((Signal::Const(ConstBit::Zero), false)),
+            Signal::Const(_) => None,
+            Signal::Net(n) => {
+                let drv = self.nl.nets[n].driver.as_ref()?;
+                let cell = &self.nl.cells[drv.cell];
+                let kind = self.nl.interner.resolve(cell.kind);
+                let init = cell.params.get("INIT").map(String::as_str)?;
+                let is_inv = matches!((kind, init), ("LUT1", "01") | ("LUT4", "0101010101010101"));
+                if !is_inv {
+                    return None;
+                }
+                let i0 = cell
+                    .ports
+                    .iter()
+                    .find(|p| p.dir == PortDir::Input && self.nl.interner.resolve(p.port) == "I0")
+                    .map(|p| p.signal)?;
+                Some((i0, true))
+            }
+        }
+    }
+
+    /// If an operand vector is bitwise-inverted (`~x`) with at least `alu_min_width`
+    /// inverted net bits (and remaining bits two-state constants), return `Some(x)`.
+    fn try_peel_bitwise_not(&self, bits: &[Signal]) -> Option<Vec<Signal>> {
+        if !self.alu_carry_chains || bits.len() < self.alu_min_width {
+            return None;
+        }
+        let mut orig = Vec::with_capacity(bits.len());
+        let mut inv_nets = 0usize;
+        for &s in bits {
+            let (u, was_net) = self.unwrap_not_signal(s)?;
+            if was_net {
+                inv_nets += 1;
+            }
+            orig.push(u);
+        }
+        if inv_nets >= self.alu_min_width {
+            Some(orig)
+        } else {
+            None
+        }
+    }
+
+    /// If `bits` is a two-state constant >= 1, return `bits - 1`.
+    fn try_const_sub_one(bits: &[Signal]) -> Option<Vec<Signal>> {
+        if !Self::is_two_state_const(bits) || Self::all_zero(bits) {
+            return None;
+        }
+        let mut out = bits.to_vec();
+        for b in &mut out {
+            if matches!(*b, Signal::Const(ConstBit::One)) {
+                *b = Signal::Const(ConstBit::Zero);
+                break;
+            }
+            *b = Signal::Const(ConstBit::One);
+        }
+        Some(out)
     }
 
     pub(crate) fn ripple_add(
@@ -698,6 +986,24 @@ impl<'a> Blaster<'a> {
                 }),
             ));
         }
+        // Absorb bitwise-inverted operand `~x` directly into a SUB-mode ALU chain
+        // (`b + ~x + carry`), eliminating N inverter LUTs in front of the carry chain
+        // (especially two's-complement `~x + 1` -> `0 - x`).
+        for (inv_cand, other) in [(a, b), (b, a)] {
+            if let Some(orig) = self.try_peel_bitwise_not(inv_cand) {
+                if matches!(carry, Signal::Const(ConstBit::One)) {
+                    return self.ripple_sub(other, &orig);
+                }
+                if matches!(carry, Signal::Const(ConstBit::Zero))
+                    && let Some(other_m1) = Self::try_const_sub_one(other)
+                {
+                    return self.ripple_sub(&other_m1, &orig);
+                }
+                if self.use_alu_for(other, &orig) {
+                    return self.alu_carry_chain_segmented(other, &orig, carry, "1");
+                }
+            }
+        }
         let mut out = vec![Signal::Const(ConstBit::Zero); n];
         // Trim trailing positions where carry==0 and at least one operand bit is 0.
         let mut lo = 0usize;
@@ -730,7 +1036,7 @@ impl<'a> Blaster<'a> {
             } else if matches!(carry, Signal::Const(ConstBit::Zero)) && Self::all_zero(bslice) {
                 (aslice.to_vec(), Signal::Const(ConstBit::Zero))
             } else if self.use_alu_for(aslice, bslice) {
-                self.alu_carry_chain(aslice, bslice, carry, "0")?
+                self.alu_carry_chain_segmented(aslice, bslice, carry, "0")?
             } else {
                 let mut mid = Vec::with_capacity(aslice.len());
                 for (&ab, &bb) in aslice.iter().zip(bslice.iter()) {
@@ -797,7 +1103,7 @@ impl<'a> Blaster<'a> {
         let aslice = &a[lo..hi];
         let bslice = &b[lo..hi];
         let (mid, mid_cout) = if self.use_alu_for(aslice, bslice) {
-            self.alu_carry_chain(aslice, bslice, Signal::Const(ConstBit::One), "1")?
+            self.alu_carry_chain_segmented(aslice, bslice, Signal::Const(ConstBit::One), "1")?
         } else {
             let nb: Vec<Signal> = bslice
                 .iter()
