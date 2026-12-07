@@ -22,7 +22,7 @@ use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
 use siloom_physdb::{ChipDb, DeviceView, MockArch, PlacedRouted, archcheck};
 use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
-use siloom_route::RouterCtx;
+use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
 use siloom_testkit::devices::{find_apycula_db, find_attosoc_dir, find_ice40_chipdb, tool_in_path};
 use siloom_testkit::netlist::count_cells;
@@ -264,15 +264,11 @@ fn run_synthetic_case(
     let t_route = Instant::now();
     let mut pr_1t = state.to_placed_routed();
     let mut router_1t = RouterCtx::new(db, &arch, 1);
-    router_1t.route_with_sink_criticality(
-        db,
-        &arch,
-        &packed,
+    router_1t.route(
+        RouteTarget::new(db, &arch, &packed),
         &mut pr_1t,
-        &Default::default(),
-        &Default::default(),
-        ROUTE_ITERS,
-        true,
+        Criticality::NONE,
+        RouteOptions::new(ROUTE_ITERS).parallel(true),
     )?;
     let route_us = t_route.elapsed().as_micros();
 
@@ -293,15 +289,11 @@ fn run_synthetic_case(
     };
     let mut pr_4t = state2.to_placed_routed();
     let mut router_4t = RouterCtx::new(db, &arch, 4);
-    router_4t.route_with_sink_criticality(
-        db,
-        &arch,
-        &packed,
+    router_4t.route(
+        RouteTarget::new(db, &arch, &packed),
         &mut pr_4t,
-        &Default::default(),
-        &Default::default(),
-        ROUTE_ITERS,
-        true,
+        Criticality::NONE,
+        RouteOptions::new(ROUTE_ITERS).parallel(true),
     )?;
     let h1 = fnv1a_placed_routed(&pr_1t);
     let h2 = fnv1a_placed_routed(&pr_4t);

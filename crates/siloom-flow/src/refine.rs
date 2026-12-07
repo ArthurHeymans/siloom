@@ -2,8 +2,8 @@
 
 use crate::physopt::PhysicalPinSwapper;
 use crate::{
-    Effort, FlowError, FlowResult, PnrOutcome, StageTimings, primary_wns, sta_rejects_candidate,
-    td_candidate_better, timing_not_worse,
+    Effort, FlowError, FlowResult, PnrOutcome, StageTimings, primary_wns, report_criticality,
+    sta_rejects_candidate, td_candidate_better, timing_not_worse,
 };
 use siloom_ir::{CellId, NetId};
 use siloom_physdb::{Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck};
@@ -11,7 +11,7 @@ use siloom_place::{
     AnalyticalPlacer, PhysState, placement_sink_criticality_with_clocks_and_delay,
     placement_wns_and_period_with_delay,
 };
-use siloom_route::RouterCtx;
+use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingEngine, TimingReport};
 use siloom_synth::TechLibrary;
 use std::collections::{BTreeMap, BTreeSet};
@@ -189,13 +189,10 @@ impl<'a> RefineSession<'a> {
             let arch = self.arch;
             if self.try_dirty_reroute(packed, pr, report, |rctx, pr_mut, rep| {
                 rctx.reroute_nets(
-                    view,
-                    arch,
-                    packed,
+                    RouteTarget::new(view, arch, packed),
                     pr_mut,
                     &dirty,
-                    &rep.net_criticality,
-                    &rep.sink_criticality,
+                    report_criticality(rep),
                     10,
                 )
             }) {
@@ -212,13 +209,10 @@ impl<'a> RefineSession<'a> {
                 let single = [nid];
                 if self.try_dirty_reroute(packed, pr, report, |rctx, pr_mut, rep| {
                     rctx.reroute_nets(
-                        view,
-                        arch,
-                        packed,
+                        RouteTarget::new(view, arch, packed),
                         pr_mut,
                         &single,
-                        &rep.net_criticality,
-                        &rep.sink_criticality,
+                        report_criticality(rep),
                         10,
                     )
                 }) {
@@ -259,14 +253,11 @@ impl<'a> RefineSession<'a> {
         for (_, nid, sink_wire) in hf_sinks.into_iter().take(4) {
             if self.try_dirty_reroute(packed, pr, report, |rctx, pr_mut, rep| {
                 rctx.reroute_sink_branch(
-                    view,
-                    arch,
-                    packed,
+                    RouteTarget::new(view, arch, packed),
                     pr_mut,
                     nid,
                     sink_wire,
-                    &rep.net_criticality,
-                    &rep.sink_criticality,
+                    report_criticality(rep),
                     8,
                 )
             }) {
@@ -353,15 +344,11 @@ impl<'a> RefineSession<'a> {
                 break;
             }
             let mut cand = self.best_pr.clone();
-            if let Err(err) = self.router_ctx.route_with_sink_criticality(
-                self.view,
-                self.arch,
-                &self.best_packed,
+            if let Err(err) = self.router_ctx.route(
+                RouteTarget::new(self.view, self.arch, &self.best_packed),
                 &mut cand,
-                &self.report.net_criticality,
-                &self.report.sink_criticality,
-                32,
-                self.parallel,
+                report_criticality(&self.report),
+                RouteOptions::new(32).parallel(self.parallel),
             ) {
                 self.diagnostics
                     .push(format!("full TD refine route failed ({err})"));
@@ -502,13 +489,10 @@ impl<'a> RefineSession<'a> {
                 if self
                     .router_ctx
                     .reroute_nets(
-                        self.view,
-                        self.arch,
-                        &cand_packed,
+                        RouteTarget::new(self.view, self.arch, &cand_packed),
                         &mut inc_pr,
                         &dirty_nets,
-                        &self.report.net_criticality,
-                        &self.report.sink_criticality,
+                        report_criticality(&self.report),
                         12,
                     )
                     .is_ok()
@@ -528,16 +512,13 @@ impl<'a> RefineSession<'a> {
             if !routed_ok
                 && self
                     .router_ctx
-                    .route_with_sink_criticality_and_free_pins(
-                        self.view,
-                        self.arch,
-                        &cand_packed,
+                    .route(
+                        RouteTarget::new(self.view, self.arch, &cand_packed),
                         &mut cand_pr,
-                        &self.report.net_criticality,
-                        &self.report.sink_criticality,
-                        &cand_free_pins,
-                        32,
-                        self.parallel,
+                        report_criticality(&self.report),
+                        RouteOptions::new(32)
+                            .parallel(self.parallel)
+                            .free_pins(&cand_free_pins),
                     )
                     .is_ok()
             {
@@ -690,16 +671,13 @@ impl<'a> RefineSession<'a> {
                     &self.report.net_criticality,
                     700,
                 );
-                if let Err(err) = self.router_ctx.route_with_sink_criticality_and_free_pins(
-                    self.view,
-                    self.arch,
-                    &cand_packed,
+                if let Err(err) = self.router_ctx.route(
+                    RouteTarget::new(self.view, self.arch, &cand_packed),
                     &mut cand_pr,
-                    &self.report.net_criticality,
-                    &self.report.sink_criticality,
-                    &cand_free_pins,
-                    32,
-                    self.parallel,
+                    report_criticality(&self.report),
+                    RouteOptions::new(32)
+                        .parallel(self.parallel)
+                        .free_pins(&cand_free_pins),
                 ) {
                     self.diagnostics
                         .push(format!("TD refine route failed ({err})"));
@@ -1076,16 +1054,13 @@ pub fn place_route_and_refine(
             &init_net_crit,
             700,
         );
-        match router_ctx.route_with_sink_criticality_and_free_pins(
-            view,
-            arch,
-            &cand_packed,
+        match router_ctx.route(
+            RouteTarget::new(view, arch, &cand_packed),
             &mut cand_pr,
-            &init_net_crit,
-            &raw_sink_crit,
-            &init_free_pins,
-            32,
-            parallel,
+            Criticality::new(&init_net_crit, &raw_sink_crit),
+            RouteOptions::new(32)
+                .parallel(parallel)
+                .free_pins(&init_free_pins),
         ) {
             Ok(()) => {
                 let init_pin_moves = router_ctx.take_pin_moves();

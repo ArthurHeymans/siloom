@@ -75,13 +75,122 @@ pub enum RouteError {
 }
 
 pub trait Router: Send + Sync {
-    fn route(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-    ) -> Result<(), RouteError>;
+    fn route(&self, target: RouteTarget<'_>, pr: &mut PlacedRouted) -> Result<(), RouteError>;
+}
+
+/// A packed, placed design to route on a device.
+///
+/// When used with a [`RouterCtx`], `db` and `arch` must be the device and
+/// architecture the context was created for: the context caches a routing
+/// graph and per-wire state indexed by that device's wire IDs.
+#[derive(Clone, Copy)]
+pub struct RouteTarget<'a> {
+    pub db: &'a dyn DeviceView,
+    pub arch: &'a dyn Arch,
+    pub packed: &'a PackedDesign,
+}
+
+impl std::fmt::Debug for RouteTarget<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouteTarget")
+            .field("arch", &self.arch.name())
+            .field("cells", &self.packed.netlist.cells.len())
+            .field("nets", &self.packed.netlist.nets.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> RouteTarget<'a> {
+    pub fn new(db: &'a dyn DeviceView, arch: &'a dyn Arch, packed: &'a PackedDesign) -> Self {
+        Self { db, arch, packed }
+    }
+}
+
+static NO_NET_CRIT: BTreeMap<NetId, u32> = BTreeMap::new();
+static NO_SINK_CRIT: BTreeMap<SinkCritKey, u32> = BTreeMap::new();
+static NO_FREE_PINS: FreePinAlts = BTreeMap::new();
+
+/// Timing guidance for a routing call: fixed-point criticality
+/// `0..=CRITICALITY_SCALE` per net and per sink pin. Empty maps mean no
+/// guidance; with no sink map, each sink inherits its net's criticality.
+#[derive(Debug, Clone, Copy)]
+pub struct Criticality<'a> {
+    pub nets: &'a BTreeMap<NetId, u32>,
+    pub sinks: &'a BTreeMap<SinkCritKey, u32>,
+}
+
+impl Criticality<'static> {
+    /// Congestion-only routing.
+    pub const NONE: Self = Self {
+        nets: &NO_NET_CRIT,
+        sinks: &NO_SINK_CRIT,
+    };
+}
+
+impl<'a> Criticality<'a> {
+    pub fn new(nets: &'a BTreeMap<NetId, u32>, sinks: &'a BTreeMap<SinkCritKey, u32>) -> Self {
+        Self { nets, sinks }
+    }
+
+    /// Per-net criticality only.
+    pub fn nets(nets: &'a BTreeMap<NetId, u32>) -> Self {
+        Self {
+            nets,
+            sinks: &NO_SINK_CRIT,
+        }
+    }
+
+    /// Per-sink criticality only.
+    pub fn sinks(sinks: &'a BTreeMap<SinkCritKey, u32>) -> Self {
+        Self {
+            nets: &NO_NET_CRIT,
+            sinks,
+        }
+    }
+}
+
+/// Options for a full routing pass ([`RouterCtx::route`]).
+///
+/// [`RouteOptions::new`] defaults to **serial** routing; call
+/// [`RouteOptions::parallel`] to use the context's threads. Incremental
+/// reroutes ([`RouterCtx::reroute_nets`], [`RouterCtx::reroute_sink_branch`])
+/// are always serial and take only an iteration limit.
+#[derive(Debug, Clone, Copy)]
+pub struct RouteOptions<'a> {
+    /// PathFinder negotiation iterations before giving up.
+    pub max_iters: usize,
+    /// Route in deterministic spatial batches across the context's threads.
+    pub parallel: bool,
+    /// Equivalent LUT input pins A* may target instead of a sink's nominal
+    /// pin; see [`RouterCtx::take_pin_moves`].
+    pub free_pins: &'a FreePinAlts,
+}
+
+impl RouteOptions<'static> {
+    /// Serial routing with `max_iters` iterations and no free-pin alternatives.
+    pub fn new(max_iters: usize) -> Self {
+        Self {
+            max_iters,
+            parallel: false,
+            free_pins: &NO_FREE_PINS,
+        }
+    }
+}
+
+impl<'a> RouteOptions<'a> {
+    #[must_use]
+    pub fn parallel(self, parallel: bool) -> Self {
+        Self { parallel, ..self }
+    }
+
+    #[must_use]
+    pub fn free_pins<'b>(self, free_pins: &'b FreePinAlts) -> RouteOptions<'b> {
+        RouteOptions {
+            max_iters: self.max_iters,
+            parallel: self.parallel,
+            free_pins,
+        }
+    }
 }
 
 /// Per-sink criticality key: `(sink cell, interned logical port)` (matches the
@@ -1474,6 +1583,10 @@ impl RouteState {
 /// Persistent router session owning reusable PathFinder buffers, A* scratch
 /// arrays, an optional Rayon thread pool, and a fallback [`PreparedGraph`] when
 /// `db` does not expose a zero-copy [`FastRouterGraph`].
+///
+/// A context is bound to the device and architecture passed to
+/// [`RouterCtx::new`]; every [`RouteTarget`] given to it must use the same
+/// ones.
 pub struct RouterCtx {
     owned_graph: Option<PreparedGraph>,
     uphill_graph: Option<UphillGraph>,
@@ -1602,50 +1715,27 @@ impl RouterCtx {
         )
     }
 
-    /// Full timing-driven PathFinder route (serial when `num_threads == 1`,
-    /// deterministic 4-quadrant parallel when `num_threads > 1`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn route_with_sink_criticality(
+    /// Full timing-driven PathFinder route of every net (serial, or
+    /// deterministic 4-quadrant batches with `opts.parallel`). With
+    /// `opts.free_pins`, call [`Self::take_pin_moves`] after a successful route
+    /// to retrieve the `(cell, old_port) -> new_port` reassignments chosen by A*.
+    pub fn route(
         &mut self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
+        target: RouteTarget<'_>,
         pr: &mut PlacedRouted,
-        net_criticality: &BTreeMap<NetId, u32>,
-        sink_criticality: &BTreeMap<SinkCritKey, u32>,
-        max_iters: usize,
-        parallel: bool,
+        crit: Criticality<'_>,
+        opts: RouteOptions<'_>,
     ) -> Result<(), RouteError> {
-        self.route_with_sink_criticality_and_free_pins(
-            db,
-            arch,
-            packed,
-            pr,
-            net_criticality,
-            sink_criticality,
-            &BTreeMap::new(),
+        let RouteTarget { db, arch, packed } = target;
+        let Criticality {
+            nets: net_criticality,
+            sinks: sink_criticality,
+        } = crit;
+        let RouteOptions {
             max_iters,
             parallel,
-        )
-    }
-
-    /// Full timing-driven PathFinder route with optional multi-target free-pin
-    /// alternatives (`free_pins`). After a successful route, call
-    /// [`Self::take_pin_moves`] to retrieve any `(cell, old_port) -> new_port`
-    /// pin reassignments chosen by A*.
-    #[allow(clippy::too_many_arguments)]
-    pub fn route_with_sink_criticality_and_free_pins(
-        &mut self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-        net_criticality: &BTreeMap<NetId, u32>,
-        sink_criticality: &BTreeMap<SinkCritKey, u32>,
-        free_pins: &FreePinAlts,
-        max_iters: usize,
-        parallel: bool,
-    ) -> Result<(), RouteError> {
+            free_pins,
+        } = opts;
         let owned = self.owned_graph.take();
         let fallback;
         let graph = if let Some(fg) = db.fast_router_graph() {
@@ -2066,18 +2156,19 @@ impl RouterCtx {
 
     /// Selectively rip up and reroute only `dirty_nets` (plus any nets that become
     /// congested with them), preserving all other existing routes in `pr.net_pips`.
-    #[allow(clippy::too_many_arguments)]
     pub fn reroute_nets(
         &mut self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
+        target: RouteTarget<'_>,
         pr: &mut PlacedRouted,
         dirty_nets: &[NetId],
-        net_criticality: &BTreeMap<NetId, u32>,
-        sink_criticality: &BTreeMap<SinkCritKey, u32>,
+        crit: Criticality<'_>,
         max_iters: usize,
     ) -> Result<(), RouteError> {
+        let RouteTarget { db, arch, packed } = target;
+        let Criticality {
+            nets: net_criticality,
+            sinks: sink_criticality,
+        } = crit;
         if dirty_nets.is_empty() {
             self.last_changed_nets.clear();
             self.last_prev_pips = None;
@@ -2218,19 +2309,20 @@ impl RouterCtx {
     /// `SR`/`CE` nets). Prunes only the exclusive tail leading to `target_sink`,
     /// preserves the shared trunk and all other sinks, routes `target_sink` with
     /// high timing criticality, and resolves any bumped low-criticality nets.
-    #[allow(clippy::too_many_arguments)]
     pub fn reroute_sink_branch(
         &mut self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
+        target: RouteTarget<'_>,
         pr: &mut PlacedRouted,
         net_id: NetId,
         target_sink: WireId,
-        net_criticality: &BTreeMap<NetId, u32>,
-        sink_criticality: &BTreeMap<SinkCritKey, u32>,
+        crit: Criticality<'_>,
         max_iters: usize,
     ) -> Result<(), RouteError> {
+        let RouteTarget { db, arch, packed } = target;
+        let Criticality {
+            nets: net_criticality,
+            sinks: sink_criticality,
+        } = crit;
         self.last_changed_nets.clear();
         self.last_prev_pips = None;
         let Some(existing_pips) = pr.net_pips.get(&net_id).cloned() else {
@@ -2502,78 +2594,39 @@ impl PathFinderRouter {
         }
     }
 
-    /// Timing-driven routing: `net_criticality` maps nets to fixed-point
-    /// criticality `0..=1000` (`CRITICALITY_SCALE`).
-    pub fn route_with_criticality(
+    /// One-shot timing-driven route with a fresh [`RouterCtx`].
+    pub fn route_timing_driven(
         &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
+        target: RouteTarget<'_>,
         pr: &mut PlacedRouted,
-        net_criticality: &BTreeMap<NetId, u32>,
+        crit: Criticality<'_>,
     ) -> Result<(), RouteError> {
-        self.route_with_sink_criticality(db, arch, packed, pr, net_criticality, &BTreeMap::new())
-    }
-
-    /// Timing-driven routing with per-sink criticality (`(cell, logical port)` -> `0..=1000`).
-    pub fn route_with_sink_criticality(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-        net_criticality: &BTreeMap<NetId, u32>,
-        sink_criticality: &BTreeMap<SinkCritKey, u32>,
-    ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(db, arch, self.num_threads);
-        ctx.route_with_sink_criticality(
-            db,
-            arch,
-            packed,
+        let mut ctx = RouterCtx::new(target.db, target.arch, self.num_threads);
+        ctx.route(
+            target,
             pr,
-            net_criticality,
-            sink_criticality,
-            self.max_iters,
-            self.parallel_batches,
+            crit,
+            RouteOptions::new(self.max_iters).parallel(self.parallel_batches),
         )
     }
 
     /// Selectively rip up and reroute only `dirty_nets` (plus any nets that become
     /// congested with them during PathFinder negotiation).
-    #[allow(clippy::too_many_arguments)]
     pub fn reroute_nets(
         &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
+        target: RouteTarget<'_>,
         pr: &mut PlacedRouted,
         dirty_nets: &[NetId],
-        net_criticality: &BTreeMap<NetId, u32>,
-        sink_criticality: &BTreeMap<SinkCritKey, u32>,
+        crit: Criticality<'_>,
     ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(db, arch, 1);
-        ctx.reroute_nets(
-            db,
-            arch,
-            packed,
-            pr,
-            dirty_nets,
-            net_criticality,
-            sink_criticality,
-            self.max_iters,
-        )
+        let mut ctx = RouterCtx::new(target.db, target.arch, 1);
+        ctx.reroute_nets(target, pr, dirty_nets, crit, self.max_iters)
     }
 }
 
 impl Router for PathFinderRouter {
-    fn route(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-    ) -> Result<(), RouteError> {
-        self.route_with_criticality(db, arch, packed, pr, &BTreeMap::new())
+    fn route(&self, target: RouteTarget<'_>, pr: &mut PlacedRouted) -> Result<(), RouteError> {
+        self.route_timing_driven(target, pr, Criticality::NONE)
     }
 }
 
