@@ -337,11 +337,19 @@ pub(crate) fn promote_small_luts_to_fast_pins(nl: &mut Netlist) -> Result<(), Pa
 
 /// Pack `MUX2_LUT5..8` trees into `RelativeCluster`s rooted at the widest mux
 /// (`LUT4`s -> `MUX2_LUT5` -> `MUX2_LUT6` -> `MUX2_LUT7` -> `MUX2_LUT8`).
+#[allow(clippy::type_complexity)]
 pub(super) fn pack_wide_luts(
     nl: &Netlist,
     clusters: &mut Vec<RelativeCluster>,
-) -> Result<FxHashMap<CellId, WideLutPos>, PackError> {
+) -> Result<
+    (
+        FxHashMap<CellId, WideLutPos>,
+        FxHashMap<CellId, (usize, u8)>,
+    ),
+    PackError,
+> {
     let mut leaves: FxHashMap<CellId, WideLutPos> = FxHashMap::default();
+    let mut mux_roots: FxHashMap<CellId, (usize, u8)> = FxHashMap::default();
     let mut clustered: FxHashSet<CellId> = FxHashSet::default();
     let mut roots: Vec<(std::cmp::Reverse<u8>, CellId)> = Vec::new();
     for cell in &nl.cells {
@@ -429,8 +437,11 @@ pub(super) fn pack_wide_luts(
             require_root_z: None,
             members,
         });
+        if (5..=7).contains(&level) {
+            mux_roots.insert(root, (cluster_idx, level));
+        }
     }
-    Ok(leaves)
+    Ok((leaves, mux_roots))
 }
 
 /// Position of a packed ALU inside its carry-chain cluster.

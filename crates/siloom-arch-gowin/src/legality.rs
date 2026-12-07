@@ -103,6 +103,7 @@ fn check_single_tile(
     let mut ram16_cell: Option<CellId> = None;
     let mut has_cfu_cell = false;
     let mut mux_sel_mask: u8 = 0;
+    let mut mux_of_net: [Option<NetId>; 6] = [None; 6];
     let mut dsp_mask: u8 = 0;
     let mut dsp_macro_kind: [Option<&'static str>; 2] = [None; 2];
     let mut pair9_sig: [Option<[Option<NetId>; 7]>; 4] = [None; 4];
@@ -213,6 +214,9 @@ fn check_single_tile(
                 };
                 if let Some(bit) = sel_bit {
                     mux_sel_mask |= 1 << bit;
+                    if bit < 6 {
+                        mux_of_net[bit as usize] = nl.port_net(cid, "O");
+                    }
                 }
             }
             _ => {}
@@ -283,6 +287,9 @@ fn check_single_tile(
                     continue;
                 }
             };
+            if !is_gw5a && i < 6 && d.is_some() && d == mux_of_net[i] {
+                continue;
+            }
             if d.is_none() || d != nl.port_net(src, src_port) {
                 return Err(format!(
                     "DFF `{}` at X{x}Y{y}/DFF{i} is not fed by `{}`.{src_port}",

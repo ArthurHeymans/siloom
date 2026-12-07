@@ -1964,7 +1964,7 @@ fn gw5a_plla_pincfg_dp_and_sdp36_split_pack_and_emit() {
 #[test]
 fn ff_d_from_sel_leaves_unpaired_dff_standalone_without_pass_lut() {
     let db = GowinDevice::from_gwdb(
-            "DEVICE GW1N-9C P QFN88P C6/I5 2 2 6 3 1\n\
+            "DEVICE GW5A-25A P QFN88P C6/I5 2 2 6 3 1\n\
              W 0 0 X0Y0/I\nW 0 0 X0Y0/O\nW 1 1 X1Y1/F0\nW 1 1 X1Y1/XD0\nW 1 1 X1Y1/Q0\nW 1 1 X1Y1/CLK0\n\
              B 0 0 0 IOB IOBA I=0 O=1\n\
              B 1 1 0 LUT4 LUT0 F=2\n\
@@ -2039,6 +2039,82 @@ fn ff_d_from_sel_leaves_unpaired_dff_standalone_without_pass_lut() {
         .filter(|c| c.hier_name.contains("$pass_lut"))
         .count();
     assert_eq!(locked_pass_luts, 1);
+}
+
+#[test]
+fn gw2a_wide_mux_pairs_with_dff_via_of_to_di_without_pass_lut() {
+    let db = GowinDevice::from_gwdb(
+        "DEVICE GW2A-18C P PBGA256 C8/I7 2 2 8 4 3\n\
+         W 1 1 X1Y1/F0\nW 1 1 X1Y1/F1\nW 1 1 X1Y1/OF0\nW 1 1 X1Y1/DI0\nW 1 1 X1Y1/XD0\nW 1 1 X1Y1/Q0\nW 1 1 X1Y1/CLK0\nW 1 1 X1Y1/SEL0\n\
+         B 1 1 0 LUT4 LUT0 F=0\n\
+         B 1 1 1 DFF DFF0 D=4 Q=5 CLK=6\n\
+         B 1 1 2 LUT4 LUT1 F=1\n\
+         B 1 1 16 MUX2_LUT5 MUX0 I0=0 I1=1 S0=7 O=2\n\
+         P 0 4 1 1 XD0 F0\n\
+         P 2 3 1 1 DI0 OF0\n\
+         P 3 4 1 1 XD0 DI0\n",
+    )
+    .unwrap();
+    assert!(db.has_of_to_di());
+
+    let mut nl = Netlist::new("of_di_test");
+    let clk = nl.add_net("clk");
+    let a = nl.add_net("a");
+    let b = nl.add_net("b");
+    let s = nl.add_net("s");
+    let f0 = nl.add_net("f0");
+    let f1 = nl.add_net("f1");
+    let mo = nl.add_net("mo");
+    let q = nl.add_net("q");
+
+    let l0 = nl.add_cell("l0", "LUT4");
+    nl.cells[l0].params.insert("INIT".into(), "AAAA".into());
+    nl.connect(l0, "I0", PortDir::Input, a).unwrap();
+    nl.connect(l0, "F", PortDir::Output, f0).unwrap();
+
+    let l1 = nl.add_cell("l1", "LUT4");
+    nl.cells[l1].params.insert("INIT".into(), "CCCC".into());
+    nl.connect(l1, "I1", PortDir::Input, b).unwrap();
+    nl.connect(l1, "F", PortDir::Output, f1).unwrap();
+
+    let mux = nl.add_cell("m0", "MUX2_LUT5");
+    nl.connect(mux, "I0", PortDir::Input, f0).unwrap();
+    nl.connect(mux, "I1", PortDir::Input, f1).unwrap();
+    nl.connect(mux, "S0", PortDir::Input, s).unwrap();
+    nl.connect(mux, "O", PortDir::Output, mo).unwrap();
+
+    let dff = nl.add_cell("ff0", "DFF");
+    nl.connect(dff, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(dff, "D", PortDir::Input, mo).unwrap();
+    nl.connect(dff, "Q", PortDir::Output, q).unwrap();
+
+    let cst = GowinCst::default();
+    let packed = GowinPacker {
+        device: &db,
+        cst: &cst,
+    }
+    .pack(&nl, &db)
+    .unwrap();
+
+    let pass_luts = packed
+        .netlist
+        .cells
+        .iter()
+        .filter(|c| c.hier_name.contains("$pass_lut"))
+        .count();
+    assert_eq!(pass_luts, 0);
+    assert_eq!(packed.clusters.len(), 1);
+    assert!(
+        packed.clusters[0]
+            .members
+            .iter()
+            .any(
+                |&(cid, dx, dy, dz)| packed.netlist.cells[cid].hier_name == "ff0"
+                    && (dx, dy, dz) == (0, 0, -15)
+            ),
+        "expected ff0 paired at dz=-15 with MUX2_LUT5 root, got {:?}",
+        packed.clusters[0].members
+    );
 }
 
 #[test]
