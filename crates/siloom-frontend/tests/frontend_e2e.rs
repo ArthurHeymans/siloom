@@ -1874,7 +1874,7 @@ fn sv_sources_in_filelists_are_treated_like_sources_named_directly() {
     let list = dir.write(
         "all.f",
         &format!(
-            "-F {}/rtl/leaf.f\n${{CARGO_MANIFEST_DIR}}/{up}{}\n{top}\n",
+            "-F \"{}/rtl/leaf.f\"\n\"${{CARGO_MANIFEST_DIR}}/{up}{}\"\n\"{top}\"\n",
             dir.0.display(),
             gate.trim_start_matches('/'),
         ),
@@ -1895,14 +1895,185 @@ fn sv_sources_in_filelists_are_treated_like_sources_named_directly() {
     assert_eq!(listed.top_ports, direct.top_ports);
 
     // A missing file in a list is an error, not a skipped source.
+    // A missing file or an unset variable in a list is an error that names
+    // the list and the line.
     for (name, text) in [
-        ("missing.f", "rtl/does_not_exist.v\n"),
-        ("unset.f", "$SILOOM_TEST_UNSET_VARIABLE/top.v\n"),
+        ("missing.f", "\nrtl/does_not_exist.v\n"),
+        ("unset.f", "\n$SILOOM_TEST_UNSET_VARIABLE/top.v\n"),
     ] {
         let broken = dir.write(name, text);
         let err = siloom_frontend::elaborate_sv_args(["-f", broken.as_str()], &opts).unwrap_err();
         assert!(matches!(err, FrontendError::Driver(_)), "{name}: {err:?}");
+        assert!(err.to_string().contains(&format!("{name}:2")), "{err}");
     }
+}
+
+#[test]
+fn sv_driver_options_keep_their_values() {
+    // Defines, include directories and parameter overrides are read once;
+    // values with a `+` or a `$` in them must arrive unchanged.
+    let dir = ScratchDir::new("options");
+    dir.write("inc+1/width.vh", "`define FROM_HEADER 4'd2\n");
+    let top = dir.write(
+        "top.v",
+        r#"
+        `include "width.vh"
+        module top #(parameter P = 0) (output [3:0] sum, output [3:0] hdr, output [3:0] par);
+            assign sum = `VAL;
+            assign hdr = `FROM_HEADER;
+            assign par = P;
+        endmodule
+    "#,
+    );
+    let include = format!("{}/inc+1", dir.0.display());
+    let args = [
+        "-DVAL=4'd1+4'd2",
+        "-I",
+        include.as_str(),
+        "-G",
+        "P=4'd5",
+        "-timescale=1ns/1ps",
+        top.as_str(),
+    ];
+    // In a filelist a `'` starts a quoted string, so write the values plainly.
+    let options = dir.write(
+        "options.f",
+        &format!("-DVAL=1+2\n-I \"{include}\"\n-G P=5\n-timescale=1ns/1ps\n\"{top}\"\n"),
+    );
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        ..FrontendOptions::default()
+    };
+    let constant = |nl: &siloom_ir::Netlist, port: &str| -> u8 {
+        let port = nl.top_ports.iter().find(|p| p.name == port).unwrap();
+        port.bits.iter().enumerate().fold(0, |value, (i, &bit)| {
+            let one = match bit {
+                siloom_ir::Signal::Const(c) => c == siloom_ir::ConstBit::One,
+                siloom_ir::Signal::Net(net) => {
+                    let driver = nl.nets[net].driver.as_ref().expect("constant driver");
+                    nl.cells[driver.cell].params["INIT"].contains('1')
+                }
+            };
+            value | (u8::from(one) << i)
+        })
+    };
+    for (what, nl) in [
+        ("arguments", siloom_frontend::elaborate_sv_args(args, &opts)),
+        (
+            "filelist",
+            siloom_frontend::elaborate_sv_args(["-f", options.as_str()], &opts),
+        ),
+    ] {
+        let nl = nl.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(constant(&nl, "sum"), 3, "{what}");
+        assert_eq!(constant(&nl, "hdr"), 2, "{what}");
+        assert_eq!(constant(&nl, "par"), 5, "{what}");
+    }
+    let err =
+        siloom_frontend::elaborate_sv_args(["--no-such-option", top.as_str()], &opts).unwrap_err();
+    assert!(err.to_string().contains("--no-such-option"), "{err}");
+}
+
+#[test]
+fn sv_black_boxes_nest_and_must_exist() {
+    // A kept module that instantiates a vendor primitive, alone or next to
+    // another instance of that primitive at the top.
+    let wrapped = |extra: &str| {
+        format!(
+            r#"
+            module PRIM(input a, output y); endmodule
+            module wrap(input a, output y);
+                PRIM u_prim(.a(a), .y(y));
+            endmodule
+            module top(input a, output y, output z);
+                wrap u_wrap(.a(a), .y(y));
+                {extra}
+            endmodule
+        "#
+        )
+    };
+    let opts = |modules: &[&str]| FrontendOptions {
+        top: Some("top".into()),
+        black_box_modules: modules.iter().map(|m| (*m).to_owned()).collect(),
+        black_box_stubs: vec![("PRIM".into(), String::new())],
+        ..FrontendOptions::default()
+    };
+    let cells = |nl: &siloom_ir::Netlist| -> Vec<(String, String, usize)> {
+        let mut cells: Vec<_> = nl
+            .cells
+            .iter()
+            .map(|c| {
+                (
+                    c.hier_name.clone(),
+                    nl.interner.resolve(c.kind).to_owned(),
+                    c.ports.len(),
+                )
+            })
+            .filter(|(_, kind, _)| kind == "PRIM" || kind == "wrap")
+            .collect();
+        cells.sort();
+        cells
+    };
+
+    let only_inside = elaborate_sv_source("top.v", &wrapped("assign z = a;"), &opts(&["wrap"]))
+        .expect("primitive only inside the kept module");
+    assert_eq!(
+        cells(&only_inside),
+        [("top.u_wrap".to_owned(), "wrap".to_owned(), 2)]
+    );
+    let also_outside = elaborate_sv_source(
+        "top.v",
+        &wrapped("PRIM u_top(.a(a), .y(z));"),
+        &opts(&["wrap"]),
+    )
+    .expect("primitive inside and outside the kept module");
+    assert_eq!(
+        cells(&also_outside),
+        [
+            ("top.u_top".to_owned(), "PRIM".to_owned(), 2),
+            ("top.u_wrap".to_owned(), "wrap".to_owned(), 2)
+        ]
+    );
+    // Without the option the wrapper is flattened and the primitive kept.
+    let flat = elaborate_sv_source("top.v", &wrapped("assign z = a;"), &opts(&[])).unwrap();
+    assert_eq!(
+        cells(&flat),
+        [("top.u_wrap.u_prim".to_owned(), "PRIM".to_owned(), 2)]
+    );
+
+    // A name that matches nothing would silently flatten the module.
+    let err =
+        elaborate_sv_source("top.v", &wrapped("assign z = a;"), &opts(&["warp"])).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("black-box module `warp` is not instantiated"),
+        "{err}"
+    );
+
+    // An inout port cannot be kept on a black box.
+    let pad = r#"
+        module pad_cell(input oe, input d, inout pad);
+            assign pad = oe ? d : 1'bz;
+        endmodule
+        module top(input oe, input d, inout pad);
+            pad_cell u(.oe(oe), .d(d), .pad(pad));
+        endmodule
+    "#;
+    let err = elaborate_sv_source(
+        "top.v",
+        pad,
+        &FrontendOptions {
+            top: Some("top".into()),
+            black_box_modules: vec!["pad_cell".into()],
+            ..FrontendOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("black-box module `pad_cell` has the inout port `pad`"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1964,6 +2135,12 @@ fn sv_black_box_modules_and_undriven_signals_follow_the_options() {
         init.chars().all(|c| c == '0'),
         "spare is tied to 0, got INIT {init}"
     );
+
+    // Only signals nothing drives are tied off: a formal free variable is
+    // still refused.
+    let free = sv.replace("wire floating;", "(* anyseq *) wire floating;");
+    let err = elaborate_sv_source("top.v", &free, &opts(true, true)).unwrap_err();
+    assert!(err.to_string().contains("AnySeq"), "{err}");
 
     // Without the option the memory is flattened into registers.
     let flat = elaborate_sv_source("top.v", sv, &opts(false, true)).expect("flattened memory");

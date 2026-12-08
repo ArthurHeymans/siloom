@@ -170,6 +170,7 @@ pub fn elaborate_sv_source(
     }
     let unescaped = escape::rewrite_escaped_identifiers(src);
     let src_after_escape = unescaped.as_deref().unwrap_or(src);
+    reject_inout_black_boxes(&inout::collect_module_inout_ports(src_after_escape), opts)?;
     let effective =
         inout::rewrite_inout_source(src_after_escape).map_err(FrontendError::Unsupported)?;
     let body = effective.as_deref().unwrap_or(src_after_escape);
@@ -206,7 +207,26 @@ where
     if let Some(ref top) = opts.top {
         driver = driver.top(top);
     }
-    let (sources, mut option_args) = expand_sv_args(args)?;
+    let args = expand_sv_args(args)?;
+    for dir in args.include_dirs {
+        driver = driver.include_dir(dir);
+    }
+    for (name, value) in args.defines {
+        driver = driver.define(name, value);
+    }
+    for top in args.tops {
+        driver = driver.top(top);
+    }
+    for (name, value) in args.params {
+        driver = driver.param(name, value);
+    }
+    if args.single_unit {
+        driver = driver.single_unit(true);
+    }
+    if args.separate_units {
+        driver = driver.separate_units(true);
+    }
+    let sources = args.sources;
 
     // Read every HDL source so identifiers and tri-states can be rewritten
     // with knowledge of all modules, then hand the sources over in order.
@@ -240,6 +260,10 @@ where
         }
         texts.push(Some((text, escaped_changed)));
     }
+    reject_inout_black_boxes(&child_inout_ports, opts)?;
+    // A rewritten source is handed over as text. svlang then parses every
+    // source as its own unit, so with `single_unit` the sources still share
+    // macros but no longer `$unit` declarations.
     for (path, text) in sources.iter().zip(texts) {
         let name = path.display().to_string();
         let Some((text, escaped_changed)) = text else {
@@ -257,9 +281,9 @@ where
             driver = driver.add_file(path);
         }
     }
-    if !option_args.is_empty() {
+    if !args.library_args.is_empty() {
         driver
-            .add_args(option_args.drain(..))
+            .add_args(&args.library_args)
             .map_err(|e| FrontendError::Driver(e.to_string()))?;
     }
     for (mod_name, stub_src) in &opts.black_box_stubs {
@@ -273,9 +297,24 @@ where
     compile_and_lower(&comp, opts)
 }
 
-/// Split driver arguments into the source files they name, in order and with
-/// filelists expanded, and the remaining options in normalized form.
-fn expand_sv_args<I, S>(args: I) -> Result<(Vec<PathBuf>, Vec<String>), FrontendError>
+/// Driver arguments with filelists expanded.
+struct SvArgs {
+    /// Source files in the order they were named.
+    sources: Vec<PathBuf>,
+    include_dirs: Vec<PathBuf>,
+    defines: Vec<(String, Option<String>)>,
+    tops: Vec<String>,
+    params: Vec<(String, String)>,
+    single_unit: bool,
+    separate_units: bool,
+    /// `-y`, `-v` and `+libext+`, which only `Driver::add_args` can take.
+    library_args: Vec<String>,
+}
+
+/// Read driver arguments once, with svlang's filelist reader, and keep each
+/// kind of option as a value. Passing them on as text would parse them a
+/// second time, which mangles values that contain `+` or `$`.
+fn expand_sv_args<I, S>(args: I) -> Result<SvArgs, FrontendError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -293,29 +332,89 @@ where
     );
     if let Some(unknown) = list.ignored.iter().find(|o| o.value.starts_with("--")) {
         return Err(FrontendError::Driver(format!(
-            "unknown command line argument '{}'",
-            unknown.value
+            "{}: unknown command line argument '{}'",
+            unknown.origin, unknown.value
         )));
     }
-    let errors: Vec<&str> = list
+    let errors: Vec<String> = list
         .diagnostics
         .iter()
         .filter(|d| d.severity == Severity::Error)
-        .map(|d| d.message.as_str())
+        .map(|d| format!("{}: {}", d.origin, d.message))
         .collect();
     if !errors.is_empty() {
         return Err(FrontendError::Driver(errors.join("; ")));
     }
-    let sources: Vec<PathBuf> = list.sources.iter().map(|s| s.value.clone()).collect();
-    // `to_compile_args` lists the options first and the sources last.
-    let mut options = list.to_compile_args();
-    options.truncate(options.len() - sources.len());
-    options.extend(
-        raw.iter()
-            .filter(|a| UNIT_FLAGS.contains(&a.as_str()))
-            .cloned(),
-    );
-    Ok((sources, options))
+    let mut library_args = Vec::new();
+    for dir in &list.library_dirs {
+        library_args.extend(["-y".to_owned(), dir.value.display().to_string()]);
+    }
+    for file in &list.library_files {
+        library_args.extend(["-v".to_owned(), file.value.display().to_string()]);
+    }
+    if !list.library_exts.is_empty() && !library_args.is_empty() {
+        library_args.push(format!("+libext+{}", list.library_exts.join("+")));
+    }
+    Ok(SvArgs {
+        sources: list.sources.iter().map(|s| s.value.clone()).collect(),
+        include_dirs: list.include_dirs.iter().map(|d| d.value.clone()).collect(),
+        defines: list.effective_defines().into_iter().collect(),
+        tops: list.top.iter().map(|t| t.value.clone()).collect(),
+        params: list
+            .param_overrides
+            .iter()
+            .map(|p| p.value.clone())
+            .collect(),
+        single_unit: raw.iter().any(|a| a == UNIT_FLAGS[0]),
+        separate_units: raw.iter().any(|a| a == UNIT_FLAGS[1]),
+        library_args,
+    })
+}
+
+/// A black-box module keeps its ports as they are written, and an `inout`
+/// port can neither be kept (svlang rejects it) nor be rewritten into the
+/// input, output and enable ports that the rest of the design would see.
+fn reject_inout_black_boxes(
+    modules: &inout::ModuleInoutMap,
+    opts: &FrontendOptions,
+) -> Result<(), FrontendError> {
+    for name in &opts.black_box_modules {
+        if let Some(info) = modules.get(name)
+            && let Some(port) = info.inouts.iter().next()
+        {
+            return Err(FrontendError::Unsupported(format!(
+                "black-box module `{name}` has the inout port `{port}`; inout ports are not \
+                 supported on black boxes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The instances of `black_boxes` that lowering keeps as cells: an instance
+/// inside another black box disappears with it.
+pub(crate) fn black_box_instances<'a>(
+    design: &'a ElaboratedDesign,
+    black_boxes: &FxHashSet<&str>,
+) -> Vec<&'a svlang::semantic::elab_ir::Instance> {
+    let boxed =
+        |inst: &svlang::semantic::elab_ir::Instance| black_boxes.contains(inst.definition.as_str());
+    design
+        .instances
+        .iter()
+        .filter(|inst| boxed(inst))
+        .filter(|inst| {
+            let mut parent = inst.parent;
+            while let Some(id) = parent {
+                let ancestor = design.instance(id);
+                if boxed(ancestor) {
+                    return false;
+                }
+                parent = ancestor.parent;
+            }
+            true
+        })
+        .collect()
 }
 
 fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netlist, FrontendError> {
@@ -336,11 +435,23 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         .map(|(n, _)| n.as_str())
         .chain(opts.black_box_modules.iter().map(String::as_str))
         .collect();
-    let mut active_blackboxes: Vec<String> = Vec::new();
-    for inst in &elab.design.instances {
-        if stub_names.contains(inst.definition.as_str())
-            && !active_blackboxes.contains(&inst.definition)
+    // A module the caller asked to keep must exist, or a misspelt name would
+    // silently flatten it.
+    for name in &opts.black_box_modules {
+        if !elab
+            .design
+            .instances
+            .iter()
+            .any(|inst| &inst.definition == name)
         {
+            return Err(FrontendError::Unsupported(format!(
+                "black-box module `{name}` is not instantiated in the design"
+            )));
+        }
+    }
+    let mut active_blackboxes: Vec<String> = Vec::new();
+    for inst in black_box_instances(&elab.design, &stub_names) {
+        if !active_blackboxes.contains(&inst.definition) {
             active_blackboxes.push(inst.definition.clone());
         }
     }
@@ -422,10 +533,7 @@ pub(crate) fn collect_bb_input_roots(
     let sym_to_val: FxHashMap<SymbolId, ValueId> = sv.symbol_values.iter().copied().collect();
     let bb_set: FxHashSet<&str> = active_blackboxes.iter().map(String::as_str).collect();
     let mut roots = Vec::new();
-    for inst in &design.instances {
-        if !bb_set.contains(inst.definition.as_str()) {
-            continue;
-        }
+    for inst in black_box_instances(design, &bb_set) {
         for &sym_id in &inst.ports {
             let sym = design.symbol(sym_id);
             if matches!(
