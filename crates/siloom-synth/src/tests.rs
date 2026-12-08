@@ -870,6 +870,66 @@ fn four_input_passes_widen_small_tables_to_the_available_lut() {
     );
 }
 
+/// A chain of two-input gates `init` over `n` inputs, mapped with `lib`:
+/// `(cells, depth, widest LUT)` of the result, which must be equivalent.
+fn map_chain(n: usize, init: &str, lib: &TechLibrary) -> (usize, usize, usize) {
+    let (mut nl, x) = input_design(n);
+    let mut y = x[0];
+    for (i, &b) in x.iter().enumerate().skip(1) {
+        (_, y) = add_lut(&mut nl, &format!("g{i}"), &[y, b], init);
+    }
+    add_top_port(&mut nl, "y", PortDir::Output, &[y]);
+    let original = nl.clone();
+    AigLutMapper::with_library(lib.clone())
+        .run(&mut nl)
+        .unwrap();
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(lib.clone())
+            .check_combinational(&original, &nl),
+        EquivalenceResult::Verified
+    );
+    let widest = nl
+        .cells
+        .iter()
+        .map(|c| c.ports.iter().filter(|p| p.dir == PortDir::Input).count())
+        .max()
+        .unwrap();
+    (nl.cells.len(), lut_depth(&nl, y, &|_: &str| true), widest)
+}
+
+#[test]
+fn mapper_uses_the_widest_lut_of_the_library() {
+    let four = TechLibrary::generic();
+    let six = lut6_library();
+    // Six-input AND and parity: one LUT6, or two levels of LUT4.
+    for init in ["1000", "0110"] {
+        assert_eq!(map_chain(6, init, &six), (1, 1, 6), "{init}");
+        assert_eq!(map_chain(6, init, &four), (2, 2, 4), "{init}");
+    }
+    // A wider function needs fewer and no deeper LUT6s than LUT4s.
+    for n in [16, 36] {
+        let (cells6, depth6, widest6) = map_chain(n, "0110", &six);
+        let (cells4, depth4, widest4) = map_chain(n, "0110", &four);
+        assert_eq!((widest6, widest4), (6, 4), "{n} inputs");
+        assert!(
+            cells6 < cells4 && depth6 <= depth4,
+            "{n} inputs: {cells6} LUT6s in {depth6} levels, {cells4} LUT4s in {depth4} levels"
+        );
+    }
+    // A library with a five-input LUT maps to that.
+    let mut five = TechLibrary::generic();
+    five.luts.push(LutSpec {
+        kind: "LUT5",
+        arity: 5,
+        output_port: "F",
+        init_param: "INIT",
+        family: "generic_f",
+    });
+    assert_eq!(map_chain(5, "0110", &five), (1, 1, 5));
+    assert_eq!(map_chain(6, "0110", &five).2, 5);
+}
+
 #[test]
 fn mapper_fills_a_fixed_six_input_lut_with_a_small_cut() {
     // A family whose only LUT has six pins: a two-input function is repeated
