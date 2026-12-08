@@ -12,6 +12,7 @@ mod mock;
 mod preflight;
 mod report;
 mod run;
+mod synth;
 mod verify;
 
 use clap::{Parser, Subcommand};
@@ -35,6 +36,8 @@ enum Command {
     Ice40(ice40::Ice40Args),
     /// Synthesize (optional `--sv`), place, route, and emit PNR JSON for Gowin.
     Gowin(gowin::GowinArgs),
+    /// Synthesize SystemVerilog or Yosys JSON to target primitives (e.g. Xilinx UNISIM Verilog for Vivado).
+    Synth(synth::SynthArgs),
     /// Run board-aware electrical & PCB preflight checks on `.cst` or `.pcf` constraints.
     Preflight(preflight::PreflightArgs),
     /// Independently decode emitted `.asc` or Gowin PNR JSON and prove functional equivalence.
@@ -46,6 +49,7 @@ fn main() -> FlowResult<()> {
         Command::Mock => mock::run(),
         Command::Ice40(args) => ice40::run(args),
         Command::Gowin(args) => gowin::run(args),
+        Command::Synth(args) => synth::run(args),
         Command::Preflight(args) => preflight::run(args),
         Command::Verify(args) => verify::run(args),
     }
@@ -135,6 +139,24 @@ mod tests {
             .unwrap()
             .command,
             Command::Verify(_)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "siloom",
+                "synth",
+                "--target",
+                "xilinx",
+                "--sv",
+                "top.sv",
+                "--top",
+                "top",
+                "--verify-opt",
+                "--out-verilog",
+                "out.v",
+            ])
+            .unwrap()
+            .command,
+            Command::Synth(_)
         ));
         assert!(Cli::try_parse_from(["siloom"]).is_err());
     }

@@ -183,8 +183,8 @@ impl Aig {
 
     /// Shannon decomposition, with `inputs[0]` the least-significant index
     /// bit of `table`. Constant cofactors and equal branches collapse early.
-    pub fn add_lut(&mut self, inputs: &[AigLit], table: u16) -> AigLit {
-        assert!(inputs.len() <= 4);
+    pub fn add_lut(&mut self, inputs: &[AigLit], table: u64) -> AigLit {
+        assert!(inputs.len() <= 6);
         let mask = truth_mask(inputs.len());
         let table = table & mask;
         if table == 0 || table == mask {
@@ -213,24 +213,29 @@ impl Aig {
         self.add_and(left.inv(), right.inv()).inv()
     }
 
-    /// Evaluate an output over up to four ordered cut leaves. A leaf may be
+    /// Evaluate an output over up to six ordered cut leaves. A leaf may be
     /// any positive AIG node, and is treated as an independent input. Returns
     /// `None` if a reachable PI is not covered by the leaves.
-    pub fn truth_table(&self, output: AigLit, leaves: &[AigLit]) -> Option<u16> {
-        if leaves.len() > 4 || output.node_index() >= self.nodes.len() {
+    pub fn truth_table(&self, output: AigLit, leaves: &[AigLit]) -> Option<u64> {
+        const VAR_MASKS: [u64; 6] = [
+            0xaaaa_aaaa_aaaa_aaaa,
+            0xcccc_cccc_cccc_cccc,
+            0xf0f0_f0f0_f0f0_f0f0,
+            0xff00_ff00_ff00_ff00,
+            0xffff_0000_ffff_0000,
+            0xffff_ffff_0000_0000,
+        ];
+        if leaves.len() > 6 || output.node_index() >= self.nodes.len() {
             return None;
         }
         let mask = truth_mask(leaves.len());
-        let mut values = FxHashMap::from_iter([(0, 0)]);
+        let mut values = FxHashMap::from_iter([(0, 0u64)]);
         for (i, leaf) in leaves.iter().enumerate() {
             if leaf.is_inverted()
                 || leaf.node_index() >= self.nodes.len()
                 || leaf.node_index() == 0
                 || values
-                    .insert(
-                        leaf.node_index(),
-                        [0xaaaa, 0xcccc, 0xf0f0, 0xff00][i] & mask,
-                    )
+                    .insert(leaf.node_index(), VAR_MASKS[i] & mask)
                     .is_some()
             {
                 return None;

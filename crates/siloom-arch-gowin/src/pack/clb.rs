@@ -52,9 +52,9 @@ struct Mux2Match {
 /// over `I0..I2`, return its pin mapping and input polarities.
 fn match_mux2_lut(kind: &str, init: &str) -> Option<Mux2Match> {
     let tt: u16 = match kind {
-        "LUT3" => siloom_ir::param::parse_exact_lut_init(init, 3)?,
+        "LUT3" => siloom_ir::param::parse_exact_lut_init(init, 3)? as u16,
         "LUT4" => {
-            let full = siloom_ir::param::parse_exact_lut_init(init, 4)?;
+            let full = siloom_ir::param::parse_exact_lut_init(init, 4)? as u16;
             // Must be independent of I3 (upper and lower 8 bits identical).
             if (full >> 8) != (full & 0xff) {
                 return None;

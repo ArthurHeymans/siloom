@@ -111,7 +111,10 @@ fn shannon_decomposes_every_three_input_table_and_selected_four_input_tables() {
     let pis = [aig.add_pi(0), aig.add_pi(1), aig.add_pi(2), aig.add_pi(3)];
     for (inputs, tables) in [
         (&pis[..3], (0..=255).collect::<Vec<_>>()),
-        (&pis[..], vec![0, 1, 0x8000, 0xb319, 0x6996, u16::MAX]),
+        (
+            &pis[..],
+            vec![0, 1, 0x8000, 0xb319, 0x6996, u64::from(u16::MAX)],
+        ),
     ] {
         for table in tables {
             let lit = aig.add_lut(inputs, table);
@@ -446,7 +449,7 @@ fn deterministic_lut_network_fuzz() {
             for i in 0..18 {
                 let k = 1 + (random() % 4);
                 let inputs: Vec<_> = (0..k).map(|_| nets[random() % nets.len()]).collect();
-                let pattern = (random() as u16) & truth_mask(k);
+                let pattern = (random() as u64) & truth_mask(k);
                 let (_, out) = add_lut(
                     &mut nl,
                     &format!("lut_{i}"),

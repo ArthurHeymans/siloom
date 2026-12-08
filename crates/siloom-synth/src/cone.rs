@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 pub struct Gate {
     pub inputs: Vec<Signal>,
     pub output: NetId,
-    pub table: u16,
+    pub table: u64,
 }
 
 /// LUT input port names in truth-table order (`I0` is the LSB address bit).
-pub const INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
+pub const INPUTS: [&str; 6] = ["I0", "I1", "I2", "I3", "I4", "I5"];
 
 /// Parse `cell` as a LUT of `lib`; returns the matching `lib.luts` index and
 /// its gate, `Ok(None)` if `cell` is not a LUT, or an error for a malformed LUT.
@@ -113,7 +113,7 @@ pub(crate) fn parse_gate(
     cell: &Cell,
     input_names: &[&str],
     output_name: &str,
-    table: u16,
+    table: u64,
 ) -> Result<Gate, String> {
     let err = |detail: &str| format!("cell `{}`: {detail}", cell.hier_name);
     let mut inputs = vec![None; input_names.len()];

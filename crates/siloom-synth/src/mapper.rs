@@ -3,8 +3,8 @@ use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, TechLibrary, truth_mask
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, ProvenanceTable, Signal, SpanId};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Four-input cut mapper for LUT-only regions. Non-LUT cells
-/// delimit regions; their pins are not rewritten.
+/// K-input cut mapper (`K <= 6`, derived from `TechLibrary`) for LUT-only regions.
+/// Non-LUT cells delimit regions; their pins are not rewritten.
 #[derive(Clone, Debug, Default)]
 pub struct AigLutMapper {
     library: TechLibrary,
@@ -177,7 +177,21 @@ fn map(
     let fam = remap_families(&fam, remap4, aig.nodes().len());
     let remap5 = aig.balance();
     let families = remap_families(&fam, remap5, aig.nodes().len());
-    let cover = best_cuts(&aig, arrivals_ps, lut_delay_ps);
+    let max_k = formats
+        .iter()
+        .map(|&idx| {
+            let fam = lib.luts[idx].family;
+            lib.luts
+                .iter()
+                .filter(|s| s.family == fam)
+                .map(|s| s.arity)
+                .max()
+                .unwrap_or(4)
+        })
+        .min()
+        .unwrap_or(4)
+        .clamp(1, 6);
+    let cover = best_cuts(&aig, arrivals_ps, lut_delay_ps, max_k);
     emit_cover(&mut out, &aig, &roots, &families, &cover)?;
     Ok(Some(out.nl))
 }
@@ -252,14 +266,19 @@ fn emit_cover(
 
 struct Cut {
     leaves: Vec<usize>,
-    table: u16,
+    table: u64,
     arrival: i64,
     area_flow: f64,
 }
 
 const MAX_STORED_CUTS: usize = 8;
 
-fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -> Vec<Option<Cut>> {
+fn best_cuts(
+    aig: &Aig,
+    arrivals_ps: &BTreeMap<NetId, i32>,
+    lut_delay_ps: i32,
+    max_k: usize,
+) -> Vec<Option<Cut>> {
     let mut arrivals = vec![0i64; aig.nodes().len()];
     let mut cuts: Vec<Vec<Vec<usize>>> = Vec::with_capacity(aig.nodes().len());
     let mut choices: Vec<Vec<Cut>> = Vec::with_capacity(aig.nodes().len());
@@ -278,7 +297,7 @@ fn best_cuts(aig: &Aig, arrivals_ps: &BTreeMap<NetId, i32>, lut_delay_ps: i32) -
             let mut merged = BTreeSet::new();
             for a in &cuts[a.node_index()] {
                 for b in &cuts[b.node_index()] {
-                    if let Some(cut) = merge_cut(a, b) {
+                    if let Some(cut) = merge_cut(a, b, max_k) {
                         merged.insert(cut);
                     }
                 }
@@ -487,11 +506,11 @@ fn recover_area(
     selected
 }
 
-fn merge_cut(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
+fn merge_cut(a: &[usize], b: &[usize], max_k: usize) -> Option<Vec<usize>> {
     let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
-    let mut cut = Vec::with_capacity(4);
+    let mut cut = Vec::with_capacity(max_k);
     while a.peek().is_some() || b.peek().is_some() {
-        if cut.len() == 4 {
+        if cut.len() == max_k {
             return None;
         }
         let next = match (a.peek(), b.peek()) {
@@ -508,12 +527,12 @@ fn merge_cut(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
     Some(cut)
 }
 
-fn reduce_support(mut leaves: Vec<usize>, mut table: u16) -> (Vec<usize>, u16) {
+fn reduce_support(mut leaves: Vec<usize>, mut table: u64) -> (Vec<usize>, u64) {
     for bit in (0..leaves.len()).rev() {
         let stride = 1 << bit;
-        let mut compact = 0;
+        let mut compact = 0u64;
         let mut redundant = true;
-        for i in 0..(1 << (leaves.len() - 1)) {
+        for i in 0..(1usize << (leaves.len() - 1)) {
             let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
             let v = (table >> low) & 1;
             if (table >> (low | stride)) & 1 != v {
@@ -622,7 +641,7 @@ impl<'a> Emitter<'a> {
         output: NetId,
         leaves: &[usize],
         nets: &[Option<NetId>],
-        table: u16,
+        table: u64,
     ) -> Result<(), String> {
         let spec = self.lib.select_lut(spec_idx, leaves.len());
         let pin_count = spec.arity;
@@ -634,10 +653,10 @@ impl<'a> Emitter<'a> {
             ));
         }
         let id = self.add_cell(source, spec.kind);
-        let width = 1 << pin_count;
-        let mut init = 0;
+        let width = 1usize << pin_count;
+        let mut init = 0u64;
         for i in 0..width {
-            let row = i & ((1 << leaves.len()) - 1);
+            let row = i & ((1usize << leaves.len()) - 1);
             init |= ((table >> row) & 1) << i;
         }
         self.nl.cells[id]

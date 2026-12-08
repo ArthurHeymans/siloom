@@ -5,8 +5,8 @@
 //! read with [`parse_int`]), or are written by siloom's own packers as plain
 //! decimal or `0b…` (read with [`parse_packed_int`]). Architecture crates,
 //! synthesis, and the verifier all share these helpers so a value means the
-//! same thing everywhere. LUT truth tables are `u16`, so the LUT helpers
-//! support `arity <= 4` ([`MAX_LUT_ARITY`]).
+//! same thing everywhere. LUT truth tables are `u64`, so the LUT helpers
+//! support `arity <= 6` ([`MAX_LUT_ARITY`]).
 
 use std::collections::BTreeMap;
 
@@ -71,8 +71,8 @@ pub fn is_one(raw: &str) -> bool {
     matches!(raw.trim(), "1" | "1'b1" | "0b1")
 }
 
-/// Largest LUT arity the `u16` truth-table helpers support.
-pub const MAX_LUT_ARITY: usize = 4;
+/// Largest LUT arity the `u64` truth-table helpers support.
+pub const MAX_LUT_ARITY: usize = 6;
 
 /// Parse a LUT truth table for an `arity`-input LUT (`INIT` / `LUT_INIT`).
 /// Returns `None` for `arity > MAX_LUT_ARITY`.
@@ -81,7 +81,7 @@ pub const MAX_LUT_ARITY: usize = 4;
 /// width must be `2^arity`), or bare hex. Like Yosys JSON, the rightmost
 /// binary digit is `INIT[0]`, selected when all inputs are zero; `I0` is the
 /// least significant address bit.
-pub fn parse_lut_init(raw: &str, arity: usize) -> Option<u16> {
+pub fn parse_lut_init(raw: &str, arity: usize) -> Option<u64> {
     if arity > MAX_LUT_ARITY {
         return None;
     }
@@ -107,16 +107,17 @@ pub fn parse_lut_init(raw: &str, arity: usize) -> Option<u16> {
     } else {
         (s, 16)
     };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+    let clean: String = digits.chars().filter(|&c| c != '_').collect();
+    if clean.is_empty() || !clean.chars().all(|c| c.is_digit(radix)) {
         return None;
     }
-    let val = u16::from_str_radix(digits, radix).ok()?;
+    let val = u64::from_str_radix(&clean, radix).ok()?;
     (val & !lut_mask(arity) == 0).then_some(val)
 }
 
 /// Parse an exact-width binary LUT truth table (`2^arity` digits, rightmost is
 /// `INIT[0]`). Returns `None` for `arity > MAX_LUT_ARITY`.
-pub fn parse_exact_lut_init(raw: &str, arity: usize) -> Option<u16> {
+pub fn parse_exact_lut_init(raw: &str, arity: usize) -> Option<u64> {
     if arity > MAX_LUT_ARITY {
         return None;
     }
@@ -124,7 +125,7 @@ pub fn parse_exact_lut_init(raw: &str, arity: usize) -> Option<u16> {
     if s.len() != 1usize << arity {
         return None;
     }
-    parse_bin(s, 16).map(|v| v as u16)
+    parse_bin(s, 64)
 }
 
 /// Format a truth table as an exact-width binary `INIT` string (rightmost
@@ -132,10 +133,10 @@ pub fn parse_exact_lut_init(raw: &str, arity: usize) -> Option<u16> {
 ///
 /// # Panics
 /// If `arity > MAX_LUT_ARITY`.
-pub fn format_lut_init(table: u16, arity: usize) -> String {
+pub fn format_lut_init(table: u64, arity: usize) -> String {
     assert!(
         arity <= MAX_LUT_ARITY,
-        "u16 truth tables support arity <= 4, got {arity}"
+        "u64 truth tables support arity <= 6, got {arity}"
     );
     let width = 1usize << arity;
     (0..width)
@@ -148,15 +149,15 @@ pub fn format_lut_init(table: u16, arity: usize) -> String {
 ///
 /// # Panics
 /// If `arity > MAX_LUT_ARITY`.
-pub fn lut_mask(arity: usize) -> u16 {
+pub fn lut_mask(arity: usize) -> u64 {
     assert!(
         arity <= MAX_LUT_ARITY,
-        "u16 truth tables support arity <= 4, got {arity}"
+        "u64 truth tables support arity <= 6, got {arity}"
     );
-    if arity >= 4 {
-        u16::MAX
+    if arity >= 6 {
+        u64::MAX
     } else {
-        (1u16 << (1usize << arity)) - 1
+        (1u64 << (1usize << arity)) - 1
     }
 }
 
@@ -220,7 +221,20 @@ mod tests {
             parse_exact_lut_init(&format_lut_init(0xcafe, 4), 4),
             Some(0xcafe)
         );
-        assert_eq!(parse_lut_init("32'hffff", 5), None);
-        assert_eq!(parse_exact_lut_init(&"1".repeat(32), 5), None);
+        assert_eq!(parse_lut_init("32'hffff", 5), Some(0xffff));
+        assert_eq!(
+            parse_exact_lut_init(&"1".repeat(32), 5),
+            Some(u64::from(u32::MAX))
+        );
+        assert_eq!(
+            parse_lut_init("64'hdead_beef_cafe_babe", 6),
+            Some(0xdead_beef_cafe_babe)
+        );
+        assert_eq!(
+            parse_exact_lut_init(&format_lut_init(0xdead_beef_cafe_babe, 6), 6),
+            Some(0xdead_beef_cafe_babe)
+        );
+        assert_eq!(parse_lut_init("128'h1", 7), None);
+        assert_eq!(parse_exact_lut_init(&"1".repeat(128), 7), None);
     }
 }

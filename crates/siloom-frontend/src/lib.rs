@@ -110,6 +110,11 @@ pub struct FrontendOptions {
     /// Optional `(module_name, verilog_stub)` vendor primitive stubs; only stubs
     /// referenced by the design are injected and preserved as black-box cells.
     pub black_box_stubs: Vec<(String, String)>,
+    /// Module names already present in the input HDL to preserve as opaque black-box
+    /// instances (e.g. `ecc_ram_tdp_file` or `caliptra_sram` for Vivado BRAM inference).
+    pub black_box_modules: Vec<String>,
+    /// Tie non-blackbox undriven internal signals to `0` instead of failing closed.
+    pub allow_undriven_zero: bool,
     /// Optional `(cell_kind, pad_port_name, is_input)` entries for explicit vendor IO
     /// primitives (e.g., `TLVDS_OBUF`/`ELVDS_OBUF`). When `io_buffers` is enabled and a
     /// top-level pad port is exclusively connected to one of these primitives through a
@@ -130,6 +135,8 @@ impl Default for FrontendOptions {
             blast_memories_up_to: 64,
             target: TargetCapabilities::default(),
             black_box_stubs: Vec::new(),
+            black_box_modules: Vec::new(),
+            allow_undriven_zero: false,
             explicit_io_pad_ports: Vec::new(),
         }
     }
@@ -184,14 +191,14 @@ where
     if let Some(ref top) = opts.top {
         driver = driver.top(top);
     }
+    let expanded = expand_sv_args(args)?;
     let mut pass_args: Vec<String> = Vec::new();
     let mut hdl_files: Vec<(String, String, bool)> = Vec::new();
     let mut child_inout_ports: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
     let mut all_text = String::new();
-    for raw in args {
-        let s = raw.as_ref();
-        let p = Path::new(s);
+    for s in expanded {
+        let p = Path::new(&s);
         let is_hdl = matches!(
             p.extension().and_then(|e| e.to_str()),
             Some("v" | "sv" | "vh" | "svh")
@@ -206,10 +213,10 @@ where
             all_text.push_str(&text);
             all_text.push('\n');
             child_inout_ports.extend(inout::collect_inout_ports(&text));
-            hdl_files.push((s.to_owned(), text, escaped_changed));
+            hdl_files.push((s, text, escaped_changed));
             continue;
         }
-        pass_args.push(s.to_owned());
+        pass_args.push(s);
     }
     for (s, text, escaped_changed) in hdl_files {
         if let Some(rewritten) =
@@ -238,6 +245,169 @@ where
     compile_and_lower(&comp, opts)
 }
 
+/// Expand `-f` / `-F` filelists (with `$VAR` and `${VAR}` environment-variable
+/// substitution) into a flat argument list so listed HDL files also go through
+/// escaped-identifier/inout preprocessing and black-box stub detection.
+fn expand_sv_args<I, S>(args: I) -> Result<Vec<String>, FrontendError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut visiting = std::collections::BTreeSet::new();
+    expand_arg_slice(&raw, None, &mut visiting, &mut out)?;
+    Ok(out)
+}
+
+fn expand_arg_slice(
+    tokens: &[String],
+    base_dir: Option<&Path>,
+    visiting: &mut std::collections::BTreeSet<PathBuf>,
+    out: &mut Vec<String>,
+) -> Result<(), FrontendError> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = expand_env_vars(&tokens[i])?;
+        if tok == "-f" || tok == "-F" {
+            let rel_mode = tok == "-F";
+            let Some(next) = tokens.get(i + 1) else {
+                return Err(FrontendError::Driver(format!("missing path after `{tok}`")));
+            };
+            let list_path = resolve_maybe_relative(&expand_env_vars(next)?, base_dir);
+            expand_filelist(&list_path, rel_mode, visiting, out)?;
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("+incdir+") {
+            let dirs: Vec<String> = rest
+                .split('+')
+                .filter(|d| !d.is_empty())
+                .map(|d| {
+                    resolve_maybe_relative(d, base_dir)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            if !dirs.is_empty() {
+                out.push(format!("+incdir+{}", dirs.join("+")));
+            }
+            i += 1;
+            continue;
+        }
+        if !tok.starts_with('-') && !tok.starts_with('+') && base_dir.is_some() {
+            out.push(
+                resolve_maybe_relative(&tok, base_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        } else {
+            out.push(tok);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn expand_filelist(
+    path: &Path,
+    rel_mode: bool,
+    visiting: &mut std::collections::BTreeSet<PathBuf>,
+    out: &mut Vec<String>,
+) -> Result<(), FrontendError> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visiting.insert(canon.clone()) {
+        return Err(FrontendError::Driver(format!(
+            "cyclic filelist include `{}`",
+            path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        FrontendError::Driver(format!("cannot read filelist `{}`: {e}", path.display()))
+    })?;
+    let mut tokens = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for tok in trimmed.split_whitespace() {
+            tokens.push(tok.to_owned());
+        }
+    }
+    let next_base = rel_mode.then(|| path.parent().unwrap_or_else(|| Path::new(".")));
+    expand_arg_slice(&tokens, next_base, visiting, out)?;
+    visiting.remove(&canon);
+    Ok(())
+}
+
+fn resolve_maybe_relative(raw: &str, base_dir: Option<&Path>) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(dir) = base_dir {
+        dir.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn expand_env_vars(s: &str) -> Result<String, FrontendError> {
+    expand_env_vars_with(s, |var| std::env::var(var).ok())
+}
+
+fn expand_env_vars_with(
+    s: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String, FrontendError> {
+    if !s.contains('$') {
+        return Ok(s.to_owned());
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(close) = s[i + 2..].find('}') {
+                    let var = &s[i + 2..i + 2 + close];
+                    let val = lookup(var).ok_or_else(|| {
+                        FrontendError::Driver(format!(
+                            "undefined environment variable `${{{var}}}` in `{s}`"
+                        ))
+                    })?;
+                    out.push_str(&val);
+                    i += 3 + close;
+                    continue;
+                }
+            } else if i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+            {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let var = &s[start..end];
+                let val = lookup(var).ok_or_else(|| {
+                    FrontendError::Driver(format!(
+                        "undefined environment variable `${var}` in `{s}`"
+                    ))
+                })?;
+                out.push_str(&val);
+                i = end;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
 fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netlist, FrontendError> {
     let (diags, elab) = comp.check();
     let errs: Vec<String> = diags
@@ -254,6 +424,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         .black_box_stubs
         .iter()
         .map(|(n, _)| n.as_str())
+        .chain(opts.black_box_modules.iter().map(String::as_str))
         .collect();
     let mut active_blackboxes: Vec<String> = Vec::new();
     for inst in &elab.design.instances {
@@ -408,4 +579,27 @@ pub(crate) fn format_sv_param(cval: &svlang::CVal) -> String {
         });
     }
     bits
+}
+
+#[cfg(test)]
+mod env_expand_tests {
+    use super::*;
+
+    #[test]
+    fn expands_braced_and_unbraced_env_vars_and_errors_on_missing() {
+        let lookup = |k: &str| match k {
+            "CALIPTRA_SS_ROOT" => Some("/opt/caliptra-ss".to_owned()),
+            "CALIPTRA_ROOT" => Some("/opt/caliptra-rtl".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_vars_with("+incdir+${CALIPTRA_SS_ROOT}/src/uart/rtl", lookup).unwrap(),
+            "+incdir+/opt/caliptra-ss/src/uart/rtl"
+        );
+        assert_eq!(
+            expand_env_vars_with("$CALIPTRA_ROOT/src/libs/rtl/skidbuffer.v", lookup).unwrap(),
+            "/opt/caliptra-rtl/src/libs/rtl/skidbuffer.v"
+        );
+        assert!(expand_env_vars_with("${MISSING_VAR}/foo.sv", lookup).is_err());
+    }
 }

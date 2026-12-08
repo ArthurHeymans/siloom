@@ -28,6 +28,7 @@ siloom-verify.workspace = true
 siloom-report.workspace = true
 siloom-arch-ice40.workspace = true
 siloom-arch-gowin.workspace = true
+siloom-arch-interchange.workspace = true
 siloom-flow.workspace = true
 
 [lints]

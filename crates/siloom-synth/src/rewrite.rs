@@ -782,6 +782,7 @@ impl Aig {
                         else {
                             continue;
                         };
+                        let raw_tt = raw_tt as u16;
                         let tt16 = tile_truth_table(raw_tt, cut.len());
                         let e = lib.npn[tt16 as usize];
                         let sgs = &lib.subgraphs[e.class as usize];
@@ -819,7 +820,10 @@ impl Aig {
                         // When no gate strashed onto an overlapping cut leaf, `new_lit`
                         // must match `orig_tt` even treating cut leaves as independent.
                         if !hit_cut_leaf {
-                            debug_assert_eq!(self.truth_table(new_lit, &leaf_lits), Some(orig_tt));
+                            debug_assert_eq!(
+                                self.truth_table(new_lit, &leaf_lits),
+                                Some(u64::from(orig_tt))
+                            );
                         }
                         let f = fanout[i];
                         fanout[i] = 0;
