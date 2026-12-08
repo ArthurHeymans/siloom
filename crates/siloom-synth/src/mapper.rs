@@ -1,11 +1,13 @@
 use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
-use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, TechLibrary};
+use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, TechLibrary, truth_mask};
 use siloom_ir::param::widen_lut_table;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, ProvenanceTable, Signal, SpanId};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Four-input cut mapper for LUT-only regions. Non-LUT cells
-/// delimit regions; their pins are not rewritten.
+/// Cut mapper for LUT-only regions. Cuts are as wide as the widest LUT of
+/// the library (four to six inputs), or five inputs on a four-input library
+/// with a hard wide mux. Non-LUT cells delimit regions; their pins are not
+/// rewritten.
 #[derive(Clone, Debug, Default)]
 pub struct AigLutMapper {
     library: TechLibrary,
@@ -236,21 +238,35 @@ fn map(
         &[(&snap0, &fam0), (&snap1, &fam1), (&snap2, &fam2)],
         default_family,
     );
-    let max_k = if lib.mux5_enabled && lib.mux5_kind.is_some() {
+    let model = CutModel::for_library(lib, &formats);
+    // The wide mux only helps a four-input library.
+    let max_k = if model.native_k == 4 && lib.mux5_enabled && lib.mux5_kind.is_some() {
         5
     } else {
-        4
+        model.native_k
     };
+    // The data inputs of an existing wide mux must not be driven by another
+    // wide mux, so their cones only get cuts that fit one LUT. That only
+    // restricts anything when wider cuts are split into a mux.
     let mut k4_only_nodes = vec![false; cg.aig.nodes().len()];
-    if max_k > 4 && !fixed_mux_data_nets.is_empty() {
+    if max_k > model.native_k && !fixed_mux_data_nets.is_empty() {
         for (&lit, &(net, _, _)) in cg.aig.pos.iter().zip(&roots) {
             if fixed_mux_data_nets.contains(&net) {
                 k4_only_nodes[lit.node_index()] = true;
             }
         }
     }
-    let (cover, node_arrivals) = best_cuts(&cg, arrivals_ps, lut_delay_ps, max_k, &k4_only_nodes);
-    emit_cover(&mut out, &cg, &roots, &cover, &node_arrivals, lut_delay_ps)?;
+    let (cover, node_arrivals) =
+        best_cuts(&cg, arrivals_ps, lut_delay_ps, model, max_k, &k4_only_nodes);
+    emit_cover(
+        &mut out,
+        &cg,
+        &roots,
+        &cover,
+        &node_arrivals,
+        lut_delay_ps,
+        model,
+    )?;
     Ok(Some(out.nl))
 }
 
@@ -261,6 +277,7 @@ fn emit_cover(
     cover: &[Option<Cut>],
     node_arrivals: &[i64],
     lut_delay_ps: i32,
+    model: CutModel,
 ) -> Result<(), String> {
     let aig = &cg.aig;
     let families = &cg.families;
@@ -313,6 +330,7 @@ fn emit_cover(
             cut.table,
             node_arrivals,
             i64::from(lut_delay_ps),
+            model,
         )?;
         nets[i] = Some(net);
     }
@@ -328,7 +346,7 @@ fn emit_cover(
         };
         let table = table
             ^ if lit.is_inverted() {
-                truth_mask32(leaves.len())
+                truth_mask(leaves.len())
             } else {
                 0
             };
@@ -341,29 +359,81 @@ fn emit_cover(
             table,
             node_arrivals,
             i64::from(lut_delay_ps),
+            model,
         )?;
     }
     Ok(())
 }
 
-#[inline]
-fn truth_mask32(k: usize) -> u32 {
-    if k >= 5 {
-        u32::MAX
-    } else {
-        (1u32 << (1usize << k)) - 1
+/// How the mapper implements a cut of a given size on the target library.
+///
+/// A cut of up to `native_k` leaves is one LUT. A wider cut only occurs on a
+/// four-input library with a hard wide mux, where five leaves cost two LUTs
+/// and the mux (or a LUT pair when a cofactor is constant).
+#[derive(Clone, Copy)]
+struct CutModel {
+    native_k: usize,
+}
+
+impl CutModel {
+    /// The widest LUT of every family in use, at least 4 and at most
+    /// [`MAX_CUT_LEAVES`].
+    fn for_library(lib: &TechLibrary, formats: &[usize]) -> Self {
+        let family_max = |idx: usize| {
+            let family = lib.luts[idx].family;
+            lib.luts
+                .iter()
+                .filter(|spec| spec.family == family)
+                .map(|spec| spec.arity)
+                .max()
+                .unwrap_or(4)
+        };
+        let native_k = formats
+            .iter()
+            .map(|&idx| family_max(idx))
+            .min()
+            .unwrap_or(4);
+        Self {
+            native_k: native_k.clamp(4, MAX_CUT_LEAVES),
+        }
+    }
+
+    #[inline]
+    fn is_native(self, len: usize) -> bool {
+        len <= self.native_k
+    }
+
+    #[inline]
+    fn lut_count(self, len: usize) -> usize {
+        if self.is_native(len) { 1 } else { 2 }
+    }
+
+    #[inline]
+    fn area_cost(self, len: usize) -> f64 {
+        if self.is_native(len) { 1.0 } else { 2.4 }
+    }
+
+    #[inline]
+    fn delay_ps(self, len: usize, delay: i64) -> i64 {
+        if self.is_native(len) {
+            delay
+        } else {
+            delay + delay / 4
+        }
+    }
+
+    #[inline]
+    fn arrival_ps(self, leaves: &[usize], table: u64, arrivals: &[i64], delay: i64) -> i64 {
+        if self.is_native(leaves.len()) {
+            leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0) + delay
+        } else {
+            select_k5_split(leaves, table, arrivals, delay).arrival
+        }
     }
 }
 
-#[inline]
-fn cut_lut_count(len: usize) -> usize {
-    if len <= 4 { 1 } else { 2 }
-}
-
-#[inline]
-fn cut_area_cost(len: usize) -> f64 {
-    if len <= 4 { 1.0 } else { 2.4 }
-}
+/// Most leaves a cut can have: the widest truth table is 64 bits.
+const MAX_CUT_LEAVES: usize = 6;
 
 struct K5Split {
     s_idx: usize,
@@ -380,8 +450,8 @@ struct K5Split {
 /// 2. Among non-constant splits, place the latest-arriving leaf on `S0` (which bypasses the
 ///    leaf LUT4: `arr = max(max_{k!=s} arr[k] + delay + delay/4, arr[s] + delay/4)`).
 /// 3. Constant-cofactor fallback is costed as two full LUT stages (`max arr + 2*delay`).
-fn select_k5_split(leaves: &[usize], table: u32, arrivals: &[i64], delay: i64) -> K5Split {
-    let cofactor4 = |tt: u32, var: usize, val: usize| -> u16 {
+fn select_k5_split(leaves: &[usize], table: u64, arrivals: &[i64], delay: i64) -> K5Split {
+    let cofactor4 = |tt: u64, var: usize, val: usize| -> u16 {
         let mut out = 0u16;
         for m in 0..16usize {
             let low = m & ((1 << var) - 1);
@@ -459,24 +529,10 @@ fn select_k5_split(leaves: &[usize], table: u32, arrivals: &[i64], delay: i64) -
     best.expect("5-input cut always has 5 select candidates")
 }
 
-#[inline]
-fn cut_arrival_ps(leaves: &[usize], table: u32, arrivals: &[i64], delay: i64) -> i64 {
-    if leaves.len() <= 4 {
-        leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0) + delay
-    } else {
-        select_k5_split(leaves, table, arrivals, delay).arrival
-    }
-}
-
-#[inline]
-fn cut_delay_ps(len: usize, delay: i64) -> i64 {
-    if len <= 4 { delay } else { delay + delay / 4 }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CutLeaves {
     len: u8,
-    leaves: [u32; 5],
+    leaves: [u32; MAX_CUT_LEAVES],
 }
 
 impl CutLeaves {
@@ -484,7 +540,7 @@ impl CutLeaves {
     fn empty() -> Self {
         Self {
             len: 0,
-            leaves: [0; 5],
+            leaves: [0; MAX_CUT_LEAVES],
         }
     }
 
@@ -492,7 +548,11 @@ impl CutLeaves {
     fn unit(i: usize) -> Self {
         Self {
             len: 1,
-            leaves: [i as u32, 0, 0, 0, 0],
+            leaves: {
+                let mut leaves = [0; MAX_CUT_LEAVES];
+                leaves[0] = i as u32;
+                leaves
+            },
         }
     }
 
@@ -526,19 +586,19 @@ impl CutLeaves {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CutWithTt {
     leaves: CutLeaves,
-    table: u32,
+    table: u64,
 }
 
 struct Cut {
     leaves: Vec<usize>,
-    table: u32,
+    table: u64,
     arrival: i64,
     area_flow: f64,
 }
 
 const MAX_STORED_CUTS: usize = 32;
 
-/// Merge two `max_k`-feasible cuts (`max_k <= 5`) with O(1) truth-table
+/// Merge two `max_k`-feasible cuts (`max_k <= MAX_CUT_LEAVES`) with O(1) truth-table
 /// composition and inline redundant-support reduction.
 #[inline]
 fn merge_cut_with_tt(
@@ -551,9 +611,9 @@ fn merge_cut_with_tt(
     let sa = a.leaves.as_slice();
     let sb = b.leaves.as_slice();
     let (mut ia, mut ib) = (0usize, 0usize);
-    let mut leaves = [0u32; 5];
-    let mut pos_a = [0u8; 5];
-    let mut pos_b = [0u8; 5];
+    let mut leaves = [0u32; MAX_CUT_LEAVES];
+    let mut pos_a = [0u8; MAX_CUT_LEAVES];
+    let mut pos_b = [0u8; MAX_CUT_LEAVES];
     let mut len = 0usize;
     while ia < sa.len() || ib < sb.len() {
         if len == max_k {
@@ -594,9 +654,9 @@ fn merge_cut_with_tt(
     }
     let ka = sa.len();
     let kb = sb.len();
-    let inv_a_bit = u32::from(inv_a);
-    let inv_b_bit = u32::from(inv_b);
-    let mut table = 0u32;
+    let inv_a_bit = u64::from(inv_a);
+    let inv_b_bit = u64::from(inv_b);
+    let mut table = 0u64;
     for m in 0..(1usize << len) {
         let mut ma = 0usize;
         for (j, &p) in pos_a[..ka].iter().enumerate() {
@@ -613,7 +673,7 @@ fn merge_cut_with_tt(
     // Inline support reduction so collapsed leaves never pollute downstream cuts.
     for bit in (0..len).rev() {
         let stride = 1usize << bit;
-        let mut compact = 0u32;
+        let mut compact = 0u64;
         let mut redundant = true;
         for i in 0..(1usize << (len - 1)) {
             let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
@@ -647,6 +707,7 @@ fn enumerate_cuts(
     cg: &crate::fraig::ChoiceGraph,
     arrivals_ps: &BTreeMap<NetId, i32>,
     lut_delay_ps: i32,
+    model: CutModel,
     max_k: usize,
     k4_only_nodes: &[bool],
     est_refs: Option<&[f64]>,
@@ -674,7 +735,11 @@ fn enumerate_cuts(
     for &i in &cg.topo_reps {
         if matches!(aig.nodes()[i], AigNode::And(..)) {
             merged.clear();
-            let node_max_k = if k4_only_nodes[i] { 4 } else { max_k };
+            let node_max_k = if k4_only_nodes[i] {
+                model.native_k
+            } else {
+                max_k
+            };
             for &(m, inv_m) in &cg.members[i] {
                 if let AigNode::And(a, b) = aig.nodes()[m] {
                     let ra = cg.rep_of[a.node_index()];
@@ -689,7 +754,7 @@ fn enumerate_cuts(
                                 merge_cut_with_tt(ca, inv_a, cb, inv_b, node_max_k)
                             {
                                 if inv_m {
-                                    cut.table ^= truth_mask32(cut.leaves.len as usize);
+                                    cut.table ^= truth_mask(cut.leaves.len as usize);
                                 }
                                 merged.push(cut);
                             }
@@ -702,7 +767,7 @@ fn enumerate_cuts(
             if let Some(seeds) = seed_delay_cuts
                 && let Some(c0) = seeds[i].first()
             {
-                let mut larr = [0u32; 5];
+                let mut larr = [0u32; MAX_CUT_LEAVES];
                 for (k, &v) in c0.leaves.iter().enumerate() {
                     larr[k] = v as u32;
                 }
@@ -738,8 +803,9 @@ fn enumerate_cuts(
             let mut k5_cands: Vec<(Cut, CutWithTt)> = Vec::new();
             for c in undominated {
                 let leaves: Vec<usize> = c.leaves.as_slice().iter().map(|&j| j as usize).collect();
-                let arrival = cut_arrival_ps(&leaves, c.table, &arrivals, i64::from(lut_delay_ps));
-                let mut area_flow = cut_area_cost(leaves.len());
+                let arrival =
+                    model.arrival_ps(&leaves, c.table, &arrivals, i64::from(lut_delay_ps));
+                let mut area_flow = model.area_cost(leaves.len());
                 for &j in &leaves {
                     if !choices[j].is_empty() {
                         let denom = if let Some(er) = est_refs {
@@ -750,7 +816,7 @@ fn enumerate_cuts(
                         area_flow += min_area_flows[j] / denom;
                     }
                 }
-                if leaves.len() <= 4 {
+                if model.is_native(leaves.len()) {
                     min_arrival = min_arrival.min(arrival);
                 }
                 if arrival <= req_i {
@@ -765,7 +831,7 @@ fn enumerate_cuts(
                     },
                     c,
                 );
-                if c.leaves.len <= 4 {
+                if model.is_native(c.leaves.len as usize) {
                     k4_cands.push(entry);
                 } else {
                     k5_cands.push(entry);
@@ -881,6 +947,7 @@ fn best_cuts(
     cg: &crate::fraig::ChoiceGraph,
     arrivals_ps: &BTreeMap<NetId, i32>,
     lut_delay_ps: i32,
+    model: CutModel,
     max_k: usize,
     k4_only_nodes: &[bool],
 ) -> (Vec<Option<Cut>>, Vec<i64>) {
@@ -889,6 +956,7 @@ fn best_cuts(
         cg,
         arrivals_ps,
         lut_delay_ps,
+        model,
         max_k,
         k4_only_nodes,
         None,
@@ -896,7 +964,7 @@ fn best_cuts(
         None,
     );
     let (sel1, est_refs, required) =
-        recover_area_with_state(cg, &choices1, &arrivals1, lut_delay_ps);
+        recover_area_with_state(cg, &choices1, &arrivals1, lut_delay_ps, model);
 
     // Round 2: area-flow cut re-enumeration using mapped `est_refs` and `required` times,
     // retaining Round 1's delay-optimal cut as slot 0.
@@ -904,13 +972,14 @@ fn best_cuts(
         cg,
         arrivals_ps,
         lut_delay_ps,
+        model,
         max_k,
         k4_only_nodes,
         Some(&est_refs),
         Some(&required),
         Some(&choices1),
     );
-    let (sel2, _, _) = recover_area_with_state(cg, &choices2, &arrivals2, lut_delay_ps);
+    let (sel2, _, _) = recover_area_with_state(cg, &choices2, &arrivals2, lut_delay_ps, model);
 
     // Pick whichever cover uses fewer active LUTs (keeping timing constraints satisfied).
     let count_luts = |choices: &[Vec<Cut>], sel: &[usize]| -> usize {
@@ -935,7 +1004,7 @@ fn best_cuts(
                     .then(|| {
                         choices[i]
                             .get(sel[i])
-                            .map(|c| cut_lut_count(c.leaves.len()))
+                            .map(|c| model.lut_count(c.leaves.len()))
                     })
                     .flatten()
             })
@@ -980,6 +1049,7 @@ fn recover_area_with_state(
     choices: &[Vec<Cut>],
     arrivals: &[i64],
     lut_delay_ps: i32,
+    model: CutModel,
 ) -> (Vec<usize>, Vec<f64>, Vec<i64>) {
     let aig = &cg.aig;
     let mut selected = vec![0; choices.len()];
@@ -1017,7 +1087,7 @@ fn recover_area_with_state(
             };
             if transition && let Some(cut) = choices[i].get(selected[i]) {
                 if !anchored[i] {
-                    area += cut_lut_count(cut.leaves.len());
+                    area += model.lut_count(cut.leaves.len());
                 }
                 if !roots[i] {
                     stack.extend_from_slice(&cut.leaves);
@@ -1042,7 +1112,7 @@ fn recover_area_with_state(
                     .then(|| {
                         choices[i]
                             .get(selected[i])
-                            .map(|c| cut_lut_count(c.leaves.len()))
+                            .map(|c| model.lut_count(c.leaves.len()))
                     })
                     .flatten()
             })
@@ -1063,7 +1133,7 @@ fn recover_area_with_state(
                 continue;
             }
             let cut = &choices[i][selected[i]];
-            let leaf_req = required[i].saturating_sub(cut_delay_ps(cut.leaves.len(), delay));
+            let leaf_req = required[i].saturating_sub(model.delay_ps(cut.leaves.len(), delay));
             for &leaf in &cut.leaves {
                 required[leaf] = required[leaf].min(leaf_req);
             }
@@ -1087,11 +1157,11 @@ fn recover_area_with_state(
             let mut best_len = usize::MAX;
             for (j, cut) in choices[i].iter().enumerate() {
                 let arr = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0)
-                    + cut_delay_ps(cut.leaves.len(), delay);
+                    + model.delay_ps(cut.leaves.len(), delay);
                 if arr > req_i {
                     continue;
                 }
-                let mut af = cut_area_cost(cut.leaves.len());
+                let mut af = model.area_cost(cut.leaves.len());
                 for &l in &cut.leaves {
                     if !choices[l].is_empty() {
                         af += dyn_af[l] / est_refs[l];
@@ -1114,8 +1184,8 @@ fn recover_area_with_state(
             } else {
                 let cut = &choices[i][selected[i]];
                 dyn_arr[i] = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0)
-                    + cut_delay_ps(cut.leaves.len(), delay);
-                let mut af = cut_area_cost(cut.leaves.len());
+                    + model.delay_ps(cut.leaves.len(), delay);
+                let mut af = model.area_cost(cut.leaves.len());
                 for &l in &cut.leaves {
                     if !choices[l].is_empty() {
                         af += dyn_af[l] / est_refs[l];
@@ -1159,7 +1229,7 @@ fn recover_area_with_state(
             let req_i = required[i];
             if choices[i].len() > 1 {
                 let cur = selected[i];
-                let mut best_area = cut_lut_count(choices[i][cur].leaves.len())
+                let mut best_area = model.lut_count(choices[i][cur].leaves.len())
                     + update(&mut refs, &selected, &choices[i][cur].leaves, false);
                 let mut best = cur;
                 let mut best_infeasible = choices[i][cur].arrival > req_i;
@@ -1169,11 +1239,11 @@ fn recover_area_with_state(
                     if j == cur || cut.arrival > req_i {
                         continue;
                     }
-                    let area = cut_lut_count(cut.leaves.len())
+                    let area = model.lut_count(cut.leaves.len())
                         + update(&mut refs, &selected, &cut.leaves, true);
                     update(&mut refs, &selected, &cut.leaves, false);
-                    let cur_k = cut_lut_count(choices[i][best].leaves.len());
-                    let cand_k = cut_lut_count(cut.leaves.len());
+                    let cur_k = model.lut_count(choices[i][best].leaves.len());
+                    let cand_k = model.lut_count(cut.leaves.len());
                     if (false, area, cand_k, cut.arrival, cut.leaves.len())
                         < (best_infeasible, best_area, cur_k, best_arr, best_len)
                     {
@@ -1188,7 +1258,7 @@ fn recover_area_with_state(
                 update(&mut refs, &selected, &choices[i][best].leaves, true);
             }
             if let Some(cut) = choices[i].get(selected[i]) {
-                let leaf_req = req_i.saturating_sub(cut_delay_ps(cut.leaves.len(), delay));
+                let leaf_req = req_i.saturating_sub(model.delay_ps(cut.leaves.len(), delay));
                 for &leaf in &cut.leaves {
                     required[leaf] = required[leaf].min(leaf_req);
                 }
@@ -1205,7 +1275,8 @@ fn recover_area_with_state(
         if (roots[i] || refs[i] != 0)
             && let Some(cut) = choices[i].get(selected[i])
         {
-            let leaf_req = final_required[i].saturating_sub(cut_delay_ps(cut.leaves.len(), delay));
+            let leaf_req =
+                final_required[i].saturating_sub(model.delay_ps(cut.leaves.len(), delay));
             for &leaf in &cut.leaves {
                 final_required[leaf] = final_required[leaf].min(leaf_req);
             }
@@ -1311,11 +1382,12 @@ impl<'a> Emitter<'a> {
         output: NetId,
         leaves: &[usize],
         nets: &[Option<NetId>],
-        table: u32,
+        table: u64,
         arrivals: &[i64],
         delay: i64,
+        model: CutModel,
     ) -> Result<(), String> {
-        if leaves.len() == 5 {
+        if !model.is_native(leaves.len()) {
             let mux_kind = self
                 .lib
                 .mux5_kind
@@ -1339,11 +1411,12 @@ impl<'a> Emitter<'a> {
                     nc_net,
                     &non_const_l,
                     nets,
-                    u32::from(non_const_t),
+                    u64::from(non_const_t),
                     arrivals,
                     delay,
+                    model,
                 )?;
-                let mut comb_tt = 0u32;
+                let mut comb_tt = 0u64;
                 for m in 0..4usize {
                     let s_bit = (m & 1) != 0;
                     let nc_bit = ((m >> 1) & 1) != 0;
@@ -1362,7 +1435,7 @@ impl<'a> Emitter<'a> {
                 let pin_count = spec.arity;
                 let id = self.add_cell(source, spec.kind);
                 let width = 1usize << pin_count;
-                let init = widen_lut_table(u64::from(comb_tt), 2, pin_count);
+                let init = widen_lut_table(comb_tt, 2, pin_count);
                 self.nl.cells[id]
                     .params
                     .insert(spec.init_param.into(), format!("{init:0width$b}"));
@@ -1384,9 +1457,10 @@ impl<'a> Emitter<'a> {
                 n0,
                 &split.l0,
                 nets,
-                u32::from(split.t0),
+                u64::from(split.t0),
                 arrivals,
                 delay,
+                model,
             )?;
             self.lut(
                 spec_idx,
@@ -1394,9 +1468,10 @@ impl<'a> Emitter<'a> {
                 n1,
                 &split.l1,
                 nets,
-                u32::from(split.t1),
+                u64::from(split.t1),
                 arrivals,
                 delay,
+                model,
             )?;
             let mux_id = self.add_cell(source, mux_kind);
             // Wide mux primitives carry no parameters; clear any inherited LUT params.
@@ -1417,7 +1492,7 @@ impl<'a> Emitter<'a> {
         }
         let id = self.add_cell(source, spec.kind);
         let width = 1usize << pin_count;
-        let init = widen_lut_table(u64::from(table), leaves.len(), pin_count);
+        let init = widen_lut_table(table, leaves.len(), pin_count);
         self.nl.cells[id]
             .params
             .insert(spec.init_param.into(), format!("{init:0width$b}"));
