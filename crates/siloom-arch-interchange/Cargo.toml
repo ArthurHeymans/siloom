@@ -13,6 +13,7 @@ siloom-ir.workspace = true
 siloom-physdb.workspace = true
 siloom-pack.workspace = true
 siloom-archive.workspace = true
+siloom-synth.workspace = true
 
 [dev-dependencies]
 siloom-flow = { workspace = true, features = ["conformance"] }
@@ -20,7 +21,6 @@ siloom-testkit.workspace = true
 siloom-place.workspace = true
 siloom-route.workspace = true
 siloom-sta.workspace = true
-siloom-synth.workspace = true
 
 [lints]
 workspace = true

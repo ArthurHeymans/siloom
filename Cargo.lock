@@ -621,6 +621,7 @@ dependencies = [
  "serde_json",
  "siloom-arch-gowin",
  "siloom-arch-ice40",
+ "siloom-arch-interchange",
  "siloom-archive",
  "siloom-board",
  "siloom-flow",

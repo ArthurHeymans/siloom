@@ -65,5 +65,8 @@ jobs:
           echo "SILOOM_ATTOSOC_DIR=$RUNNER_TEMP/nextpnr/ice40/smoketest/attosoc" >> "$GITHUB_ENV"
       - name: Run real-device DB integrity & E2E verification
         run: cargo test --locked --release -p siloom-cli --test real_device_e2e
+      # Needs Icarus Verilog: simulates `siloom synth` netlists against their RTL.
+      - name: Simulate synthesized Xilinx netlists
+        run: cargo test --locked --release -p siloom-cli --test synth_xilinx
       - name: Run real-device QoR benchmark suite
         run: cargo run --locked --release --package xtask -- bench --real

@@ -16,6 +16,7 @@ pub mod capnp_wire;
 pub mod device;
 pub mod emit;
 pub mod pack;
+pub mod verilog;
 pub mod xdc;
 
 pub use arch::InterchangeArch;
@@ -26,6 +27,10 @@ pub use device::{
 };
 pub use emit::InterchangeEmitter;
 pub use pack::InterchangePacker;
+pub use verilog::{
+    XilinxCarryKind, emit_xilinx_verilog, lower_generic_to_xilinx,
+    lower_generic_to_xilinx_with_carry, xilinx_tech_library,
+};
 pub use xdc::{InterchangeXdc, XdcError};
 
 #[cfg(test)]
