@@ -1826,3 +1826,360 @@ fn sv_lowers_to_a_library_whose_only_lut_has_six_inputs() {
         EquivalenceResult::Verified
     );
 }
+
+/// A register stage `stage {header}; {body} ... endmodule` with ports `clk`,
+/// `din` and `dout`, and a 16-bit `top` whose body is `top_body`.
+fn sized_stage_design(header: &str, body: &str, top_body: &str) -> String {
+    format!(
+        r#"
+        package stage_pkg;
+            localparam WIDTH = 16;
+            typedef logic [15:0] word_t;
+        endpackage
+        module stage {header};
+            {body}
+            always @(posedge clk) dout <= din;
+        endmodule
+        module top(input clk, input [15:0] a, output [15:0] y);
+            {top_body}
+        endmodule
+    "#
+    )
+}
+
+const ANSI_PORTS: &str = "(input clk, input [WIDTH-1:0] din, output reg [WIDTH-1:0] dout)";
+const WIDE: &str = "stage #(.WIDTH(16)) s(.clk(clk), .din(a), .dout(y));";
+/// Connects the low byte only, for a stage that keeps its 8-bit default.
+const NARROW: &str = "stage s(.clk(clk), .din(a[7:0]), .dout(y[7:0])); assign y[15:8] = 0;";
+
+fn elaborate_top(sv: &str) -> Result<siloom_ir::Netlist, FrontendError> {
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        ..FrontendOptions::default()
+    };
+    elaborate_sv_source("stage.v", sv, &opts)
+}
+
+/// Number of flip-flops: one per bit that survives from `a` to `y`.
+fn stage_bits(nl: &siloom_ir::Netlist) -> usize {
+    nl.cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind).starts_with("DFF"))
+        .count()
+}
+
+#[test]
+fn sv_headers_that_refer_to_the_module_body_fail_closed() {
+    // siloom issue #56: svlang evaluates a header before the body, so what
+    // the header sees of a body declaration can be stale. In the overridden
+    // cases below `din`/`dout` would silently be 8 bits wide around a 16-bit
+    // body; the others are refused because that cannot be ruled out.
+    let two_sizes = "stage #(.BYTES(1)) s1(.clk(clk), .din(a[7:0]), .dout(y[7:0]));
+                     stage #(.BYTES(2)) s2(.clk(clk), .din(a), .dout());";
+    let derived_ports = "(input clk, input [WIDTH-1:0] din, output reg [WIDTH-1:0] dout)";
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "named override",
+            ANSI_PORTS,
+            "parameter WIDTH = 8;",
+            WIDE,
+            "`WIDTH`",
+        ),
+        (
+            "positional override",
+            ANSI_PORTS,
+            "parameter UNUSED = 1, WIDTH = 8;",
+            "stage #(1, 16) s(.clk(clk), .din(a), .dout(y));",
+            "`WIDTH`",
+        ),
+        (
+            "defparam",
+            ANSI_PORTS,
+            "parameter WIDTH = 8;",
+            "stage s(.clk(clk), .din(a), .dout(y)); defparam s.WIDTH = 16;",
+            "`WIDTH`",
+        ),
+        (
+            "derived parameter",
+            ANSI_PORTS,
+            "parameter BYTES = 1; localparam WIDTH = BYTES * 8;",
+            "stage #(.BYTES(2)) s(.clk(clk), .din(a), .dout(y));",
+            "`WIDTH`",
+        ),
+        (
+            "attribute",
+            ANSI_PORTS,
+            "(* keep *) parameter WIDTH = 8;",
+            WIDE,
+            "`WIDTH`",
+        ),
+        (
+            "generate region",
+            ANSI_PORTS,
+            "generate parameter WIDTH = 8; endgenerate",
+            WIDE,
+            "`WIDTH`",
+        ),
+        (
+            "typedef",
+            "(input clk, input word_t din, output word_t dout)",
+            "parameter WIDTH = 8; typedef logic [WIDTH-1:0] word_t;",
+            WIDE,
+            "`word_t`",
+        ),
+        (
+            "net type",
+            "(input clk, input word_t din, output reg [7:0] dout)",
+            "parameter WIDTH = 8; nettype logic [WIDTH-1:0] word_t;",
+            WIDE,
+            "`word_t`",
+        ),
+        (
+            "type parameter",
+            "(input clk, input T din, output T dout)",
+            "parameter WIDTH = 8; parameter type T = logic [WIDTH-1:0];",
+            WIDE,
+            "`T`",
+        ),
+        (
+            "enum member",
+            "(input clk, input [W-1:0] din, output reg [W-1:0] dout)",
+            "parameter WIDTH = 8; typedef enum int { W = WIDTH } e_t;",
+            WIDE,
+            "`W`",
+        ),
+        (
+            "ranged enum member",
+            "(input clk, input [W0-1:0] din, output reg [W0-1:0] dout)",
+            "parameter WIDTH = 8; typedef enum int { W[2] = WIDTH } e_t;",
+            WIDE,
+            "`W0`",
+        ),
+        (
+            "constant function",
+            "(input clk, input [calc(1)-1:0] din, output reg [calc(1)-1:0] dout)",
+            "parameter WIDTH = 8;
+             function integer calc(input integer x); calc = WIDTH * x; endfunction",
+            WIDE,
+            "`calc`",
+        ),
+        (
+            "typedef in a class of the body",
+            "(input clk, input C::word_t din, output C::word_t dout)",
+            "parameter WIDTH = 8; class C; typedef logic [WIDTH-1:0] word_t; endclass",
+            WIDE,
+            "`C`",
+        ),
+        (
+            "bit select of a typed parameter",
+            "(input clk, input [P[0] ? 15 : 7 : 0] din, output reg [P[0] ? 15 : 7 : 0] dout)",
+            "parameter MSB = 7; parameter LSB = 0; localparam logic [MSB:LSB] P = 8'b1;",
+            "stage #(.MSB(0), .LSB(7)) s(.clk(clk), .din(a[7:0]), .dout(y[7:0]));",
+            "`P`",
+        ),
+        // With header parameters, the first instance sizes the ports of all.
+        (
+            "body localparam of a header parameter",
+            &format!("#(parameter BYTES = 1) {derived_ports}"),
+            "localparam WIDTH = BYTES * 8;",
+            two_sizes,
+            "`WIDTH`",
+        ),
+        // A struct member in a header parameter's type is not a header
+        // parameter, and does not hide the body `WIDTH`.
+        (
+            "header type parameter with a member of the same name",
+            &format!(
+                "#(parameter BYTES = 1, parameter type T = struct packed {{ logic [7:0] WIDTH; }})
+                 {derived_ports}"
+            ),
+            "localparam WIDTH = BYTES * 8;",
+            two_sizes,
+            "`WIDTH`",
+        ),
+        // The header parameter list is evaluated before the body as well.
+        (
+            "header parameter defaulting to a body constant",
+            "#(parameter BYTES = 1, parameter P = WIDTH)
+             (input clk, input [P-1:0] din, output reg [P-1:0] dout)",
+            "localparam WIDTH = BYTES * 8;",
+            two_sizes,
+            "`WIDTH`",
+        ),
+        (
+            "non-ANSI ports behind a header parameter of a body constant",
+            "#(parameter BYTES = 1, parameter P = WIDTH) (clk, din, dout)",
+            "localparam WIDTH = BYTES * 8;
+             input clk; input [P-1:0] din; output reg [P-1:0] dout;",
+            two_sizes,
+            "`WIDTH`",
+        ),
+        // Not provably wrong, but which value the header saw depends on
+        // svlang's caches, so these are refused too.
+        (
+            "no override",
+            ANSI_PORTS,
+            "parameter WIDTH = 8;",
+            NARROW,
+            "`WIDTH`",
+        ),
+        (
+            "body localparam",
+            "(input clk, input [W-1:0] din, output reg [W-1:0] dout)",
+            "localparam W = 16;",
+            "stage s(.clk(clk), .din(a), .dout(y));",
+            "`W`",
+        ),
+        (
+            "body function of a header parameter",
+            "#(parameter BYTES = 2)
+             (input clk, input [bits(BYTES)-1:0] din, output reg [bits(BYTES)-1:0] dout)",
+            "function automatic int bits(input int n); return n * 8; endfunction",
+            "stage s(.clk(clk), .din(a), .dout(y));",
+            "`bits`",
+        ),
+    ];
+    for &(what, header, body, top_body, name) in cases {
+        let err = elaborate_top(&sized_stage_design(header, body, top_body))
+            .expect_err("a header that refers to the body must be rejected");
+        let FrontendError::Unsupported(msg) = &err else {
+            panic!("{what}: expected Unsupported, got {err:?}");
+        };
+        assert!(
+            msg.contains(&format!(
+                "stage.v:6: the header of `stage` refers to {name}, declared in its body"
+            )),
+            "{what}: {msg}"
+        );
+    }
+
+    // Bound instances and interfaces are elaborated the same way.
+    let bound = r#"
+        module stage(input clk, input [WIDTH-1:0] din, output reg [WIDTH-1:0] dout);
+            parameter WIDTH = 8;
+            always @(posedge clk) dout <= din;
+        endmodule
+        module top(input clk, input [15:0] a, output [15:0] y);
+        endmodule
+        bind top stage #(.WIDTH(16)) s(.clk(clk), .din(a), .dout(y));
+    "#;
+    let interface = r#"
+        interface bus_if(input clk, input [WIDTH-1:0] d);
+            parameter WIDTH = 8;
+            logic [WIDTH-1:0] q;
+            always @(posedge clk) q <= d;
+        endinterface
+        module top(input clk, input [15:0] a, output [15:0] y);
+            bus_if #(.WIDTH(16)) b(.clk(clk), .d(a));
+            assign y = b.q;
+        endmodule
+    "#;
+    for (what, sv, definition) in [("bind", bound, "stage"), ("interface", interface, "bus_if")] {
+        let err = elaborate_top(sv).expect_err("a header that refers to the body must be rejected");
+        assert!(
+            err.to_string()
+                .contains(&format!("the header of `{definition}` refers to `WIDTH`")),
+            "{what}: {err}"
+        );
+    }
+}
+
+#[test]
+fn sv_headers_that_do_not_refer_to_the_module_body_are_accepted() {
+    let two_modes = "wire [15:0] w;
+                     stage #(.MODE(0)) s1(.clk(clk), .din(a), .dout(w));
+                     stage #(.MODE(1)) s2(.clk(clk), .din(w), .dout(y));";
+    let unused_module = format!(
+        "{}
+         generate if (0) begin : unused
+             wire [15:0] w;
+             forward #(.WIDTH(16)) f(.clk(clk), .din(a), .dout(w));
+         end endgenerate",
+        "stage s(.clk(clk), .din(a), .dout(y));"
+    );
+    let cases: &[(&str, &str, &str, &str, usize)] = &[
+        (
+            "header parameter",
+            "#(parameter WIDTH = 8) (input clk, input [WIDTH-1:0] din, output reg [WIDTH-1:0] dout)",
+            "",
+            WIDE,
+            16,
+        ),
+        (
+            "header parameter derived from another one",
+            "#(parameter BYTES = 1, parameter WIDTH = BYTES * 8)
+             (input clk, input [WIDTH-1:0] din, output reg [WIDTH-1:0] dout)",
+            "",
+            "stage #(.BYTES(2)) s(.clk(clk), .din(a), .dout(y));",
+            16,
+        ),
+        (
+            "header type parameter",
+            "#(parameter type T = logic [7:0]) (input clk, input T din, output T dout)",
+            "",
+            "stage #(.T(logic [15:0])) s(.clk(clk), .din(a), .dout(y));",
+            16,
+        ),
+        (
+            "non-ANSI ports",
+            "(clk, din, dout)",
+            "parameter WIDTH = 8; input clk; input [WIDTH-1:0] din; output reg [WIDTH-1:0] dout;",
+            WIDE,
+            16,
+        ),
+        (
+            "explicit non-ANSI ports",
+            "(.clk(clk), .din(din), .dout(dout))",
+            "parameter WIDTH = 8; input clk; input [WIDTH-1:0] din; output reg [WIDTH-1:0] dout;",
+            WIDE,
+            16,
+        ),
+        // A body declaration with the name of something the header gets
+        // from elsewhere, or that a header cannot refer to at all.
+        (
+            "same name in an attribute, a package and a struct member",
+            "((* WIDTH = 1 *) input clk, input [stage_pkg::WIDTH-1:0] din,
+              output struct packed { logic [15:0] WIDTH; } dout)",
+            "parameter WIDTH = 8;",
+            WIDE,
+            16,
+        ),
+        (
+            "package type with the name of a body signal",
+            "#(parameter MODE = 0) (input clk, input stage_pkg::word_t din,
+              output stage_pkg::word_t dout)",
+            "logic [15:0] word_t; assign word_t = MODE ? ~din : din;",
+            two_modes,
+            32,
+        ),
+        (
+            "function argument with the name of a package constant",
+            "import stage_pkg::*; #(parameter MODE = 0)
+             (input clk, input [WIDTH-1:0] din, output reg [WIDTH-1:0] dout)",
+            "function automatic int f(input int WIDTH); return WIDTH + MODE; endfunction
+             wire [f(1):0] unused;",
+            two_modes,
+            32,
+        ),
+        // A module that is never elaborated is not checked.
+        (
+            "forward reference in dead code",
+            "#(parameter WIDTH = 16) (input clk, input [WIDTH-1:0] din, output reg [WIDTH-1:0] dout)",
+            "",
+            &unused_module,
+            16,
+        ),
+    ];
+    for &(what, header, body, top_body, bits) in cases {
+        let sv = format!(
+            "{}
+             module forward(input clk, input [WIDTH-1:0] din, output reg [WIDTH-1:0] dout);
+                 parameter WIDTH = 8;
+                 always @(posedge clk) dout <= din;
+             endmodule",
+            sized_stage_design(header, body, top_body)
+        );
+        let nl = elaborate_top(&sv).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(stage_bits(&nl), bits, "{what}");
+    }
+}
