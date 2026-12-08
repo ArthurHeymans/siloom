@@ -19,6 +19,7 @@ mod blaster;
 mod bsram;
 mod dff_opt;
 mod escape;
+mod forward_ports;
 mod inout;
 mod lower;
 
@@ -267,6 +268,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
     if !errs.is_empty() {
         return Err(FrontendError::Compile(errs.join("\n")));
     }
+    forward_ports::check(comp.trees(), &elab.design).map_err(FrontendError::Unsupported)?;
     let stub_names: FxHashSet<&str> = opts
         .black_box_stubs
         .iter()
