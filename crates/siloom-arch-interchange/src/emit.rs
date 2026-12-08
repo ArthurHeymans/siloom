@@ -395,6 +395,17 @@ impl<'a> InterchangeEmitter<'a> {
                 sources.push(root_branch);
             }
 
+            // Without a driver there is no route tree to hang the sinks on;
+            // keep them as stubs so the net still lists its pins.
+            if net.driver.is_none() {
+                for segment in sinks_by_wire.values().flatten() {
+                    stubs.push(DecodedRouteBranch {
+                        segment: segment.clone(),
+                        branches: Vec::new(),
+                    });
+                }
+            }
+
             // Any PIPs not reachable from the driver become stubs.
             for &pid in net_pip_slice {
                 if !used_pips.contains(&pid) {

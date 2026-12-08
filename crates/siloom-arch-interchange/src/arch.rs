@@ -86,12 +86,18 @@ struct SliceControlSet {
     ce: ControlSig,
     sr: ControlSig,
     sr_mode: SrMode,
+    /// `IS_C_INVERTED`: the clock inverter is shared like the clock.
+    clk_inverted: bool,
+    /// `IS_{R,S,CLR,PRE}_INVERTED`.
+    sr_inverted: bool,
+    /// `IS_CE_INVERTED`.
+    ce_inverted: bool,
 }
 
 impl SliceControlSet {
     /// Returns `true` if `self` and `other` share a legal CLK + SR + Sync/Async control group.
     fn clk_sr_compatible(self, other: Self) -> bool {
-        if self.clk != other.clk {
+        if self.clk != other.clk || self.clk_inverted != other.clk_inverted {
             return false;
         }
         let self_sr_used = !matches!(
@@ -103,7 +109,9 @@ impl SliceControlSet {
             ControlSig::Unconnected | ControlSig::Const(ConstBit::Zero)
         );
         if self_sr_used && other_sr_used {
-            self.sr == other.sr && self.sr_mode == other.sr_mode
+            self.sr == other.sr
+                && self.sr_mode == other.sr_mode
+                && self.sr_inverted == other.sr_inverted
         } else {
             self.sr == other.sr
         }
@@ -111,7 +119,7 @@ impl SliceControlSet {
 
     /// Returns `true` if `self` and `other` share a legal CE control group.
     fn ce_compatible(self, other: Self) -> bool {
-        self.ce == other.ce
+        self.ce == other.ce && self.ce_inverted == other.ce_inverted
     }
 }
 
@@ -134,30 +142,26 @@ fn ff_control_set(nl: &Netlist, cell: CellId) -> SliceControlSet {
         .or_else(|| port_signal(nl, cell, "CK"))
         .unwrap_or(ControlSig::Unconnected);
     let ce = port_signal(nl, cell, "CE").unwrap_or(ControlSig::Unconnected);
-    let (sr_mode, sr) = match kind {
-        "FDRE" => (
-            SrMode::Sync,
-            port_signal(nl, cell, "R").unwrap_or(ControlSig::Unconnected),
-        ),
-        "FDSE" => (
-            SrMode::Sync,
-            port_signal(nl, cell, "S").unwrap_or(ControlSig::Unconnected),
-        ),
-        "FDCE" => (
-            SrMode::Async,
-            port_signal(nl, cell, "CLR").unwrap_or(ControlSig::Unconnected),
-        ),
-        "FDPE" => (
-            SrMode::Async,
-            port_signal(nl, cell, "PRE").unwrap_or(ControlSig::Unconnected),
-        ),
-        _ => (SrMode::Sync, ControlSig::Unconnected),
+    let (sr_mode, sr_port) = match kind {
+        "FDRE" => (SrMode::Sync, Some("R")),
+        "FDSE" => (SrMode::Sync, Some("S")),
+        "FDCE" => (SrMode::Async, Some("CLR")),
+        "FDPE" => (SrMode::Async, Some("PRE")),
+        _ => (SrMode::Sync, None),
     };
+    let sr = sr_port
+        .and_then(|port| port_signal(nl, cell, port))
+        .unwrap_or(ControlSig::Unconnected);
+    let params = &nl.cells[cell.0 as usize].params;
+    let inverted = |pin: &str| siloom_ir::param::get_flag(params, &format!("IS_{pin}_INVERTED"));
     SliceControlSet {
         clk,
         ce,
         sr,
         sr_mode,
+        clk_inverted: inverted("C"),
+        sr_inverted: sr_port.is_some_and(inverted),
+        ce_inverted: inverted("CE"),
     }
 }
 
@@ -360,8 +364,8 @@ fn shared_arc_delay(
                 min: DelayPs(105),
                 max: DelayPs(150),
             },
-            // Select (`S*`) and data (`DI*`) inputs.
-            (p, _) if p.starts_with('S') || p.starts_with("DI") => DelayPair {
+            // Select (`S*`), data (`DI*`) and chain-start (`CYINIT`) inputs.
+            (p, _) if p.starts_with('S') || p.starts_with("DI") || p == "CYINIT" => DelayPair {
                 min: DelayPs(120),
                 max: DelayPs(175),
             },

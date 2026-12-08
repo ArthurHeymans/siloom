@@ -4,7 +4,7 @@
 //! `FNAME`, `FCOMMENT`, `FHCRC`), strict output-size limits, and deterministic
 //! gzip compression (`MTIME=0`, `OS=255`).
 
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use flate2::{Compression, Crc, GzBuilder};
 use std::io::{Read, Write};
 use thiserror::Error;

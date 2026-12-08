@@ -44,7 +44,7 @@ pub use xdc::{InterchangeXdc, XdcError};
 mod tests {
     use super::*;
     use siloom_archive::{LoadedArchive, fnv1a_bytes};
-    use siloom_ir::{Netlist, PortDir, Signal};
+    use siloom_ir::{ConstBit, Netlist, PortDir, Signal};
     use siloom_pack::{BitstreamEmitter, PackError, Packer};
     use siloom_physdb::{Arch, BelId, DelayPs, DeviceView, PipId, TileBelIndex, WireId, archcheck};
     use siloom_place::{AnalyticalPlacer, Placer};
@@ -62,6 +62,17 @@ mod tests {
             );
         }
         assert!(arch.timing_arc("CARRY8", "BOGUS", "O0").is_none());
+        // The chain-start input is a listed arc on both architectures.
+        let xilinx = XilinxArch::from_device(&InterchangeDevice::synthetic_7series_grid(2, 2));
+        for kind in ["CARRY4", "CARRY8"] {
+            for out_port in ["O0", "CO[3]"] {
+                assert!(arch.timing_arc(kind, "CYINIT", out_port).is_some());
+                assert_eq!(
+                    xilinx.timing_arc(kind, "CYINIT", out_port),
+                    arch.timing_arc(kind, "CYINIT", out_port)
+                );
+            }
+        }
     }
 
     #[test]
@@ -1291,7 +1302,10 @@ mod tests {
         assert_eq!(siloom_nl.cells.len(), 1);
         assert_eq!(siloom_nl.nets.len(), 2);
         assert_eq!(siloom_nl.top_ports.len(), 2);
-        assert_eq!(siloom_nl.top_ports[0].bits.len(), 2);
+        // Port `a[1:0]`: bus index 1 is `a[0]`, which is `bits[0]`; `a[1]` is unconnected.
+        let a_bits = &siloom_nl.top_ports[0].bits;
+        assert!(matches!(a_bits[0], Signal::Net(_)), "{a_bits:?}");
+        assert_eq!(a_bits[1], Signal::Const(ConstBit::Zero));
         assert_eq!(
             siloom_nl.cells[0].params.get("INIT").map(String::as_str),
             Some("4'h08")
@@ -1584,6 +1598,41 @@ mod tests {
     }
 
     #[test]
+    fn phys_netlist_keeps_the_sinks_of_an_undriven_net_as_stubs() {
+        let dev = InterchangeDevice::synthetic_7series_grid(4, 4);
+        let arch = XilinxArch::from_device(&dev);
+        let mut nl = Netlist::new("undriven");
+        let ext_in = nl.add_net("ext_in");
+        let y = nl.add_net("y");
+        let lut = nl.add_cell("u_lut", "LUT6");
+        nl.cells[lut].params.insert("INIT".into(), "64'h2".into());
+        nl.connect(lut, "I0", PortDir::Input, ext_in).unwrap();
+        nl.connect(lut, "O", PortDir::Output, y).unwrap();
+
+        let packed = InterchangePacker::new(&dev, InterchangeXdc::default())
+            .pack(&nl, &dev)
+            .unwrap();
+        let pr = AnalyticalPlacer::default()
+            .place(&dev, &arch, &packed, 1)
+            .unwrap()
+            .to_placed_routed();
+        let phys = InterchangeEmitter::new(&dev)
+            .build_phys_netlist(&packed, &pr)
+            .unwrap();
+        let net = phys
+            .phys_nets
+            .iter()
+            .find(|n| n.name == "ext_in")
+            .expect("net is emitted");
+        assert!(net.sources.is_empty());
+        assert_eq!(net.stubs.len(), 1, "{:?}", net.stubs);
+        assert!(matches!(
+            net.stubs[0].segment,
+            emit::DecodedRouteSegment::BelPin { .. }
+        ));
+    }
+
+    #[test]
     fn xilinx_control_set_slice_isolation_and_bram_overlap_legality() {
         let dev = InterchangeDevice::synthetic_7series_grid(4, 4);
         let arch = XilinxArch::from_device(&dev);
@@ -1609,6 +1658,34 @@ mod tests {
             .filter(|&b| dev.bel_kind(b) == Some("FDRE") && dev.bel_z(b).unwrap() >= 16)
             .collect();
         assert!(s0_ffs.len() >= 2 && !s1_ffs.is_empty());
+
+        // Two FFs on the same clock net, one clocking on the falling edge:
+        // the clock inverter is shared, so they cannot share a slice.
+        let mut inv = Netlist::new("clk_inv_test");
+        let inv_clk = inv.add_net("clk");
+        let inv_ffs = ["ff0", "ff1"].map(|name| {
+            let ff = inv.add_cell(name, "FDRE");
+            inv.connect(ff, "C", PortDir::Input, inv_clk).unwrap();
+            ff
+        });
+        assert!(arch::ffs_slice_compatible(&inv, inv_ffs[0], inv_ffs[1]));
+        inv.cells[inv_ffs[1]]
+            .params
+            .insert("IS_C_INVERTED".into(), "1".into());
+        assert!(!arch::ffs_slice_compatible(&inv, inv_ffs[0], inv_ffs[1]));
+        let inv_packed = siloom_physdb::PackedDesign::from_netlist(inv);
+        let mut inv_same_slice = BTreeMap::new();
+        inv_same_slice.insert(inv_ffs[0], s0_ffs[0]);
+        inv_same_slice.insert(inv_ffs[1], s0_ffs[1]);
+        assert!(
+            arch.check_placement_legality(&dev, &inv_packed, &inv_same_slice)
+                .is_err()
+        );
+        assert!(
+            InterchangeArch
+                .check_placement_legality(&dev, &inv_packed, &inv_same_slice)
+                .is_err()
+        );
 
         // Two FFs with same CLK but DIFFERENT CE.
         let mut nl = Netlist::new("ce_test");
@@ -1849,6 +1926,43 @@ DSP48E1_X0Y1/P0; MMCME2_ADV_X0Y0/CLKOUT0; BUFGCTRL_X0Y0/O; ")
         let reader = MessageReader::from_unpacked(&bytes).unwrap();
         assert!(matches!(
             reader.root_struct().unwrap().get_text(0),
+            Err(CapnpError::InvalidPointer(_))
+        ));
+
+        // A list of zero-sized elements claims 2^29 entries in one word: it
+        // must not be handed out, in range or not.
+        for offset in [0u64, 999_999] {
+            let root_ptr: u64 = 1 << 48; // struct, no data, one pointer
+            let void_list: u64 = 1 | (offset << 2) | (0x1fff_ffff << 35);
+            let mut msg = Vec::new();
+            msg.extend_from_slice(&0u32.to_le_bytes()); // one segment
+            msg.extend_from_slice(&2u32.to_le_bytes()); // of two words
+            msg.extend_from_slice(&root_ptr.to_le_bytes());
+            msg.extend_from_slice(&void_list.to_le_bytes());
+            let reader = MessageReader::from_unpacked(&msg).unwrap();
+            assert!(reader.root_struct().unwrap().get_list(0).is_err());
+        }
+
+        // A double-far landing pad whose tag word carries an offset is malformed.
+        let double_far = |tag_offset: u64| {
+            let far: u64 = 2 | (1 << 2) | (1 << 32); // double-far to segment 1, word 0
+            let pad0: u64 = 2 | (2 << 32); // far to segment 2, word 0
+            let pad1: u64 = (tag_offset << 2) | (1 << 32); // struct tag: one data word
+            let mut msg = Vec::new();
+            msg.extend_from_slice(&2u32.to_le_bytes()); // three segments
+            for len in [1u32, 2, 1] {
+                msg.extend_from_slice(&len.to_le_bytes());
+            }
+            for word in [far, pad0, pad1, 0x1234] {
+                msg.extend_from_slice(&word.to_le_bytes());
+            }
+            msg
+        };
+        let good = MessageReader::from_unpacked(&double_far(0)).unwrap();
+        assert_eq!(good.root_struct().unwrap().get_u32(0), 0x1234);
+        let bad = MessageReader::from_unpacked(&double_far(5)).unwrap();
+        assert!(matches!(
+            bad.root_struct(),
             Err(CapnpError::InvalidPointer(_))
         ));
 

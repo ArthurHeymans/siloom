@@ -393,7 +393,15 @@ impl UpstreamLogicalNetlist {
                         ))
                     })?;
                 } else {
-                    let bit_pos = pi.bus_idx.unwrap_or(0) as usize;
+                    // `bits[i]` of a top port is its bit `min(start, end) + i`;
+                    // `bus_idx` counts from `start`, the MSB of a descending bus.
+                    let bit_pos = match (pi.bus_idx, port.bus) {
+                        (Some(idx), Some((start, end))) if start >= end => {
+                            start.abs_diff(end) - idx
+                        }
+                        (Some(idx), _) => idx,
+                        (None, _) => 0,
+                    } as usize;
                     if top_port_nets.insert((pi.port, bit_pos), nid).is_some() {
                         return Err(InterchangeError::InvalidDevice(format!(
                             "LogicalNetlist duplicate binding on top port `{}` bit {bit_pos}",
@@ -726,7 +734,7 @@ impl InterchangeDevice {
 
         let mut str_list: Vec<String> = Vec::new();
         if let Some(sl) = root.get_list(1)? {
-            str_list.reserve(sl.len());
+            str_list.reserve(sl.len().min(65_536));
             for i in 0..sl.len() {
                 str_list.push(sl.get_text(i)?);
             }
@@ -746,7 +754,7 @@ impl InterchangeDevice {
         // Tiles: data (name: u32 @0, type: u32 @1, x: u16 @4, y: u16 @5)
         let mut tiles = Vec::new();
         if let Some(tl) = root.get_list(2)? {
-            tiles.reserve(tl.len());
+            tiles.reserve(tl.len().min(65_536));
             for i in 0..tl.len() {
                 let t = tl.get_struct(i)?;
                 let name = resolve_str(t.get_u32(0), "tile.name")?;
@@ -767,7 +775,7 @@ impl InterchangeDevice {
         // Nodes: data (name: u32 @0, tile_name: u32 @1, x: u16 @4, y: u16 @5)
         let mut nodes = Vec::new();
         if let Some(nl) = root.get_list(4)? {
-            nodes.reserve(nl.len());
+            nodes.reserve(nl.len().min(65_536));
             for i in 0..nl.len() {
                 let n = nl.get_struct(i)?;
                 let wire_name = resolve_str(n.get_u32(0), "node.wire_name")?;
@@ -795,7 +803,7 @@ impl InterchangeDevice {
         // ptrs: pin_names: List(UInt32) @0, pin_wires: List(UInt32) @1
         let mut bels = Vec::new();
         if let Some(bl) = root.get_list(3)? {
-            bels.reserve(bl.len());
+            bels.reserve(bl.len().min(65_536));
             for i in 0..bl.len() {
                 let b = bl.get_struct(i)?;
                 let tile_name = resolve_str(b.get_u32(0), "bel.tile_name")?;
@@ -844,7 +852,7 @@ impl InterchangeDevice {
         //       dst_name: u32 @4, delay_min: i32 @5, delay_max: i32 @6, directional: bool @224
         let mut pips = Vec::new();
         if let Some(pl) = root.get_list(5)? {
-            pips.reserve(pl.len());
+            pips.reserve(pl.len().min(65_536));
             for i in 0..pl.len() {
                 let p = pl.get_struct(i)?;
                 let tile_name = resolve_str(p.get_u32(0), "pip.tile_name")?;
@@ -882,7 +890,7 @@ impl InterchangeDevice {
         // PackagePins: data (pin_name: u32 @0, site_name: u32 @1, bel_id: u32 @2)
         let mut package_pins = Vec::new();
         if let Some(ppl) = root.get_list(6)? {
-            package_pins.reserve(ppl.len());
+            package_pins.reserve(ppl.len().min(65_536));
             for i in 0..ppl.len() {
                 let pp = ppl.get_struct(i)?;
                 let pin_name = resolve_str(pp.get_u32(0), "package_pin.name")?;
@@ -986,7 +994,7 @@ impl InterchangeDevice {
 
         let mut str_list: Vec<String> = Vec::new();
         if let Some(sl) = root.get_list(dr::DEVICE_PTR_STR_LIST)? {
-            str_list.reserve(sl.len());
+            str_list.reserve(sl.len().min(65_536));
             for i in 0..sl.len() {
                 str_list.push(sl.get_text(i)?);
             }
@@ -1006,7 +1014,7 @@ impl InterchangeDevice {
         // 1. Decode PIPTiming table (internalDelay CornerModel -> DelayPair in ps).
         let mut pip_timings: Vec<DelayPair> = Vec::new();
         if let Some(ptl) = root.get_list(dr::DEVICE_PTR_PIP_TIMINGS)? {
-            pip_timings.reserve(ptl.len());
+            pip_timings.reserve(ptl.len().min(65_536));
             for i in 0..ptl.len() {
                 let pt = ptl.get_struct(i)?;
                 let delay = if let Some(cm) = pt.get_struct(dr::PIP_TIMING_PTR_INTERNAL_DELAY)? {
@@ -1061,7 +1069,7 @@ impl InterchangeDevice {
 
         let mut site_types: Vec<ParsedSiteType> = Vec::new();
         if let Some(stl) = root.get_list(dr::DEVICE_PTR_SITE_TYPE_LIST)? {
-            site_types.reserve(stl.len());
+            site_types.reserve(stl.len().min(65_536));
             for i in 0..stl.len() {
                 let st = stl.get_struct(i)?;
                 let name_idx = st.get_u32(dr::SITE_TYPE_U32_NAME);
@@ -1069,7 +1077,7 @@ impl InterchangeDevice {
 
                 let mut bel_pins = Vec::new();
                 if let Some(bpl) = st.get_list(dr::SITE_TYPE_PTR_BEL_PINS)? {
-                    bel_pins.reserve(bpl.len());
+                    bel_pins.reserve(bpl.len().min(65_536));
                     for k in 0..bpl.len() {
                         let bp = bpl.get_struct(k)?;
                         let bp_name = bp.get_u32(dr::BEL_PIN_U32_NAME);
@@ -1085,7 +1093,7 @@ impl InterchangeDevice {
 
                 let mut site_pins = Vec::new();
                 if let Some(spl) = st.get_list(dr::SITE_TYPE_PTR_PINS)? {
-                    site_pins.reserve(spl.len());
+                    site_pins.reserve(spl.len().min(65_536));
                     for k in 0..spl.len() {
                         let sp = spl.get_struct(k)?;
                         let sp_name = sp.get_u32(dr::SITE_PIN_U32_NAME);
@@ -1112,7 +1120,7 @@ impl InterchangeDevice {
 
                 let mut bels_t = Vec::new();
                 if let Some(bl) = st.get_list(dr::SITE_TYPE_PTR_BELS)? {
-                    bels_t.reserve(bl.len());
+                    bels_t.reserve(bl.len().min(65_536));
                     for k in 0..bl.len() {
                         let b = bl.get_struct(k)?;
                         let b_name = b.get_u32(dr::BEL_U32_NAME);
@@ -1122,7 +1130,7 @@ impl InterchangeDevice {
                         let category = b.get_u16(dr::BEL_U16_CATEGORY);
                         let mut pins = Vec::new();
                         if let Some(pl) = b.get_list(dr::BEL_PTR_PINS)? {
-                            pins.reserve(pl.len());
+                            pins.reserve(pl.len().min(65_536));
                             for p in 0..pl.len() {
                                 pins.push(pl.get_u32(p)?);
                             }
@@ -1138,7 +1146,7 @@ impl InterchangeDevice {
 
                 let mut site_pips = Vec::new();
                 if let Some(sppl) = st.get_list(dr::SITE_TYPE_PTR_SITE_PIPS)? {
-                    site_pips.reserve(sppl.len());
+                    site_pips.reserve(sppl.len().min(65_536));
                     for k in 0..sppl.len() {
                         let sp = sppl.get_struct(k)?;
                         let delay = if let Some(cm) = sp.get_struct(dr::SITE_PIP_PTR_DELAY)? {
@@ -1162,14 +1170,14 @@ impl InterchangeDevice {
 
                 let mut site_wires = Vec::new();
                 if let Some(swl) = st.get_list(dr::SITE_TYPE_PTR_SITE_WIRES)? {
-                    site_wires.reserve(swl.len());
+                    site_wires.reserve(swl.len().min(65_536));
                     for k in 0..swl.len() {
                         let sw = swl.get_struct(k)?;
                         let sw_name = sw.get_u32(dr::SITE_WIRE_U32_NAME);
                         let _ = get_str(sw_name, "siteWire.name")?;
                         let mut pins = Vec::new();
                         if let Some(pl) = sw.get_list(dr::SITE_WIRE_PTR_PINS)? {
-                            pins.reserve(pl.len());
+                            pins.reserve(pl.len().min(65_536));
                             for p in 0..pl.len() {
                                 pins.push(pl.get_u32(p)?);
                             }
@@ -1213,7 +1221,7 @@ impl InterchangeDevice {
 
         let mut tile_types: Vec<ParsedTileType> = Vec::new();
         if let Some(ttl) = root.get_list(dr::DEVICE_PTR_TILE_TYPE_LIST)? {
-            tile_types.reserve(ttl.len());
+            tile_types.reserve(ttl.len().min(65_536));
             for i in 0..ttl.len() {
                 let tt = ttl.get_struct(i)?;
                 let name_idx = tt.get_u32(dr::TILE_TYPE_U32_NAME);
@@ -1221,7 +1229,7 @@ impl InterchangeDevice {
 
                 let mut st_in_tile = Vec::new();
                 if let Some(stl) = tt.get_list(dr::TILE_TYPE_PTR_SITE_TYPES)? {
-                    st_in_tile.reserve(stl.len());
+                    st_in_tile.reserve(stl.len().min(65_536));
                     for k in 0..stl.len() {
                         let sit = stl.get_struct(k)?;
                         let primary_type = sit.get_u32(dr::SITE_IN_TILE_U32_PRIMARY_TYPE);
@@ -1229,7 +1237,7 @@ impl InterchangeDevice {
                         if let Some(pwl) =
                             sit.get_list(dr::SITE_IN_TILE_PTR_PRIMARY_PINS_TO_TILE_WIRES)?
                         {
-                            pin_wires.reserve(pwl.len());
+                            pin_wires.reserve(pwl.len().min(65_536));
                             for p in 0..pwl.len() {
                                 pin_wires.push(pwl.get_u32(p)?);
                             }
@@ -1243,7 +1251,7 @@ impl InterchangeDevice {
 
                 let mut tt_wires = Vec::new();
                 if let Some(wl) = tt.get_list(dr::TILE_TYPE_PTR_WIRES)? {
-                    tt_wires.reserve(wl.len());
+                    tt_wires.reserve(wl.len().min(65_536));
                     for k in 0..wl.len() {
                         let w_str = wl.get_u32(k)?;
                         let _ = get_str(w_str, "tileType.wires")?;
@@ -1253,7 +1261,7 @@ impl InterchangeDevice {
 
                 let mut tt_pips = Vec::new();
                 if let Some(pl) = tt.get_list(dr::TILE_TYPE_PTR_PIPS)? {
-                    tt_pips.reserve(pl.len());
+                    tt_pips.reserve(pl.len().min(65_536));
                     for k in 0..pl.len() {
                         let p = pl.get_struct(k)?;
                         let wire0 = p.get_u32(dr::PIP_U32_WIRE0);
@@ -1296,7 +1304,7 @@ impl InterchangeDevice {
         let mut width = 0u16;
         let mut height = 0u16;
         if let Some(tl) = root.get_list(dr::DEVICE_PTR_TILE_LIST)? {
-            parsed_tiles.reserve(tl.len());
+            parsed_tiles.reserve(tl.len().min(65_536));
             for i in 0..tl.len() {
                 let t = tl.get_struct(i)?;
                 let name_idx = t.get_u32(dr::TILE_U32_NAME);
@@ -1311,7 +1319,7 @@ impl InterchangeDevice {
 
                 let mut sites = Vec::new();
                 if let Some(sl) = t.get_list(dr::TILE_PTR_SITES)? {
-                    sites.reserve(sl.len());
+                    sites.reserve(sl.len().min(65_536));
                     for k in 0..sl.len() {
                         let s = sl.get_struct(k)?;
                         let s_name = s.get_u32(dr::SITE_U32_NAME);
@@ -1334,7 +1342,7 @@ impl InterchangeDevice {
         // 5. Decode global wires and nodes; build (tile_str_idx, wire_str_idx) -> WireId map.
         let mut global_wires: Vec<(u32, u32)> = Vec::new();
         if let Some(wl) = root.get_list(dr::DEVICE_PTR_WIRES)? {
-            global_wires.reserve(wl.len());
+            global_wires.reserve(wl.len().min(65_536));
             for i in 0..wl.len() {
                 let w = wl.get_struct(i)?;
                 let tile_str = w.get_u32(dr::WIRE_U32_TILE);
@@ -1397,7 +1405,7 @@ impl InterchangeDevice {
                 let id = check_next_wire(nodes.len())?;
                 let mut tws = Vec::new();
                 if let Some(nwl) = n.get_list(dr::NODE_PTR_WIRES)? {
-                    tws.reserve(nwl.len());
+                    tws.reserve(nwl.len().min(65_536));
                     for k in 0..nwl.len() {
                         let gw_idx = nwl.get_u32(k)? as usize;
                         let &(tile_str, wire_str) = global_wires.get(gw_idx).ok_or_else(|| {
@@ -1966,7 +1974,7 @@ impl InterchangeDevice {
         let name = root.get_text(ln::NETLIST_PTR_NAME)?;
         let mut str_list: Vec<String> = Vec::new();
         if let Some(sl) = root.get_list(ln::NETLIST_PTR_STR_LIST)? {
-            str_list.reserve(sl.len());
+            str_list.reserve(sl.len().min(65_536));
             for i in 0..sl.len() {
                 str_list.push(sl.get_text(i)?);
             }
@@ -1984,7 +1992,7 @@ impl InterchangeDevice {
 
         let mut ports = Vec::new();
         if let Some(pl) = root.get_list(ln::NETLIST_PTR_PORT_LIST)? {
-            ports.reserve(pl.len());
+            ports.reserve(pl.len().min(65_536));
             for i in 0..pl.len() {
                 let p = pl.get_struct(i)?;
                 let pname = get_str(p.get_u32(ln::PORT_U32_NAME), "port.name")?;
@@ -2024,7 +2032,7 @@ impl InterchangeDevice {
 
         let mut cell_decls = Vec::new();
         if let Some(cdl) = root.get_list(ln::NETLIST_PTR_CELL_DECLS)? {
-            cell_decls.reserve(cdl.len());
+            cell_decls.reserve(cdl.len().min(65_536));
             for i in 0..cdl.len() {
                 let cd = cdl.get_struct(i)?;
                 let dname = get_str(cd.get_u32(ln::CELL_DECL_U32_NAME), "cellDecl.name")?;
@@ -2034,7 +2042,7 @@ impl InterchangeDevice {
                     decode_property_map(cd.get_struct(ln::CELL_DECL_PTR_PROP_MAP)?, &str_list)?;
                 let mut dports = Vec::new();
                 if let Some(dpl) = cd.get_list(ln::CELL_DECL_PTR_PORTS)? {
-                    dports.reserve(dpl.len());
+                    dports.reserve(dpl.len().min(65_536));
                     for k in 0..dpl.len() {
                         dports.push(dpl.get_u32(k)?);
                     }
@@ -2065,7 +2073,7 @@ impl InterchangeDevice {
 
         let mut insts = Vec::new();
         if let Some(il) = root.get_list(ln::NETLIST_PTR_INST_LIST)? {
-            insts.reserve(il.len());
+            insts.reserve(il.len().min(65_536));
             for i in 0..il.len() {
                 insts.push(decode_inst(il.get_struct(i)?)?);
             }
@@ -2073,20 +2081,20 @@ impl InterchangeDevice {
 
         let mut cells = Vec::new();
         if let Some(cl) = root.get_list(ln::NETLIST_PTR_CELL_LIST)? {
-            cells.reserve(cl.len());
+            cells.reserve(cl.len().min(65_536));
             for i in 0..cl.len() {
                 let c = cl.get_struct(i)?;
                 let decl_index = c.get_u32(ln::CELL_U32_INDEX);
                 let mut cinsts = Vec::new();
                 if let Some(cil) = c.get_list(ln::CELL_PTR_INSTS)? {
-                    cinsts.reserve(cil.len());
+                    cinsts.reserve(cil.len().min(65_536));
                     for k in 0..cil.len() {
                         cinsts.push(cil.get_u32(k)?);
                     }
                 }
                 let mut cnets = Vec::new();
                 if let Some(cnl) = c.get_list(ln::CELL_PTR_NETS)? {
-                    cnets.reserve(cnl.len());
+                    cnets.reserve(cnl.len().min(65_536));
                     for k in 0..cnl.len() {
                         let n = cnl.get_struct(k)?;
                         let nname = get_str(n.get_u32(ln::NET_U32_NAME), "net.name")?;
@@ -2094,7 +2102,7 @@ impl InterchangeDevice {
                             decode_property_map(n.get_struct(ln::NET_PTR_PROP_MAP)?, &str_list)?;
                         let mut port_insts = Vec::new();
                         if let Some(pil) = n.get_list(ln::NET_PTR_PORT_INSTS)? {
-                            port_insts.reserve(pil.len());
+                            port_insts.reserve(pil.len().min(65_536));
                             for p in 0..pil.len() {
                                 let pi = pil.get_struct(p)?;
                                 let port = pi.get_u32(ln::PORT_INST_U32_PORT);

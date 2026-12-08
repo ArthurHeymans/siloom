@@ -496,9 +496,14 @@ impl MessageReader {
             }
             let content_offset = ((pad0 >> 3) & 0x1fff_ffff) as usize;
             let content_seg = (pad0 >> 32) as usize;
-            // Clear the signed offset in pad1 (bits 2..32) since content_offset is absolute.
-            let tag_only = pad1 & !0xffff_fffc_u64;
-            Ok(Some((content_seg, content_offset, tag_only)))
+            // The tag word describes the content at `content_offset` and must
+            // not carry an offset of its own.
+            if (pad1 & 0xffff_fffc) != 0 {
+                return Err(CapnpError::InvalidPointer(
+                    "double-far landing pad tag word has a non-zero offset".into(),
+                ));
+            }
+            Ok(Some((content_seg, content_offset, pad1)))
         }
     }
 
@@ -566,7 +571,10 @@ impl MessageReader {
 
         match elem_size {
             0 => {
-                self.charge_traversal(1)?;
+                // Zero-sized elements take no space, so count each as a word
+                // to bound the work a tiny message can ask for.
+                self.check_range(seg, target, 0)?;
+                self.charge_traversal(count_or_words.max(1))?;
                 Ok(Some(ListReader {
                     msg: self,
                     segment: seg,
