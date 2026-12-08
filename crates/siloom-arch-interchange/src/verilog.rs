@@ -2,7 +2,7 @@
 //! deterministic structural Verilog emitter for Vivado handoff.
 //!
 //! Produces a self-contained structural Verilog-2001 netlist instantiating
-//! Xilinx 7-Series / UltraScale+ / Versal UNISIM primitives (`LUT1`..`LUT6`,
+//! Xilinx 7-Series / UltraScale+ UNISIM primitives (`LUT1`..`LUT6`,
 //! `FDRE`/`FDSE`/`FDCE`/`FDPE`, `IBUF`/`OBUF`/`IOBUF`, `BUFG`/`BUFGCE`,
 //! `VCC`/`GND`) that Vivado can ingest directly via `read_verilog` +
 //! `link_design -top <top> -part <part>`.
@@ -17,14 +17,14 @@ use std::fmt::Write;
 /// Target Xilinx carry-chain primitive for lowering generic `ALU` cells.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum XilinxCarryKind {
-    /// UltraScale / UltraScale+ / Versal 8-bit carry chain (`CARRY8`).
+    /// UltraScale / UltraScale+ 8-bit carry chain (`CARRY8`).
     #[default]
     Carry8,
     /// Xilinx 7-Series 4-bit carry chain (`CARRY4`).
     Carry4,
 }
 
-/// Technology library for Xilinx 7-Series / UltraScale+ / Versal (`LUT1`..`LUT6`,
+/// Technology library for Xilinx 7-Series / UltraScale+ (`LUT1`..`LUT6`,
 /// `FDRE`/`FDSE`/`FDCE`/`FDPE`, `IBUF`/`OBUF`/`BUFG*`, `VCC`/`GND`, and hard
 /// primitive boxes).
 pub fn xilinx_tech_library() -> TechLibrary {
@@ -145,7 +145,7 @@ pub fn lower_generic_to_xilinx(src: &Netlist) -> Result<Netlist, String> {
     lower_generic_to_xilinx_with_carry(src, XilinxCarryKind::Carry8)
 }
 
-/// Like [`lower_generic_to_xilinx`], choosing between `CARRY8` (UltraScale+/Versal)
+/// Like [`lower_generic_to_xilinx`], choosing between `CARRY8` (UltraScale+)
 /// and `CARRY4` (7-Series) for generic `ALU` carry chains.
 pub fn lower_generic_to_xilinx_with_carry(
     src: &Netlist,
@@ -267,6 +267,21 @@ pub fn lower_generic_to_xilinx_with_carry(
             continue;
         }
 
+        if kind == "IOBUF" {
+            // The generic tri-state buffer calls its active-low output enable
+            // `OEN`; the UNISIM `IOBUF` calls the same pin `T`.
+            let cid = out.add_cell(&cell.hier_name, "IOBUF");
+            out.cells[cid].attrs = cell.attrs.clone();
+            out.cells[cid].params = cell.params.clone();
+            for pin in &cell.ports {
+                let pname = src.interner.resolve(pin.port);
+                let mapped = if pname == "OEN" { "T" } else { pname };
+                out.connect_signal(cid, mapped, pin.dir, map_sig(pin.signal))
+                    .map_err(|e| e.to_string())?;
+            }
+            continue;
+        }
+
         // Pass through Xilinx primitives and black-box cells untouched.
         let cid = out.add_cell(&cell.hier_name, kind);
         out.cells[cid].attrs = cell.attrs.clone();
@@ -292,7 +307,18 @@ struct AluBit {
     cin: Signal,
     sum: Option<NetId>,
     cout: Option<NetId>,
-    is_sub: bool,
+    mode: AluMode,
+}
+
+/// What one generic `ALU` bit computes (`ALU_MODE`).
+#[derive(Clone, Copy)]
+enum AluMode {
+    /// `a + b`.
+    Add,
+    /// `a - b`.
+    Sub,
+    /// `a + b` when the signal is 1, `a - b` when it is 0.
+    AddSub(Signal),
 }
 
 /// Group generic 1-bit `ALU` cells into carry chains and lower each chain to
@@ -321,21 +347,22 @@ fn lower_alu_chains_to_carry(
                 .find(|p| src.interner.resolve(p.port) == name)
                 .map(|p| map_sig(p.signal))
         };
-        let mode = cell
-            .params
-            .get("ALU_MODE")
-            .map(String::as_str)
-            .unwrap_or("0");
-        let is_sub = match mode {
-            "0" => false,
-            "1" => true,
-            other => {
-                return Err(format!(
-                    "ALU `{}` has unsupported ALU_MODE `{other}` (expected \"0\" or \"1\")",
-                    cell.hier_name
-                ));
-            }
-        };
+        // Yosys writes the mode as a 32-bit binary string, siloom as a digit.
+        let raw_mode = cell.params.get("ALU_MODE").map_or("0", String::as_str);
+        let mode =
+            match siloom_ir::param::parse_int(raw_mode) {
+                Some(0) => AluMode::Add,
+                Some(1) => AluMode::Sub,
+                Some(2) => AluMode::AddSub(find_pin("I3").ok_or_else(|| {
+                    format!("add/subtract ALU `{}` missing I3 port", cell.hier_name)
+                })?),
+                _ => {
+                    return Err(format!(
+                        "ALU `{}` has unsupported ALU_MODE `{raw_mode}` (expected 0, 1 or 2)",
+                        cell.hier_name
+                    ));
+                }
+            };
         let a =
             find_pin("I0").ok_or_else(|| format!("ALU `{}` missing I0 port", cell.hier_name))?;
         let b =
@@ -361,7 +388,7 @@ fn lower_alu_chains_to_carry(
             cin,
             sum,
             cout,
-            is_sub,
+            mode,
         });
     }
 
@@ -473,18 +500,27 @@ fn lower_alu_chains_to_carry(
 
                 if let Some(&bidx) = chunk.get(lane) {
                     let bit = &bits[bidx];
-                    // ADD: S = a ^ b (INIT = 0110); SUB: S = ~(a ^ b) (INIT = 1001).
-                    // DI = a in both modes (since when S == 0, a & b == a and a & ~b == a).
+                    // ADD: S = a ^ b (INIT = 0110); SUB: S = ~(a ^ b) (INIT = 1001);
+                    // ADD/SUB: the first when I2 is 1, the second when it is 0.
+                    // DI = a in every mode (when S == 0, a & b == a and a & ~b == a).
                     let s_net = fresh_net(out, "s");
-                    let lut_cid = out.add_cell(format!("{}$s", bit.name), "LUT2");
-                    out.cells[lut_cid].params.insert(
-                        "INIT".to_owned(),
-                        if bit.is_sub { "1001" } else { "0110" }.to_owned(),
-                    );
+                    let (lut_kind, init, select) = match bit.mode {
+                        AluMode::Add => ("LUT2", "0110", None),
+                        AluMode::Sub => ("LUT2", "1001", None),
+                        AluMode::AddSub(is_add) => ("LUT3", "01101001", Some(is_add)),
+                    };
+                    let lut_cid = out.add_cell(format!("{}$s", bit.name), lut_kind);
+                    out.cells[lut_cid]
+                        .params
+                        .insert("INIT".to_owned(), init.to_owned());
                     out.connect_signal(lut_cid, "I0", PortDir::Input, bit.a)
                         .map_err(|e| e.to_string())?;
                     out.connect_signal(lut_cid, "I1", PortDir::Input, bit.b)
                         .map_err(|e| e.to_string())?;
+                    if let Some(is_add) = select {
+                        out.connect_signal(lut_cid, "I2", PortDir::Input, is_add)
+                            .map_err(|e| e.to_string())?;
+                    }
                     out.connect(lut_cid, "O", PortDir::Output, s_net)
                         .map_err(|e| e.to_string())?;
 
@@ -529,6 +565,10 @@ fn lower_alu_chains_to_carry(
 
 /// Emit a deterministic structural Verilog-2001 netlist suitable for Vivado
 /// `read_verilog` + `link_design -top <top> -part <part>`.
+///
+/// Top-level ports keep their names (escaped when they are not plain
+/// identifiers); nets and instances get plain, unique identifiers derived
+/// from their hierarchical names.
 pub fn emit_xilinx_verilog(nl: &Netlist) -> Result<String, String> {
     let mut s = String::new();
     writeln!(
@@ -538,174 +578,187 @@ pub fn emit_xilinx_verilog(nl: &Netlist) -> Result<String, String> {
     .unwrap();
     writeln!(s, "`timescale 1 ps / 1 ps").unwrap();
 
-    // Assign deterministic, collision-free Verilog wire names to every NetId.
-    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    // Ports first: their names are the module's interface and cannot change.
+    let mut names = Names::default();
+    let mut port_idents = Vec::with_capacity(nl.top_ports.len());
     for port in &nl.top_ports {
-        used_names.insert(port.name.clone());
+        port_idents.push(names.claim_exact(&port.name).ok_or_else(|| {
+            format!(
+                "top-level port `{}` clashes with another port once written as a Verilog \
+                 identifier",
+                port.name
+            )
+        })?);
     }
-    let mut net_names: Vec<String> = Vec::with_capacity(nl.nets.len());
-    for (idx, net) in nl.nets.iter().enumerate() {
-        let base = if net.hier_name.is_empty() {
-            format!("_n{idx}")
-        } else {
-            sanitize_ident(&net.hier_name)
-        };
-        let mut candidate = base.clone();
-        let mut suffix = 0usize;
-        while !used_names.insert(candidate.clone()) {
-            suffix += 1;
-            candidate = format!("{base}_{suffix}");
+
+    // A net on an `inout` port is the port itself: a pad cannot go through a
+    // continuous assignment, which only drives one way.
+    let mut net_names: Vec<Option<String>> = vec![None; nl.nets.len()];
+    for (port, ident) in nl.top_ports.iter().zip(&port_idents) {
+        if port.dir != PortDir::Inout {
+            continue;
         }
-        net_names.push(candidate);
+        for (bit_idx, &sig) in port.bits.iter().enumerate() {
+            if let Signal::Net(nid) = sig {
+                let slot = &mut net_names[nid.0 as usize];
+                if slot.is_some() {
+                    return Err(format!(
+                        "net `{}` is connected to more than one inout port bit",
+                        nl.nets[nid].hier_name
+                    ));
+                }
+                *slot = Some(port_bit(ident, port.bits.len(), bit_idx));
+            }
+        }
     }
+    let mut wires = Vec::new();
+    for (idx, net) in nl.nets.iter().enumerate() {
+        if net_names[idx].is_none() {
+            let name = names.claim(&net.hier_name, &format!("_n{idx}"));
+            wires.push(name.clone());
+            net_names[idx] = Some(name);
+        }
+    }
+    let net_names: Vec<String> = net_names
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
 
     // Module header.
-    let top = format_ident(&nl.top_module);
-    write!(s, "module {top} (").unwrap();
-    for (i, port) in nl.top_ports.iter().enumerate() {
-        if i > 0 {
-            write!(s, ", ").unwrap();
-        }
-        write!(s, "{}", format_ident(&port.name)).unwrap();
-    }
-    writeln!(s, ");").unwrap();
+    writeln!(
+        s,
+        "module {} ({});",
+        exact_ident(&nl.top_module),
+        port_idents.join(", ")
+    )
+    .unwrap();
 
     // Port declarations.
-    for port in &nl.top_ports {
+    for (port, ident) in nl.top_ports.iter().zip(&port_idents) {
         let dir = match port.dir {
             PortDir::Input => "input",
             PortDir::Output => "output",
             PortDir::Inout => "inout",
         };
         let width = port.bits.len();
-        let pname = format_ident(&port.name);
         if width <= 1 {
-            writeln!(s, "  {dir} wire {pname};").unwrap();
+            writeln!(s, "  {dir} wire {ident};").unwrap();
         } else {
-            writeln!(s, "  {dir} wire [{}:0] {pname};", width - 1).unwrap();
+            writeln!(s, "  {dir} wire [{}:0] {ident};", width - 1).unwrap();
         }
     }
 
     // Internal wire declarations.
-    for name in &net_names {
-        writeln!(s, "  wire {};", format_ident(name)).unwrap();
+    for name in &wires {
+        writeln!(s, "  wire {name};").unwrap();
     }
 
     // Top-level port <-> internal net bindings.
-    for port in &nl.top_ports {
-        let pname = format_ident(&port.name);
-        let multi = port.bits.len() > 1;
+    for (port, ident) in nl.top_ports.iter().zip(&port_idents) {
         for (bit_idx, &sig) in port.bits.iter().enumerate() {
-            let lhs_port = if multi {
-                format!("{pname}[{bit_idx}]")
-            } else {
-                pname.clone()
-            };
-            match port.dir {
-                PortDir::Input => {
-                    if let Signal::Net(nid) = sig {
-                        let wname = format_ident(&net_names[nid.0 as usize]);
-                        writeln!(s, "  assign {wname} = {lhs_port};").unwrap();
-                    }
+            let port_bit = port_bit(ident, port.bits.len(), bit_idx);
+            match (port.dir, sig) {
+                (PortDir::Input, Signal::Net(nid)) => {
+                    writeln!(s, "  assign {} = {port_bit};", net_names[nid.0 as usize]).unwrap();
                 }
-                PortDir::Output => {
-                    let rhs = format_signal(sig, &net_names);
-                    writeln!(s, "  assign {lhs_port} = {rhs};").unwrap();
+                (PortDir::Output, sig) => {
+                    writeln!(
+                        s,
+                        "  assign {port_bit} = {};",
+                        format_signal(sig, &net_names)
+                    )
+                    .unwrap();
                 }
-                PortDir::Inout => {
-                    if let Signal::Net(nid) = sig {
-                        let wname = format_ident(&net_names[nid.0 as usize]);
-                        writeln!(s, "  assign {lhs_port} = {wname};").unwrap();
-                    }
-                }
+                // An input tied to a constant drives nothing, and an inout
+                // bit is its net.
+                (PortDir::Input | PortDir::Inout, _) => {}
             }
         }
     }
 
     // Cell instantiations.
-    let mut used_insts: BTreeSet<String> = BTreeSet::new();
     for (idx, cell) in nl.cells.iter().enumerate() {
         let kind = nl.interner.resolve(cell.kind);
-        let inst_base = if cell.hier_name.is_empty() {
-            format!("_u{idx}")
-        } else {
-            sanitize_ident(&cell.hier_name)
-        };
-        let mut inst_name = inst_base.clone();
-        let mut suffix = 0usize;
-        while !used_insts.insert(inst_name.clone()) || used_names.contains(&inst_name) {
-            suffix += 1;
-            inst_name = format!("{inst_base}_{suffix}");
-        }
-
-        let params = format_cell_params(kind, &cell.params)?;
-        write!(s, "  {}", format_ident(kind)).unwrap();
-        if !params.is_empty() {
-            write!(s, " #(").unwrap();
-            for (i, (k, v)) in params.iter().enumerate() {
-                if i > 0 {
-                    write!(s, ", ").unwrap();
-                }
-                write!(s, ".{k}({v})").unwrap();
-            }
-            write!(s, ")").unwrap();
-        }
-        writeln!(s, " {} (", format_ident(&inst_name)).unwrap();
+        let inst_name = names.claim(&cell.hier_name, &format!("_u{idx}"));
 
         // Group indexed bus pins `base[i]` into Verilog vector connections
-        // `.base({msb, ..., lsb})` so multi-bit black-box instances (e.g. SRAMs,
-        // BRAMs, DSPs) emit valid Verilog-2001, and sort deterministically.
-        let mut scalar_ports: Vec<(&str, Signal)> = Vec::new();
-        let mut bus_ports: BTreeMap<&str, BTreeMap<usize, Signal>> = BTreeMap::new();
+        // `.base({msb, ..., lsb})` so multi-bit instances (carry chains,
+        // memories, DSPs) are valid Verilog-2001, and sort deterministically.
+        let mut scalar_ports: Vec<(&str, PortDir, Signal)> = Vec::new();
+        let mut bus_ports: BTreeMap<&str, (PortDir, BTreeMap<usize, Signal>)> = BTreeMap::new();
         for p in &cell.ports {
             let pname = nl.interner.resolve(p.port);
             if let Some((base, idx)) = split_bus_port(pname) {
-                bus_ports.entry(base).or_default().insert(idx, p.signal);
+                let entry = bus_ports.entry(base).or_insert((p.dir, BTreeMap::new()));
+                entry.1.insert(idx, p.signal);
             } else {
-                scalar_ports.push((pname, p.signal));
+                scalar_ports.push((pname, p.dir, p.signal));
             }
         }
+        // An output pin can only connect to a net. Where the netlist has a
+        // constant or nothing there, give the pin a wire of its own.
+        let mut spare_wires = Vec::new();
+        let mut pin_expr = |dir: PortDir, sig: Option<Signal>, names: &mut Names| match (dir, sig) {
+            (_, Some(Signal::Net(nid))) => net_names[nid.0 as usize].clone(),
+            (PortDir::Input, Some(sig)) => format_signal(sig, &net_names),
+            (PortDir::Input, None) => "1'b0".to_owned(),
+            (PortDir::Output | PortDir::Inout, _) => {
+                let wire = names.claim("", &format!("_unused_{idx}_{}", spare_wires.len()));
+                spare_wires.push(wire.clone());
+                wire
+            }
+        };
         let mut port_conns: Vec<(&str, String)> =
             Vec::with_capacity(scalar_ports.len() + bus_ports.len());
-        for (pname, sig) in scalar_ports {
-            port_conns.push((pname, format_signal(sig, &net_names)));
+        for (pname, dir, sig) in scalar_ports {
+            port_conns.push((pname, pin_expr(dir, Some(sig), &mut names)));
         }
-        for (base, bits) in bus_ports {
+        for (base, (dir, bits)) in bus_ports {
             let max_idx = bits.keys().next_back().copied().unwrap_or(0);
-            let expr = if max_idx == 0 {
-                format_signal(
-                    bits.get(&0)
-                        .copied()
-                        .unwrap_or(Signal::Const(ConstBit::Zero)),
-                    &net_names,
-                )
+            let mut items: Vec<String> = (0..=max_idx)
+                .rev()
+                .map(|i| pin_expr(dir, bits.get(&i).copied(), &mut names))
+                .collect();
+            let expr = if items.len() == 1 {
+                items.remove(0)
             } else {
-                let items: Vec<String> = (0..=max_idx)
-                    .rev()
-                    .map(|i| {
-                        format_signal(
-                            bits.get(&i)
-                                .copied()
-                                .unwrap_or(Signal::Const(ConstBit::Zero)),
-                            &net_names,
-                        )
-                    })
-                    .collect();
                 format!("{{{}}}", items.join(", "))
             };
             port_conns.push((base, expr));
         }
         port_conns.sort_by(|(a, _), (b, _)| port_sort_key(a).cmp(&port_sort_key(b)));
 
+        for wire in &spare_wires {
+            writeln!(s, "  wire {wire};").unwrap();
+        }
+        write!(s, "  {}", exact_ident(kind)).unwrap();
+        let params = format_cell_params(kind, &cell.params)?;
+        if !params.is_empty() {
+            let list: Vec<String> = params
+                .iter()
+                .map(|(k, v)| format!(".{}({v})", exact_ident(k)))
+                .collect();
+            write!(s, " #({})", list.join(", ")).unwrap();
+        }
+        writeln!(s, " {inst_name} (").unwrap();
         for (i, (pname, expr)) in port_conns.iter().enumerate() {
             let comma = if i + 1 < port_conns.len() { "," } else { "" };
-            writeln!(s, "    .{}({expr}){comma}", format_ident(pname)).unwrap();
+            writeln!(s, "    .{}({expr}){comma}", exact_ident(pname)).unwrap();
         }
         writeln!(s, "  );").unwrap();
     }
 
     writeln!(s, "endmodule").unwrap();
     Ok(s)
+}
+
+/// Bit `idx` of a port that is `width` bits wide.
+fn port_bit(ident: &str, width: usize, idx: usize) -> String {
+    if width > 1 {
+        format!("{ident}[{idx}]")
+    } else {
+        ident.to_owned()
+    }
 }
 
 fn split_bus_port(name: &str) -> Option<(&str, usize)> {
@@ -756,10 +809,15 @@ fn format_cell_params(
             let hex_digits = bits.div_ceil(4);
             format!("{bits}'h{tt:0hex_digits$X}")
         } else if matches!(kind, "FDRE" | "FDSE" | "FDCE" | "FDPE")
-            && (k == "INIT" || k == "IS_C_INVERTED")
+            && (k == "INIT" || k.starts_with("IS_") && k.ends_with("_INVERTED"))
         {
-            let bit = u8::from(siloom_ir::param::is_one(raw));
-            format!("1'b{bit}")
+            // One bit, however the netlist spells it (`1`, `1'b1`, or the
+            // 32-bit binary string of Yosys JSON).
+            match siloom_ir::param::parse_int(raw) {
+                Some(bit @ (0 | 1)) => format!("1'b{bit}"),
+                _ if raw.trim().eq_ignore_ascii_case("x") => "1'bx".to_owned(),
+                _ => return Err(format!("{kind} has invalid {k} `{raw}`")),
+            }
         } else {
             format_generic_param(raw)
         };
@@ -768,29 +826,66 @@ fn format_cell_params(
     Ok(out)
 }
 
+/// A parameter value as a Verilog expression: a bit vector for a string of
+/// `0`/`1`/`x`/`z`, a number or sized literal as it is, and a string literal
+/// for everything else.
 fn format_generic_param(raw: &str) -> String {
     let t = raw.trim();
-    if t.is_empty() {
-        return "\"\"".to_owned();
-    }
     if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
-        return t.to_owned();
+        return quote(&t[1..t.len() - 1]);
     }
-    if t.contains('\'') {
-        return t.to_owned();
-    }
-    if t.bytes().all(|b| b == b'0' || b == b'1') {
+    if !t.is_empty() && t.bytes().all(|b| matches!(b, b'0' | b'1' | b'x' | b'z')) {
         return format!("{}'b{t}", t.len());
     }
-    if t.parse::<i64>().is_ok() {
+    if t.parse::<i64>().is_ok() || is_sized_literal(t) {
         return t.to_owned();
     }
-    format!("\"{t}\"")
+    quote(raw)
 }
 
+/// `<size>'<base><digits>`, for example `4'hf` or `8'sd12`.
+fn is_sized_literal(t: &str) -> bool {
+    let Some((size, rest)) = t.split_once('\'') else {
+        return false;
+    };
+    let rest = rest.strip_prefix(['s', 'S']).unwrap_or(rest);
+    let mut chars = rest.chars();
+    let Some(base) = chars.next() else {
+        return false;
+    };
+    let digits = chars.as_str();
+    size.bytes().all(|b| b.is_ascii_digit())
+        && matches!(base.to_ascii_lowercase(), 'b' | 'o' | 'd' | 'h')
+        && !digits.is_empty()
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, 'x' | 'X' | 'z' | 'Z' | '_' | '?'))
+}
+
+/// A Verilog string literal.
+fn quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `sig` as an expression; `net_names` are ready-to-print identifiers.
 fn format_signal(sig: Signal, net_names: &[String]) -> String {
     match sig {
-        Signal::Net(NetId(id)) => format_ident(&net_names[id as usize]),
+        Signal::Net(NetId(id)) => net_names[id as usize].clone(),
         Signal::Const(ConstBit::Zero) => "1'b0".to_owned(),
         Signal::Const(ConstBit::One) => "1'b1".to_owned(),
         Signal::Const(ConstBit::X) => "1'bx".to_owned(),
@@ -798,53 +893,220 @@ fn format_signal(sig: Signal, net_names: &[String]) -> String {
     }
 }
 
+/// Verilog-2001 reserved words (IEEE 1364-2001 Annex B).
+const VERILOG_KEYWORDS: &[&str] = &[
+    "always",
+    "and",
+    "assign",
+    "automatic",
+    "begin",
+    "buf",
+    "bufif0",
+    "bufif1",
+    "case",
+    "casex",
+    "casez",
+    "cell",
+    "cmos",
+    "config",
+    "deassign",
+    "default",
+    "defparam",
+    "design",
+    "disable",
+    "edge",
+    "else",
+    "end",
+    "endcase",
+    "endconfig",
+    "endfunction",
+    "endgenerate",
+    "endmodule",
+    "endprimitive",
+    "endspecify",
+    "endtable",
+    "endtask",
+    "event",
+    "for",
+    "force",
+    "forever",
+    "fork",
+    "function",
+    "generate",
+    "genvar",
+    "highz0",
+    "highz1",
+    "if",
+    "ifnone",
+    "incdir",
+    "include",
+    "initial",
+    "inout",
+    "input",
+    "instance",
+    "integer",
+    "join",
+    "large",
+    "liblist",
+    "library",
+    "localparam",
+    "macromodule",
+    "medium",
+    "module",
+    "nand",
+    "negedge",
+    "nmos",
+    "nor",
+    "noshowcancelled",
+    "not",
+    "notif0",
+    "notif1",
+    "or",
+    "output",
+    "parameter",
+    "pmos",
+    "posedge",
+    "primitive",
+    "pull0",
+    "pull1",
+    "pulldown",
+    "pullup",
+    "pulsestyle_onevent",
+    "pulsestyle_ondetect",
+    "rcmos",
+    "real",
+    "realtime",
+    "reg",
+    "release",
+    "repeat",
+    "rnmos",
+    "rpmos",
+    "rtran",
+    "rtranif0",
+    "rtranif1",
+    "scalared",
+    "showcancelled",
+    "signed",
+    "small",
+    "specify",
+    "specparam",
+    "strong0",
+    "strong1",
+    "supply0",
+    "supply1",
+    "table",
+    "task",
+    "time",
+    "tran",
+    "tranif0",
+    "tranif1",
+    "tri",
+    "tri0",
+    "tri1",
+    "triand",
+    "trior",
+    "trireg",
+    "unsigned",
+    "use",
+    "vectored",
+    "wait",
+    "wand",
+    "weak0",
+    "weak1",
+    "while",
+    "wire",
+    "wor",
+    "xnor",
+    "xor",
+];
+
+/// Whether `s` can be written as it is: a simple identifier that is not a keyword.
 fn is_simple_verilog_ident(s: &str) -> bool {
     let mut bytes = s.bytes();
     let Some(first) = bytes.next() else {
         return false;
     };
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        && !VERILOG_KEYWORDS.contains(&s)
 }
 
-fn sanitize_ident(s: &str) -> String {
-    if is_simple_verilog_ident(s) {
-        return s.to_owned();
+/// The name behind an identifier as Verilog sees it: `\foo ` and `foo` are
+/// the same name. Characters an escaped identifier cannot hold become `_`.
+fn canonical_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() {
+        "_".to_owned()
+    } else {
+        cleaned
     }
-    let mut out = String::with_capacity(s.len() + 1);
-    for (i, ch) in s.chars().enumerate() {
-        let ok = if i == 0 {
-            ch.is_ascii_alphabetic() || ch == '_'
+}
+
+/// `name` as an identifier that keeps the name: plain when possible, escaped
+/// (`\name `) otherwise.
+fn exact_ident(name: &str) -> String {
+    let canonical = canonical_name(name);
+    if is_simple_verilog_ident(&canonical) {
+        canonical
+    } else {
+        format!("\\{canonical} ")
+    }
+}
+
+/// The identifiers of one module, which share a namespace.
+#[derive(Default)]
+struct Names {
+    used: BTreeSet<String>,
+}
+
+impl Names {
+    /// An identifier that keeps `name`; `None` if the name is taken.
+    fn claim_exact(&mut self, name: &str) -> Option<String> {
+        self.used
+            .insert(canonical_name(name))
+            .then(|| exact_ident(name))
+    }
+
+    /// A fresh plain identifier that resembles `name` (or `fallback` when
+    /// the name is empty).
+    fn claim(&mut self, name: &str, fallback: &str) -> String {
+        let base = if name.is_empty() {
+            fallback.to_owned()
         } else {
-            ch.is_ascii_alphanumeric() || ch == '_'
+            plain_ident(name)
         };
-        if ok {
-            out.push(ch);
-        } else {
-            if i == 0 {
-                out.push('_');
-            }
-            out.push('_');
+        let mut candidate = base.clone();
+        let mut suffix = 0usize;
+        while !self.used.insert(candidate.clone()) {
+            suffix += 1;
+            candidate = format!("{base}_{suffix}");
         }
+        candidate
     }
-    if out.is_empty() {
+}
+
+/// `s` turned into a simple identifier: other characters become `_`.
+fn plain_ident(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if !out.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        out.insert(0, '_');
+    }
+    if VERILOG_KEYWORDS.contains(&out.as_str()) {
         out.push('_');
     }
     out
-}
-
-fn format_ident(s: &str) -> String {
-    if is_simple_verilog_ident(s) {
-        s.to_owned()
-    } else {
-        let cleaned: String = s
-            .chars()
-            .map(|c| if c.is_ascii_whitespace() { '_' } else { c })
-            .collect();
-        format!("\\{cleaned} ")
-    }
 }
 
 #[cfg(test)]
@@ -1007,5 +1269,166 @@ mod tests {
         assert_eq!(c4_count, 3);
         let v4 = emit_xilinx_verilog(&x4).unwrap();
         assert!(v4.contains("CARRY4 "));
+    }
+
+    #[test]
+    fn parameters_are_written_as_valid_verilog() {
+        for (raw, expected) in [
+            ("1010", "4'b1010"),
+            ("00xz", "4'b00xz"),
+            ("42", "42"),
+            ("-7", "-7"),
+            ("8'hff", "8'hff"),
+            ("4'sd3", "4'sd3"),
+            ("SINGLE_CY8", "\"SINGLE_CY8\""),
+            ("don't", "\"don't\""),
+            ("say \"hi\" \\ bye", "\"say \\\"hi\\\" \\\\ bye\""),
+            ("\"quoted\"", "\"quoted\""),
+            ("", "\"\""),
+        ] {
+            assert_eq!(format_generic_param(raw), expected, "{raw:?}");
+        }
+        // One-bit flip-flop parameters, however the netlist spells them.
+        let params = |init: &str, inv: &str| {
+            let map = BTreeMap::from([
+                ("INIT".to_owned(), init.to_owned()),
+                ("IS_C_INVERTED".to_owned(), inv.to_owned()),
+            ]);
+            format_cell_params("FDRE", &map)
+        };
+        let one = "00000000000000000000000000000001";
+        assert_eq!(
+            params(one, one).unwrap(),
+            [
+                ("INIT".to_owned(), "1'b1".to_owned()),
+                ("IS_C_INVERTED".to_owned(), "1'b1".to_owned())
+            ]
+        );
+        assert_eq!(params("x", "1'b0").unwrap()[0].1, "1'bx");
+        assert!(params("2", "0").is_err());
+    }
+
+    #[test]
+    fn identifiers_are_unique_and_never_keywords() {
+        let mut nl = Netlist::new("top");
+        // A port named like a keyword, one with a space (which no Verilog
+        // identifier can hold), a net with the name that port ends up with,
+        // and a cell named like that net.
+        let wire = nl.add_net("wire");
+        let spaced = nl.add_net("foo bar");
+        let clash = nl.add_net("foo_bar");
+        add_port(&mut nl, "wire", PortDir::Input, wire);
+        add_port(&mut nl, "foo bar", PortDir::Input, spaced);
+        add_port(&mut nl, "y", PortDir::Output, clash);
+        let lut = nl.add_cell("foo_bar", "LUT2");
+        nl.cells[lut].params.insert("INIT".into(), "0110".into());
+        nl.connect(lut, "I0", PortDir::Input, wire).unwrap();
+        nl.connect(lut, "I1", PortDir::Input, spaced).unwrap();
+        nl.connect(lut, "O", PortDir::Output, clash).unwrap();
+
+        let v = emit_xilinx_verilog(&nl).unwrap();
+        assert!(v.contains("module top (\\wire , foo_bar, y);"), "{v}");
+        assert!(v.contains("input wire \\wire ;"), "{v}");
+        // Every declared name is different, also from the escaped ports.
+        let declared: Vec<&str> = v
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("wire "))
+            .map(|l| l.trim_end_matches(';'))
+            .collect();
+        let unique: BTreeSet<&str> = declared.iter().copied().collect();
+        assert_eq!(unique.len(), declared.len(), "{declared:?}");
+        assert!(
+            !unique.contains("wire") && !unique.contains("foo_bar"),
+            "{declared:?}"
+        );
+        assert!(v.contains("LUT2 #(.INIT(4'h6)) foo_bar_"), "{v}");
+
+        // Two ports that would be the same identifier cannot be written.
+        let mut twice = Netlist::new("top");
+        for name in ["a b", "a_b"] {
+            let net = twice.add_net(name);
+            add_port(&mut twice, name, PortDir::Input, net);
+        }
+        assert!(emit_xilinx_verilog(&twice).is_err());
+    }
+
+    #[test]
+    fn inout_ports_connect_straight_to_the_pad_and_output_pins_get_wires() {
+        let mut generic = Netlist::new("top");
+        let pad = generic.add_net("pad");
+        let oen = generic.add_net("oen");
+        let d = generic.add_net("d");
+        let seen = generic.add_net("seen");
+        add_port(&mut generic, "pad", PortDir::Inout, pad);
+        add_port(&mut generic, "oen", PortDir::Input, oen);
+        add_port(&mut generic, "d", PortDir::Input, d);
+        add_port(&mut generic, "seen", PortDir::Output, seen);
+        let iobuf = generic.add_cell("u_pad", "IOBUF");
+        generic.connect(iobuf, "I", PortDir::Input, d).unwrap();
+        generic.connect(iobuf, "OEN", PortDir::Input, oen).unwrap();
+        generic.connect(iobuf, "O", PortDir::Output, seen).unwrap();
+        generic.connect(iobuf, "IO", PortDir::Inout, pad).unwrap();
+        // A box with an output bus of which only bit 2 is used.
+        let ram = generic.add_cell("u_ram", "RAMB18E1");
+        let q2 = generic.add_net("q2");
+        generic
+            .connect(ram, "DOADO[2]", PortDir::Output, q2)
+            .unwrap();
+        generic
+            .connect_signal(
+                ram,
+                "DOADO[0]",
+                PortDir::Output,
+                Signal::Const(ConstBit::Zero),
+            )
+            .unwrap();
+
+        let v = emit_xilinx_verilog(&lower_generic_to_xilinx(&generic).unwrap()).unwrap();
+        // The UNISIM pin is `T`, and `IO` is the port itself.
+        assert!(v.contains(".T(") && !v.contains(".OEN("), "{v}");
+        assert!(v.contains(".IO(pad)"), "{v}");
+        assert!(!v.contains("assign pad"), "{v}");
+        // No constant on an output pin.
+        let doado = v.lines().find(|l| l.contains(".DOADO(")).unwrap();
+        assert!(!doado.contains("1'b"), "{doado}");
+        assert_eq!(doado.matches("_unused_").count(), 2, "{doado}");
+    }
+
+    #[test]
+    fn add_sub_chains_and_yosys_style_modes_lower_to_carry_cells() {
+        // `ALU_MODE` 2 selects add or subtract with `I3`; Yosys writes modes
+        // as 32-bit binary strings.
+        for (mode, select_lut) in [("2", "LUT3"), ("00000000000000000000000000000001", "LUT2")] {
+            let mut nl = Netlist::new("top");
+            let a = nl.add_net("a");
+            let b = nl.add_net("b");
+            let is_add = nl.add_net("is_add");
+            let sum = nl.add_net("sum");
+            let cout = nl.add_net("cout");
+            for (name, net) in [("a", a), ("b", b), ("is_add", is_add)] {
+                add_port(&mut nl, name, PortDir::Input, net);
+            }
+            add_port(&mut nl, "sum", PortDir::Output, sum);
+            let alu = nl.add_cell("u_alu", "ALU");
+            nl.cells[alu].params.insert("ALU_MODE".into(), mode.into());
+            nl.connect(alu, "I0", PortDir::Input, a).unwrap();
+            nl.connect(alu, "I1", PortDir::Input, b).unwrap();
+            nl.connect(alu, "I3", PortDir::Input, is_add).unwrap();
+            nl.connect_signal(alu, "CIN", PortDir::Input, Signal::Const(ConstBit::Zero))
+                .unwrap();
+            nl.connect(alu, "SUM", PortDir::Output, sum).unwrap();
+            nl.connect(alu, "COUT", PortDir::Output, cout).unwrap();
+
+            let lowered = lower_generic_to_xilinx(&nl).unwrap();
+            let kinds: Vec<&str> = lowered
+                .cells
+                .iter()
+                .map(|c| lowered.interner.resolve(c.kind))
+                .collect();
+            assert!(
+                kinds.contains(&"CARRY8") && kinds.contains(&select_lut),
+                "{mode}: {kinds:?}"
+            );
+        }
     }
 }

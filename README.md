@@ -12,7 +12,7 @@ Siloom is designed for deterministic, parallel, architecture-neutral FPGA place-
 | Lattice iCE40 (HX/LP/UP5K) | `siloom-arch-ice40` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + IceStorm `chipdb-*.txt` (optional `.slmar` cache) + `.pcf` + `.sdc` -> `.asc` (hard primitives: `SB_GB*`, `SB_RAM40_4K*`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_PLL40_*`, `SB_HFOSC`/`LFOSC`) |
 | Gowin (GW1N / GW2A / GW5A) | `siloom-arch-gowin` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + Apycula `.msgpack.xz` / `.gwdb` + `.cst` + `.sdc` -> `gowin_pack` PNR JSON |
 | FPGA Interchange (Xilinx) | `siloom-arch-interchange` | Experimental (library only, synthetic devices; not in the CLI) | Cap'n Proto device resources + `.xdc` -> PhysicalNetlist JSON |
-| Xilinx synthesis handoff | `siloom-arch-interchange` | Experimental (`siloom synth`; netlists are simulated against their RTL but have not been validated with Vivado) | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON -> structural Verilog of UNISIM primitives (`LUT1`..`LUT6`, `FD*E`, `CARRY4`/`CARRY8`) |
+| Xilinx synthesis handoff | `siloom-arch-interchange` | Experimental (`siloom synth`; netlists are simulated against their RTL but have not been validated with Vivado; `--verify-opt` does not support `inout` ports) | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON -> structural Verilog of UNISIM primitives (`LUT1`..`LUT6`, `FD*E`, `CARRY4`/`CARRY8`) |
 
 Long-term goals and the original design rationale are in [docs/vision.md](docs/vision.md).
 

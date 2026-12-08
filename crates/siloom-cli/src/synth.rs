@@ -13,21 +13,21 @@ use siloom_arch_interchange::{
 use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_args};
 use siloom_ir::Netlist;
 use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
+    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass, TechLibrary,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum SynthTarget {
-    /// Xilinx 7-Series / UltraScale+ / Versal UNISIM (`LUT1..6`, `FDRE/SE/CE/PE`).
+    /// Xilinx 7-Series / UltraScale+ UNISIM (`LUT1..6`, `FDRE/SE/CE/PE`).
     #[default]
     Xilinx,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CarryArg {
-    /// UltraScale / UltraScale+ / Versal `CARRY8` chains.
+    /// UltraScale / UltraScale+ `CARRY8` chains.
     #[default]
     Carry8,
     /// 7-Series `CARRY4` chains.
@@ -78,13 +78,29 @@ pub(crate) fn run(args: SynthArgs) -> CliResult<()> {
     let generic = load_generic(&args)?;
 
     let SynthTarget::Xilinx = args.target;
+    let has_alu = generic
+        .cells
+        .iter()
+        .any(|c| generic.interner.resolve(c.kind) == "ALU");
     let carry = match args.carry {
         CarryArg::Carry4 => XilinxCarryKind::Carry4,
-        // Without carry chains the frontend emits no `ALU` cells to lower.
-        CarryArg::Carry8 | CarryArg::None => XilinxCarryKind::Carry8,
+        CarryArg::Carry8 => XilinxCarryKind::Carry8,
+        // The frontend emits no carry cells then, but a netlist read with
+        // `--json` may already contain them.
+        CarryArg::None if has_alu => {
+            return Err("--carry none: the netlist already contains ALU carry cells".into());
+        }
+        CarryArg::None => XilinxCarryKind::Carry8,
     };
-    let lib = xilinx_tech_library();
+    let mut lib = xilinx_tech_library();
+    // Modules kept with `--blackbox` are opaque boxes for the mapper and the
+    // oracle, like the hard blocks of the library. The library wants
+    // `'static` names; this runs once per process.
+    for name in &args.blackbox {
+        lib.boxes.push(Box::leak(name.clone().into_boxed_str()));
+    }
     let mut nl = lower_generic_to_xilinx_with_carry(&generic, carry)?;
+    require_xilinx_cells(&nl, &lib)?;
 
     if args.opt || args.verify_opt {
         let reference = args.verify_opt.then(|| nl.clone());
@@ -128,9 +144,48 @@ pub(crate) fn run(args: SynthArgs) -> CliResult<()> {
     Ok(())
 }
 
+/// Fail if the lowered netlist still holds a cell that is not a primitive of
+/// `lib` or a kept black box: the lowering passes unknown cells through, and
+/// Vivado would only reject them much later.
+fn require_xilinx_cells(nl: &Netlist, lib: &TechLibrary) -> CliResult<()> {
+    let mut unknown: BTreeMap<&str, usize> = BTreeMap::new();
+    for cell in &nl.cells {
+        let kind = nl.interner.resolve(cell.kind);
+        let known = lib.is_lut_kind(kind)
+            || lib.match_flop_clk(kind).is_some()
+            || lib.match_comb_cell(kind).is_some()
+            || lib.is_box_kind(kind);
+        if !known {
+            *unknown.entry(kind).or_default() += 1;
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = unknown
+        .iter()
+        .map(|(kind, count)| format!("{kind} ({count})"))
+        .collect();
+    Err(format!(
+        "the design contains cells that are not Xilinx primitives: {}. Keep a module of the \
+         design with --blackbox, or synthesize the netlist to generic cells first",
+        list.join(", ")
+    )
+    .into())
+}
+
 /// The design as generic cells (see `siloom_synth::generic`).
 fn load_generic(args: &SynthArgs) -> CliResult<Netlist> {
     if let Some(path) = &args.source.json {
+        let sv_only = [
+            ("-D", !args.defines.is_empty()),
+            ("-I", !args.include_dirs.is_empty()),
+            ("--blackbox", !args.blackbox.is_empty()),
+            ("--undriven-zero", args.undriven_zero),
+        ];
+        if let Some((flag, _)) = sv_only.iter().find(|(_, given)| *given) {
+            return Err(format!("{flag} only applies to SystemVerilog sources, not --json").into());
+        }
         let json = std::fs::read_to_string(path)?;
         return Ok(Netlist::from_yosys_json(&json, args.source.top.as_deref())?);
     }
