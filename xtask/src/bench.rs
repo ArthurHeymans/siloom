@@ -680,7 +680,8 @@ fn ice40_dff_count(nl: &Netlist) -> usize {
 
 /// `(target, design)` of the real-device suite that Yosys synthesizes during
 /// the run.
-const EXTERNALLY_SYNTHESIZED: &[(&str, &str)] = &[("ice40", "picorv32_attosoc")];
+const EXTERNALLY_SYNTHESIZED: &[(&str, &str)] =
+    &[("ice40", "picorv32_attosoc"), ("gowin", "picorv32_attosoc")];
 
 /// Run the real-device suite and compare its QoR with the baseline file, or
 /// rewrite those rows when `update_baseline`.
@@ -1036,32 +1037,51 @@ pub fn run_real_bench(
         let view: &dyn DeviceView = &device;
         let fe_opts = gowin_frontend_options(Some(view));
 
-        let cases: [(&str, PathBuf, PathBuf, Option<PathBuf>); 2] = [
+        let mut cases: Vec<(&str, GowinDesign, PathBuf, Option<PathBuf>)> = vec![
             (
                 "inv_and",
-                root.join("benchmarks/gowin_smoke/inv_and.v"),
+                GowinDesign::Sv(root.join("benchmarks/gowin_smoke/inv_and.v")),
                 root.join("benchmarks/gowin_smoke/tangnano9k.cst"),
                 None,
             ),
             (
                 "tangnano9k_selftest",
-                root.join("benchmarks/hw_selftest/tangnano9k_selftest.sv"),
+                GowinDesign::Sv(root.join("benchmarks/hw_selftest/tangnano9k_selftest.sv")),
                 root.join("benchmarks/hw_selftest/tangnano9k_selftest.cst"),
                 Some(root.join("benchmarks/hw_selftest/tangnano9k_selftest.sdc")),
             ),
         ];
+        // PicoRV32 attosoc (about 2,400 cells with block RAM), synthesized by
+        // Yosys, when the sources and Yosys are there.
+        if let Some(att_dir) = find_attosoc_dir()
+            && tool_in_path("yosys")
+        {
+            cases.push((
+                "picorv32_attosoc",
+                GowinDesign::Yosys(Box::new(synth_gowin_attosoc(&att_dir, &tmp_dir)?)),
+                root.join("benchmarks/gowin_attosoc/tangnano9k.cst"),
+                Some(root.join("benchmarks/gowin_attosoc/attosoc.sdc")),
+            ));
+        }
 
-        for (name, sv_path, cst_path, sdc_path) in cases {
+        for (name, design, cst_path, sdc_path) in cases {
             let t_all = Instant::now();
             let t_fe = Instant::now();
-            let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
-            let mut nl = OptFlags {
-                enabled: true,
-                verify: false,
-                phys_remap: false,
-            }
-            .optimize(raw_nl, &lib)?
-            .netlist;
+            let (mut nl, sv_path) = match design {
+                GowinDesign::Sv(sv_path) => {
+                    let raw_nl =
+                        elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
+                    let nl = OptFlags {
+                        enabled: true,
+                        verify: false,
+                        phys_remap: false,
+                    }
+                    .optimize(raw_nl, &lib)?
+                    .netlist;
+                    (nl, Some(sv_path))
+                }
+                GowinDesign::Yosys(nl) => (*nl, None),
+            };
             promote_global_clocks(&device, &mut nl)?;
             let frontend_opt_ms = t_fe.elapsed().as_millis();
 
@@ -1104,10 +1124,11 @@ pub fn run_real_bench(
                 + outcome.timings.refine_ms
                 + emit_ms;
             let total_ms = db_ms + t_all.elapsed().as_millis();
-            let npnr = if compare_nextpnr && name == "tangnano9k_selftest" {
-                run_nextpnr_himbaechel_gowin_cmp(&sv_path, &cst_path, sdc_path.as_deref())
-            } else {
-                None
+            let npnr = match &sv_path {
+                Some(sv_path) if compare_nextpnr && name == "tangnano9k_selftest" => {
+                    run_nextpnr_himbaechel_gowin_cmp(sv_path, &cst_path, sdc_path.as_deref())
+                }
+                _ => None,
             };
 
             rows.push(RealBenchRow {
@@ -1179,6 +1200,45 @@ pub fn run_real_bench(
             update_command: "cargo xtask bench --real --update-baseline",
         },
     )
+}
+
+/// A Gowin benchmark design: SystemVerilog for siloom's own frontend, or a
+/// netlist that Yosys synthesized.
+enum GowinDesign {
+    Sv(PathBuf),
+    Yosys(Box<Netlist>),
+}
+
+/// The PicoRV32 attosoc in `att_dir` as a Yosys `synth_gowin` netlist.
+fn synth_gowin_attosoc(
+    att_dir: &Path,
+    tmp_dir: &Path,
+) -> Result<Netlist, Box<dyn std::error::Error>> {
+    let work = tmp_dir.join("attosoc_gowin");
+    fs::create_dir_all(&work)?;
+    // The ROM is initialized from `firmware.hex` in the working directory.
+    fs::copy(att_dir.join("firmware.hex"), work.join("firmware.hex"))?;
+    let yosys = Command::new("yosys")
+        .current_dir(&work)
+        .args([
+            "-q",
+            "-p",
+            "synth_gowin -json attosoc.json -top attosoc",
+            &att_dir.join("attosoc.v").to_string_lossy(),
+            &att_dir.join("picorv32.v").to_string_lossy(),
+        ])
+        .output()?;
+    if !yosys.status.success() {
+        return Err(format!(
+            "yosys failed to synthesize the PicoRV32 attosoc for Gowin: {}",
+            String::from_utf8_lossy(&yosys.stderr)
+        )
+        .into());
+    }
+    Ok(Netlist::from_yosys_json(
+        &fs::read_to_string(work.join("attosoc.json"))?,
+        None,
+    )?)
 }
 
 /// Fail the real-device bench if refinement caught (and discarded) a router,

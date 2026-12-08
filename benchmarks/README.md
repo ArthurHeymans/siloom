@@ -14,6 +14,7 @@ are git-ignored; the fixtures marked *checked in* below are the exceptions.
 | `ice40_smoke/mch2022.pcf` | MCH2022 badge pins for `inv_and` | preflight tests, real-device e2e |
 | `ice40_smoke/counter12.{v,pcf,sdc}` | 12-bit counter on the MCH2022 badge | real-device e2e, `xtask bench --real` |
 | `gowin_smoke/inv_and.v`, `tangnano9k.cst` | `inv_and` on the Tang Nano 9K | preflight tests, real-device e2e, `xtask bench --real` |
+| `gowin_attosoc/tangnano9k.cst`, `attosoc.sdc` | pins and clock for the PicoRV32 attosoc (fetched from nextpnr, synthesized by Yosys) on the Tang Nano 9K | `xtask bench --real` |
 | `hw_selftest/` | Tang Nano 9K UART + BSRAM hardware self-test ([README](hw_selftest/README.md)) | `arch_conformance`, real-device e2e, `xtask hw-selftest` |
 
 ## QoR baseline

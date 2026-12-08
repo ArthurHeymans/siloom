@@ -1,0 +1,15 @@
+// PicoRV32 attosoc (nextpnr `ice40/smoketest/attosoc`) on the Tang Nano 9K
+// (GW1NR-LV9QN88PC6/I5): 27 MHz oscillator, the six on-board LEDs and two
+// header pins for the remaining LED bits.
+
+IO_LOC "clk" 52;
+IO_PORT "clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+
+IO_LOC "led[0]" 10;
+IO_LOC "led[1]" 11;
+IO_LOC "led[2]" 13;
+IO_LOC "led[3]" 14;
+IO_LOC "led[4]" 15;
+IO_LOC "led[5]" 16;
+IO_LOC "led[6]" 25;
+IO_LOC "led[7]" 26;
