@@ -541,8 +541,7 @@ impl<'a> Blaster<'a> {
         self.nl.cells[cid]
             .params
             .insert(spec.init_param.to_owned(), init);
-        const LUT_PORTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
-        for (i, &port) in LUT_PORTS.iter().enumerate().take(arity) {
+        for (i, &port) in siloom_synth::LUT_INPUTS.iter().enumerate().take(arity) {
             let sig = if i < k {
                 inputs[i]
             } else {

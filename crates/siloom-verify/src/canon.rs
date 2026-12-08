@@ -79,6 +79,20 @@ pub fn canonical_library() -> TechLibrary {
                 init_param: "INIT",
                 family: "canon",
             },
+            LutSpec {
+                kind: "LUT5",
+                arity: 5,
+                output_port: "F",
+                init_param: "INIT",
+                family: "canon",
+            },
+            LutSpec {
+                kind: "LUT6",
+                arity: 6,
+                output_port: "F",
+                init_param: "INIT",
+                family: "canon",
+            },
         ],
         flops: vec![FlopSchema {
             kind_prefix: CANON_DFF_KIND,
@@ -374,4 +388,48 @@ pub fn lut_depends_on(table: u64, arity: usize, input_idx: usize) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult};
+
+    /// A canonical netlist `y = table(x0..x{n-1})`.
+    fn single_lut(n: usize, table: u64) -> Result<Netlist, VerifyError> {
+        let mut b = CanonicalBuilder::new("top");
+        let inputs: Vec<Signal> = (0..n)
+            .map(|i| Signal::Net(b.add_net(format!("x{i}"))))
+            .collect();
+        b.add_top_port("x", PortDir::Input, inputs.clone());
+        let y = b.add_lut("wide", &inputs, table)?;
+        b.add_top_port("y", PortDir::Output, vec![Signal::Net(y)]);
+        Ok(b.into_netlist())
+    }
+
+    #[test]
+    fn canonical_luts_of_up_to_six_inputs_are_checked_by_the_oracle() {
+        let oracle = ConeEquivOracle::default().with_library(canonical_library());
+        for n in 1..=6 {
+            let table = 0x6996_9669_9669_6996 & siloom_ir::param::lut_mask(n);
+            let nl = single_lut(n, table).unwrap();
+            assert_eq!(
+                oracle.check_combinational(&nl, &nl),
+                EquivalenceResult::Verified,
+                "{n} inputs"
+            );
+            // The highest row is compared too.
+            let flipped = single_lut(n, table ^ (1 << ((1 << n) - 1))).unwrap();
+            assert!(
+                matches!(
+                    oracle.check_combinational(&nl, &flipped),
+                    EquivalenceResult::Counterexample(_)
+                ),
+                "{n} inputs"
+            );
+        }
+        assert!(single_lut(7, 0).is_err());
+        assert!(lut_depends_on(0xffff_ffff_0000_0000, 6, 5));
+        assert!(!lut_depends_on(0xffff_ffff_0000_0000, 6, 4));
+    }
 }

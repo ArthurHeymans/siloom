@@ -303,6 +303,11 @@ pub fn emit_gowin_lut(
     inputs_opt: [Option<Signal>; 4],
     out_net: NetId,
 ) -> Result<(), VerifyError> {
+    if !(1..=inputs_opt.len()).contains(&arity) {
+        return Err(VerifyError::Decode(format!(
+            "LUT `{cell_name}` has unsupported arity {arity}"
+        )));
+    }
     let table = if strict_binary_init {
         parse_exact_lut_init(raw_init, arity)
     } else {

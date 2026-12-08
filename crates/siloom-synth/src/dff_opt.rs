@@ -11,6 +11,7 @@
 //!    cap so deliberate fanout replication is preserved.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use siloom_ir::param::widen_lut_table;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
 use crate::TechLibrary;
@@ -512,12 +513,7 @@ pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         };
 
         // Expand truth table if `new_spec.arity > cur_inputs.len()`.
-        let mut expanded_tt = cur_tt & truth_mask16(cur_inputs.len());
-        let mut k = cur_inputs.len();
-        while k < new_spec.arity {
-            expanded_tt |= expanded_tt << (1 << k);
-            k += 1;
-        }
+        let expanded_tt = widen_lut_table(u64::from(cur_tt), cur_inputs.len(), new_spec.arity);
         let width = 1usize << new_spec.arity;
 
         // Detach old input nets from `drv_cell`.

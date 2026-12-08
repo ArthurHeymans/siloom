@@ -127,6 +127,22 @@ pub fn parse_exact_lut_init(raw: &str, arity: usize) -> Option<u64> {
     parse_bin(s, 64)
 }
 
+/// Truth table of an `arity`-input LUT that computes the `inputs`-input
+/// function `table` of its first `inputs` pins and ignores the others.
+///
+/// # Panics
+/// If `inputs > arity` or `arity > MAX_LUT_ARITY`.
+pub fn widen_lut_table(table: u64, inputs: usize, arity: usize) -> u64 {
+    assert!(
+        inputs <= arity && arity <= MAX_LUT_ARITY,
+        "cannot widen a {inputs}-input table to {arity} inputs"
+    );
+    let rows = 1usize << inputs;
+    (0..1usize << arity).fold(0, |wide, row| {
+        wide | (((table >> (row & (rows - 1))) & 1) << row)
+    })
+}
+
 /// Format a truth table as an exact-width binary `INIT` string (rightmost
 /// character is `INIT[0]`).
 ///
@@ -233,7 +249,27 @@ mod tests {
             parse_exact_lut_init(&format_lut_init(0xdead_beef_cafe_babe, 6), 6),
             Some(0xdead_beef_cafe_babe)
         );
+        assert_eq!(parse_lut_init("0x100000000", 5), None);
+        assert_eq!(parse_lut_init("0x10000000000000000", 6), None);
         assert_eq!(parse_lut_init("128'h1", 7), None);
         assert_eq!(parse_exact_lut_init(&"1".repeat(128), 7), None);
+    }
+
+    #[test]
+    fn lut_masks_and_widened_tables() {
+        assert_eq!(lut_mask(0), 1);
+        assert_eq!(lut_mask(4), 0xffff);
+        assert_eq!(lut_mask(5), 0xffff_ffff);
+        assert_eq!(lut_mask(6), u64::MAX);
+        // XOR of the first two pins, on two, four and six pins.
+        assert_eq!(widen_lut_table(0b0110, 2, 2), 0b0110);
+        assert_eq!(widen_lut_table(0b0110, 2, 4), 0x6666);
+        assert_eq!(widen_lut_table(0b0110, 2, 6), 0x6666_6666_6666_6666);
+        // A constant, and a full-width table.
+        assert_eq!(widen_lut_table(1, 0, 6), u64::MAX);
+        assert_eq!(
+            widen_lut_table(0xdead_beef_cafe_babe, 6, 6),
+            0xdead_beef_cafe_babe
+        );
     }
 }

@@ -10,10 +10,11 @@
 use std::collections::VecDeque;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use siloom_ir::param::widen_lut_table;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
 use crate::TechLibrary;
-use crate::cone::{INPUTS, parse_lut4, truth_mask16};
+use crate::cone::{INPUTS, parse_lut, parse_lut4};
 use crate::mapper::is_keep_attr;
 
 const MAX_COMPOSE_VARS: usize = 6;
@@ -118,12 +119,7 @@ fn rewrite_lut_cell(
         return false;
     };
 
-    let mut expanded_tt = table & truth_mask16(inputs.len());
-    let mut k = inputs.len();
-    while k < spec.arity {
-        expanded_tt |= expanded_tt << (1 << k);
-        k += 1;
-    }
+    let expanded_tt = widen_lut_table(u64::from(table), inputs.len(), spec.arity);
     let width = 1usize << spec.arity;
 
     // Detach old inputs.
@@ -1627,8 +1623,9 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                         break;
                     }
                     if let Some(drv) = nl.nets[cur].driver.as_ref()
-                        && let Ok(Some((_, g))) = parse_lut4(nl, &nl.cells[drv.cell], lib)
+                        && let Ok(Some((_, g))) = parse_lut(nl, &nl.cells[drv.cell], lib)
                     {
+                        // Only the connectivity matters here, so follow wider LUTs too.
                         for &inp in &g.inputs {
                             if let Signal::Net(in_n) = inp {
                                 stack.push(in_n);
@@ -1950,6 +1947,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cone::truth_mask16;
     use siloom_ir::TopPort;
 
     #[test]
