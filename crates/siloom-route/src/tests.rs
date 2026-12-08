@@ -1331,3 +1331,282 @@ fn deterministic_fuzz_random_netlists_route_legal_and_1t_4t_bit_exact() {
         );
     }
 }
+
+/// Wrapper around [`ChipDb`] that exposes opaque wire-tile classes derived from
+/// each wire's tile-local name suffix (with an optional sparse ID multiplier to
+/// exercise dense remapping).
+struct ClassedDb {
+    inner: ChipDb,
+    classes: Vec<u32>,
+}
+
+impl ClassedDb {
+    fn from_mock_grid(w: u16, h: u16, sparse: bool) -> Self {
+        let inner = ChipDb::mock_grid(w, h);
+        let mut sym = BTreeMap::<&str, u32>::new();
+        let classes = inner
+            .wires
+            .iter()
+            .map(|wi| {
+                let local = wi.name.split_once('_').map_or(wi.name.as_str(), |(_, l)| l);
+                let next = sym.len() as u32;
+                let id = *sym.entry(local).or_insert(next);
+                if sparse && id == 0 {
+                    u32::MAX
+                } else if sparse {
+                    id.saturating_mul(100_003)
+                } else {
+                    id
+                }
+            })
+            .collect();
+        Self { inner, classes }
+    }
+}
+
+impl DeviceView for ClassedDb {
+    fn meta(&self) -> &siloom_physdb::DeviceMeta {
+        self.inner.meta()
+    }
+    fn num_bels(&self) -> usize {
+        self.inner.num_bels()
+    }
+    fn num_wires(&self) -> usize {
+        self.inner.num_wires()
+    }
+    fn num_pips(&self) -> usize {
+        self.inner.num_pips()
+    }
+    fn bel_coord(&self, bel: BelId) -> Option<TileCoord> {
+        self.inner.bel_coord(bel)
+    }
+    fn bel_kind(&self, bel: BelId) -> Option<&str> {
+        self.inner.bel_kind(bel)
+    }
+    fn bel_z(&self, bel: BelId) -> Option<u16> {
+        self.inner.bel_z(bel)
+    }
+    fn bel_pin_wire(&self, bel: BelId, pin: &str) -> Option<WireId> {
+        self.inner.bel_pin_wire(bel, pin)
+    }
+    fn bel_pins(&self, bel: BelId) -> Vec<(&str, WireId)> {
+        self.inner.bel_pins(bel)
+    }
+    fn wire_coord(&self, wire: WireId) -> Option<TileCoord> {
+        self.inner.wire_coord(wire)
+    }
+    fn wire_downhill_pips(&self, wire: WireId) -> Option<&[PipId]> {
+        self.inner.wire_downhill_pips(wire)
+    }
+    fn pip_src(&self, pip: PipId) -> Option<WireId> {
+        self.inner.pip_src(pip)
+    }
+    fn pip_dst(&self, pip: PipId) -> Option<WireId> {
+        self.inner.pip_dst(pip)
+    }
+    fn pip_delay(&self, pip: PipId) -> Option<siloom_physdb::DelayPair> {
+        self.inner.pip_delay(pip)
+    }
+    fn pip_is_clock(&self, pip: PipId) -> bool {
+        self.inner.pip_is_clock(pip)
+    }
+    fn wire_tile_classes(&self) -> Option<Vec<u32>> {
+        Some(self.classes.clone())
+    }
+}
+
+#[test]
+fn tile_lookahead_sparse_ids_empty_targets_and_reuse() {
+    let db = ClassedDb::from_mock_grid(8, 8, true);
+    let arch = MockArch;
+    let prepared = PreparedGraph::new(&db);
+    let graph = prepared.as_fast();
+    let uphill = UphillGraph::build(&graph);
+    let mut state = RouteState::new(graph.wire_coords.len(), FABRIC_PIP_MAX_SPAN);
+    state.init_static_meta(&graph, &uphill);
+
+    let mut la = tile_la::TileLookahead::new(&graph, &state.wires, &db.classes)
+        .expect("sparse classes including u32::MAX must build cleanly");
+    assert_eq!(la.delay_ps(&[], WireId(0), TileCoord { x: 0, y: 0 }), None);
+
+    let lut = |x: u16, y: u16| {
+        db.inner
+            .bels
+            .iter()
+            .find(|b| b.kind == "LUT4" && b.coord == TileCoord { x, y } && b.z == 0)
+            .unwrap()
+            .id
+    };
+    let pin_i0 = db.bel_pin_wire(lut(4, 4), "I0").unwrap();
+    let pin_i1 = db.bel_pin_wire(lut(4, 4), "I1").unwrap();
+    la.ensure_targets(&uphill, &state.wires, &[pin_i0], FABRIC_PIP_MAX_SPAN, None);
+    assert!(la.target(pin_i0, TileCoord { x: 4, y: 4 }, 0).is_some());
+    assert!(la.target(pin_i1, TileCoord { x: 4, y: 4 }, 0).is_none());
+    // Extending for a second sink class preserves the first and adds the second.
+    la.ensure_targets(&uphill, &state.wires, &[pin_i1], FABRIC_PIP_MAX_SPAN, None);
+    assert!(la.target(pin_i0, TileCoord { x: 4, y: 4 }, 0).is_some());
+    assert!(la.target(pin_i1, TileCoord { x: 4, y: 4 }, 0).is_some());
+
+    // Reusing one RouterCtx across two designs with different sink pins succeeds legally.
+    let mut ctx = RouterCtx::new(&db, &arch, 2);
+    for pin in ["I0", "I1"] {
+        let mut nl = Netlist::new("reuse");
+        let a = nl.add_cell("a", "LUT4");
+        let b = nl.add_cell("b", "LUT4");
+        let n = nl.add_net("n");
+        nl.connect(a, "F", PortDir::Output, n).unwrap();
+        nl.connect(b, pin, PortDir::Input, n).unwrap();
+        let packed = PackedDesign::from_netlist(nl);
+        let mut pr = PlacedRouted::default();
+        pr.cell_to_bel.insert(a, lut(1, 1));
+        pr.cell_to_bel.insert(b, lut(6, 6));
+        ctx.route(
+            RouteTarget::new(&db, &arch, &packed),
+            &mut pr,
+            Criticality::NONE,
+            RouteOptions::new(32).parallel(true),
+        )
+        .unwrap();
+        archcheck(&db, &arch, &packed, &pr).unwrap();
+    }
+}
+
+#[test]
+fn tile_lookahead_and_partial_ripup_bit_exact_1t_vs_4t() {
+    let db = ClassedDb::from_mock_grid(8, 8, false);
+    let arch = MockArch;
+    let lut = |x: u16, y: u16, z: u16| {
+        db.inner
+            .bels
+            .iter()
+            .find(|b| b.kind == "LUT4" && b.coord == TileCoord { x, y } && b.z == z)
+            .unwrap()
+            .id
+    };
+
+    let mut nl = Netlist::new("classed_par");
+    let mut pr_base = PlacedRouted::default();
+    let mut cells = Vec::new();
+    for y in 1..=6u16 {
+        for x in 1..=4u16 {
+            let c = nl.add_cell(format!("c_{x}_{y}"), "LUT4");
+            pr_base.cell_to_bel.insert(c, lut(x, y, 0));
+            cells.push(c);
+        }
+    }
+    // Multi-sink fanout nets across quadrants so both tile_la and compute_keep run.
+    for i in 0..8 {
+        let n = nl.add_net(format!("m_{i}"));
+        nl.connect(cells[i], "F", PortDir::Output, n).unwrap();
+        for s in 0..3 {
+            let dst = cells[(i * 3 + s + 8) % cells.len()];
+            if dst != cells[i] {
+                let _ = nl.connect(dst, &format!("I{}", s % 4), PortDir::Input, n);
+            }
+        }
+    }
+    let packed = PackedDesign::from_netlist(nl);
+    let mut pr_1t = pr_base.clone();
+    let mut pr_4t = pr_base;
+    RouterCtx::new(&db, &arch, 1)
+        .route(
+            RouteTarget::new(&db, &arch, &packed),
+            &mut pr_1t,
+            Criticality::NONE,
+            RouteOptions::new(64).parallel(true),
+        )
+        .unwrap();
+    RouterCtx::new(&db, &arch, 4)
+        .route(
+            RouteTarget::new(&db, &arch, &packed),
+            &mut pr_4t,
+            Criticality::NONE,
+            RouteOptions::new(64).parallel(true),
+        )
+        .unwrap();
+    archcheck(&db, &arch, &packed, &pr_1t).unwrap();
+    assert_eq!(pr_1t.net_pips, pr_4t.net_pips);
+}
+
+#[test]
+fn compute_keep_preserves_clean_branch_and_rejects_contested_driver() {
+    use siloom_physdb::{DelayPair, DeviceMeta, PipInfo, WireInfo};
+
+    // Tiny 3-wire Y-tree: drv(0) -> clean_sink(1) via pip 0, drv(0) -> dirty_sink(2) via pip 1.
+    let db = ChipDb {
+        meta: DeviceMeta {
+            family: "keep".into(),
+            part: "KEEP".into(),
+            package: "V".into(),
+            speed_grade: "1".into(),
+            source_version: "test".into(),
+            width: 2,
+            height: 2,
+        },
+        bels: Vec::new(),
+        wires: vec![
+            WireInfo {
+                id: WireId(0),
+                name: "drv".into(),
+                coord: TileCoord { x: 0, y: 0 },
+                uphill: vec![],
+                downhill: vec![PipId(0), PipId(1)],
+            },
+            WireInfo {
+                id: WireId(1),
+                name: "s1".into(),
+                coord: TileCoord { x: 1, y: 0 },
+                uphill: vec![PipId(0)],
+                downhill: vec![],
+            },
+            WireInfo {
+                id: WireId(2),
+                name: "s2".into(),
+                coord: TileCoord { x: 0, y: 1 },
+                uphill: vec![PipId(1)],
+                downhill: vec![],
+            },
+        ],
+        pips: vec![
+            PipInfo {
+                id: PipId(0),
+                src: WireId(0),
+                dst: WireId(1),
+                delay: DelayPair::uniform(120),
+                is_clock: false,
+            },
+            PipInfo {
+                id: PipId(1),
+                src: WireId(0),
+                dst: WireId(2),
+                delay: DelayPair::uniform(150),
+                is_clock: false,
+            },
+        ],
+    };
+    let prepared = PreparedGraph::new(&db);
+    let graph = prepared.as_fast();
+    let mut state = RouteState::new(3, FABRIC_PIP_MAX_SPAN);
+    let spec = NetSpec {
+        id: NetId(0),
+        drv: WireId(0),
+        sinks: vec![WireId(1), WireId(2)],
+        sink_crit: vec![0, 0],
+        edge_crit: vec![0, 0],
+        alt_targets: vec![vec![], vec![]],
+        crit: 0,
+        is_clock: false,
+        bbox: (0, 1, 0, 1),
+    };
+    state.commit(&graph, &spec, vec![PipId(0), PipId(1)]);
+
+    // Mark sink 2 contested: only branch 0->1 should be kept.
+    state.wires[2].present_use = 2;
+    let keep = compute_keep(&graph, &state, &spec).expect("clean branch should be kept");
+    assert_eq!(keep.pips, vec![PipId(0)]);
+    assert_eq!(keep.wires, vec![(WireId(1), 120)]);
+
+    // Mark the driver contested: partial keep must fall back to full reroute.
+    state.wires[0].present_use = 2;
+    assert!(compute_keep(&graph, &state, &spec).is_none());
+}
