@@ -10,7 +10,7 @@
 //!   determinism (1T vs 4T), and incremental-STA oracle suite.
 //! - `cargo xtask bench --real [--compare-nextpnr]`: QoR and stage timing on real iCE40/Gowin
 //!   device databases (see `benchmarks/README.md`).
-//! - `cargo xtask bench [--fast | --real] --update-baseline`: record the measured QoR in
+//! - `cargo xtask bench [--real] --update-baseline`: record the measured QoR in
 //!   `benchmarks/qor_baseline.json` instead of comparing against it.
 //! - `cargo xtask hw-selftest`: Tang Nano 9K self-test host verifier (`--dry-run` or `--port`).
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -416,6 +416,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         std::process::exit(2);
                     }
                 }
+            }
+            if update_baseline && fast {
+                eprintln!(
+                    "`--update-baseline` needs the whole synthetic suite; run it without `--fast`"
+                );
+                std::process::exit(2);
             }
             let root = workspace_root();
             if real {

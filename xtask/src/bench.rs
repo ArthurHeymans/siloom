@@ -29,7 +29,9 @@ use siloom_physdb::{ChipDb, DeviceView, MockArch, PlacedRouted, archcheck};
 use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
-use siloom_testkit::devices::{find_apycula_db, find_attosoc_dir, find_ice40_chipdb, tool_in_path};
+use siloom_testkit::devices::{
+    find_apycula_db, find_attosoc_dir, find_ice40_chipdb, require_real_db, tool_in_path,
+};
 use siloom_testkit::netlist::count_cells;
 use siloom_verify::{Ice40BitDb, verify_ice40_asc};
 use std::fs;
@@ -452,8 +454,13 @@ pub fn run_synthetic_bench(
     qor::gate(
         root,
         &measured,
-        update_baseline,
-        "cargo xtask bench --update-baseline",
+        &qor::Gate {
+            suite: "synthetic",
+            update: update_baseline,
+            // The fast subset leaves the larger designs unmeasured.
+            complete: !fast,
+            update_command: "cargo xtask bench --update-baseline",
+        },
     )
 }
 
@@ -671,8 +678,9 @@ fn ice40_dff_count(nl: &Netlist) -> usize {
         .count()
 }
 
-/// Designs of the real-device suite that Yosys synthesizes during the run.
-const EXTERNALLY_SYNTHESIZED: &[&str] = &["picorv32_attosoc"];
+/// `(target, design)` of the real-device suite that Yosys synthesizes during
+/// the run.
+const EXTERNALLY_SYNTHESIZED: &[(&str, &str)] = &[("ice40", "picorv32_attosoc")];
 
 /// Run the real-device suite and compare its QoR with the baseline file, or
 /// rewrite those rows when `update_baseline`.
@@ -919,7 +927,10 @@ pub fn run_real_bench(
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
-        if yosys_ok {
+        if !yosys_ok {
+            return Err("yosys failed to synthesize the PicoRV32 attosoc".into());
+        }
+        {
             let t_db = Instant::now();
             let chipdb_txt = fs::read_to_string(&chipdb_8k)?;
             let device = Ice40Device::from_icestorm_chipdb_with_speed(
@@ -1154,13 +1165,19 @@ pub fn run_real_bench(
     }
     let measured: Vec<QorRow> = rows
         .iter()
-        .map(|r| r.qor(EXTERNALLY_SYNTHESIZED.contains(&r.design.as_str())))
+        .map(|r| r.qor(EXTERNALLY_SYNTHESIZED.contains(&(r.target, r.design.as_str()))))
         .collect();
     qor::gate(
         root,
         &measured,
-        update_baseline,
-        "cargo xtask bench --real --update-baseline",
+        &qor::Gate {
+            suite: "real",
+            update: update_baseline,
+            // Designs are skipped when a database or tool is missing, unless
+            // the environment says they must all be there (as in CI).
+            complete: require_real_db(),
+            update_command: "cargo xtask bench --real --update-baseline",
+        },
     )
 }
 

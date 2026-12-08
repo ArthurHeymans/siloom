@@ -102,7 +102,7 @@ cargo xtask check-workspace          # Verify manifest inheritance, crate layeri
 cargo xtask bench                    # Synthetic stress QoR, archcheck, 1T vs 4T determinism, and incremental-STA oracle
 cargo xtask bench --fast             # Fast synthetic subset (used by CI)
 cargo xtask bench --real             # Real iCE40 UP5K + Gowin GW1N-9C QoR & stage-timing suite (add --compare-nextpnr)
-cargo xtask bench --real --update-baseline   # Record intended QoR changes in benchmarks/qor_baseline.json (also without --real)
+cargo xtask bench --real --update-baseline   # Record intended QoR changes in benchmarks/qor_baseline.json (without --real: the synthetic suite)
 cargo bench --workspace              # Hot-loop microbenchmarks (router A*, placer, incremental STA, AIG mapper)
 
 # Real-device end-to-end tests (skip without device databases; CI requires them)
@@ -111,7 +111,7 @@ nix-shell --run 'SILOOM_REQUIRE_REAL_DB=1 cargo test --release -p siloom-cli --t
 
 ### QoR Baseline
 
-`cargo xtask bench` (with and without `--real`) compares cells, LUTs, flip-flops, nets, wirelength, routing PIPs, slack and Fmax of every benchmark design with [benchmarks/qor_baseline.json](benchmarks/qor_baseline.json) and fails on a difference, in either direction. A change that moves QoR updates the file with `--update-baseline`, so the effect is visible in review. Designs that Yosys synthesizes during the run (`external_synthesis`) depend on the Yosys version and only have to stay within a tolerance.
+`cargo xtask bench` (with and without `--real`) compares the size, wirelength, routing PIPs, slack and Fmax of every benchmark design with [benchmarks/qor_baseline.json](benchmarks/qor_baseline.json) and fails on a difference, in either direction. A change that moves QoR updates the file with `--update-baseline`, so the effect is visible in review. A design that Yosys synthesizes during the run (`external_synthesis`) depends on the Yosys version: it may improve freely, fails only when Fmax, size or routing get worse than a tolerance, and is not rewritten by `--update-baseline` while it passes.
 
 ### Workspace Invariants
 

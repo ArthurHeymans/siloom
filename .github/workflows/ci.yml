@@ -52,7 +52,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fpga-icestorm fpga-icestorm-chipdb yosys yosys-dev iverilog python3-pip
-          pip install --break-system-packages apycula
+          pip install --break-system-packages apycula==0.36
       - name: Fetch nextpnr PicoRV32 attosoc smoketest (pinned)
         env:
           NEXTPNR_REV: ff473630dce6f4bd4859f1bdff397eec428ab160
@@ -67,3 +67,6 @@ jobs:
         run: cargo test --locked --release -p siloom-cli --test real_device_e2e
       - name: Run real-device QoR benchmark suite
         run: cargo run --locked --release --package xtask -- bench --real
+      # `cargo xtask ci` only runs the fast subset; this covers every synthetic baseline row.
+      - name: Run full synthetic QoR benchmark suite
+        run: cargo run --locked --release --package xtask -- bench

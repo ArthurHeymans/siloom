@@ -9,7 +9,9 @@
 //! match its row exactly; an improvement fails too, until the baseline is
 //! updated with `--update-baseline`. A design synthesized by an external tool
 //! (Yosys) depends on that tool's version, so its row only has to stay within
-//! a tolerance and is allowed to improve.
+//! a tolerance and is allowed to improve; `--update-baseline` leaves such a
+//! row alone while it passes, so one machine's Yosys does not overwrite the
+//! numbers of another's.
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -27,6 +29,7 @@ const EXTERNAL_ROUTE_GROWTH_PERCENT: u64 = 10;
 
 /// The QoR of one benchmark design.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QorRow {
     /// `"synthetic"` (mock grid) or `"real"` (real device database).
     pub suite: String,
@@ -59,24 +62,31 @@ impl QorRow {
     }
 
     /// `(name, value, higher_is_better)` of every metric the row has.
-    fn metrics(&self) -> Vec<(&'static str, i64, bool)> {
-        let count = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-        let mut out = vec![("cells", count(self.cells), false)];
+    fn metrics(&self) -> Vec<(&'static str, i128, bool)> {
+        let mut out = vec![("cells", i128::from(self.cells), false)];
         if let Some(luts) = self.luts {
-            out.push(("luts", count(luts), false));
+            out.push(("luts", i128::from(luts), false));
         }
         if let Some(dffs) = self.dffs {
-            out.push(("dffs", count(dffs), false));
+            out.push(("dffs", i128::from(dffs), false));
         }
         out.extend([
-            ("nets", count(self.nets), false),
-            ("hpwl", count(self.hpwl), false),
-            ("total_pips", count(self.total_pips), false),
-            ("wns_ps", self.wns_ps, true),
-            ("fmax_mhz", count(self.fmax_mhz), true),
+            ("nets", i128::from(self.nets), false),
+            ("hpwl", i128::from(self.hpwl), false),
+            ("total_pips", i128::from(self.total_pips), false),
+            ("wns_ps", i128::from(self.wns_ps), true),
+            ("fmax_mhz", i128::from(self.fmax_mhz), true),
         ]);
         out
     }
+}
+
+/// The first key that occurs twice in `rows`.
+fn duplicate_key(rows: &[QorRow]) -> Option<String> {
+    rows.iter()
+        .enumerate()
+        .find(|(i, row)| rows[..*i].iter().any(|earlier| earlier.key() == row.key()))
+        .map(|(_, row)| row.name())
 }
 
 /// How far `metric` of an externally synthesized design may move in the bad
@@ -92,10 +102,16 @@ fn external_tolerance_percent(metric: &str) -> Option<u64> {
 }
 
 /// Differences between `measured` and `baseline` that fail the gate, one
-/// line each. Baseline rows that were not measured are ignored: a design is
-/// skipped when its device database or tools are not installed.
+/// line each. Baseline rows that were not measured are ignored here: a design
+/// is skipped when its device database or tools are not installed (see
+/// [`unmeasured`]).
 pub fn compare(baseline: &[QorRow], measured: &[QorRow]) -> Vec<String> {
     let mut problems = Vec::new();
+    for (what, rows) in [("baseline", baseline), ("measured rows", measured)] {
+        if let Some(name) = duplicate_key(rows) {
+            problems.push(format!("{name}: listed twice in the {what}"));
+        }
+    }
     for row in measured {
         let Some(base) = baseline.iter().find(|b| b.key() == row.key()) else {
             problems.push(format!("{}: no baseline row", row.name()));
@@ -110,7 +126,12 @@ pub fn compare(baseline: &[QorRow], measured: &[QorRow]) -> Vec<String> {
         }
         let base_metrics = base.metrics();
         let row_metrics = row.metrics();
-        if base_metrics.len() != row_metrics.len() {
+        if base_metrics.len() != row_metrics.len()
+            || base_metrics
+                .iter()
+                .zip(&row_metrics)
+                .any(|(b, r)| b.0 != r.0)
+        {
             problems.push(format!(
                 "{}: the baseline row has different metrics",
                 row.name()
@@ -136,8 +157,8 @@ pub fn compare(baseline: &[QorRow], measured: &[QorRow]) -> Vec<String> {
                 continue;
             };
             // Compare `|now - was| * 100` with `|was| * percent` to stay in integers.
-            let moved = (i128::from(now) - i128::from(was)).unsigned_abs() * 100;
-            let allowed = i128::from(was).unsigned_abs() * u128::from(percent);
+            let moved = (now - was).unsigned_abs() * 100;
+            let allowed = was.unsigned_abs() * u128::from(percent);
             if worse && moved > allowed {
                 problems.push(format!(
                     "{}: {metric} {was} -> {now} (worse by more than {percent}%)",
@@ -149,14 +170,31 @@ pub fn compare(baseline: &[QorRow], measured: &[QorRow]) -> Vec<String> {
     problems
 }
 
-/// `baseline` with every measured row replaced or added, in a stable order.
+/// Baseline rows of `suite` that were not measured.
+pub fn unmeasured(baseline: &[QorRow], measured: &[QorRow], suite: &str) -> Vec<String> {
+    baseline
+        .iter()
+        .filter(|b| b.suite == suite && !measured.iter().any(|m| m.key() == b.key()))
+        .map(QorRow::name)
+        .collect()
+}
+
+/// `baseline` updated from `measured`, in a stable order: every measured row
+/// is replaced or added, except an externally synthesized row that still
+/// passes, which keeps its baseline numbers.
 pub fn merged(baseline: &[QorRow], measured: &[QorRow]) -> Vec<QorRow> {
+    let keeps_baseline = |row: &QorRow| {
+        row.external_synthesis
+            && baseline.iter().any(|b| b.key() == row.key())
+            && compare(baseline, std::slice::from_ref(row)).is_empty()
+    };
+    let updated: Vec<&QorRow> = measured.iter().filter(|m| !keeps_baseline(m)).collect();
     let mut rows: Vec<QorRow> = baseline
         .iter()
-        .filter(|b| !measured.iter().any(|m| m.key() == b.key()))
+        .filter(|b| !updated.iter().any(|m| m.key() == b.key()))
         .cloned()
         .collect();
-    rows.extend(measured.iter().cloned());
+    rows.extend(updated.into_iter().cloned());
     // Synthetic rows first, then by target and design.
     rows.sort_by(|a, b| (a.suite != "synthetic", a.key()).cmp(&(b.suite != "synthetic", b.key())));
     rows
@@ -184,26 +222,54 @@ fn render(rows: &[QorRow]) -> Result<String, serde_json::Error> {
     Ok(out)
 }
 
+/// How [`gate`] treats one run of a suite.
+pub struct Gate<'a> {
+    /// `"synthetic"` or `"real"`.
+    pub suite: &'a str,
+    /// Rewrite the baseline from the measured rows instead of comparing.
+    pub update: bool,
+    /// Every baseline row of the suite must have been measured.
+    pub complete: bool,
+    /// The command that updates the baseline, for the failure message.
+    pub update_command: &'a str,
+}
+
 /// Compare `measured` with the baseline file, or rewrite the file from
-/// `measured` when `update` is set.
+/// `measured` when `gate.update` is set.
 pub fn gate(
     root: &Path,
     measured: &[QorRow],
-    update: bool,
-    update_command: &str,
+    gate: &Gate<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if update {
-        let path = baseline_file(root);
+    if measured.is_empty() {
+        return Err("no benchmark design was measured".into());
+    }
+    if let Some(name) = duplicate_key(measured) {
+        return Err(format!("{name}: measured twice").into());
+    }
+    let path = baseline_file(root);
+    if gate.update {
         let baseline = if path.exists() {
             load(root)?
         } else {
             Vec::new()
         };
-        std::fs::write(&path, render(&merged(&baseline, measured))?)?;
-        println!("==> wrote {} row(s) to {BASELINE_PATH}", measured.len());
+        if let Some(name) = duplicate_key(&baseline) {
+            return Err(format!("{name}: listed twice in {BASELINE_PATH}").into());
+        }
+        let rows = merged(&baseline, measured);
+        let changed = rows.iter().filter(|r| !baseline.contains(r)).count();
+        std::fs::write(&path, render(&rows)?)?;
+        println!("==> {BASELINE_PATH}: {changed} row(s) changed");
         return Ok(());
     }
-    let problems = compare(&load(root)?, measured);
+    let baseline = load(root)?;
+    let mut problems = compare(&baseline, measured);
+    if gate.complete {
+        for name in unmeasured(&baseline, measured, gate.suite) {
+            problems.push(format!("{name}: in the baseline but not measured"));
+        }
+    }
     if problems.is_empty() {
         println!(
             "==> QoR matches {BASELINE_PATH} ({} design(s))",
@@ -215,7 +281,10 @@ pub fn gate(
     for problem in &problems {
         eprintln!("  {problem}");
     }
-    eprintln!("If the change is intended, run `{update_command}` and commit the file.");
+    eprintln!(
+        "If the change is intended, run `{}` and commit the file.",
+        gate.update_command
+    );
     Err(format!("{} QoR difference(s) from {BASELINE_PATH}", problems.len()).into())
 }
 
@@ -336,30 +405,205 @@ mod tests {
 
     #[test]
     fn update_replaces_measured_rows_and_keeps_the_rest() {
-        let mut external = row("soc", 100, 1000);
-        external.external_synthesis = true;
-        let mut synthetic = row("chain", 500, 4);
-        synthetic.suite = "synthetic".into();
-        synthetic.target = "mock".into();
-        let baseline = [row("b", 80, 20), external.clone(), synthetic.clone()];
+        let external = |fmax_mhz, luts| QorRow {
+            external_synthesis: true,
+            ..row("soc", fmax_mhz, luts)
+        };
+        let synthetic = QorRow {
+            suite: "synthetic".into(),
+            target: "mock".into(),
+            ..row("chain", 500, 4)
+        };
+        let baseline = [row("b", 80, 20), external(100, 1000), synthetic.clone()];
 
-        let mut remeasured = row("soc", 120, 900);
-        remeasured.external_synthesis = true;
-        let rows = merged(&baseline, &[remeasured.clone(), row("a", 100, 50)]);
+        // A new row, a changed exact row, and an external row that fails.
+        let rows = merged(
+            &baseline,
+            &[external(120, 2000), row("a", 100, 50), row("b", 81, 20)],
+        );
         assert_eq!(
             rows,
             [
-                synthetic,
+                synthetic.clone(),
                 row("a", 100, 50),
-                row("b", 80, 20),
-                remeasured.clone()
+                row("b", 81, 20),
+                external(120, 2000)
             ]
         );
-        assert!(compare(&rows, &[remeasured]).is_empty());
+        assert!(compare(&rows, &[external(120, 2000)]).is_empty());
+
+        // An external row that still passes keeps its baseline numbers, so a
+        // different Yosys does not overwrite them.
+        for passing in [external(140, 700), external(90, 1040)] {
+            assert_eq!(
+                merged(&baseline, &[passing]),
+                [synthetic.clone(), row("b", 80, 20), external(100, 1000)]
+            );
+        }
 
         // The file round-trips and keeps one row per line.
         let text = render(&rows).unwrap();
         assert_eq!(text.lines().count(), rows.len() + 2);
         assert_eq!(serde_json::from_str::<Vec<QorRow>>(&text).unwrap(), rows);
+        assert!(!text.contains("null") && text.matches("external_synthesis").count() == 1);
+        assert!(
+            serde_json::from_str::<Vec<QorRow>>(&text.replace("\"hpwl\"", "\"hpwl_typo\""))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mismatched_metrics_duplicates_and_unmeasured_rows_are_reported() {
+        let baseline = [row("a", 100, 50), row("b", 80, 20)];
+        // The same number of metrics, but not the same ones.
+        let no_luts = QorRow {
+            luts: None,
+            ..row("a", 100, 50)
+        };
+        let no_dffs = QorRow {
+            dffs: None,
+            ..row("a", 100, 50)
+        };
+        assert_eq!(
+            compare(&[no_luts], &[no_dffs]),
+            ["real gowin a: the baseline row has different metrics"]
+        );
+
+        let twice = [row("a", 100, 50), row("a", 100, 50)];
+        assert_eq!(
+            compare(&twice, &baseline[..1]),
+            ["real gowin a: listed twice in the baseline"]
+        );
+        assert_eq!(
+            compare(&baseline, &twice),
+            ["real gowin a: listed twice in the measured rows"]
+        );
+
+        // The same design on another target is a different row.
+        let ice40 = QorRow {
+            target: "ice40".into(),
+            ..row("a", 100, 50)
+        };
+        assert_eq!(
+            compare(&baseline, &[ice40]),
+            ["real ice40 a: no baseline row"]
+        );
+
+        assert_eq!(
+            unmeasured(&baseline, &baseline[..1], "real"),
+            ["real gowin b"]
+        );
+        assert!(unmeasured(&baseline, &baseline, "real").is_empty());
+        assert!(unmeasured(&baseline, &[], "synthetic").is_empty());
+    }
+
+    #[test]
+    fn every_metric_is_compared_in_its_own_direction() {
+        let base = row("a", 100, 50);
+        let cases: [(&str, QorRow, &str); 6] = [
+            (
+                "dffs",
+                QorRow {
+                    dffs: Some(7),
+                    ..base.clone()
+                },
+                "dffs 8 -> 7 (better)",
+            ),
+            (
+                "nets",
+                QorRow {
+                    nets: 41,
+                    ..base.clone()
+                },
+                "nets 40 -> 41 (worse)",
+            ),
+            (
+                "hpwl",
+                QorRow {
+                    hpwl: 99,
+                    ..base.clone()
+                },
+                "hpwl 100 -> 99 (better)",
+            ),
+            (
+                "total_pips",
+                QorRow {
+                    total_pips: 201,
+                    ..base.clone()
+                },
+                "total_pips 200 -> 201 (worse)",
+            ),
+            (
+                "wns_ps",
+                QorRow {
+                    wns_ps: 1001,
+                    ..base.clone()
+                },
+                "wns_ps 1000 -> 1001 (better)",
+            ),
+            (
+                "cells",
+                QorRow {
+                    cells: 59,
+                    ..base.clone()
+                },
+                "cells 60 -> 59 (better)",
+            ),
+        ];
+        for (metric, changed, expected) in cases {
+            assert_eq!(
+                compare(std::slice::from_ref(&base), &[changed]),
+                [format!("real gowin a: {expected}")],
+                "{metric}"
+            );
+        }
+        // Negative slack: closer to zero is better.
+        let late = QorRow {
+            wns_ps: -500,
+            ..base.clone()
+        };
+        let later = QorRow {
+            wns_ps: -600,
+            ..base.clone()
+        };
+        assert_eq!(
+            compare(std::slice::from_ref(&late), std::slice::from_ref(&later)),
+            ["real gowin a: wns_ps -500 -> -600 (worse)"]
+        );
+        assert_eq!(
+            compare(&[later], &[late]),
+            ["real gowin a: wns_ps -600 -> -500 (better)"]
+        );
+        // The tolerance of an external row rounds in the design's favour only
+        // up to the exact bound: 15% of 59 MHz is 8.85.
+        let external = |fmax_mhz| QorRow {
+            external_synthesis: true,
+            ..row("soc", fmax_mhz, 1000)
+        };
+        assert!(compare(&[external(59)], &[external(51)]).is_empty());
+        assert_eq!(compare(&[external(59)], &[external(50)]).len(), 1);
+        // A baseline of zero tolerates no growth.
+        let zero = QorRow {
+            hpwl: 0,
+            ..external(59)
+        };
+        let one = QorRow {
+            hpwl: 1,
+            ..external(59)
+        };
+        assert_eq!(compare(&[zero], &[one]).len(), 1);
+    }
+
+    #[test]
+    fn the_checked_in_baseline_is_canonical() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(BASELINE_PATH);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<QorRow> = serde_json::from_str(&text).unwrap();
+        assert!(!rows.is_empty());
+        assert_eq!(duplicate_key(&rows), None);
+        // Sorted and formatted the way `--update-baseline` writes it.
+        assert_eq!(render(&merged(&rows, &[])).unwrap(), text);
     }
 }
