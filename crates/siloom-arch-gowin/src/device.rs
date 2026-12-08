@@ -440,6 +440,22 @@ impl DeviceView for GowinDevice {
     fn pip_is_clock(&self, pip: PipId) -> bool {
         self.pips.get(pip.0 as usize).is_some_and(|p| p.is_clock)
     }
+    fn wire_tile_classes(&self) -> Option<Vec<u32>> {
+        if self.wire_names.len() != self.wire_coords.len() {
+            return None;
+        }
+        let mut sym_of: BTreeMap<&str, u32> = BTreeMap::new();
+        let classes = self
+            .wire_names
+            .iter()
+            .map(|name| {
+                let local = name.split_once('/').map_or(name.as_str(), |(_, l)| l);
+                let next = sym_of.len() as u32;
+                *sym_of.entry(local).or_insert(next)
+            })
+            .collect();
+        Some(classes)
+    }
 }
 
 /// Gowin device graph plus the vendor naming needed by [`crate::GowinPacker`] and
@@ -912,6 +928,16 @@ impl DeviceView for GowinArchivedDevice {
     }
     fn fast_router_graph(&self) -> Option<siloom_physdb::FastRouterGraph<'_>> {
         self.view.fast_router_graph()
+    }
+    fn wire_tile_classes(&self) -> Option<Vec<u32>> {
+        Some(
+            self.names
+                .root()
+                .wire_local_sym
+                .iter()
+                .map(|s| s.to_native())
+                .collect(),
+        )
     }
 }
 

@@ -129,6 +129,15 @@ pub trait DeviceView: Send + Sync {
     fn fast_router_graph(&self) -> Option<FastRouterGraph<'_>> {
         None
     }
+
+    /// Optional per-wire opaque role hint (indexed by [`WireId`]) for building
+    /// an approximate, translation-invariant fabric lookahead heuristic.
+    /// Wires sharing a class are treated as having similar tile-local roles
+    /// (not a strict distance or admissibility guarantee). Returns `None` when
+    /// the device does not provide tile-role classes.
+    fn wire_tile_classes(&self) -> Option<Vec<u32>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
