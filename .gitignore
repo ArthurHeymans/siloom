@@ -10,5 +10,6 @@ benchmarks/**/*.gwdb
 benchmarks/**/*.json
 benchmarks/**/*_decompiled.v
 !benchmarks/ice40_smoke/inv_and.json
+!benchmarks/qor_baseline.json
 !benchmarks/ice40_smoke/inv_and_golden.asc
 !benchmarks/ice40_smoke/inv_and_siloom.asc

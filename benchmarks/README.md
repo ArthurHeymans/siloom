@@ -16,6 +16,13 @@ are git-ignored; the fixtures marked *checked in* below are the exceptions.
 | `gowin_smoke/inv_and.v`, `tangnano9k.cst` | `inv_and` on the Tang Nano 9K | preflight tests, real-device e2e, `xtask bench --real` |
 | `hw_selftest/` | Tang Nano 9K UART + BSRAM hardware self-test ([README](hw_selftest/README.md)) | `arch_conformance`, real-device e2e, `xtask hw-selftest` |
 
+## QoR baseline
+
+`qor_baseline.json` holds the expected quality of results of every design that
+`cargo xtask bench` and `cargo xtask bench --real` run, one row per line. Both
+commands fail when a measured row differs from it; `--update-baseline`
+rewrites the measured rows instead. See [`xtask/src/qor.rs`](../xtask/src/qor.rs).
+
 ## Device databases
 
 Real-device tests and `xtask bench --real` look for device databases as

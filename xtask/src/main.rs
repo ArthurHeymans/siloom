@@ -10,11 +10,14 @@
 //!   determinism (1T vs 4T), and incremental-STA oracle suite.
 //! - `cargo xtask bench --real [--compare-nextpnr]`: QoR and stage timing on real iCE40/Gowin
 //!   device databases (see `benchmarks/README.md`).
+//! - `cargo xtask bench [--fast | --real] --update-baseline`: record the measured QoR in
+//!   `benchmarks/qor_baseline.json` instead of comparing against it.
 //! - `cargo xtask hw-selftest`: Tang Nano 9K self-test host verifier (`--dry-run` or `--port`).
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod bench;
 mod hw_selftest;
+mod qor;
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -381,7 +384,7 @@ fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
         &[("RUSTDOCFLAGS", "-D warnings")],
     )?;
     check_workspace()?;
-    bench::run_synthetic_bench(true)?;
+    bench::run_synthetic_bench(&workspace_root(), true, false)?;
     hw_selftest::run_hw_selftest(std::iter::once("--dry-run".to_owned()))?;
     println!("==> CI OK");
     Ok(())
@@ -389,7 +392,7 @@ fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
+    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | bench [--fast | --real [--compare-nextpnr]] [--update-baseline] | hw-selftest <--dry-run | --port <dev>>>";
     let Some(cmd) = args.next() else {
         eprintln!("{USAGE}");
         std::process::exit(2);
@@ -399,23 +402,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut fast = false;
             let mut real = false;
             let mut compare_nextpnr = false;
+            let mut update_baseline = false;
             for arg in args {
                 match arg.as_str() {
                     "--fast" => fast = true,
                     "--real" => real = true,
                     "--compare-nextpnr" => compare_nextpnr = true,
+                    "--update-baseline" => update_baseline = true,
                     other => {
                         eprintln!(
-                            "unknown flag `{other}` (expected `--fast`, `--real`, or `--compare-nextpnr`)"
+                            "unknown flag `{other}` (expected `--fast`, `--real`, `--compare-nextpnr`, or `--update-baseline`)"
                         );
                         std::process::exit(2);
                     }
                 }
             }
+            let root = workspace_root();
             if real {
-                bench::run_real_bench(&workspace_root(), compare_nextpnr)
+                bench::run_real_bench(&root, compare_nextpnr, update_baseline)
             } else {
-                bench::run_synthetic_bench(fast)
+                bench::run_synthetic_bench(&root, fast, update_baseline)
             }
         }
         "check-workspace" => check_workspace(),

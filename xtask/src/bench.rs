@@ -5,7 +5,12 @@
 //!   1T vs 4T bit-exact determinism, and incremental-vs-full STA oracles.
 //! - `cargo xtask bench --real [--compare-nextpnr]` — real iCE40 UP5K and
 //!   Gowin GW1N-9C end-to-end QoR & stage-timing suite.
+//!
+//! Both compare the measured QoR with `benchmarks/qor_baseline.json` and fail
+//! on a difference; `--update-baseline` rewrites the measured rows instead
+//! (see [`crate::qor`]).
 
+use crate::qor::{self, QorRow};
 use serde::Serialize;
 use siloom_arch_gowin::{
     GowinArch, GowinCst, GowinDevice, GowinEmitter, GowinPacker, gowin_tech_library,
@@ -331,7 +336,53 @@ fn run_synthetic_case(
     })
 }
 
-pub fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>> {
+impl BenchRow {
+    fn qor(&self) -> QorRow {
+        QorRow {
+            suite: "synthetic".into(),
+            target: "mock".into(),
+            design: self.design.clone(),
+            cells: self.cells as u64,
+            luts: None,
+            dffs: None,
+            nets: self.nets as u64,
+            hpwl: self.hpwl,
+            total_pips: self.total_pips as u64,
+            wns_ps: i64::from(self.wns_ps),
+            fmax_mhz: u64::from(self.fmax_mhz),
+            external_synthesis: false,
+        }
+    }
+}
+
+impl RealBenchRow {
+    /// `external_synthesis`: the netlist was synthesized by Yosys during the
+    /// run, so it depends on the installed Yosys version.
+    fn qor(&self, external_synthesis: bool) -> QorRow {
+        QorRow {
+            suite: "real".into(),
+            target: self.target.into(),
+            design: self.design.clone(),
+            cells: self.cells as u64,
+            luts: Some(self.luts as u64),
+            dffs: Some(self.dffs as u64),
+            nets: self.nets as u64,
+            hpwl: self.hpwl,
+            total_pips: self.total_pips as u64,
+            wns_ps: i64::from(self.wns_ps),
+            fmax_mhz: u64::from(self.fmax_mhz),
+            external_synthesis,
+        }
+    }
+}
+
+/// Run the synthetic mock-grid suite (`fast`: the CI subset) and compare its
+/// QoR with the baseline file, or rewrite those rows when `update_baseline`.
+pub fn run_synthetic_bench(
+    root: &Path,
+    fast: bool,
+    update_baseline: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let db8 = ChipDb::mock_grid(8, 8);
     let db12 = ChipDb::mock_grid(12, 12);
 
@@ -397,7 +448,13 @@ pub fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>>
             r.design
         );
     }
-    Ok(())
+    let measured: Vec<QorRow> = rows.iter().map(BenchRow::qor).collect();
+    qor::gate(
+        root,
+        &measured,
+        update_baseline,
+        "cargo xtask bench --update-baseline",
+    )
 }
 
 fn parse_icetime_mhz(stdout: &str) -> Option<f64> {
@@ -614,9 +671,15 @@ fn ice40_dff_count(nl: &Netlist) -> usize {
         .count()
 }
 
+/// Designs of the real-device suite that Yosys synthesizes during the run.
+const EXTERNALLY_SYNTHESIZED: &[&str] = &["picorv32_attosoc"];
+
+/// Run the real-device suite and compare its QoR with the baseline file, or
+/// rewrite those rows when `update_baseline`.
 pub fn run_real_bench(
     root: &Path,
     compare_nextpnr: bool,
+    update_baseline: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut rows = Vec::new();
     let tmp_dir = std::env::temp_dir().join(format!("siloom_bench_real_{}", std::process::id()));
@@ -1089,7 +1152,16 @@ pub fn run_real_bench(
             assert!(ok, "verification failed on {} {}", r.target, r.design);
         }
     }
-    Ok(())
+    let measured: Vec<QorRow> = rows
+        .iter()
+        .map(|r| r.qor(EXTERNALLY_SYNTHESIZED.contains(&r.design.as_str())))
+        .collect();
+    qor::gate(
+        root,
+        &measured,
+        update_baseline,
+        "cargo xtask bench --real --update-baseline",
+    )
 }
 
 /// Fail the real-device bench if refinement caught (and discarded) a router,
