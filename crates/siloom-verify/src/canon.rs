@@ -79,6 +79,20 @@ pub fn canonical_library() -> TechLibrary {
                 init_param: "INIT",
                 family: "canon",
             },
+            LutSpec {
+                kind: "LUT5",
+                arity: 5,
+                output_port: "F",
+                init_param: "INIT",
+                family: "canon",
+            },
+            LutSpec {
+                kind: "LUT6",
+                arity: 6,
+                output_port: "F",
+                init_param: "INIT",
+                family: "canon",
+            },
         ],
         flops: vec![FlopSchema {
             kind_prefix: CANON_DFF_KIND,
@@ -160,12 +174,12 @@ impl CanonicalBuilder {
         format!("$verify_{prefix}_{id}")
     }
 
-    /// Add a canonical `LUT1..4` driving `out_net`.
+    /// Add a canonical `LUT1..6` driving `out_net`.
     pub fn add_lut_to(
         &mut self,
         name: impl Into<String>,
         inputs: &[Signal],
-        table: u16,
+        table: u64,
         out_net: NetId,
     ) -> Result<(), VerifyError> {
         let arity = inputs.len();
@@ -174,9 +188,11 @@ impl CanonicalBuilder {
             2 => "LUT2",
             3 => "LUT3",
             4 => "LUT4",
+            5 => "LUT5",
+            6 => "LUT6",
             _ => {
                 return Err(VerifyError::Decode(format!(
-                    "canonical LUT arity {arity} out of range 1..=4"
+                    "canonical LUT arity {arity} out of range 1..=6"
                 )));
             }
         };
@@ -185,7 +201,7 @@ impl CanonicalBuilder {
         self.nl.cells[cid]
             .params
             .insert("INIT".to_owned(), init_bits);
-        const PINS: [&str; 4] = ["I0", "I1", "I2", "I3"];
+        const PINS: [&str; 6] = ["I0", "I1", "I2", "I3", "I4", "I5"];
         for (i, &sig) in inputs.iter().enumerate() {
             self.nl.connect_signal(cid, PINS[i], PortDir::Input, sig)?;
         }
@@ -193,12 +209,12 @@ impl CanonicalBuilder {
         Ok(())
     }
 
-    /// Add a canonical `LUT1..4` with a freshly allocated output net.
+    /// Add a canonical `LUT1..6` with a freshly allocated output net.
     pub fn add_lut(
         &mut self,
         prefix: &str,
         inputs: &[Signal],
-        table: u16,
+        table: u64,
     ) -> Result<NetId, VerifyError> {
         let cname = self.fresh_name(prefix);
         let nname = format!("{cname}_out");
@@ -359,7 +375,7 @@ pub const fn const_sig(val: bool) -> Signal {
 
 /// Return `true` iff the `arity`-input truth table `table` functionally
 /// depends on input `input_idx` (`0..arity`).
-pub fn lut_depends_on(table: u16, arity: usize, input_idx: usize) -> bool {
+pub fn lut_depends_on(table: u64, arity: usize, input_idx: usize) -> bool {
     let width = 1usize << arity;
     let step = 1usize << input_idx;
     for row in 0..width {
@@ -372,4 +388,48 @@ pub fn lut_depends_on(table: u16, arity: usize, input_idx: usize) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult};
+
+    /// A canonical netlist `y = table(x0..x{n-1})`.
+    fn single_lut(n: usize, table: u64) -> Result<Netlist, VerifyError> {
+        let mut b = CanonicalBuilder::new("top");
+        let inputs: Vec<Signal> = (0..n)
+            .map(|i| Signal::Net(b.add_net(format!("x{i}"))))
+            .collect();
+        b.add_top_port("x", PortDir::Input, inputs.clone());
+        let y = b.add_lut("wide", &inputs, table)?;
+        b.add_top_port("y", PortDir::Output, vec![Signal::Net(y)]);
+        Ok(b.into_netlist())
+    }
+
+    #[test]
+    fn canonical_luts_of_up_to_six_inputs_are_checked_by_the_oracle() {
+        let oracle = ConeEquivOracle::default().with_library(canonical_library());
+        for n in 1..=6 {
+            let table = 0x6996_9669_9669_6996 & siloom_ir::param::lut_mask(n);
+            let nl = single_lut(n, table).unwrap();
+            assert_eq!(
+                oracle.check_combinational(&nl, &nl),
+                EquivalenceResult::Verified,
+                "{n} inputs"
+            );
+            // The highest row is compared too.
+            let flipped = single_lut(n, table ^ (1 << ((1 << n) - 1))).unwrap();
+            assert!(
+                matches!(
+                    oracle.check_combinational(&nl, &flipped),
+                    EquivalenceResult::Counterexample(_)
+                ),
+                "{n} inputs"
+            );
+        }
+        assert!(single_lut(7, 0).is_err());
+        assert!(lut_depends_on(0xffff_ffff_0000_0000, 6, 5));
+        assert!(!lut_depends_on(0xffff_ffff_0000_0000, 6, 4));
+    }
 }
