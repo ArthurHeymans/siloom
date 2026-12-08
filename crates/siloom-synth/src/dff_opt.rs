@@ -13,10 +13,10 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
-use crate::cone::{INPUTS, parse_lut};
+use crate::TechLibrary;
+use crate::cone::{INPUTS, parse_lut4, truth_mask16};
 use crate::generic::GenericDff;
 use crate::mapper::is_keep_attr;
-use crate::{TechLibrary, truth_mask};
 
 const MAX_MERGED_FANOUT: usize = 32;
 
@@ -128,8 +128,8 @@ fn signal_const_value(nl: &Netlist, lib: &TechLibrary, sig: Signal) -> Option<bo
             if kind == "VCC" {
                 return Some(true);
             }
-            if let Ok(Some((_, gate))) = parse_lut(nl, cell, lib) {
-                let mask = truth_mask(gate.inputs.len());
+            if let Ok(Some((_, gate))) = parse_lut4(nl, cell, lib) {
+                let mask = truth_mask16(gate.inputs.len());
                 let tt = gate.table & mask;
                 if tt == 0 {
                     return Some(false);
@@ -278,11 +278,11 @@ fn try_windowed_seq_dc(
     }
 
     // Expand `ce_net` / `rst_net` and up to 6 shared TFI LUTs within the 10-leaf cap.
-    let mut expanded_luts: Vec<(NetId, crate::cone::Gate)> = Vec::new();
+    let mut expanded_luts: Vec<(NetId, crate::cone::Gate4)> = Vec::new();
     let mut expanded_set: FxHashSet<NetId> = FxHashSet::default();
     let priority_nets: [Option<NetId>; 2] = [ce_net, rst_net];
     for step in 0..8 {
-        let mut best: Option<(usize, NetId, crate::cone::Gate, isize)> = None;
+        let mut best: Option<(usize, NetId, crate::cone::Gate4, isize)> = None;
         for (pos, &sig) in w_leaves.iter().enumerate() {
             let Signal::Net(nid) = sig else { continue };
             if expanded_set.contains(&nid) {
@@ -298,7 +298,7 @@ fn try_windowed_seq_dc(
             if drv.cell == d_cell {
                 continue;
             }
-            let Ok(Some((_, g))) = parse_lut(nl, &nl.cells[drv.cell], lib) else {
+            let Ok(Some((_, g))) = parse_lut4(nl, &nl.cells[drv.cell], lib) else {
                 continue;
             };
             let mut added = 0usize;
@@ -449,7 +449,7 @@ pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         if is_keep_attr(&nl.cells[drv_cell]) {
             continue;
         }
-        let Ok(Some((spec_idx, gate))) = parse_lut(nl, &nl.cells[drv_cell], lib) else {
+        let Ok(Some((spec_idx, gate))) = parse_lut4(nl, &nl.cells[drv_cell], lib) else {
             continue;
         };
 
@@ -512,7 +512,7 @@ pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         };
 
         // Expand truth table if `new_spec.arity > cur_inputs.len()`.
-        let mut expanded_tt = cur_tt & truth_mask(cur_inputs.len());
+        let mut expanded_tt = cur_tt & truth_mask16(cur_inputs.len());
         let mut k = cur_inputs.len();
         while k < new_spec.arity {
             expanded_tt |= expanded_tt << (1 << k);

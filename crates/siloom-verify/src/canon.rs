@@ -160,12 +160,12 @@ impl CanonicalBuilder {
         format!("$verify_{prefix}_{id}")
     }
 
-    /// Add a canonical `LUT1..4` driving `out_net`.
+    /// Add a canonical `LUT1..6` driving `out_net`.
     pub fn add_lut_to(
         &mut self,
         name: impl Into<String>,
         inputs: &[Signal],
-        table: u16,
+        table: u64,
         out_net: NetId,
     ) -> Result<(), VerifyError> {
         let arity = inputs.len();
@@ -174,9 +174,11 @@ impl CanonicalBuilder {
             2 => "LUT2",
             3 => "LUT3",
             4 => "LUT4",
+            5 => "LUT5",
+            6 => "LUT6",
             _ => {
                 return Err(VerifyError::Decode(format!(
-                    "canonical LUT arity {arity} out of range 1..=4"
+                    "canonical LUT arity {arity} out of range 1..=6"
                 )));
             }
         };
@@ -185,7 +187,7 @@ impl CanonicalBuilder {
         self.nl.cells[cid]
             .params
             .insert("INIT".to_owned(), init_bits);
-        const PINS: [&str; 4] = ["I0", "I1", "I2", "I3"];
+        const PINS: [&str; 6] = ["I0", "I1", "I2", "I3", "I4", "I5"];
         for (i, &sig) in inputs.iter().enumerate() {
             self.nl.connect_signal(cid, PINS[i], PortDir::Input, sig)?;
         }
@@ -193,12 +195,12 @@ impl CanonicalBuilder {
         Ok(())
     }
 
-    /// Add a canonical `LUT1..4` with a freshly allocated output net.
+    /// Add a canonical `LUT1..6` with a freshly allocated output net.
     pub fn add_lut(
         &mut self,
         prefix: &str,
         inputs: &[Signal],
-        table: u16,
+        table: u64,
     ) -> Result<NetId, VerifyError> {
         let cname = self.fresh_name(prefix);
         let nname = format!("{cname}_out");
@@ -359,7 +361,7 @@ pub const fn const_sig(val: bool) -> Signal {
 
 /// Return `true` iff the `arity`-input truth table `table` functionally
 /// depends on input `input_idx` (`0..arity`).
-pub fn lut_depends_on(table: u16, arity: usize, input_idx: usize) -> bool {
+pub fn lut_depends_on(table: u64, arity: usize, input_idx: usize) -> bool {
     let width = 1usize << arity;
     let step = 1usize << input_idx;
     for row in 0..width {
