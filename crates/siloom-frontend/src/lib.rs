@@ -25,7 +25,7 @@ mod lower;
 pub(crate) use affine::{effective_shift_affine, try_fold_affine_cmp};
 use lower::lower_sv_netlist_with_elab;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use siloom_ir::Netlist;
 use siloom_synth::TechLibrary;
@@ -114,6 +114,12 @@ pub struct FrontendOptions {
     /// Optional `(module_name, verilog_stub)` vendor primitive stubs; only stubs
     /// referenced by the design are injected and preserved as black-box cells.
     pub black_box_stubs: Vec<(String, String)>,
+    /// Names of modules in the design to keep as opaque black-box cells
+    /// instead of flattening them (e.g. memory wrappers a later tool infers
+    /// block RAM from).
+    pub black_box_modules: Vec<String>,
+    /// Tie internal signals that nothing drives to `0` instead of failing.
+    pub undriven_as_zero: bool,
     /// Optional `(cell_kind, pad_port_name, is_input)` entries for explicit vendor IO
     /// primitives (e.g., `TLVDS_OBUF`/`ELVDS_OBUF`). When `io_buffers` is enabled and a
     /// top-level pad port is exclusively connected to one of these primitives through a
@@ -138,6 +144,8 @@ impl Default for FrontendOptions {
             blast_memories_up_to: 64,
             target: TargetCapabilities::default(),
             black_box_stubs: Vec::new(),
+            black_box_modules: Vec::new(),
+            undriven_as_zero: false,
             explicit_io_pad_ports: Vec::new(),
             clock_output_ports: Vec::new(),
         }
@@ -179,6 +187,10 @@ pub fn elaborate_sv_source(
 
 /// Parse, elaborate, and lower SystemVerilog CLI/filelist arguments (`-f`, `-F`, `+incdir+`,
 /// `+define+`, `-top`, `-G`, `.sv`/`.v` paths) into [`siloom_ir::Netlist`].
+///
+/// Filelists are expanded first (nested lists, `$VAR` environment variables,
+/// comments and `-F` relative paths as `svlang` reads them), so a source file
+/// is treated the same whether it is named directly or in a filelist.
 pub fn elaborate_sv_args<I, S>(args: I, opts: &FrontendOptions) -> Result<Netlist, FrontendError>
 where
     I: IntoIterator<Item = S>,
@@ -194,54 +206,60 @@ where
     if let Some(ref top) = opts.top {
         driver = driver.top(top);
     }
-    let mut pass_args: Vec<String> = Vec::new();
-    let mut hdl_files: Vec<(String, String, bool)> = Vec::new();
+    let (sources, mut option_args) = expand_sv_args(args)?;
+
+    // Read every HDL source so identifiers and tri-states can be rewritten
+    // with knowledge of all modules, then hand the sources over in order.
+    let mut texts: Vec<Option<(String, bool)>> = Vec::with_capacity(sources.len());
     let mut child_inout_ports = inout::ModuleInoutMap::new();
     let mut all_text = String::new();
-    for raw in args {
-        let s = raw.as_ref();
-        let p = Path::new(s);
+    for path in &sources {
         let is_hdl = matches!(
-            p.extension().and_then(|e| e.to_str()),
+            path.extension().and_then(|e| e.to_str()),
             Some("v" | "sv" | "vh" | "svh")
         );
-        if is_hdl && p.is_file() {
-            let raw_text = std::fs::read_to_string(p)
-                .map_err(|e| FrontendError::Driver(format!("cannot read `{s}`: {e}")))?;
-            let (text, escaped_changed) = match escape::rewrite_escaped_identifiers(&raw_text) {
-                Some(rewritten) => (rewritten, true),
-                None => (raw_text, false),
-            };
-            all_text.push_str(&text);
-            all_text.push('\n');
-            for (m, info) in inout::collect_module_inout_ports(&text) {
-                let entry = child_inout_ports.entry(m).or_default();
-                entry.inouts.extend(info.inouts);
-                entry.outputs.extend(info.outputs);
-                if entry.ports.is_empty() {
-                    entry.ports = info.ports;
-                }
-            }
-            hdl_files.push((s.to_owned(), text, escaped_changed));
+        if !(is_hdl && path.is_file()) {
+            texts.push(None);
             continue;
         }
-        pass_args.push(s.to_owned());
+        let raw_text = std::fs::read_to_string(path)
+            .map_err(|e| FrontendError::Driver(format!("cannot read `{}`: {e}", path.display())))?;
+        let (text, escaped_changed) = match escape::rewrite_escaped_identifiers(&raw_text) {
+            Some(rewritten) => (rewritten, true),
+            None => (raw_text, false),
+        };
+        all_text.push_str(&text);
+        all_text.push('\n');
+        for (m, info) in inout::collect_module_inout_ports(&text) {
+            let entry = child_inout_ports.entry(m).or_default();
+            entry.inouts.extend(info.inouts);
+            entry.outputs.extend(info.outputs);
+            if entry.ports.is_empty() {
+                entry.ports = info.ports;
+            }
+        }
+        texts.push(Some((text, escaped_changed)));
     }
-    for (s, text, escaped_changed) in hdl_files {
+    for (path, text) in sources.iter().zip(texts) {
+        let name = path.display().to_string();
+        let Some((text, escaped_changed)) = text else {
+            driver = driver.add_file(path);
+            continue;
+        };
         if let Some(rewritten) =
             inout::rewrite_inout_source_with_children(&text, &child_inout_ports)
                 .map_err(FrontendError::Unsupported)?
         {
-            driver = driver.add_source(s, rewritten);
+            driver = driver.add_source(name, rewritten);
         } else if escaped_changed {
-            driver = driver.add_source(s, text);
+            driver = driver.add_source(name, text);
         } else {
-            pass_args.push(s);
+            driver = driver.add_file(path);
         }
     }
-    if !pass_args.is_empty() {
+    if !option_args.is_empty() {
         driver
-            .add_args(&pass_args)
+            .add_args(option_args.drain(..))
             .map_err(|e| FrontendError::Driver(e.to_string()))?;
     }
     for (mod_name, stub_src) in &opts.black_box_stubs {
@@ -253,6 +271,51 @@ where
         .compile()
         .map_err(|e| FrontendError::Driver(e.to_string()))?;
     compile_and_lower(&comp, opts)
+}
+
+/// Split driver arguments into the source files they name, in order and with
+/// filelists expanded, and the remaining options in normalized form.
+fn expand_sv_args<I, S>(args: I) -> Result<(Vec<PathBuf>, Vec<String>), FrontendError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    const UNIT_FLAGS: [&str; 2] = ["--single-unit", "--separate-units"];
+    let raw: Vec<String> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    let list = svlang::FileList::read_args(
+        raw.iter()
+            .map(String::as_str)
+            .filter(|a| !UNIT_FLAGS.contains(a)),
+        &cwd,
+        svlang::Dialect::Any,
+        &svlang::source::ProcessEnv,
+    );
+    if let Some(unknown) = list.ignored.iter().find(|o| o.value.starts_with("--")) {
+        return Err(FrontendError::Driver(format!(
+            "unknown command line argument '{}'",
+            unknown.value
+        )));
+    }
+    let errors: Vec<&str> = list
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message.as_str())
+        .collect();
+    if !errors.is_empty() {
+        return Err(FrontendError::Driver(errors.join("; ")));
+    }
+    let sources: Vec<PathBuf> = list.sources.iter().map(|s| s.value.clone()).collect();
+    // `to_compile_args` lists the options first and the sources last.
+    let mut options = list.to_compile_args();
+    options.truncate(options.len() - sources.len());
+    options.extend(
+        raw.iter()
+            .filter(|a| UNIT_FLAGS.contains(&a.as_str()))
+            .cloned(),
+    );
+    Ok((sources, options))
 }
 
 fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netlist, FrontendError> {
@@ -271,6 +334,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         .black_box_stubs
         .iter()
         .map(|(n, _)| n.as_str())
+        .chain(opts.black_box_modules.iter().map(String::as_str))
         .collect();
     let mut active_blackboxes: Vec<String> = Vec::new();
     for inst in &elab.design.instances {
