@@ -1826,3 +1826,192 @@ fn sv_lowers_to_a_library_whose_only_lut_has_six_inputs() {
         EquivalenceResult::Verified
     );
 }
+
+/// A scratch directory for one test, removed when dropped.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("siloom_fe_{test}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, name: &str, text: &str) -> String {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cell_kinds(nl: &siloom_ir::Netlist) -> std::collections::BTreeMap<String, usize> {
+    let mut kinds = std::collections::BTreeMap::new();
+    for cell in &nl.cells {
+        *kinds
+            .entry(nl.interner.resolve(cell.kind).to_owned())
+            .or_default() += 1;
+    }
+    kinds
+}
+
+#[test]
+fn sv_sources_in_filelists_are_treated_like_sources_named_directly() {
+    // `pad` needs the tri-state rewrite and `esc` the escaped-identifier
+    // rewrite; both only happened for files given on the command line.
+    let dir = ScratchDir::new("filelists");
+    let top = dir.write(
+        "rtl/top.v",
+        r#"
+        module top(input clk, input oe, input d, inout pad, output q);
+            wire seen;
+            wire gated;
+            pad_cell u_pad(.oe(oe), .d(d), .pad(pad), .seen(seen));
+            gate u_gate(.a(seen), .b(oe), .y(gated));
+            esc u_esc(.clk(clk), .d(gated), .q(q));
+        endmodule
+    "#,
+    );
+    let pad = dir.write(
+        "rtl/pad_cell.v",
+        r#"
+        module pad_cell(input oe, input d, inout pad, output seen);
+            assign pad = oe ? d : 1'bz;
+            assign seen = pad;
+        endmodule
+    "#,
+    );
+    let esc = dir.write(
+        "rtl/esc.v",
+        r#"
+        module esc(input clk, input d, output reg q);
+            reg \stage.one ;
+            always @(posedge clk) begin \stage.one <= d; q <= \stage.one ; end
+        endmodule
+    "#,
+    );
+    let gate = dir.write(
+        "rtl/gate.v",
+        "module gate(input a, input b, output y); assign y = ~(a & b); endmodule\n",
+    );
+    // A list that includes another one relative to itself through `-F`, with
+    // comments, and names one source through an environment variable: cargo
+    // sets `CARGO_MANIFEST_DIR`, and enough `..` lead from there to the root.
+    dir.write(
+        "rtl/leaf.f",
+        "// leaf cells\npad_cell.v\n# and the rest\nesc.v\n",
+    );
+    let up = "../".repeat(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .components()
+            .count(),
+    );
+    let list = dir.write(
+        "all.f",
+        &format!(
+            "-F {}/rtl/leaf.f\n${{CARGO_MANIFEST_DIR}}/{up}{}\n{top}\n",
+            dir.0.display(),
+            gate.trim_start_matches('/'),
+        ),
+    );
+
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        iobuf_kind: Some("IOBUF".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        ..FrontendOptions::default()
+    };
+    let direct = siloom_frontend::elaborate_sv_args([&pad, &esc, &gate, &top], &opts)
+        .expect("sources named directly");
+    let listed = siloom_frontend::elaborate_sv_args(["-f", list.as_str()], &opts)
+        .expect("the same sources through filelists");
+    assert_eq!(cell_kinds(&listed), cell_kinds(&direct));
+    assert_eq!(cell_kinds(&direct).get("IOBUF"), Some(&1));
+    assert_eq!(listed.top_ports, direct.top_ports);
+
+    // A missing file in a list is an error, not a skipped source.
+    for (name, text) in [
+        ("missing.f", "rtl/does_not_exist.v\n"),
+        ("unset.f", "$SILOOM_TEST_UNSET_VARIABLE/top.v\n"),
+    ] {
+        let broken = dir.write(name, text);
+        let err = siloom_frontend::elaborate_sv_args(["-f", broken.as_str()], &opts).unwrap_err();
+        assert!(matches!(err, FrontendError::Driver(_)), "{name}: {err:?}");
+    }
+}
+
+#[test]
+fn sv_black_box_modules_and_undriven_signals_follow_the_options() {
+    let sv = r#"
+        module mem_wrapper #(parameter DEPTH = 16)
+            (input clk, input [3:0] addr, input [7:0] wdata, output [7:0] rdata);
+            reg [7:0] mem [0:DEPTH-1];
+            always @(posedge clk) mem[addr] <= wdata;
+            assign rdata = mem[addr];
+        endmodule
+        module top(input clk, input [3:0] addr, input [7:0] wdata, output [7:0] rdata, output spare);
+            wire floating;
+            mem_wrapper #(.DEPTH(16)) u_mem(.clk(clk), .addr(addr), .wdata(wdata), .rdata(rdata));
+            assign spare = floating;
+        endmodule
+    "#;
+    let opts = |black_box: bool, undriven_as_zero: bool| FrontendOptions {
+        top: Some("top".into()),
+        black_box_modules: if black_box {
+            vec!["mem_wrapper".into()]
+        } else {
+            Vec::new()
+        },
+        undriven_as_zero,
+        ..FrontendOptions::default()
+    };
+
+    // Nothing drives `floating`: an error unless the caller asks for zero.
+    let err = elaborate_sv_source("top.v", sv, &opts(true, false)).unwrap_err();
+    assert!(
+        err.to_string().contains("undriven signal `top.floating`"),
+        "{err}"
+    );
+
+    let boxed = elaborate_sv_source("top.v", sv, &opts(true, true)).expect("black-boxed memory");
+    let kinds = cell_kinds(&boxed);
+    assert_eq!(kinds.get("mem_wrapper"), Some(&1), "{kinds:?}");
+    assert!(!kinds.keys().any(|k| k.starts_with("DFF")), "{kinds:?}");
+    let wrapper = boxed
+        .cells
+        .iter()
+        .find(|c| boxed.interner.resolve(c.kind) == "mem_wrapper")
+        .unwrap();
+    // 1 clock + 4 address + 8 write-data inputs and 8 read-data outputs.
+    let outputs = wrapper
+        .ports
+        .iter()
+        .filter(|p| p.dir == siloom_ir::PortDir::Output)
+        .count();
+    assert_eq!((wrapper.ports.len() - outputs, outputs), (13, 8));
+    let spare = boxed.top_ports.iter().find(|p| p.name == "spare").unwrap();
+    let driver = match spare.bits[0] {
+        siloom_ir::Signal::Net(net) => boxed.nets[net].driver.clone().expect("spare is driven"),
+        siloom_ir::Signal::Const(_) => panic!("spare should be a net"),
+    };
+    let init = &boxed.cells[driver.cell].params["INIT"];
+    assert!(
+        init.chars().all(|c| c == '0'),
+        "spare is tied to 0, got INIT {init}"
+    );
+
+    // Without the option the memory is flattened into registers.
+    let flat = elaborate_sv_source("top.v", sv, &opts(false, true)).expect("flattened memory");
+    let kinds = cell_kinds(&flat);
+    assert_eq!(kinds.get("mem_wrapper"), None);
+    assert!(
+        kinds.iter().any(|(k, &n)| k.starts_with("DFF") && n >= 128),
+        "{kinds:?}"
+    );
+}

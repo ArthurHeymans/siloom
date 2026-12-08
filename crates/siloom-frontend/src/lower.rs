@@ -608,6 +608,8 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 ValueKind::Undriven(idx) => {
                     if let Some(bb_nets) = bb_output_bits.get(&vid) {
                         bb_nets.clone()
+                    } else if opts.undriven_as_zero {
+                        vec![Signal::Const(ConstBit::Zero); v.width as usize]
                     } else {
                         let u = &sv.undriven[*idx];
                         return Err(FrontendError::Unsupported(format!(
