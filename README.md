@@ -11,7 +11,7 @@ Siloom is designed for deterministic, parallel, architecture-neutral FPGA place-
 | Synthetic Mock Grid | `siloom-physdb` | Active (CI oracle) | Synthetic netlist -> `archcheck` + STA |
 | Lattice iCE40 (HX/LP/UP5K) | `siloom-arch-ice40` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + IceStorm `chipdb-*.txt` (optional `.slmar` cache) + `.pcf` + `.sdc` -> `.asc` (hard primitives: `SB_GB*`, `SB_RAM40_4K*`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_PLL40_*`, `SB_HFOSC`/`LFOSC`) |
 | Gowin (GW1N / GW2A / GW5A) | `siloom-arch-gowin` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + Apycula `.msgpack.xz` / `.gwdb` + `.cst` + `.sdc` -> `gowin_pack` PNR JSON |
-| FPGA Interchange (Xilinx) | `siloom-arch-interchange` | Experimental (library only, synthetic devices; not in the CLI) | Cap'n Proto device resources + `.xdc` -> PhysicalNetlist JSON |
+| FPGA Interchange (Xilinx) | `siloom-arch-interchange` | Experimental (library only, tested on synthetic devices; not in the CLI; see issue #16 for real-device gaps) | Upstream `DeviceResources.capnp` (optionally gzipped) + `.xdc` -> `PhysicalNetlist.capnp` (`.phys`) or JSON |
 
 Long-term goals and the original design rationale are in [docs/vision.md](docs/vision.md).
 
