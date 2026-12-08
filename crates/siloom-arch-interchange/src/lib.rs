@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn gzip_roundtrip_headers_concat_and_fail_closed() {
         let payload = b"CHIPS Alliance FPGA Interchange Format test payload 0123456789!";
-        let gz = gzip::compress_stored(payload);
+        let gz = gzip::compress(payload);
         assert!(gzip::is_gzip(&gz));
         // Deterministic header: FLG=0, MTIME=0, XFL=0, OS=255.
         assert_eq!(&gz[..10], &[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff]);
@@ -598,7 +598,7 @@ mod tests {
 
         // Concatenated gzip members.
         let mut concat = gz.clone();
-        concat.extend_from_slice(&gzip::compress_stored(b"++second"));
+        concat.extend_from_slice(&gzip::compress(b"++second"));
         let mut expected = payload.to_vec();
         expected.extend_from_slice(b"++second");
         assert_eq!(gzip::decompress(&concat, 1024).unwrap(), expected);
@@ -628,7 +628,7 @@ mod tests {
         bad_crc[last_crc_byte] ^= 0xff;
         assert!(matches!(
             gzip::decompress(&bad_crc, 1024),
-            Err(GzipError::CrcMismatch { .. })
+            Err(GzipError::InvalidStream(_))
         ));
 
         // Corrupt ISIZE must fail closed.
@@ -637,13 +637,27 @@ mod tests {
         bad_size[last_byte] ^= 0x01;
         assert!(matches!(
             gzip::decompress(&bad_size, 1024),
-            Err(GzipError::SizeMismatch { .. })
+            Err(GzipError::InvalidStream(_))
         ));
 
         // Output limit exceeded must fail closed.
         assert!(matches!(
             gzip::decompress(&gz, 8),
             Err(GzipError::OutputLimitExceeded { limit: 8 })
+        ));
+
+        // Bytes after the last member that are not another member must fail closed.
+        let mut trailing = gz.clone();
+        trailing.extend_from_slice(b"garbage");
+        assert!(matches!(
+            gzip::decompress(&trailing, 1024),
+            Err(GzipError::InvalidStream(_))
+        ));
+
+        // A truncated member must fail closed.
+        assert!(matches!(
+            gzip::decompress(&gz[..gz.len() - 5], 1024),
+            Err(GzipError::InvalidStream(_))
         ));
     }
 
@@ -1810,7 +1824,7 @@ DSP48E1_X0Y1/P0; MMCME2_ADV_X0Y0/CLKOUT0; BUFGCTRL_X0Y0/O; ")
         assert_eq!(gzip::decompress(DYNAMIC_GZ, 4096).unwrap(), expected);
 
         // Concatenated member 2 trying to back-reference into member 1's output must fail closed!
-        let mut bad_concat = gzip::compress_stored(b"FIRST_MEMBER_BYTES");
+        let mut bad_concat = gzip::compress(b"FIRST_MEMBER_BYTES");
         // Member 2: valid gzip header + fixed-Huffman block (BFINAL=1, BTYPE=01) immediately
         // emitting length=3 (sym 257 = 7-bit 0000001) + dist=1 (5-bit 00000) + EOB (sym 256 = 7-bit 0000000).
         // Bitstream LSB-first: 1 (BFINAL), 10 (BTYPE=1), 0000001 (sym 257 MSB-first -> 0b1000000),
@@ -1821,7 +1835,7 @@ DSP48E1_X0Y1/P0; MMCME2_ADV_X0Y0/CLKOUT0; BUFGCTRL_X0Y0/O; ")
         bad_concat.extend_from_slice(&[0; 8]); // dummy trailer
         assert!(matches!(
             gzip::decompress(&bad_concat, 1024),
-            Err(GzipError::InvalidDeflate(_))
+            Err(GzipError::InvalidStream(_))
         ));
     }
 

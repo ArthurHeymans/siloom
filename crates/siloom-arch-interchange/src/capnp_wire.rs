@@ -1260,7 +1260,7 @@ impl MessageBuilder {
     /// Serialize into a deterministic gzipped unpacked Cap'n Proto stream
     /// (the default RapidWright FPGA Interchange format: `IS_GZIPPED=true, IS_PACKED=false`).
     pub fn to_gzipped_unpacked_bytes(&self) -> Vec<u8> {
-        gzip::compress_stored(&self.to_unpacked_bytes())
+        gzip::compress(&self.to_unpacked_bytes())
     }
 
     /// Serialize into a standard unpacked Cap'n Proto framed byte stream.
