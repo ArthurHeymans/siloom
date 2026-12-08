@@ -245,8 +245,11 @@ fn map(
     } else {
         model.native_k
     };
+    // The data inputs of an existing wide mux must not be driven by another
+    // wide mux, so their cones only get cuts that fit one LUT. That only
+    // restricts anything when wider cuts are split into a mux.
     let mut k4_only_nodes = vec![false; cg.aig.nodes().len()];
-    if max_k > 4 && !fixed_mux_data_nets.is_empty() {
+    if max_k > model.native_k && !fixed_mux_data_nets.is_empty() {
         for (&lit, &(net, _, _)) in cg.aig.pos.iter().zip(&roots) {
             if fixed_mux_data_nets.contains(&net) {
                 k4_only_nodes[lit.node_index()] = true;
@@ -732,7 +735,11 @@ fn enumerate_cuts(
     for &i in &cg.topo_reps {
         if matches!(aig.nodes()[i], AigNode::And(..)) {
             merged.clear();
-            let node_max_k = if k4_only_nodes[i] { 4 } else { max_k };
+            let node_max_k = if k4_only_nodes[i] {
+                model.native_k
+            } else {
+                max_k
+            };
             for &(m, inv_m) in &cg.members[i] {
                 if let AigNode::And(a, b) = aig.nodes()[m] {
                     let ra = cg.rep_of[a.node_index()];
