@@ -14,6 +14,7 @@ siloom-pack.workspace = true
 siloom-synth.workspace = true
 
 [dev-dependencies]
+siloom-physdb = { workspace = true, features = ["testing"] }
 siloom-flow = { workspace = true, features = ["conformance"] }
 siloom-testkit.workspace = true
 siloom-sta.workspace = true

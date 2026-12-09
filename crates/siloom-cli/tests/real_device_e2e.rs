@@ -20,7 +20,7 @@ use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst};
 use siloom_cli::targets::{
     gowin_frontend_options, gowin_wire_resolver, ice40_boundary_map, ice40_frontend_options,
 };
-use siloom_flow::{Effort, OptFlags, place_route_and_refine};
+use siloom_flow::{Effort, LutOpt, OptFlags, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
@@ -196,8 +196,7 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
     let raw = elaborate_sv_source("parity_counter.v", sv, &ice40_frontend_options())
         .expect("elaborate parity counter");
     let nl = OptFlags {
-        enabled: true,
-        verify: false,
+        lut_opt: LutOpt::On,
         phys_remap: false,
     }
     .optimize(raw, &lib)
@@ -222,10 +221,10 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
     )
     .expect("PnR parity counter");
     let asc = Ice40Emitter { device: &device }
-        .emit_config(&device, &out.packed, &out.pr)
+        .emit_config(&device, &out.legal)
         .expect("emit parity counter");
 
-    let bmap = ice40_boundary_map(&nl, &out.packed, &out.pr, &device);
+    let bmap = ice40_boundary_map(&nl, out.packed(), out.pr(), &device);
     assert_eq!(bmap.ref_flop_to_site.len(), 8, "{bmap:?}");
     let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "sg48", Some(&bmap));
     assert!(
@@ -273,7 +272,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         4,
     )
     .expect("PnR inv_and");
-    archcheck(&device, &arch, &outcome.packed, &outcome.pr).expect("archcheck inv_and");
+    archcheck(&device, &arch, outcome.packed(), outcome.pr()).expect("archcheck inv_and");
     assert!(
         outcome.internal_errors.is_empty(),
         "refinement caught internal errors: {:?}",
@@ -282,14 +281,14 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
 
     // Equal-budget 1T vs 4T determinism on real UP5K device.
     let base_pr = PlacedRouted {
-        cell_to_bel: outcome.pr.cell_to_bel.clone(),
+        cell_to_bel: outcome.pr().cell_to_bel.clone(),
         net_pips: Default::default(),
     };
     let mut pr_1t = base_pr.clone();
     let mut pr_4t = base_pr;
     RouterCtx::new(&device, &arch, 1)
         .route(
-            RouteTarget::new(&device, &arch, &outcome.packed),
+            RouteTarget::new(&device, &arch, outcome.packed()),
             &mut pr_1t,
             Criticality::NONE,
             RouteOptions::new(64).parallel(true),
@@ -297,7 +296,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         .expect("1T route inv_and");
     RouterCtx::new(&device, &arch, 4)
         .route(
-            RouteTarget::new(&device, &arch, &outcome.packed),
+            RouteTarget::new(&device, &arch, outcome.packed()),
             &mut pr_4t,
             Criticality::NONE,
             RouteOptions::new(64).parallel(true),
@@ -310,13 +309,41 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
 
     let emitter = Ice40Emitter { device: &device };
     let asc = emitter
-        .emit_config(&device, &outcome.packed, &outcome.pr)
+        .emit_config(&device, &outcome.legal)
         .expect("emit inv_and.asc");
     let verdict = verify_ice40_asc(&inv_nl, &asc, &bit_db, &inv_pcf_txt, "sg48", None);
     assert!(
         verdict.is_fully_verified(),
         "inv_and failed independent ASC verification: {verdict:?}"
     );
+    // Independent external simulation cross-check via iverilog (breaks shared-semantics TCB).
+    let parsed_asc = siloom_verify::AscFile::parse(&asc).expect("parse inv_and.asc");
+    let parsed_pcf = siloom_verify::Ice40Pcf::parse(&inv_pcf_txt).expect("parse inv_and.pcf");
+    let decoded = siloom_verify::decode_asc(
+        &parsed_asc,
+        &bit_db,
+        &parsed_pcf,
+        "sg48",
+        &inv_nl.top_module,
+    )
+    .expect("decode inv_and.asc");
+    match siloom_verify::cross_check_iverilog_combinational(
+        &decoded.netlist,
+        &["a", "b"],
+        &["y"],
+        |v| vec![!(v[0] && v[1])],
+    ) {
+        siloom_verify::ExternalOracleStatus::Verified => {}
+        siloom_verify::ExternalOracleStatus::NotVerified(reason) => {
+            skip_or_fail(
+                require_real_db(),
+                &format!("iverilog cross-check: {reason}"),
+            );
+        }
+        siloom_verify::ExternalOracleStatus::Failed(msg) => {
+            panic!("inv_and failed external iverilog cross-check: {msg}");
+        }
+    }
 
     let asc_path = tmp_dir.join("inv_and.asc");
     fs::write(&asc_path, &asc).unwrap();
@@ -361,8 +388,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     )
     .expect("elaborate counter12.v for iCE40");
     let c12_sv_nl = OptFlags {
-        enabled: true,
-        verify: false,
+        lut_opt: LutOpt::On,
         phys_remap: false,
     }
     .optimize(c12_sv_raw, &lib)
@@ -389,14 +415,15 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         4,
     )
     .expect("PnR SV counter12");
-    archcheck(&device, &arch, &c12_sv_out.packed, &c12_sv_out.pr).expect("archcheck SV counter12");
+    archcheck(&device, &arch, c12_sv_out.packed(), c12_sv_out.pr())
+        .expect("archcheck SV counter12");
     assert!(
         c12_sv_out.internal_errors.is_empty(),
         "refinement caught internal errors: {:?}",
         c12_sv_out.internal_errors
     );
     let c12_sv_asc = emitter
-        .emit_config(&device, &c12_sv_out.packed, &c12_sv_out.pr)
+        .emit_config(&device, &c12_sv_out.legal)
         .expect("emit SV counter12.asc");
     let c12_sv_verdict =
         verify_ice40_asc(&c12_sv_nl, &c12_sv_asc, &bit_db, &c12_pcf_txt, "sg48", None);
@@ -406,7 +433,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     );
     // Same check with the register map `siloom ice40 --verify` passes (the
     // counter's flops share LCs with its carry chain).
-    let c12_bmap = ice40_boundary_map(&c12_sv_nl, &c12_sv_out.packed, &c12_sv_out.pr, &device);
+    let c12_bmap = ice40_boundary_map(&c12_sv_nl, c12_sv_out.packed(), c12_sv_out.pr(), &device);
     assert_eq!(c12_bmap.ref_flop_to_site.len(), 12, "{c12_bmap:?}");
     let c12_sv_verdict = verify_ice40_asc(
         &c12_sv_nl,
@@ -462,14 +489,14 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
             4,
         )
         .expect("PnR counter12");
-        archcheck(&device, &arch, &c12_out.packed, &c12_out.pr).expect("archcheck counter12");
+        archcheck(&device, &arch, c12_out.packed(), c12_out.pr()).expect("archcheck counter12");
         assert!(
             c12_out.internal_errors.is_empty(),
             "refinement caught internal errors: {:?}",
             c12_out.internal_errors
         );
         let c12_asc = emitter
-            .emit_config(&device, &c12_out.packed, &c12_out.pr)
+            .emit_config(&device, &c12_out.legal)
             .expect("emit counter12.asc");
         let c12_asc_path = tmp_dir.join("counter12.asc");
         fs::write(&c12_asc_path, &c12_asc).unwrap();
@@ -502,8 +529,7 @@ fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
     let raw = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate SV for Gowin");
     OptFlags {
-        enabled: true,
-        verify: false,
+        lut_opt: LutOpt::On,
         phys_remap: false,
     }
     .optimize(raw, &gowin_tech_library())
@@ -547,16 +573,16 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
         4,
     )
     .expect("PnR gowin inv_and");
-    archcheck(&device, &arch, &inv_out.packed, &inv_out.pr).expect("archcheck gowin inv_and");
+    archcheck(&device, &arch, inv_out.packed(), inv_out.pr()).expect("archcheck gowin inv_and");
     assert!(
         inv_out.internal_errors.is_empty(),
         "refinement caught internal errors: {:?}",
         inv_out.internal_errors
     );
     let inv_pnr_json = GowinEmitter { device: &device }
-        .emit_config(&device, &inv_out.packed, &inv_out.pr)
+        .emit_config(&device, &inv_out.legal)
         .expect("emit gowin inv_and PNR JSON");
-    let resolver = gowin_wire_resolver(&device, &inv_out.pr);
+    let resolver = gowin_wire_resolver(&device, inv_out.pr());
     let verdict = verify_gowin_pnr_json(&inv_nl, &inv_pnr_json, None, Some(&resolver));
     assert!(
         verdict.is_fully_verified(),
@@ -590,7 +616,7 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let st_out =
         place_route_and_refine(&device, &arch, st_packed, lib, &st_sdc, Effort::Default, 4)
             .expect("PnR tangnano9k_selftest");
-    archcheck(&device, &arch, &st_out.packed, &st_out.pr).expect("archcheck tangnano9k_selftest");
+    archcheck(&device, &arch, st_out.packed(), st_out.pr()).expect("archcheck tangnano9k_selftest");
     assert!(
         st_out.internal_errors.is_empty(),
         "refinement caught internal errors: {:?}",
@@ -602,10 +628,10 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
         st_out.report.wns_ps
     );
     let st_pnr_json = GowinEmitter { device: &device }
-        .emit_config(&device, &st_out.packed, &st_out.pr)
+        .emit_config(&device, &st_out.legal)
         .expect("emit tangnano9k_selftest PNR JSON");
     // Full post-emit verification, with the block RAM checked as an opaque box.
-    let st_resolver = gowin_wire_resolver(&device, &st_out.pr);
+    let st_resolver = gowin_wire_resolver(&device, st_out.pr());
     let st_verdict = verify_gowin_pnr_json(&st_nl, &st_pnr_json, None, Some(&st_resolver));
     assert!(
         st_verdict.is_fully_verified(),
@@ -733,7 +759,7 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
             threads,
         )
         .unwrap_or_else(|e| panic!("PnR attosoc ({threads} threads): {e}"));
-        archcheck(&device, &arch, &outcome.packed, &outcome.pr).expect("archcheck attosoc");
+        archcheck(&device, &arch, outcome.packed(), outcome.pr()).expect("archcheck attosoc");
         assert!(
             outcome.internal_errors.is_empty(),
             "refinement caught internal errors: {:?}",
@@ -741,7 +767,7 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
         );
 
         let asc = Ice40Emitter { device: &device }
-            .emit_config(&device, &outcome.packed, &outcome.pr)
+            .emit_config(&device, &outcome.legal)
             .expect("emit attosoc.asc");
         let asc_path = tmp_dir.join(format!("attosoc_t{threads}.asc"));
         fs::write(&asc_path, &asc).unwrap();
@@ -969,8 +995,7 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate ddr3_phy_smoke.sv");
     let nl = OptFlags {
-        enabled: true,
-        verify: false,
+        lut_opt: LutOpt::On,
         phys_remap: false,
     }
     .optimize(raw_nl, &lib)
@@ -1007,7 +1032,7 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
             .expect("parse sdc");
     let out = place_route_and_refine(&device, &arch, packed, lib, &sdc, Effort::Fast, 2)
         .expect("PnR ddr3_phy_smoke on GW2A-18C");
-    archcheck(&device, &arch, &out.packed, &out.pr).expect("archcheck ddr3_phy_smoke");
+    archcheck(&device, &arch, out.packed(), out.pr()).expect("archcheck ddr3_phy_smoke");
     assert!(
         out.internal_errors.is_empty(),
         "refinement caught internal errors: {:?}",
@@ -1015,7 +1040,7 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     );
 
     let pnr_json = GowinEmitter { device: &device }
-        .emit_config(&device, &out.packed, &out.pr)
+        .emit_config(&device, &out.legal)
         .expect("emit ddr3_phy_smoke PNR JSON");
 
     if tool_in_path("gowin_pack") {

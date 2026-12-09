@@ -127,9 +127,7 @@ impl<'a> PlacementCtx<'a> {
         out: &mut Assignment,
     ) -> bool {
         out.clear();
-        if state.bel_to_cell[anchor.0 as usize].is_some_and(|c| c != unit.root)
-            || !self.root_fits(unit, anchor)
-        {
+        if state.cell_at(anchor).is_some_and(|c| c != unit.root) || !self.root_fits(unit, anchor) {
             return false;
         }
         out.push((unit.root, anchor));
@@ -147,7 +145,7 @@ impl<'a> PlacementCtx<'a> {
             let Some(&bel) = self.bels_by_loc.get(&loc).and_then(|bels| {
                 bels.iter().find(|&&b| {
                     locked.is_none_or(|expected| expected == b)
-                        && state.bel_to_cell[b.0 as usize].is_none_or(|occ| occ == cell)
+                        && state.cell_at(b).is_none_or(|occ| occ == cell)
                         && self.fits(cell, b)
                         && !out.iter().any(|&(_, used)| used == b)
                 })
@@ -197,8 +195,8 @@ impl<'a> PlacementCtx<'a> {
             .check_move_legality(
                 self.db,
                 self.packed,
-                &state.cell_to_bel,
-                &state.bel_to_cell,
+                state.cell_to_bel(),
+                state.bel_to_cell(),
                 &self.tiles,
                 moved,
             )
@@ -271,7 +269,7 @@ impl<'a> PlacementCtx<'a> {
     fn init_fixed_state(&self) -> Result<PhysState, PlaceError> {
         let mut state = PhysState::new(self.cell_kinds.len(), self.db.num_bels());
         for (&cell, &bel) in &self.packed.fixed_bels {
-            state.place_cell(cell, bel, None)?;
+            state.place_cell_permanent(cell, bel)?;
         }
         let moved: Vec<_> = self.packed.fixed_bels.keys().copied().collect();
         if !moved.is_empty() && !self.is_legal(&state, &moved) {
@@ -314,10 +312,7 @@ impl<'a> PlacementCtx<'a> {
                 continue;
             }
             let root_idx = unit.root.0 as usize;
-            if unit
-                .cells()
-                .all(|c| state.cell_to_bel[c.0 as usize].is_some())
-            {
+            if unit.cells().all(|c| state.bel_of(c).is_some()) {
                 continue;
             }
             let kind = self.cell_kinds[root_idx];
@@ -331,18 +326,18 @@ impl<'a> PlacementCtx<'a> {
                     })
                     .collect::<Vec<_>>()
             });
-            let fixed = state.cell_to_bel[root_idx];
+            let fixed = state.cell_to_bel()[root_idx];
             let mut try_bel = |bel| -> Result<bool, PlaceError> {
                 if !self.resolve(state, unit, bel, &mut assign) {
                     return Ok(false);
                 }
                 moved.clear();
                 for &(cell, bel) in &assign {
-                    state.place_cell(cell, bel, Some(&mut journal))?;
+                    state.place_cell(cell, bel, &mut journal)?;
                     moved.push(cell);
                 }
                 if self.is_legal(state, &moved) {
-                    journal.clear();
+                    journal.commit();
                     Ok(true)
                 } else {
                     state.rollback(&mut journal);

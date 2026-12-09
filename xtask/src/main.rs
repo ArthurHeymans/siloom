@@ -317,6 +317,74 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
                 rel.display()
             ));
         }
+
+        // 4a. `LegalDesign::unchecked` must never appear in non-test production code.
+        let is_test_file = rel.components().any(|c| c.as_os_str() == "tests")
+            || rel.file_name().and_then(|s| s.to_str()) == Some("tests.rs")
+            || rel == Path::new("crates/siloom-physdb/src/lib.rs")
+            || rel == Path::new("xtask/src/main.rs");
+        if !is_test_file && has_non_test_unchecked_legal_design(&body) {
+            violations.push(format!(
+                "`LegalDesign::unchecked` is forbidden outside test code, found in {}",
+                rel.display()
+            ));
+        }
+    }
+
+    // 4b. Proof types (`LegalDesign`) must not derive or implement `Deserialize`.
+    let physdb_lib = fs::read_to_string(root.join("crates/siloom-physdb/src/lib.rs"))?;
+    if legal_design_has_deserialize(&physdb_lib) {
+        violations.push(
+            "`LegalDesign` must not derive or implement `Deserialize` (proof tokens cannot be deserialized)".into(),
+        );
+    }
+
+    // 4c. No workspace crate (or root `[workspace.dependencies]`) may enable
+    //     `siloom-physdb`'s `testing` feature in normal dependencies or features.
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml"))?;
+    if let Ok(root_doc) = toml::from_str::<toml::Value>(&root_manifest)
+        && let Some(ws_deps) = root_doc
+            .get("workspace")
+            .and_then(|w| w.get("dependencies"))
+            .and_then(toml::Value::as_table)
+        && let Some(physdb) = ws_deps.get("siloom-physdb").and_then(toml::Value::as_table)
+        && let Some(feats) = physdb.get("features").and_then(toml::Value::as_array)
+        && feats.iter().any(|f| f.as_str() == Some("testing"))
+    {
+        violations.push(
+            "root [workspace.dependencies].siloom-physdb must not enable feature `testing`".into(),
+        );
+    }
+    for pkg in packages {
+        let name = pkg["name"].as_str().unwrap_or("");
+        if let Some(deps) = pkg["dependencies"].as_array() {
+            for dep in deps {
+                let dep_name = dep["name"].as_str().unwrap_or("");
+                let kind = dep["kind"].as_str(); // None == normal dependency
+                if dep_name == "siloom-physdb"
+                    && kind.is_none()
+                    && dep["features"]
+                        .as_array()
+                        .is_some_and(|fs| fs.iter().any(|f| f.as_str() == Some("testing")))
+                {
+                    violations.push(format!(
+                        "`{name}` enables `siloom-physdb` feature `testing` in normal dependencies (only dev-dependencies allowed)"
+                    ));
+                }
+            }
+        }
+        if let Some(feats) = pkg["features"].as_object() {
+            for (feat_name, targets) in feats {
+                if targets.as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str() == Some("siloom-physdb/testing"))
+                }) {
+                    violations.push(format!(
+                        "`{name}` feature `{feat_name}` enables `siloom-physdb/testing` (forbidden outside dev-dependencies)"
+                    ));
+                }
+            }
+        }
     }
 
     if !violations.is_empty() {
@@ -335,6 +403,118 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         packages.len()
     );
     Ok(())
+}
+
+fn legal_design_has_deserialize(src: &str) -> bool {
+    let Ok(file) = syn::parse_file(src) else {
+        return false;
+    };
+    for item in &file.items {
+        match item {
+            syn::Item::Struct(s) if s.ident == "LegalDesign" => {
+                for attr in &s.attrs {
+                    if attr.path().is_ident("derive") {
+                        let mut found = false;
+                        let _ = attr.parse_nested_meta(|meta| {
+                            if meta
+                                .path
+                                .segments
+                                .last()
+                                .is_some_and(|seg| seg.ident == "Deserialize")
+                            {
+                                found = true;
+                            }
+                            Ok(())
+                        });
+                        if found {
+                            return true;
+                        }
+                    }
+                }
+            }
+            syn::Item::Impl(imp) => {
+                let is_deser = imp
+                    .trait_
+                    .as_ref()
+                    .and_then(|(_, path, _)| path.segments.last())
+                    .is_some_and(|seg| seg.ident == "Deserialize");
+                let is_legal = match &*imp.self_ty {
+                    syn::Type::Path(tp) => tp
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|seg| seg.ident == "LegalDesign"),
+                    _ => false,
+                };
+                if is_deser && is_legal {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let mut is_test = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("test") {
+                is_test = true;
+            }
+            Ok(())
+        });
+        is_test
+    })
+}
+
+fn has_non_test_unchecked_legal_design(src: &str) -> bool {
+    if !src.contains("LegalDesign::unchecked") {
+        return false;
+    }
+    let Ok(file) = syn::parse_file(src) else {
+        return true;
+    };
+    use syn::visit::Visit;
+    struct Checker {
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Checker {
+        fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+            if is_cfg_test_attr(&i.attrs) {
+                return;
+            }
+            syn::visit::visit_item_mod(self, i);
+        }
+        fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
+            if is_cfg_test_attr(&i.attrs) {
+                return;
+            }
+            syn::visit::visit_item_fn(self, i);
+        }
+        fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            if segs
+                .windows(2)
+                .any(|w| w[0] == "LegalDesign" && w[1] == "unchecked")
+            {
+                self.found = true;
+            }
+            syn::visit::visit_expr_path(self, p);
+        }
+    }
+    let mut checker = Checker { found: false };
+    checker.visit_file(&file);
+    checker.found
 }
 
 fn run_cmd(
@@ -387,9 +567,67 @@ fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn find_miri_toolchain() -> Result<String, Box<dyn std::error::Error>> {
+    if let Ok(tc) = std::env::var("MIRI_TOOLCHAIN")
+        && !tc.is_empty()
+    {
+        return Ok(tc);
+    }
+    let out = Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()?;
+    if !out.status.success() {
+        return Err("failed to query `rustup toolchain list`".into());
+    }
+    let list = String::from_utf8(out.stdout)?;
+    for line in list.lines() {
+        let tc = line.split_whitespace().next().unwrap_or("");
+        if !tc.starts_with("nightly") {
+            continue;
+        }
+        let comps = Command::new("rustup")
+            .args(["component", "list", "--installed", "--toolchain", tc])
+            .output()?;
+        if comps.status.success() && String::from_utf8_lossy(&comps.stdout).contains("miri") {
+            return Ok(tc.to_owned());
+        }
+    }
+    Err("no nightly toolchain with `miri` component found; set MIRI_TOOLCHAIN or run `rustup component add --toolchain nightly miri`".into())
+}
+
+fn run_miri() -> Result<(), Box<dyn std::error::Error>> {
+    let tc = find_miri_toolchain()?;
+    let plus_tc = format!("+{tc}");
+    run_cmd(
+        "cargo",
+        &[&plus_tc, "miri", "test", "-p", "siloom-archive"],
+        &[("MIRIFLAGS", "-Zmiri-tree-borrows -Zmiri-disable-isolation")],
+    )
+}
+
+fn run_fuzz(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
+    const TARGETS: &[&str] = &[
+        "fuzz_archive",
+        "fuzz_yosys_json",
+        "fuzz_sdc",
+        "fuzz_pcf",
+        "fuzz_cst",
+        "fuzz_asc",
+    ];
+    let max_time = if smoke {
+        "-max_total_time=10"
+    } else {
+        "-max_total_time=60"
+    };
+    for &target in TARGETS {
+        run_cmd("cargo", &["fuzz", "run", target, "--", max_time], &[])?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
+    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke] | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
     let Some(cmd) = args.next() else {
         eprintln!("{USAGE}");
         std::process::exit(2);
@@ -420,6 +658,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "check-workspace" => check_workspace(),
         "ci" => run_ci(),
+        "miri" => run_miri(),
+        "fuzz" => {
+            let mut smoke = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--smoke" => smoke = true,
+                    other => {
+                        eprintln!("unknown flag `{other}` (expected `--smoke`)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            run_fuzz(smoke)
+        }
         "hw-selftest" => hw_selftest::run_hw_selftest(args),
         other => {
             eprintln!("{USAGE} (got `{other}`)");
@@ -485,5 +737,25 @@ unsafe_code = "allow"
         ));
         assert!(lib_declares_module("mod device;\npub mod pack;", "device"));
         assert!(!lib_declares_module("// mod device;\n", "device"));
+    }
+
+    #[test]
+    fn proof_type_drift_detectors_catch_deserialize_and_non_test_unchecked() {
+        assert!(legal_design_has_deserialize(
+            "#[derive(Debug, Deserialize)] pub struct LegalDesign {}"
+        ));
+        assert!(legal_design_has_deserialize(
+            "impl<'de> serde::Deserialize<'de> for LegalDesign {}"
+        ));
+        assert!(!legal_design_has_deserialize(
+            "#[derive(Debug, Clone)] pub struct LegalDesign {}"
+        ));
+
+        assert!(has_non_test_unchecked_legal_design(
+            "fn emit() { let _ = LegalDesign::unchecked(p, r, m); }"
+        ));
+        assert!(!has_non_test_unchecked_legal_design(
+            "#[cfg(test)] mod tests { fn t() { let _ = LegalDesign::unchecked(p, r, m); } }"
+        ));
     }
 }

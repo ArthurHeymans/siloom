@@ -39,6 +39,7 @@ pub enum ArchiveError {
 }
 
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable))]
 #[repr(C)]
 pub struct ArchiveCoord {
     pub x: u16,
@@ -46,6 +47,7 @@ pub struct ArchiveCoord {
 }
 
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize)]
+#[rkyv(derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable))]
 #[repr(C)]
 pub struct ArchiveEdge {
     pub dst: u32,
@@ -587,18 +589,6 @@ impl LoadedArchive {
     }
 }
 
-#[cfg(target_endian = "little")]
-#[inline]
-unsafe fn cast_slice<A, B>(s: &[A]) -> &[B] {
-    const {
-        assert!(std::mem::size_of::<A>() == std::mem::size_of::<B>());
-        assert!(std::mem::align_of::<A>() >= std::mem::align_of::<B>());
-    }
-    // SAFETY: Caller guarantees `A` and `B` have identical byte layout on little-endian
-    // targets; size and alignment compatibility are asserted at compile time above.
-    unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<B>(), s.len()) }
-}
-
 impl DeviceView for LoadedArchive {
     fn meta(&self) -> &DeviceMeta {
         &self.meta
@@ -677,8 +667,9 @@ impl DeviceView for LoadedArchive {
         let end = u32::from(r.wire_downhill_offsets[idx + 1]) as usize;
         #[cfg(target_endian = "little")]
         {
-            // SAFETY: On little-endian, `rkyv::rend::u32_le` and `PipId(u32)` have identical layout.
-            Some(unsafe { cast_slice(&r.wire_downhill_pips.as_slice()[start..end]) })
+            Some(bytemuck::cast_slice(
+                &r.wire_downhill_pips.as_slice()[start..end],
+            ))
         }
         #[cfg(not(target_endian = "little"))]
         {
@@ -708,22 +699,18 @@ impl DeviceView for LoadedArchive {
     #[cfg(target_endian = "little")]
     fn fast_router_graph(&self) -> Option<FastRouterGraph<'_>> {
         let r = self.root();
-        // SAFETY: On little-endian, `ArchivedArchiveCoord`/`TileCoord`, `u32_le`/`u32`/`WireId`,
-        // `i32_le`/`i32`, and `ArchivedArchiveEdge`/`FastEdge` have identical `#[repr(C)]` layouts.
-        unsafe {
-            Some(FastRouterGraph {
-                width: r.width.into(),
-                height: r.height.into(),
-                wire_coords: cast_slice(r.wire_coords.as_slice()),
-                downhill_offsets: cast_slice(r.wire_downhill_offsets.as_slice()),
-                downhill_edges: cast_slice(r.wire_downhill_edges.as_slice()),
-                pip_src: cast_slice(r.pip_src.as_slice()),
-                pip_dst: cast_slice(r.pip_dst.as_slice()),
-                pip_delay_max: cast_slice(r.pip_delay_max.as_slice()),
-                fabric_h_per_tile: r.fabric_h_per_tile.into(),
-                global_h_per_tile: r.global_h_per_tile.into(),
-            })
-        }
+        Some(FastRouterGraph {
+            width: r.width.into(),
+            height: r.height.into(),
+            wire_coords: bytemuck::cast_slice(r.wire_coords.as_slice()),
+            downhill_offsets: bytemuck::cast_slice(r.wire_downhill_offsets.as_slice()),
+            downhill_edges: bytemuck::cast_slice(r.wire_downhill_edges.as_slice()),
+            pip_src: bytemuck::cast_slice(r.pip_src.as_slice()),
+            pip_dst: bytemuck::cast_slice(r.pip_dst.as_slice()),
+            pip_delay_max: bytemuck::cast_slice(r.pip_delay_max.as_slice()),
+            fabric_h_per_tile: r.fabric_h_per_tile.into(),
+            global_h_per_tile: r.global_h_per_tile.into(),
+        })
     }
 }
 
@@ -790,7 +777,8 @@ mod tests {
 
     #[test]
     fn round_trip_parity_matches_mock_grid_exactly() {
-        let mut db = ChipDb::mock_grid(6, 6);
+        let (w, h) = if cfg!(miri) { (1, 1) } else { (6, 6) };
+        let mut db = ChipDb::mock_grid(w, h);
         db.pips[0].is_clock = true;
         let archive = ChipArchive::from_device_view(&db, 0xdead_beef);
         let bytes = archive.to_bytes().unwrap();
@@ -803,7 +791,8 @@ mod tests {
         assert_eq!(loaded.num_pips(), db.num_pips());
         assert!(loaded.fast_router_graph().is_some());
 
-        for i in 0..db.num_bels() {
+        let max_check = if cfg!(miri) { 16 } else { usize::MAX };
+        for i in 0..db.num_bels().min(max_check) {
             let b = BelId(i as u32);
             assert_eq!(loaded.bel_kind(b), db.bel_kind(b));
             assert_eq!(loaded.bel_coord(b), db.bel_coord(b));
@@ -813,12 +802,12 @@ mod tests {
                 assert_eq!(loaded.bel_pin_wire(b, pn), Some(w));
             }
         }
-        for i in 0..db.num_wires() {
+        for i in 0..db.num_wires().min(max_check) {
             let w = WireId(i as u32);
             assert_eq!(loaded.wire_coord(w), db.wire_coord(w));
             assert_eq!(loaded.wire_downhill_pips(w), db.wire_downhill_pips(w));
         }
-        for i in 0..db.num_pips() {
+        for i in 0..db.num_pips().min(max_check) {
             let p = PipId(i as u32);
             assert_eq!(loaded.pip_src(p), db.pip_src(p));
             assert_eq!(loaded.pip_dst(p), db.pip_dst(p));
@@ -826,14 +815,15 @@ mod tests {
             assert_eq!(loaded.pip_is_clock(p), db.pip_is_clock(p));
         }
         let fg = loaded.fast_router_graph().unwrap();
-        for edge in fg.downhill_edges {
+        for edge in fg.downhill_edges.iter().take(max_check) {
             assert_eq!(edge.is_clock(), db.pip_is_clock(edge.pip));
         }
     }
 
     #[test]
     fn rejects_truncated_and_wrong_version_archives() {
-        let db = ChipDb::mock_grid(2, 2);
+        let (w, h) = if cfg!(miri) { (1, 1) } else { (2, 2) };
+        let db = ChipDb::mock_grid(w, h);
         let mut archive = ChipArchive::from_device_view(&db, 1);
         let bytes = archive.to_bytes().unwrap();
         assert!(LoadedArchive::from_bytes(&bytes[..bytes.len() / 2]).is_err());

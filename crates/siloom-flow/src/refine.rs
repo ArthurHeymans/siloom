@@ -6,7 +6,9 @@ use crate::{
     sta_rejects_candidate, td_candidate_better, timing_not_worse,
 };
 use siloom_ir::{CellId, NetId};
-use siloom_physdb::{Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck};
+use siloom_physdb::{
+    Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck, archcheck_into,
+};
 use siloom_place::{
     AnalyticalPlacer, PhysState, placement_sink_criticality_with_clocks_and_delay,
     placement_wns_and_period_with_delay,
@@ -92,14 +94,13 @@ impl<'a> RefineSession<'a> {
             &mut RouterCtx,
             &mut PlacedRouted,
             &TimingReport,
-        ) -> Result<(), siloom_route::RouteError>,
+        ) -> Result<siloom_route::RouteDiff, siloom_route::RouteError>,
     ) -> bool {
         let prev_pips_count = pr.total_pips();
-        if reroute_fn(self.router_ctx, pr, report).is_err() {
+        let Ok(mut diff) = reroute_fn(self.router_ctx, pr, report) else {
             return false;
-        }
-        let (changed_nets, prev_pips_map) = self.router_ctx.take_last_reroute_delta();
-        if changed_nets.is_empty() {
+        };
+        if diff.is_empty() {
             return false;
         }
         if let Err(err) = archcheck(self.view, self.arch, packed, pr) {
@@ -113,7 +114,7 @@ impl<'a> RefineSession<'a> {
                 packed,
                 pr,
                 self.sdc,
-                &changed_nets,
+                diff.touched(),
             ) {
                 Ok(cand_report)
                     if td_candidate_better(
@@ -132,13 +133,11 @@ impl<'a> RefineSession<'a> {
                 Err(err) => self.candidate_sta_failed("a legal incremental reroute", &err),
             }
         }
-        if let Some(prev) = prev_pips_map {
-            pr.net_pips = prev;
-        }
+        diff.rollback(pr);
         // Restore STA's cached physical cone for every net touched by the trial.
         if let Err(err) =
             self.sta
-                .incremental_update(self.view, self.arch, packed, pr, self.sdc, &changed_nets)
+                .incremental_update(self.view, self.arch, packed, pr, self.sdc, diff.touched())
         {
             self.internal(format_args!(
                 "STA failed restoring the design after a rejected reroute ({err})"
@@ -753,12 +752,12 @@ impl<'a> RefineSession<'a> {
         initial_wns: i32,
         t_ref: Instant,
         mut timings: StageTimings,
-    ) -> PnrOutcome {
+    ) -> FlowResult<PnrOutcome> {
         let route_stats = self.router_ctx.last_stats();
         timings.refine_ms = t_ref.elapsed().as_millis();
-        PnrOutcome {
-            packed: self.best_packed,
-            pr: self.best_pr,
+        let legal = archcheck_into(self.view, self.arch, self.best_packed, self.best_pr)?;
+        Ok(PnrOutcome {
+            legal,
             hpwl: self.best_hpwl,
             report: self.report,
             initial_reg_fmax,
@@ -770,7 +769,7 @@ impl<'a> RefineSession<'a> {
             route_stats,
             diagnostics: self.diagnostics,
             internal_errors: self.internal_errors,
-        }
+        })
     }
 }
 
@@ -1119,9 +1118,9 @@ pub fn place_route_and_refine(
     let (initial_reg_fmax, initial_wns) = (initial.reg_to_reg_fmax_mhz, initial.wns_ps);
 
     if effort == Effort::Fast {
+        let legal = archcheck_into(view, arch, best_packed, best_pr)?;
         return Ok(PnrOutcome {
-            packed: best_packed,
-            pr: best_pr,
+            legal,
             hpwl: best_hpwl,
             report: initial,
             initial_reg_fmax,
@@ -1166,7 +1165,7 @@ pub fn place_route_and_refine(
         Effort::Fast => unreachable!(),
     }
 
-    Ok(session.finish(initial_reg_fmax, initial_wns, t_ref, timings))
+    session.finish(initial_reg_fmax, initial_wns, t_ref, timings)
 }
 
 #[cfg(test)]

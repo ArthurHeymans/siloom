@@ -7,19 +7,71 @@ use siloom_ir::{CellId, NetId, Netlist, PinKey, SymId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
 #[repr(transparent)]
 pub struct BelId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
 #[repr(transparent)]
 pub struct WireId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
 #[repr(transparent)]
 pub struct PipId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
 #[repr(C)]
 pub struct TileCoord {
     pub x: u16,
@@ -49,7 +101,7 @@ impl DelayPair {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceMeta {
     pub family: String,
     pub part: String,
@@ -64,7 +116,7 @@ pub struct DeviceMeta {
 pub const FAST_EDGE_CLOCK: u32 = 1 << 0;
 
 /// Pre-baked downhill edge for zero-copy router CSR access.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct FastEdge {
     pub dst: WireId,
@@ -718,6 +770,68 @@ impl PackedDesign {
 pub struct PlacedRouted {
     pub cell_to_bel: BTreeMap<CellId, BelId>,
     pub net_pips: BTreeMap<NetId, Vec<PipId>>,
+}
+
+/// Owned proof token witnessing that `(packed, pr)` passed [`archcheck`] for a
+/// device matching `device_meta`.
+///
+/// Intentionally does not implement `Deserialize` and keeps its fields private
+/// so callers cannot forge or mutate a design before bitstream emission.
+#[derive(Debug, Clone)]
+pub struct LegalDesign {
+    packed: PackedDesign,
+    pr: PlacedRouted,
+    device_meta: DeviceMeta,
+}
+
+impl LegalDesign {
+    pub fn packed(&self) -> &PackedDesign {
+        &self.packed
+    }
+
+    pub fn pr(&self) -> &PlacedRouted {
+        &self.pr
+    }
+
+    pub fn device_meta(&self) -> &DeviceMeta {
+        &self.device_meta
+    }
+
+    /// Consume the proof token and recover the underlying `PackedDesign` and
+    /// `PlacedRouted` for further mutation (requiring re-validation via
+    /// [`archcheck_into`] before emission).
+    pub fn into_parts(self) -> (PackedDesign, PlacedRouted) {
+        (self.packed, self.pr)
+    }
+
+    /// Construct a `LegalDesign` without running [`archcheck`].
+    ///
+    /// Available only in tests (gated behind `#[cfg(any(test, feature = "testing"))]`)
+    /// for synthetic emitter unit tests that do not construct full routing.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn unchecked(packed: PackedDesign, pr: PlacedRouted, device_meta: DeviceMeta) -> Self {
+        Self {
+            packed,
+            pr,
+            device_meta,
+        }
+    }
+}
+
+/// Validate `(packed, pr)` via [`archcheck`] and mint an owned [`LegalDesign`]
+/// proof token bound to `db.meta()`.
+pub fn archcheck_into(
+    db: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: PackedDesign,
+    pr: PlacedRouted,
+) -> Result<LegalDesign, ArchCheckError> {
+    archcheck(db, arch, &packed, &pr)?;
+    Ok(LegalDesign {
+        packed,
+        pr,
+        device_meta: db.meta().clone(),
+    })
 }
 
 impl PlacedRouted {

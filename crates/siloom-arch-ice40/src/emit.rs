@@ -5,7 +5,7 @@ use crate::pack::{normalize_ram_init_hex, parse_exact_bin_param, parse_packed_u3
 use rustc_hash::FxHashSet;
 use siloom_ir::Cell;
 use siloom_pack::{BitstreamEmitter, EmitError};
-use siloom_physdb::{BelId, DeviceView, PackedDesign, PlacedRouted};
+use siloom_physdb::{BelId, DeviceView, PackedDesign};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -861,10 +861,20 @@ impl Ice40Emitter<'_> {
 impl BitstreamEmitter for Ice40Emitter<'_> {
     fn emit_config(
         &self,
-        _db: &dyn DeviceView,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
+        db: &dyn DeviceView,
+        design: &siloom_physdb::LegalDesign,
     ) -> Result<String, EmitError> {
+        if design.device_meta() != db.meta() || design.device_meta() != &self.device.meta {
+            return Err(EmitError::Failed(format!(
+                "LegalDesign was validated for {}/{} but emitting for {}/{}",
+                design.device_meta().family,
+                design.device_meta().part,
+                self.device.meta.family,
+                self.device.meta.part,
+            )));
+        }
+        let packed = design.packed();
+        let pr = design.pr();
         let w = self.device.meta.width as usize;
         let h = self.device.meta.height as usize;
         let is_1k = self.device.device_code == "1k";

@@ -54,7 +54,12 @@ fn emitter_rejects_conflicting_mux_selections() {
     pr.net_pips.insert(NetId(0), vec![PipId(0), PipId(1)]);
 
     let emitter = Ice40Emitter { device: &dev };
-    let err = emitter.emit_config(&dev, &packed, &pr).unwrap_err();
+    let err = emitter
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), dev.meta().clone()),
+        )
+        .unwrap_err();
     assert!(err.to_string().contains("config bit conflict"));
 }
 
@@ -354,7 +359,12 @@ padin_glb_netwk.0 2 10 20
     assert_eq!(rep.derived_clocks.get("clk_in->gclk"), Some(&20_000));
 
     let emitter = Ice40Emitter { device: &dev };
-    let asc = emitter.emit_config(&dev, &packed, &pr).unwrap();
+    let asc = emitter
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), dev.meta().clone()),
+        )
+        .unwrap();
     assert!(asc.contains(".extra_bit 2 10 20"));
 
     // 2. SB_GB_IO on a non-.gbufpin pad (pin 36) must fail closed.
@@ -383,7 +393,14 @@ padin_glb_netwk.0 2 10 20
     let dev_1k = Ice40Device::from_icestorm_chipdb(&chipdb_1k, "sg48").unwrap();
     assert_eq!(dev_1k.meta.part, "iCE401K");
     let asc_1k = Ice40Emitter { device: &dev_1k }
-        .emit_config(&dev_1k, &packed, &pr)
+        .emit_config(
+            &dev_1k,
+            &siloom_physdb::LegalDesign::unchecked(
+                packed.clone(),
+                pr.clone(),
+                dev_1k.meta().clone(),
+            ),
+        )
         .unwrap();
     // On 1k, used pad 0 has IE_0 (B1[0]) = 0, unused pad 1 has IE_1 (B1[2]) = 1.
     let io_section = asc_1k.split(".io_tile 0 1\n").nth(1).unwrap();
@@ -418,7 +435,16 @@ padin_glb_netwk.0 2 10 20
     for (&cid, &bid) in &pu_packed.fixed_bels {
         pu_pr.cell_to_bel.insert(cid, bid);
     }
-    let pu_asc = emitter.emit_config(&dev, &pu_packed, &pu_pr).unwrap();
+    let pu_asc = emitter
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(
+                pu_packed.clone(),
+                pu_pr.clone(),
+                dev.meta().clone(),
+            ),
+        )
+        .unwrap();
     let pu_row1 = pu_asc
         .split(".io_tile 0 1\n")
         .nth(1)
@@ -513,7 +539,14 @@ NegClk B0[4]
         pr.cell_to_bel.insert(CellId(0), ram_bel.id);
 
         let asc = Ice40Emitter { device: &dev }
-            .emit_config(&dev, &packed, &pr)
+            .emit_config(
+                &dev,
+                &siloom_physdb::LegalDesign::unchecked(
+                    packed.clone(),
+                    pr.clone(),
+                    dev.meta().clone(),
+                ),
+            )
             .unwrap();
 
         // Verify .ram_data 1 0 has exact 16 rows with MSB-first hex.
@@ -651,7 +684,10 @@ CLKLF 0 2 glb_netwk_5
     pr.cell_to_bel.insert(CellId(3), lfosc_bel.id);
 
     let asc = Ice40Emitter { device: &dev }
-        .emit_config(&dev, &packed, &pr)
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), dev.meta().clone()),
+        )
         .unwrap();
     // Both HFOSC.CLKHF (glb 4) and LFOSC.CLKLF (glb 5) must emit their padin_glb_netwk extra bits.
     assert!(asc.contains(".extra_bit 0 40 12"));
@@ -916,7 +952,10 @@ ENABLE_ICEGATE_PORTA 0 1 PLLCONFIG_19
     assert_eq!(report.derived_clocks.get("clk_pad->pll_clk"), Some(&4_000));
 
     let asc = Ice40Emitter { device: &dev }
-        .emit_config(&dev, &packed, &pr)
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), dev.meta().clone()),
+        )
         .unwrap();
     assert!(asc.contains(".extra_bit 1 5 9"));
     let io_lines: Vec<&str> = asc

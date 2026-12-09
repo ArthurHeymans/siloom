@@ -59,7 +59,7 @@ pub fn assert_arch_conformance(
 
     // 2. Independent physical legality oracle, and no router/STA bug caught
     //    (and silently discarded) during refinement.
-    archcheck(db, arch, &run_a.packed, &run_a.pr).expect("conformance: archcheck failed");
+    archcheck(db, arch, run_a.packed(), run_a.pr()).expect("conformance: archcheck failed");
     assert!(
         run_a.internal_errors.is_empty(),
         "conformance: refinement caught internal errors: {:?}",
@@ -68,17 +68,19 @@ pub fn assert_arch_conformance(
 
     // 3. End-to-end replay determinism across independent runs.
     assert_eq!(
-        run_a.pr.cell_to_bel, run_b.pr.cell_to_bel,
+        run_a.pr().cell_to_bel,
+        run_b.pr().cell_to_bel,
         "conformance: placement diverged across independent runs"
     );
     assert_eq!(
-        run_a.pr.net_pips, run_b.pr.net_pips,
+        run_a.pr().net_pips,
+        run_b.pr().net_pips,
         "conformance: routing diverged across independent runs"
     );
 
     // 4. Equal-budget worker-count determinism (same parallel quadrant algorithm, 1T vs 4T).
     let base_pr = PlacedRouted {
-        cell_to_bel: run_a.pr.cell_to_bel.clone(),
+        cell_to_bel: run_a.pr().cell_to_bel.clone(),
         net_pips: Default::default(),
     };
     let mut pr_1t = base_pr.clone();
@@ -87,7 +89,7 @@ pub fn assert_arch_conformance(
     let mut ctx_4t = RouterCtx::new(db, arch, 4);
     ctx_1t
         .route(
-            RouteTarget::new(db, arch, &run_a.packed),
+            RouteTarget::new(db, arch, run_a.packed()),
             &mut pr_1t,
             Criticality::NONE,
             RouteOptions::new(64).parallel(true),
@@ -95,7 +97,7 @@ pub fn assert_arch_conformance(
         .expect("conformance: 1-thread quadrant router failed");
     ctx_4t
         .route(
-            RouteTarget::new(db, arch, &run_a.packed),
+            RouteTarget::new(db, arch, run_a.packed()),
             &mut pr_4t,
             Criticality::NONE,
             RouteOptions::new(64).parallel(true),
@@ -105,12 +107,12 @@ pub fn assert_arch_conformance(
         pr_1t.net_pips, pr_4t.net_pips,
         "conformance: parallel quadrant router diverged between 1 and 4 worker threads"
     );
-    archcheck(db, arch, &run_a.packed, &pr_4t)
+    archcheck(db, arch, run_a.packed(), &pr_4t)
         .expect("conformance: archcheck failed on 4-thread parallel route");
 
     // 5. Incremental STA matches fresh full STA after mutating a real routed net.
     let target_net = *run_a
-        .pr
+        .pr()
         .net_pips
         .iter()
         .find(|(_, pips)| !pips.is_empty())
@@ -118,17 +120,17 @@ pub fn assert_arch_conformance(
         .expect("conformance: expected at least one routed net with PIPs");
     let mut sta = StaEngine::default();
     let full = sta
-        .full_analyze(db, arch, &run_a.packed, &run_a.pr, sdc)
+        .full_analyze(db, arch, run_a.packed(), run_a.pr(), sdc)
         .expect("conformance: full STA failed");
 
-    let mut pr_mut = run_a.pr.clone();
+    let mut pr_mut = run_a.pr().clone();
     pr_mut.net_pips.remove(&target_net);
     let inc_mut = sta
-        .incremental_update(db, arch, &run_a.packed, &pr_mut, sdc, &[target_net])
+        .incremental_update(db, arch, run_a.packed(), &pr_mut, sdc, &[target_net])
         .expect("conformance: incremental STA (remove) failed");
     let mut fresh = StaEngine::default();
     let full_mut = fresh
-        .full_analyze(db, arch, &run_a.packed, &pr_mut, sdc)
+        .full_analyze(db, arch, run_a.packed(), &pr_mut, sdc)
         .expect("conformance: fresh STA (remove) failed");
     assert_eq!(
         inc_mut, full_mut,
@@ -136,7 +138,7 @@ pub fn assert_arch_conformance(
     );
 
     let inc_restored = sta
-        .incremental_update(db, arch, &run_a.packed, &run_a.pr, sdc, &[target_net])
+        .incremental_update(db, arch, run_a.packed(), run_a.pr(), sdc, &[target_net])
         .expect("conformance: incremental STA (restore) failed");
     assert_eq!(
         inc_restored, full,
@@ -145,10 +147,10 @@ pub fn assert_arch_conformance(
 
     // 6. Deterministic bitstream/config emission.
     let cfg_a = emitter
-        .emit_config(db, &run_a.packed, &run_a.pr)
+        .emit_config(db, &run_a.legal)
         .expect("conformance: emitter failed on run A");
     let cfg_b = emitter
-        .emit_config(db, &run_b.packed, &run_b.pr)
+        .emit_config(db, &run_b.legal)
         .expect("conformance: emitter failed on run B");
     assert_eq!(
         cfg_a, cfg_b,
