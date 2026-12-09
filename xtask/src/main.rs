@@ -387,9 +387,67 @@ fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn find_miri_toolchain() -> Result<String, Box<dyn std::error::Error>> {
+    if let Ok(tc) = std::env::var("MIRI_TOOLCHAIN")
+        && !tc.is_empty()
+    {
+        return Ok(tc);
+    }
+    let out = Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()?;
+    if !out.status.success() {
+        return Err("failed to query `rustup toolchain list`".into());
+    }
+    let list = String::from_utf8(out.stdout)?;
+    for line in list.lines() {
+        let tc = line.split_whitespace().next().unwrap_or("");
+        if !tc.starts_with("nightly") {
+            continue;
+        }
+        let comps = Command::new("rustup")
+            .args(["component", "list", "--installed", "--toolchain", tc])
+            .output()?;
+        if comps.status.success() && String::from_utf8_lossy(&comps.stdout).contains("miri") {
+            return Ok(tc.to_owned());
+        }
+    }
+    Err("no nightly toolchain with `miri` component found; set MIRI_TOOLCHAIN or run `rustup component add --toolchain nightly miri`".into())
+}
+
+fn run_miri() -> Result<(), Box<dyn std::error::Error>> {
+    let tc = find_miri_toolchain()?;
+    let plus_tc = format!("+{tc}");
+    run_cmd(
+        "cargo",
+        &[&plus_tc, "miri", "test", "-p", "siloom-archive"],
+        &[("MIRIFLAGS", "-Zmiri-tree-borrows -Zmiri-disable-isolation")],
+    )
+}
+
+fn run_fuzz(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
+    const TARGETS: &[&str] = &[
+        "fuzz_archive",
+        "fuzz_yosys_json",
+        "fuzz_sdc",
+        "fuzz_pcf",
+        "fuzz_cst",
+        "fuzz_asc",
+    ];
+    let max_time = if smoke {
+        "-max_total_time=10"
+    } else {
+        "-max_total_time=60"
+    };
+    for &target in TARGETS {
+        run_cmd("cargo", &["fuzz", "run", target, "--", max_time], &[])?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
+    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke] | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
     let Some(cmd) = args.next() else {
         eprintln!("{USAGE}");
         std::process::exit(2);
@@ -420,6 +478,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "check-workspace" => check_workspace(),
         "ci" => run_ci(),
+        "miri" => run_miri(),
+        "fuzz" => {
+            let mut smoke = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--smoke" => smoke = true,
+                    other => {
+                        eprintln!("unknown flag `{other}` (expected `--smoke`)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            run_fuzz(smoke)
+        }
         "hw-selftest" => hw_selftest::run_hw_selftest(args),
         other => {
             eprintln!("{USAGE} (got `{other}`)");

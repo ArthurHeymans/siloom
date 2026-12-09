@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 thiserror.workspace = true

@@ -31,6 +31,8 @@ license = "Apache-2.0 OR MIT"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+bytemuck = { version = "1", features = ["derive"] }
+rend = { version = "0.5", features = ["bytemuck-1"] }
 rkyv = "0.8"
 rayon = "1"
 lzma-rs = "0.3"

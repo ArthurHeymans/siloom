@@ -1,0 +1,63 @@
+[package]
+name = "siloom-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+siloom-arch-gowin = { path = "../crates/siloom-arch-gowin" }
+siloom-arch-ice40 = { path = "../crates/siloom-arch-ice40" }
+siloom-archive = { path = "../crates/siloom-archive" }
+siloom-ir = { path = "../crates/siloom-ir" }
+siloom-physdb = { path = "../crates/siloom-physdb" }
+siloom-sta = { path = "../crates/siloom-sta" }
+siloom-verify = { path = "../crates/siloom-verify" }
+
+[[bin]]
+name = "fuzz_archive"
+path = "fuzz_targets/fuzz_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_yosys_json"
+path = "fuzz_targets/fuzz_yosys_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sdc"
+path = "fuzz_targets/fuzz_sdc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pcf"
+path = "fuzz_targets/fuzz_pcf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cst"
+path = "fuzz_targets/fuzz_cst.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_asc"
+path = "fuzz_targets/fuzz_asc.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
