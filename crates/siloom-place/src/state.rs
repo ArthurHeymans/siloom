@@ -41,18 +41,27 @@ pub struct UndoJournal {
 }
 
 impl UndoJournal {
-    pub(crate) fn clear(&mut self) {
+    /// Finalize all recorded moves so subsequent rollbacks will not undo them.
+    pub fn commit(&mut self) {
         self.ops.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
     }
 }
 
 /// Mutable placement state backed by dense vectors (SoA-friendly) with
 /// atomic moves, swaps, and exact rollback support.
+///
+/// The bijection between `cell_to_bel` and `bel_to_cell` is encapsulated:
+/// external code can only read via accessors and mutate through transactional
+/// methods.
 #[derive(Debug, Clone)]
 pub struct PhysState {
-    pub cell_to_bel: Vec<Option<BelId>>,
-    pub bel_to_cell: Vec<Option<CellId>>,
-    pub revision: u64,
+    cell_to_bel: Vec<Option<BelId>>,
+    bel_to_cell: Vec<Option<CellId>>,
+    revision: u64,
 }
 
 impl PhysState {
@@ -64,32 +73,71 @@ impl PhysState {
         }
     }
 
-    /// Atomically place `cell` onto an unoccupied `bel`. Rejects occupied BELs
-    /// before mutating any state.
+    #[inline]
+    pub fn bel_of(&self, cell: CellId) -> Option<BelId> {
+        self.cell_to_bel.get(cell.0 as usize).copied().flatten()
+    }
+
+    #[inline]
+    pub fn cell_at(&self, bel: BelId) -> Option<CellId> {
+        self.bel_to_cell.get(bel.0 as usize).copied().flatten()
+    }
+
+    #[inline]
+    pub fn cell_to_bel(&self) -> &[Option<BelId>] {
+        &self.cell_to_bel
+    }
+
+    #[inline]
+    pub fn bel_to_cell(&self) -> &[Option<CellId>] {
+        &self.bel_to_cell
+    }
+
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Copy the full placement bijection from `other` into `self` without
+    /// reallocating.
+    pub fn restore_from(&mut self, other: &Self) {
+        self.cell_to_bel.copy_from_slice(&other.cell_to_bel);
+        self.bel_to_cell.copy_from_slice(&other.bel_to_cell);
+        self.revision += 1;
+    }
+
+    /// Verify that `cell_to_bel` and `bel_to_cell` form an exact partial bijection.
+    pub fn check_bijection(&self) -> bool {
+        for (ci, &bel_opt) in self.cell_to_bel.iter().enumerate() {
+            if let Some(bel) = bel_opt
+                && self.bel_to_cell.get(bel.0 as usize).copied().flatten()
+                    != Some(CellId(ci as u32))
+            {
+                return false;
+            }
+        }
+        for (bi, &cell_opt) in self.bel_to_cell.iter().enumerate() {
+            if let Some(cell) = cell_opt
+                && self.cell_to_bel.get(cell.0 as usize).copied().flatten()
+                    != Some(BelId(bi as u32))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Atomically place `cell` onto an unoccupied `bel`, recording the move in
+    /// `journal` for exact rollback. Rejects occupied BELs before mutating any state.
     pub fn place_cell(
         &mut self,
         cell: CellId,
         bel: BelId,
-        journal: Option<&mut UndoJournal>,
+        journal: &mut UndoJournal,
     ) -> Result<(), PlaceError> {
-        let Some(&occupant) = self.bel_to_cell.get(bel.0 as usize) else {
-            return Err(PlaceError::InvalidBel(bel));
-        };
-        if let Some(occ) = occupant {
-            if occ != cell {
-                return Err(PlaceError::BelOccupied { bel, occupant: occ });
-            }
-            return Ok(());
-        }
-        let prev_bel = self.cell_to_bel[cell.0 as usize];
-        if let Some(old_bel) = prev_bel {
-            self.bel_to_cell[old_bel.0 as usize] = None;
-        }
-        self.cell_to_bel[cell.0 as usize] = Some(bel);
-        self.bel_to_cell[bel.0 as usize] = Some(cell);
-        self.revision += 1;
-        if let Some(j) = journal {
-            j.ops.push(UndoOp::RestoreMove {
+        let prev_bel = self.place_cell_inner(cell, bel)?;
+        if prev_bel != Some(bel) {
+            journal.ops.push(UndoOp::RestoreMove {
                 cell,
                 prev_bel,
                 new_bel: bel,
@@ -98,15 +146,49 @@ impl PhysState {
         Ok(())
     }
 
-    /// Atomically swap the BEL assignments of two placed cells.
+    /// Permanently place `cell` onto an unoccupied `bel` without journaling
+    /// (for initial fixed-BEL placement before speculative search begins).
+    pub fn place_cell_permanent(&mut self, cell: CellId, bel: BelId) -> Result<(), PlaceError> {
+        self.place_cell_inner(cell, bel).map(|_| ())
+    }
+
+    fn place_cell_inner(&mut self, cell: CellId, bel: BelId) -> Result<Option<BelId>, PlaceError> {
+        let Some(&occupant) = self.bel_to_cell.get(bel.0 as usize) else {
+            return Err(PlaceError::InvalidBel(bel));
+        };
+        if let Some(occ) = occupant {
+            if occ != cell {
+                return Err(PlaceError::BelOccupied { bel, occupant: occ });
+            }
+            return Ok(Some(bel));
+        }
+        let prev_bel = self.cell_to_bel[cell.0 as usize];
+        if let Some(old_bel) = prev_bel {
+            self.bel_to_cell[old_bel.0 as usize] = None;
+        }
+        self.cell_to_bel[cell.0 as usize] = Some(bel);
+        self.bel_to_cell[bel.0 as usize] = Some(cell);
+        self.revision += 1;
+        Ok(prev_bel)
+    }
+
+    /// Atomically swap the BEL assignments of two placed cells, recording the
+    /// swap in `journal`.
     pub fn swap_cells(
         &mut self,
         a: CellId,
         b: CellId,
-        journal: Option<&mut UndoJournal>,
+        journal: &mut UndoJournal,
     ) -> Result<(), PlaceError> {
+        if self.swap_cells_inner(a, b)? {
+            journal.ops.push(UndoOp::RestoreSwap { a, b });
+        }
+        Ok(())
+    }
+
+    fn swap_cells_inner(&mut self, a: CellId, b: CellId) -> Result<bool, PlaceError> {
         if a == b {
-            return Ok(());
+            return Ok(false);
         }
         let bel_a = self.cell_to_bel[a.0 as usize].ok_or(PlaceError::UnplacedCell(a))?;
         let bel_b = self.cell_to_bel[b.0 as usize].ok_or(PlaceError::UnplacedCell(b))?;
@@ -115,10 +197,7 @@ impl PhysState {
         self.bel_to_cell[bel_a.0 as usize] = Some(b);
         self.bel_to_cell[bel_b.0 as usize] = Some(a);
         self.revision += 1;
-        if let Some(j) = journal {
-            j.ops.push(UndoOp::RestoreSwap { a, b });
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// Roll back all moves recorded in `journal` in exact reverse order.
@@ -138,7 +217,7 @@ impl PhysState {
                     self.revision += 1;
                 }
                 UndoOp::RestoreSwap { a, b } => {
-                    let _ = self.swap_cells(a, b, None);
+                    let _ = self.swap_cells_inner(a, b);
                 }
             }
         }

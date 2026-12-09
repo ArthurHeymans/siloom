@@ -286,7 +286,7 @@ impl PlacementTiming {
     ) -> BTreeMap<NetId, u32> {
         self.compute_timing_with(
             |c| {
-                let bel = state.cell_to_bel[c.0 as usize]?;
+                let bel = state.bel_of(c)?;
                 coords.get(bel.0 as usize).copied().flatten()
             },
             false,
@@ -304,7 +304,7 @@ impl PlacementTiming {
     ) -> (BTreeMap<NetId, u32>, SinkCritMap) {
         let (net_crit, sink_crit, _, _) = self.compute_timing_with(
             |c| {
-                let bel = state.cell_to_bel[c.0 as usize]?;
+                let bel = state.bel_of(c)?;
                 coords.get(bel.0 as usize).copied().flatten()
             },
             true,
@@ -336,7 +336,7 @@ impl PlacementTiming {
     ) -> (BTreeMap<NetId, u32>, Vec<CritEdge>, TimingSnapshot) {
         let (net_crit, _, edges, snap) = self.compute_timing_with(
             |c| {
-                let bel = state.cell_to_bel[c.0 as usize]?;
+                let bel = state.bel_of(c)?;
                 coords.get(bel.0 as usize).copied().flatten()
             },
             true,
@@ -364,7 +364,7 @@ impl PlacementTiming {
             return (i32::MAX, 0);
         }
         let cell_coord = |c: CellId| -> Option<TileCoord> {
-            let bel = state.cell_to_bel.get(c.0 as usize).copied().flatten()?;
+            let bel = state.bel_of(c)?;
             coords.get(bel.0 as usize).copied().flatten()
         };
         let mut min_slack = i32::MAX;
