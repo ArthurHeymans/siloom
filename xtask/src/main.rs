@@ -339,20 +339,51 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // 4c. No workspace crate may enable `siloom-physdb`'s `testing` feature in normal `[dependencies]`.
+    // 4c. No workspace crate (or root `[workspace.dependencies]`) may enable
+    //     `siloom-physdb`'s `testing` feature in normal dependencies or features.
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml"))?;
+    if let Ok(root_doc) = toml::from_str::<toml::Value>(&root_manifest)
+        && let Some(ws_deps) = root_doc
+            .get("workspace")
+            .and_then(|w| w.get("dependencies"))
+            .and_then(toml::Value::as_table)
+        && let Some(physdb) = ws_deps.get("siloom-physdb").and_then(toml::Value::as_table)
+        && let Some(feats) = physdb.get("features").and_then(toml::Value::as_array)
+        && feats.iter().any(|f| f.as_str() == Some("testing"))
+    {
+        violations.push(
+            "root [workspace.dependencies].siloom-physdb must not enable feature `testing`".into(),
+        );
+    }
     for pkg in packages {
         let name = pkg["name"].as_str().unwrap_or("");
-        let manifest_path = PathBuf::from(pkg["manifest_path"].as_str().unwrap_or(""));
-        let manifest_txt = fs::read_to_string(&manifest_path)?;
-        if let Ok(doc) = toml::from_str::<toml::Value>(&manifest_txt)
-            && let Some(deps) = doc.get("dependencies").and_then(toml::Value::as_table)
-            && let Some(physdb) = deps.get("siloom-physdb").and_then(toml::Value::as_table)
-            && let Some(feats) = physdb.get("features").and_then(toml::Value::as_array)
-            && feats.iter().any(|f| f.as_str() == Some("testing"))
-        {
-            violations.push(format!(
-                "`{name}` enables `siloom-physdb` feature `testing` in [dependencies] (only [dev-dependencies] allowed)"
-            ));
+        if let Some(deps) = pkg["dependencies"].as_array() {
+            for dep in deps {
+                let dep_name = dep["name"].as_str().unwrap_or("");
+                let kind = dep["kind"].as_str(); // None == normal dependency
+                if dep_name == "siloom-physdb"
+                    && kind.is_none()
+                    && dep["features"]
+                        .as_array()
+                        .is_some_and(|fs| fs.iter().any(|f| f.as_str() == Some("testing")))
+                {
+                    violations.push(format!(
+                        "`{name}` enables `siloom-physdb` feature `testing` in normal dependencies (only dev-dependencies allowed)"
+                    ));
+                }
+            }
+        }
+        if let Some(feats) = pkg["features"].as_object() {
+            for (feat_name, targets) in feats {
+                if targets.as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str() == Some("siloom-physdb/testing"))
+                }) {
+                    violations.push(format!(
+                        "`{name}` feature `{feat_name}` enables `siloom-physdb/testing` (forbidden outside dev-dependencies)"
+                    ));
+                }
+            }
         }
     }
 
@@ -385,7 +416,12 @@ fn legal_design_has_deserialize(src: &str) -> bool {
                     if attr.path().is_ident("derive") {
                         let mut found = false;
                         let _ = attr.parse_nested_meta(|meta| {
-                            if meta.path.is_ident("Deserialize") {
+                            if meta
+                                .path
+                                .segments
+                                .last()
+                                .is_some_and(|seg| seg.ident == "Deserialize")
+                            {
                                 found = true;
                             }
                             Ok(())

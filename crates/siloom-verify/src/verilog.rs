@@ -9,6 +9,7 @@ use crate::canon::VerifyError;
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal};
 use std::fmt::Write as _;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Result of running an external simulation/solver cross-check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,11 +159,38 @@ pub fn cross_check_iverilog_combinational(
     outputs: &[&str],
     expected_fn: impl Fn(&[bool]) -> Vec<bool>,
 ) -> ExternalOracleStatus {
+    if outputs.is_empty() {
+        return ExternalOracleStatus::NotVerified(
+            "no outputs specified for iverilog cross-check".into(),
+        );
+    }
     if inputs.len() > 10 {
         return ExternalOracleStatus::NotVerified(format!(
             "too many inputs ({}) for exhaustive iverilog simulation",
             inputs.len()
         ));
+    }
+    for &inp in inputs {
+        if !decoded
+            .top_ports
+            .iter()
+            .any(|p| p.name == inp && p.dir == PortDir::Input)
+        {
+            return ExternalOracleStatus::NotVerified(format!(
+                "input port `{inp}` missing from decoded netlist"
+            ));
+        }
+    }
+    for &outp in outputs {
+        if !decoded
+            .top_ports
+            .iter()
+            .any(|p| p.name == outp && p.dir == PortDir::Output)
+        {
+            return ExternalOracleStatus::NotVerified(format!(
+                "output port `{outp}` missing from decoded netlist"
+            ));
+        }
     }
     if Command::new("iverilog").arg("-V").output().is_err()
         || Command::new("vvp").arg("-V").output().is_err()
@@ -198,6 +226,13 @@ pub fn cross_check_iverilog_combinational(
         }
         let _ = writeln!(tb, "        #1;");
         let expected = expected_fn(&bits);
+        if expected.len() != outputs.len() {
+            return ExternalOracleStatus::NotVerified(format!(
+                "expected vector length {} != output count {} at mask {mask}",
+                expected.len(),
+                outputs.len()
+            ));
+        }
         for (o_idx, &outp) in outputs.iter().enumerate() {
             let want = usize::from(expected[o_idx]);
             let _ = writeln!(
@@ -211,10 +246,12 @@ pub fn cross_check_iverilog_combinational(
     let _ = writeln!(tb, "    end");
     let _ = writeln!(tb, "endmodule");
 
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let tmp = std::env::temp_dir();
-    let tb_path = tmp.join(format!("siloom_verify_tb_{pid}.v"));
-    let vvp_path = tmp.join(format!("siloom_verify_tb_{pid}.vvp"));
+    let tb_path = tmp.join(format!("siloom_verify_tb_{pid}_{seq}.v"));
+    let vvp_path = tmp.join(format!("siloom_verify_tb_{pid}_{seq}.vvp"));
     if let Err(err) = std::fs::write(&tb_path, &tb) {
         return ExternalOracleStatus::NotVerified(format!("write tb: {err}"));
     }
@@ -234,7 +271,7 @@ pub fn cross_check_iverilog_combinational(
     };
     if !compile.status.success() {
         let _ = std::fs::remove_file(&vvp_path);
-        return ExternalOracleStatus::Failed(format!(
+        return ExternalOracleStatus::NotVerified(format!(
             "iverilog compile failed: {}",
             String::from_utf8_lossy(&compile.stderr)
         ));

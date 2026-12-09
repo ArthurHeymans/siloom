@@ -35,9 +35,25 @@ enum UndoOp {
 }
 
 /// Lightweight transactional journal for microsecond physical-synthesis moves.
+///
+/// Must be finalized with [`Self::commit`] or undone via [`PhysState::rollback`]
+/// before being dropped; dropping a non-empty journal triggers a debug assertion.
+#[must_use]
 #[derive(Debug, Default)]
 pub struct UndoJournal {
     ops: Vec<UndoOp>,
+}
+
+impl Drop for UndoJournal {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            debug_assert!(
+                self.ops.is_empty(),
+                "UndoJournal dropped with {} uncommitted/unrolled-back move(s)",
+                self.ops.len()
+            );
+        }
+    }
 }
 
 impl UndoJournal {
@@ -99,8 +115,18 @@ impl PhysState {
     }
 
     /// Copy the full placement bijection from `other` into `self` without
-    /// reallocating.
+    /// reallocating. Validates matching dimensions before mutating either map.
     pub fn restore_from(&mut self, other: &Self) {
+        assert_eq!(
+            self.cell_to_bel.len(),
+            other.cell_to_bel.len(),
+            "PhysState::restore_from cell_to_bel length mismatch"
+        );
+        assert_eq!(
+            self.bel_to_cell.len(),
+            other.bel_to_cell.len(),
+            "PhysState::restore_from bel_to_cell length mismatch"
+        );
         self.cell_to_bel.copy_from_slice(&other.cell_to_bel);
         self.bel_to_cell.copy_from_slice(&other.bel_to_cell);
         self.revision += 1;

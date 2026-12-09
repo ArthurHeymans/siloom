@@ -864,13 +864,13 @@ impl BitstreamEmitter for Ice40Emitter<'_> {
         db: &dyn DeviceView,
         design: &siloom_physdb::LegalDesign,
     ) -> Result<String, EmitError> {
-        if design.device_meta() != db.meta() {
+        if design.device_meta() != db.meta() || design.device_meta() != &self.device.meta {
             return Err(EmitError::Failed(format!(
                 "LegalDesign was validated for {}/{} but emitting for {}/{}",
                 design.device_meta().family,
                 design.device_meta().part,
-                db.meta().family,
-                db.meta().part,
+                self.device.meta.family,
+                self.device.meta.part,
             )));
         }
         let packed = design.packed();
