@@ -47,6 +47,8 @@ pub enum StaError {
     UnmatchedConstraint(String),
     #[error("invalid SDC clock definition: {0}")]
     InvalidClock(String),
+    #[error("incremental STA called before full_analyze initialized the engine")]
+    NotInitialized,
 }
 
 /// Sink pin key: `(cell, interned logical port)`; see [`siloom_ir::PinKey`].
@@ -178,6 +180,8 @@ pub struct StaEngine {
     /// Cached topology, resolved clocks, SDC IO delays, and capture endpoints
     /// reused across incremental updates on the same netlist and SDC.
     cached_prep: Option<analyze::PreparedSta>,
+    /// Set to `true` only after a successful `full_analyze` / `full_analyze_detailed`.
+    primed: bool,
 }
 
 impl StaEngine {
@@ -198,6 +202,7 @@ impl StaEngine {
         self.update_physical_cone(db, arch, packed, pr, &all_nets)?;
         let (report, details) =
             self.analyze_with_cache(arch, &packed.netlist, sdc, max_paths, true)?;
+        self.primed = true;
         Ok(DetailedTimingReport { report, details })
     }
 
@@ -214,6 +219,9 @@ impl StaEngine {
         dirty_nets: &[NetId],
         max_paths: usize,
     ) -> Result<DetailedTimingReport, StaError> {
+        if !self.primed {
+            return Err(StaError::NotInitialized);
+        }
         self.update_physical_cone(db, arch, packed, pr, dirty_nets)?;
         let (report, details) =
             self.analyze_with_cache(arch, &packed.netlist, sdc, max_paths, true)?;
@@ -243,6 +251,7 @@ impl StaEngine {
         self.sink_arrival_min_sym.clear();
         self.sink_route_delay_sym.clear();
         self.cached_prep = None;
+        self.primed = false;
     }
 
     fn routed_wire_delays(
@@ -518,7 +527,10 @@ impl TimingEngine for StaEngine {
     ) -> Result<TimingReport, StaError> {
         self.clear_state();
         let all_nets: Vec<NetId> = packed.netlist.nets.iter().map(|n| n.id).collect();
-        self.incremental_update(db, arch, packed, pr, sdc, &all_nets)
+        self.update_physical_cone(db, arch, packed, pr, &all_nets)?;
+        let (report, _) = self.analyze_with_cache(arch, &packed.netlist, sdc, 0, false)?;
+        self.primed = true;
+        Ok(report)
     }
 
     fn incremental_update(
@@ -530,6 +542,9 @@ impl TimingEngine for StaEngine {
         sdc: &SdcConstraints,
         dirty_nets: &[NetId],
     ) -> Result<TimingReport, StaError> {
+        if !self.primed {
+            return Err(StaError::NotInitialized);
+        }
         self.update_physical_cone(db, arch, packed, pr, dirty_nets)?;
         let (report, _) = self.analyze_with_cache(arch, &packed.netlist, sdc, 0, false)?;
         Ok(report)

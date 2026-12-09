@@ -979,6 +979,7 @@ dependencies = [
 name = "siloom-flow"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "siloom-ir",
  "siloom-pack",
  "siloom-physdb",

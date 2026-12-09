@@ -20,6 +20,7 @@ thiserror.workspace = true
 conformance = []
 
 [dev-dependencies]
+proptest.workspace = true
 siloom-testkit.workspace = true
 
 [lints]

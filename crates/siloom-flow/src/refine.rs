@@ -92,14 +92,13 @@ impl<'a> RefineSession<'a> {
             &mut RouterCtx,
             &mut PlacedRouted,
             &TimingReport,
-        ) -> Result<(), siloom_route::RouteError>,
+        ) -> Result<siloom_route::RouteDiff, siloom_route::RouteError>,
     ) -> bool {
         let prev_pips_count = pr.total_pips();
-        if reroute_fn(self.router_ctx, pr, report).is_err() {
+        let Ok(mut diff) = reroute_fn(self.router_ctx, pr, report) else {
             return false;
-        }
-        let (changed_nets, prev_pips_map) = self.router_ctx.take_last_reroute_delta();
-        if changed_nets.is_empty() {
+        };
+        if diff.is_empty() {
             return false;
         }
         if let Err(err) = archcheck(self.view, self.arch, packed, pr) {
@@ -113,7 +112,7 @@ impl<'a> RefineSession<'a> {
                 packed,
                 pr,
                 self.sdc,
-                &changed_nets,
+                diff.touched(),
             ) {
                 Ok(cand_report)
                     if td_candidate_better(
@@ -132,13 +131,11 @@ impl<'a> RefineSession<'a> {
                 Err(err) => self.candidate_sta_failed("a legal incremental reroute", &err),
             }
         }
-        if let Some(prev) = prev_pips_map {
-            pr.net_pips = prev;
-        }
+        diff.rollback(pr);
         // Restore STA's cached physical cone for every net touched by the trial.
         if let Err(err) =
             self.sta
-                .incremental_update(self.view, self.arch, packed, pr, self.sdc, &changed_nets)
+                .incremental_update(self.view, self.arch, packed, pr, self.sdc, diff.touched())
         {
             self.internal(format_args!(
                 "STA failed restoring the design after a rejected reroute ({err})"
