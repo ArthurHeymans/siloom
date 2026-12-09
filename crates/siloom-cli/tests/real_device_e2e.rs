@@ -316,6 +316,34 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         verdict.is_fully_verified(),
         "inv_and failed independent ASC verification: {verdict:?}"
     );
+    // Independent external simulation cross-check via iverilog (breaks shared-semantics TCB).
+    let parsed_asc = siloom_verify::AscFile::parse(&asc).expect("parse inv_and.asc");
+    let parsed_pcf = siloom_verify::Ice40Pcf::parse(&inv_pcf_txt).expect("parse inv_and.pcf");
+    let decoded = siloom_verify::decode_asc(
+        &parsed_asc,
+        &bit_db,
+        &parsed_pcf,
+        "sg48",
+        &inv_nl.top_module,
+    )
+    .expect("decode inv_and.asc");
+    match siloom_verify::cross_check_iverilog_combinational(
+        &decoded.netlist,
+        &["a", "b"],
+        &["y"],
+        |v| vec![!(v[0] && v[1])],
+    ) {
+        siloom_verify::ExternalOracleStatus::Verified => {}
+        siloom_verify::ExternalOracleStatus::NotVerified(reason) => {
+            skip_or_fail(
+                require_real_db(),
+                &format!("iverilog cross-check: {reason}"),
+            );
+        }
+        siloom_verify::ExternalOracleStatus::Failed(msg) => {
+            panic!("inv_and failed external iverilog cross-check: {msg}");
+        }
+    }
 
     let asc_path = tmp_dir.join("inv_and.asc");
     fs::write(&asc_path, &asc).unwrap();

@@ -18,6 +18,7 @@ pub mod align;
 pub mod canon;
 pub mod gowin;
 pub mod ice40;
+pub mod verilog;
 
 pub use align::{BoundaryMap, TileSite, align_boundaries, site_flop_name};
 pub use canon::{CANON_BOX_KIND, CANON_DFF_KIND, VerifyError, canonical_library};
@@ -25,6 +26,9 @@ pub use gowin::{
     DecodedGowin, GowinWireResolver, MapWireResolver, decode_gowin_pnr_json, lower_gowin_reference,
 };
 pub use ice40::{AscFile, DecodedIce40, Ice40BitDb, Ice40Pcf, decode_asc, lower_ice40_reference};
+pub use verilog::{
+    ExternalOracleStatus, cross_check_iverilog_combinational, emit_canonical_verilog,
+};
 
 use siloom_ir::Netlist;
 use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult};
