@@ -20,7 +20,7 @@ use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst};
 use siloom_cli::targets::{
     gowin_frontend_options, gowin_wire_resolver, ice40_boundary_map, ice40_frontend_options,
 };
-use siloom_flow::{Effort, OptFlags, place_route_and_refine};
+use siloom_flow::{Effort, LutOpt, OptFlags, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
@@ -196,8 +196,7 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
     let raw = elaborate_sv_source("parity_counter.v", sv, &ice40_frontend_options())
         .expect("elaborate parity counter");
     let nl = OptFlags {
-        enabled: true,
-        verify: false,
+        lut_opt: LutOpt::On,
         phys_remap: false,
     }
     .optimize(raw, &lib)
@@ -361,8 +360,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     )
     .expect("elaborate counter12.v for iCE40");
     let c12_sv_nl = OptFlags {
-        enabled: true,
-        verify: false,
+        lut_opt: LutOpt::On,
         phys_remap: false,
     }
     .optimize(c12_sv_raw, &lib)
@@ -502,8 +500,7 @@ fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
     let raw = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate SV for Gowin");
     OptFlags {
-        enabled: true,
-        verify: false,
+        lut_opt: LutOpt::On,
         phys_remap: false,
     }
     .optimize(raw, &gowin_tech_library())
@@ -969,8 +966,7 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate ddr3_phy_smoke.sv");
     let nl = OptFlags {
-        enabled: true,
-        verify: false,
+        lut_opt: LutOpt::On,
         phys_remap: false,
     }
     .optimize(raw_nl, &lib)

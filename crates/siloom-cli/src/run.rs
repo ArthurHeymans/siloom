@@ -3,7 +3,7 @@
 
 use crate::CliResult;
 use crate::args::{OptArgs, SourceArgs};
-use siloom_flow::{OptFlags, PnrOutcome, maybe_phys_remap, place_route_and_refine};
+use siloom_flow::{LutOpt, PnrOutcome, maybe_phys_remap, place_route_and_refine};
 use siloom_frontend::FrontendOptions;
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
@@ -60,13 +60,13 @@ pub(crate) fn load_design_with_protected(
             siloom_frontend::elaborate_sv_args(src.sv_args(), &opts)?
         }
     };
-    let flags = OptFlags {
-        enabled: opt.opt_flags().enabled || src.json.is_none(),
-        ..opt.opt_flags()
-    };
+    let mut flags = opt.opt_flags();
+    if src.json.is_none() && !flags.lut_opt.is_enabled() {
+        flags.lut_opt = LutOpt::On;
+    }
     let out = flags.optimize_with_protected(raw, &lib, protected_instances)?;
-    if flags.enabled {
-        if out.verified {
+    if flags.lut_opt.is_enabled() {
+        if out.mode.is_verified() {
             println!("siloom: LUT optimization equivalence verified");
         }
         println!("siloom: LUT count {} → {}", out.before_luts, out.after_luts);

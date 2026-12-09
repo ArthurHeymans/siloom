@@ -1,6 +1,5 @@
 use siloom_ir::{ConstBit, Netlist, PortDir, Signal, TopPort};
-use siloom_synth::EquivalenceResult;
-use siloom_verify::{MapWireResolver, RoutingCoverage, verify_gowin_pnr_json};
+use siloom_verify::{MapWireResolver, RoutingCoverage, VerdictOutcome, verify_gowin_pnr_json};
 
 fn make_gowin_inv_and_ref() -> Netlist {
     let mut nl = Netlist::new("top");
@@ -103,7 +102,7 @@ fn gowin_inv_and_pnr_json_verifies_endpoints_and_full_routing() {
 
     let v_ep = verify_gowin_pnr_json(&ref_nl, pnr_json, None, None);
     assert!(v_ep.is_verified(), "{v_ep:?}");
-    assert_eq!(v_ep.coverage, RoutingCoverage::EndpointsOnly);
+    assert_eq!(v_ep.coverage(), Some(RoutingCoverage::EndpointsOnly));
 
     let mut resolver = MapWireResolver::default();
     resolver.add_bel_pin("X0Y1/IOBA", "O", "X0Y1/O");
@@ -213,7 +212,7 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
     let m_init = base_json.replace("\"INIT\": \"0010\"", "\"INIT\": \"0011\"");
     let v_init = verify_gowin_pnr_json(&ref_nl, &m_init, None, Some(&resolver));
     assert!(
-        matches!(v_init.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_init.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("y[0]") && msg.contains("a[0]=0") && msg.contains("b[0]=0")),
         "expected concrete witness (a=0, b=0) on INIT bit 0 flip, got: {v_init:?}"
     );
@@ -225,12 +224,12 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
         .replace("X1Y1/B0;P_B_TO_B0;1", "X1Y1/A0;P_B_TO_A0;1");
     let v_ep = verify_gowin_pnr_json(&ref_nl, &m_route_only, None, None);
     assert!(
-        matches!(v_ep.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("endpoint mismatch")),
+        matches!(v_ep.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("endpoint mismatch")),
         "expected NotVerified endpoint mismatch, got: {v_ep:?}"
     );
     let v_full = verify_gowin_pnr_json(&ref_nl, &m_route_only, None, Some(&resolver));
     assert!(
-        matches!(v_full.result, EquivalenceResult::Counterexample(ref msg) if msg.contains("y[0]")),
+        matches!(v_full.outcome, VerdictOutcome::Refuted(ref msg) if msg.contains("y[0]")),
         "expected Counterexample from full ROUTING reconstruction, got: {v_full:?}"
     );
 
@@ -238,7 +237,7 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
     let m_bad_pip_dst = base_json.replace("X1Y1/A0;P_A_TO_A0;1", "X1Y1/A0;P_A_TO_B0;1");
     let v_bad_dst = verify_gowin_pnr_json(&ref_nl, &m_bad_pip_dst, None, Some(&resolver));
     assert!(
-        matches!(v_bad_dst.result, EquivalenceResult::NotVerified(_)),
+        matches!(v_bad_dst.outcome, VerdictOutcome::Inconclusive(_)),
         "expected NotVerified when PIP dst wire disagrees with ROUTING wire, got: {v_bad_dst:?}"
     );
 
@@ -249,7 +248,7 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
     );
     let v_fake = verify_gowin_pnr_json(&ref_nl, &m_fake_root, None, Some(&resolver));
     assert!(
-        matches!(v_fake.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("fabricated root")),
+        matches!(v_fake.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("fabricated root")),
         "expected NotVerified on fabricated root wire, got: {v_fake:?}"
     );
 
@@ -260,7 +259,7 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
     );
     let v_bad_rt = verify_gowin_pnr_json(&ref_nl, &m_bad_routing_type, None, None);
     assert!(
-        matches!(v_bad_rt.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("non-string")),
+        matches!(v_bad_rt.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("non-string")),
         "expected NotVerified on non-string ROUTING, got: {v_bad_rt:?}"
     );
 
@@ -271,7 +270,7 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
     );
     let v_empty_rt = verify_gowin_pnr_json(&ref_nl, &m_empty_rt, None, None);
     assert!(
-        matches!(v_empty_rt.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("ROUTING")),
+        matches!(v_empty_rt.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("ROUTING")),
         "expected NotVerified on empty inter-tile ROUTING, got: {v_empty_rt:?}"
     );
 
@@ -279,7 +278,7 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
     let m_del_rt = base_json.replace("\"ROUTING\": \"X0Y1/O;;1;X1Y1/A0;P_A_TO_A0;1\"", "");
     let v_del_rt = verify_gowin_pnr_json(&ref_nl, &m_del_rt, None, None);
     assert!(
-        matches!(v_del_rt.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("ROUTING")),
+        matches!(v_del_rt.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("ROUTING")),
         "expected NotVerified on missing inter-tile ROUTING, got: {v_del_rt:?}"
     );
 
@@ -290,7 +289,7 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
     );
     let v_od = verify_gowin_pnr_json(&ref_nl, &m_od, None, Some(&resolver));
     assert!(
-        matches!(v_od.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("OPENDRAIN")),
+        matches!(v_od.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("OPENDRAIN")),
         "expected NotVerified on OPENDRAIN=ON, got: {v_od:?}"
     );
 }
@@ -421,7 +420,7 @@ fn gowin_dff_reset_polarity_ce_sr_priority_latch_and_full_routing_mutations() {
         .replace("\"RESET\"", "\"CLEAR\"");
     let v_async = verify_gowin_pnr_json(&ref_nl, &m_async, None, Some(&resolver));
     assert!(
-        matches!(v_async.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_async.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("u_ff.ARST") && msg.contains("rst[0]=1")),
         "expected concrete Counterexample on u_ff.ARST with rst[0]=1, got: {v_async:?}"
     );
@@ -430,7 +429,7 @@ fn gowin_dff_reset_polarity_ce_sr_priority_latch_and_full_routing_mutations() {
     let m_nclk = base_json.replace("\"type\": \"DFFRE\"", "\"type\": \"DFFNRE\"");
     let v_nclk = verify_gowin_pnr_json(&ref_nl, &m_nclk, None, Some(&resolver));
     assert!(
-        matches!(v_nclk.result, EquivalenceResult::Counterexample(ref msg) if msg.contains("u_ff.CLK")),
+        matches!(v_nclk.outcome, VerdictOutcome::Refuted(ref msg) if msg.contains("u_ff.CLK")),
         "expected Counterexample on u_ff.CLK for DFFRE->DFFNRE, got: {v_nclk:?}"
     );
 
@@ -438,7 +437,7 @@ fn gowin_dff_reset_polarity_ce_sr_priority_latch_and_full_routing_mutations() {
     let m_pol = base_json.replace("\"INIT\": \"10\"", "\"INIT\": \"01\"");
     let v_pol = verify_gowin_pnr_json(&ref_nl, &m_pol, None, Some(&resolver));
     assert!(
-        matches!(v_pol.result, EquivalenceResult::Counterexample(ref msg) if msg.contains("u_ff.D")),
+        matches!(v_pol.outcome, VerdictOutcome::Refuted(ref msg) if msg.contains("u_ff.D")),
         "expected Counterexample on u_ff.D for reset polarity inversion, got: {v_pol:?}"
     );
 
@@ -449,7 +448,7 @@ fn gowin_dff_reset_polarity_ce_sr_priority_latch_and_full_routing_mutations() {
     );
     let v_latch = verify_gowin_pnr_json(&ref_nl, &m_latch, None, Some(&resolver));
     assert!(
-        matches!(v_latch.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("latch")),
+        matches!(v_latch.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("latch")),
         "expected NotVerified on LATCH=1, got: {v_latch:?}"
     );
 
@@ -457,7 +456,7 @@ fn gowin_dff_reset_polarity_ce_sr_priority_latch_and_full_routing_mutations() {
     let m_bogus_bel = base_json.replace("X1Y1/DFF0", "X65535Y65535/DFFbogus");
     let v_bogus = verify_gowin_pnr_json(&ref_nl, &m_bogus_bel, None, None);
     assert!(
-        matches!(v_bogus.result, EquivalenceResult::NotVerified(_)),
+        matches!(v_bogus.outcome, VerdictOutcome::Inconclusive(_)),
         "expected NotVerified on bogus BEL name, got: {v_bogus:?}"
     );
 }
@@ -536,7 +535,7 @@ fn gowin_alu_add_and_fail_closed_checks() {
     let m_cin = pnr_json.replace("\"ALU_MODE\": \"ONE2C\"", "\"ALU_MODE\": \"C2L\"");
     let v_cin = verify_gowin_pnr_json(&ref_nl, &m_cin, None, None);
     assert!(
-        matches!(v_cin.result, EquivalenceResult::Counterexample(_)),
+        matches!(v_cin.outcome, VerdictOutcome::Refuted(_)),
         "expected Counterexample on ALU carry-in flip, got: {v_cin:?}"
     );
 
@@ -612,7 +611,7 @@ fn gowin_alu_add_and_fail_closed_checks() {
         let j = c2l_json_tpl.replace("__RAW__", bad_raw);
         let v = verify_gowin_pnr_json(&c2l_ref, &j, None, None);
         assert!(
-            matches!(v.result, EquivalenceResult::NotVerified(_)),
+            matches!(v.outcome, VerdictOutcome::Inconclusive(_)),
             "expected NotVerified for C2L RAW_ALU_LUT=`{bad_raw}`, got: {v:?}"
         );
     }
@@ -621,7 +620,7 @@ fn gowin_alu_add_and_fail_closed_checks() {
     let m_dup_bel = pnr_json.replace("X1Y1/ALU1", "X1Y1/ALU0");
     let v_dup = verify_gowin_pnr_json(&ref_nl, &m_dup_bel, None, None);
     assert!(
-        matches!(v_dup.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("duplicate")),
+        matches!(v_dup.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("duplicate")),
         "expected NotVerified on duplicate NEXTPNR_BEL, got: {v_dup:?}"
     );
 
@@ -629,7 +628,7 @@ fn gowin_alu_add_and_fail_closed_checks() {
     let bad_cell = pnr_json.replace("\"type\": \"ALU\"", "\"type\": \"BSRAM\"");
     let v_bad = verify_gowin_pnr_json(&ref_nl, &bad_cell, None, None);
     assert!(
-        matches!(v_bad.result, EquivalenceResult::NotVerified(_)),
+        matches!(v_bad.outcome, VerdictOutcome::Inconclusive(_)),
         "expected NotVerified on unsupported primitive, got: {v_bad:?}"
     );
 }
@@ -778,9 +777,18 @@ fn gowin_block_ram_is_checked_as_an_opaque_box() {
         let check = |mutate: &Mutation<'_>| {
             let mut d = doc.clone();
             mutate(&mut d["modules"]["top"]["cells"]["ram"]);
-            verify_gowin_pnr_json(&reference, &d.to_string(), None, None).result
+            verify_gowin_pnr_json(&reference, &d.to_string(), None, None).outcome
         };
-        assert_eq!(check(&|_| {}), EquivalenceResult::Verified, "width {width}");
+        assert!(
+            matches!(
+                check(&|_| {}),
+                VerdictOutcome::Proved {
+                    ref unmodeled,
+                    ..
+                } if unmodeled.len() == 1
+            ),
+            "width {width}"
+        );
 
         let (do0, do1) = if width == 32 {
             ("DO0", "DO1")
@@ -793,10 +801,7 @@ fn gowin_block_ram_is_checked_as_an_opaque_box() {
             conns[do0] = conns[do1].clone();
             conns[do1] = first;
         });
-        assert!(
-            matches!(swapped, EquivalenceResult::Counterexample(_)),
-            "{swapped:?}"
-        );
+        assert!(matches!(swapped, VerdictOutcome::Refuted(_)), "{swapped:?}");
         let swapped_in = check(&|c| {
             let conns = &mut c["connections"];
             let first = conns["DI0"].clone();
@@ -804,7 +809,7 @@ fn gowin_block_ram_is_checked_as_an_opaque_box() {
             conns["DI1"] = first;
         });
         assert!(
-            matches!(swapped_in, EquivalenceResult::Counterexample(_)),
+            matches!(swapped_in, VerdictOutcome::Refuted(_)),
             "{swapped_in:?}"
         );
 
@@ -863,7 +868,7 @@ fn gowin_block_ram_is_checked_as_an_opaque_box() {
         for (what, mutate) in rejected {
             let result = check(mutate);
             assert!(
-                matches!(result, EquivalenceResult::NotVerified(_)),
+                matches!(result, VerdictOutcome::Inconclusive(_)),
                 "width {width}: {what} was not rejected: {result:?}"
             );
         }

@@ -76,7 +76,7 @@ pub fn maybe_phys_remap(
     if !changed {
         return Ok(false);
     }
-    if opt.verify {
+    if opt.lut_opt.is_verified() {
         match ConeEquivOracle::default()
             .with_library(lib.clone())
             .check_combinational(orig_nl, &remapped_nl)

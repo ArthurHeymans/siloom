@@ -16,7 +16,7 @@ use siloom_arch_ice40::{
     ice40_tech_library,
 };
 use siloom_cli::targets::{gowin_frontend_options, ice40_frontend_options};
-use siloom_flow::{Effort, OptFlags, place_route_and_refine};
+use siloom_flow::{Effort, LutOpt, OptFlags, place_route_and_refine};
 use siloom_frontend::elaborate_sv_args;
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
@@ -729,8 +729,7 @@ pub fn run_real_bench(
             let fe_opts = ice40_frontend_options();
             let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
             let nl = OptFlags {
-                enabled: true,
-                verify: false,
+                lut_opt: LutOpt::On,
                 phys_remap: false,
             }
             .optimize(raw_nl, &lib)?
@@ -982,8 +981,7 @@ pub fn run_real_bench(
             let t_fe = Instant::now();
             let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
             let mut nl = OptFlags {
-                enabled: true,
-                verify: false,
+                lut_opt: LutOpt::On,
                 phys_remap: false,
             }
             .optimize(raw_nl, &lib)?

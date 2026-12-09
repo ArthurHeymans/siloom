@@ -1,9 +1,8 @@
 use siloom_ir::{ConstBit, Netlist, PortDir, Signal, TopPort};
-use siloom_synth::EquivalenceResult;
 use siloom_testkit::devices::repo_root;
 use siloom_verify::ice40::decode::decode_lc_bits;
 use siloom_verify::{
-    AscFile, BoundaryMap, Ice40BitDb, Ice40Pcf, RoutingCoverage, verify_ice40_asc,
+    AscFile, BoundaryMap, Ice40BitDb, Ice40Pcf, RoutingCoverage, VerdictOutcome, verify_ice40_asc,
 };
 use std::fmt::Write as _;
 
@@ -408,13 +407,13 @@ fn checked_in_ice40_smoke_asc_fixtures_parse_and_decode_lc_bits() {
         assert!(
             v_siloom.is_fully_verified(),
             "inv_and_siloom.asc failed: {:?}",
-            v_siloom.result
+            v_siloom.outcome
         );
         let v_golden = verify_ice40_asc(&ref_nl, &golden_asc_txt, &db, &pcf_txt, "sg48", None);
         assert!(
             v_golden.is_fully_verified(),
             "inv_and_golden.asc failed: {:?}",
-            v_golden.result
+            v_golden.outcome
         );
     }
 }
@@ -539,7 +538,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_lut.logic1[0][ICESTORM_LC_LUT_BITS[1]] = !m_lut.logic1[0][ICESTORM_LC_LUT_BITS[1]];
     let v_lut = verify_ice40_asc(&ref_nl, &m_lut.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_lut.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_lut.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("y[0]") && msg.contains("a[0]=1") && msg.contains("b[0]=0")),
         "expected concrete witness (a=1, b=0) on LUT INIT bit 1 flip, got: {v_lut:?}"
     );
@@ -554,7 +553,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_swap.set_lut_in_mux(0, 1, 0b0001);
     let v_swap = verify_ice40_asc(&ref_nl, &m_swap.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_swap.result, EquivalenceResult::Counterexample(ref msg) if msg.contains("y[0]")),
+        matches!(v_swap.outcome, VerdictOutcome::Refuted(ref msg) if msg.contains("y[0]")),
         "expected Counterexample on pin swap, got: {v_swap:?}"
     );
 
@@ -567,7 +566,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_open.set_lut_in_mux(0, 0, 0b0000);
     let v_open = verify_ice40_asc(&ref_nl, &m_open.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_open.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_open.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("a[0]=1") && msg.contains("b[0]=0")),
         "expected Counterexample (a=1,b=0) on disconnected input, got: {v_open:?}"
     );
@@ -581,7 +580,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_illegal.set_lut_in_mux(0, 0, 0b1111);
     let v_illegal = verify_ice40_asc(&ref_nl, &m_illegal.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_illegal.result, EquivalenceResult::NotVerified(_)),
+        matches!(v_illegal.outcome, VerdictOutcome::Inconclusive(_)),
         "expected NotVerified on illegal switch pattern, got: {v_illegal:?}"
     );
 
@@ -595,7 +594,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     let v_unexplained =
         verify_ice40_asc(&ref_nl, &m_unexplained.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_unexplained.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("unexplained")),
+        matches!(v_unexplained.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("unexplained")),
         "expected NotVerified on unexplained bit, got: {v_unexplained:?}"
     );
 
@@ -608,7 +607,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_detached.set_lut_in_mux(4, 0, 0b0011); // din[2] (P3) is an unconfigured/undriven IO pad
     let v_detached = verify_ice40_asc(&ref_nl, &m_detached.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_detached.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("no electrical driver")),
+        matches!(v_detached.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("no electrical driver")),
         "expected NotVerified on detached enabled-but-undriven switch, got: {v_detached:?}"
     );
 
@@ -624,7 +623,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
         .insert((0, 0, "io_0/D_IN_0".to_owned()), corrupted_db.num_nets);
     let v_corrupt = verify_ice40_asc(&ref_nl, &base.to_asc(), &corrupted_db, pcf, "PKG", None);
     assert!(
-        matches!(v_corrupt.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("out of bounds")),
+        matches!(v_corrupt.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("out of bounds")),
         "expected NotVerified on out-of-range wire_to_net, got: {v_corrupt:?}"
     );
 }
@@ -703,7 +702,7 @@ fn ice40_cross_tile_carry_in_mux_switch_disabling_is_caught() {
     m_disabled.logic2[8][3] = false;
     let v_dis = verify_ice40_asc(&ref_nl, &m_disabled.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_dis.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_dis.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("a[0]=1") && msg.contains("b[0]=1") && msg.contains("c[0]=1")),
         "expected concrete witness (a=1,b=1,c=1) when carry_in_mux disabled, got: {v_dis:?}"
     );
@@ -763,7 +762,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
 
     let v_ok = verify_ice40_asc(&ref_nl, &asc.to_asc(), &chip.db, pcf, "PKG", Some(&bmap));
     assert!(v_ok.is_fully_verified(), "{v_ok:?}");
-    assert_eq!(v_ok.coverage, RoutingCoverage::Full);
+    assert_eq!(v_ok.coverage(), Some(RoutingCoverage::Full));
 
     // Regression (Sol #5): Clearing ColBufCtrl.glb_netwk_0 MUST NOT return Verified!
     let mut m_colbuf = MiniAsc {
@@ -781,7 +780,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
         Some(&bmap),
     );
     assert!(
-        matches!(v_colbuf.result, EquivalenceResult::NotVerified(_)),
+        matches!(v_colbuf.outcome, VerdictOutcome::Inconclusive(_)),
         "expected NotVerified when ColBufCtrl.glb_netwk_0 is cleared, got: {v_colbuf:?}"
     );
 
@@ -794,7 +793,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
     m_set.logic1[0][18] = true;
     let v_set = verify_ice40_asc(&ref_nl, &m_set.to_asc(), &chip.db, pcf, "PKG", Some(&bmap));
     assert!(
-        matches!(v_set.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_set.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("u_ff.D") && msg.contains("rst[0]=1")),
         "expected Counterexample on u_ff.D with rst[0]=1 for SET_NORESET flip, got: {v_set:?}"
     );
@@ -815,7 +814,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
         Some(&bmap),
     );
     assert!(
-        matches!(v_async.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_async.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("u_ff.ARST") || msg.contains("u_ff.D")),
         "expected Counterexample for ASYNC_SR flip, got: {v_async:?}"
     );
@@ -829,7 +828,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
     m_nclk.logic1[8][0] = true;
     let v_nclk = verify_ice40_asc(&ref_nl, &m_nclk.to_asc(), &chip.db, pcf, "PKG", Some(&bmap));
     assert!(
-        matches!(v_nclk.result, EquivalenceResult::Counterexample(ref msg) if msg.contains("u_ff.CLK")),
+        matches!(v_nclk.outcome, VerdictOutcome::Refuted(ref msg) if msg.contains("u_ff.CLK")),
         "expected Counterexample on u_ff.CLK for NegClk flip, got: {v_nclk:?}"
     );
 
@@ -849,7 +848,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
         Some(&bmap),
     );
     assert!(
-        matches!(v_rst_pol.result, EquivalenceResult::Counterexample(ref msg) if msg.contains("u_ff.D")),
+        matches!(v_rst_pol.outcome, VerdictOutcome::Refuted(ref msg) if msg.contains("u_ff.D")),
         "expected Counterexample on u_ff.D for reset polarity inversion, got: {v_rst_pol:?}"
     );
 }
@@ -966,7 +965,7 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
     m_cin.logic1[8][1] = false;
     let v_cin = verify_ice40_asc(&ref_nl, &m_cin.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_cin.result, EquivalenceResult::Counterexample(_)),
+        matches!(v_cin.outcome, VerdictOutcome::Refuted(_)),
         "expected Counterexample on CarryInSet flip, got: {v_cin:?}"
     );
 
@@ -979,7 +978,7 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
     m_carry.logic1[1][8] = false;
     let v_carry = verify_ice40_asc(&ref_nl, &m_carry.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_carry.result, EquivalenceResult::Counterexample(_)),
+        matches!(v_carry.outcome, VerdictOutcome::Refuted(_)),
         "expected Counterexample on CARRY_ENABLE flip, got: {v_carry:?}"
     );
 
@@ -992,7 +991,7 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
     m_dff.logic1[2][9] = false;
     let v_dff = verify_ice40_asc(&ref_nl, &m_dff.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_dff.result, EquivalenceResult::NotVerified(_)),
+        matches!(v_dff.outcome, VerdictOutcome::Inconclusive(_)),
         "expected NotVerified on DFF_ENABLE flip, got: {v_dff:?}"
     );
 }

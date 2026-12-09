@@ -83,10 +83,31 @@ pub enum Effort {
     High,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+/// Pre-packing AIG LUT optimization mode.
+///
+/// Encoding optimization and formal verification as a single sum type makes the
+/// invalid `{ enabled: false, verify: true }` combination unrepresentable.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LutOpt {
+    #[default]
+    Off,
+    On,
+    OnVerified,
+}
+
+impl LutOpt {
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::OnVerified)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OptFlags {
-    pub enabled: bool,
-    pub verify: bool,
+    pub lut_opt: LutOpt,
     pub phys_remap: bool,
 }
 
@@ -95,7 +116,7 @@ pub struct OptOutcome {
     pub netlist: Netlist,
     pub before_luts: usize,
     pub after_luts: usize,
-    pub verified: bool,
+    pub mode: LutOpt,
 }
 
 /// Heuristically estimate structural arrival times (ps) for non-LUT boundary
@@ -239,14 +260,15 @@ impl OptFlags {
                 .count()
         };
         let before_luts = lut_count(&netlist);
-        if !self.enabled {
+        if !self.lut_opt.is_enabled() {
             return Ok(OptOutcome {
                 netlist,
                 before_luts,
                 after_luts: before_luts,
-                verified: false,
+                mode: LutOpt::Off,
             });
         }
+        let verify = self.lut_opt.is_verified();
         let verify_comb = |before: &Netlist, after: &Netlist| -> FlowResult<()> {
             let verdict = match ConeEquivOracle::default()
                 .with_library(lib.clone())
@@ -265,7 +287,7 @@ impl OptFlags {
         };
         let protected_set: std::collections::BTreeSet<&str> =
             protected_instances.iter().map(String::as_str).collect();
-        let original = self.verify.then(|| netlist.clone());
+        let original = verify.then(|| netlist.clone());
         let run_map = |nl: &mut Netlist, map_lib: &TechLibrary| -> FlowResult<()> {
             let arrivals = estimate_boundary_arrivals_ps(nl, map_lib);
             let mask: Option<Vec<bool>> = (!protected_set.is_empty()).then(|| {
@@ -288,7 +310,7 @@ impl OptFlags {
             let _ = pack_luts(nl, map_lib);
             Ok(())
         };
-        if !self.verify {
+        if !verify {
             let _ = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
             let _ = scorr_dffs_with_protected(&mut netlist, lib, protected_instances);
             let _ = simplify_dff_d_dont_cares(&mut netlist, lib);
@@ -299,14 +321,12 @@ impl OptFlags {
         let mut k4_lib = lib.clone();
         k4_lib.mux5_enabled = false;
         run_map(&mut netlist, &k4_lib)?;
-        let mut verified = false;
         if let Some(original) = original {
             verify_comb(&original, &netlist)?;
-            verified = true;
         }
-        let pre_factor = self.verify.then(|| netlist.clone());
+        let pre_factor = verify.then(|| netlist.clone());
         let factored = factor_dff_controls(&mut netlist, lib);
-        let seq_after = if !self.verify {
+        let seq_after = if !verify {
             let (c, d) = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
             let dc = simplify_dff_d_dont_cares(&mut netlist, lib);
             c + d + dc
@@ -334,7 +354,7 @@ impl OptFlags {
                 }
             }
             // Final map: merge simplified D-LUTs and emit native K=5 wide muxes (if supported).
-            let post_factor = self.verify.then(|| netlist.clone());
+            let post_factor = verify.then(|| netlist.clone());
             run_map(&mut netlist, lib)?;
             if let Some(post_factor) = post_factor {
                 verify_comb(&post_factor, &netlist)?;
@@ -345,7 +365,7 @@ impl OptFlags {
             netlist,
             before_luts,
             after_luts,
-            verified,
+            mode: self.lut_opt,
         })
     }
 }
