@@ -317,6 +317,43 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
                 rel.display()
             ));
         }
+
+        // 4a. `LegalDesign::unchecked` must never appear in non-test production code.
+        let is_test_file = rel.components().any(|c| c.as_os_str() == "tests")
+            || rel.file_name().and_then(|s| s.to_str()) == Some("tests.rs")
+            || rel == Path::new("crates/siloom-physdb/src/lib.rs")
+            || rel == Path::new("xtask/src/main.rs");
+        if !is_test_file && has_non_test_unchecked_legal_design(&body) {
+            violations.push(format!(
+                "`LegalDesign::unchecked` is forbidden outside test code, found in {}",
+                rel.display()
+            ));
+        }
+    }
+
+    // 4b. Proof types (`LegalDesign`) must not derive or implement `Deserialize`.
+    let physdb_lib = fs::read_to_string(root.join("crates/siloom-physdb/src/lib.rs"))?;
+    if legal_design_has_deserialize(&physdb_lib) {
+        violations.push(
+            "`LegalDesign` must not derive or implement `Deserialize` (proof tokens cannot be deserialized)".into(),
+        );
+    }
+
+    // 4c. No workspace crate may enable `siloom-physdb`'s `testing` feature in normal `[dependencies]`.
+    for pkg in packages {
+        let name = pkg["name"].as_str().unwrap_or("");
+        let manifest_path = PathBuf::from(pkg["manifest_path"].as_str().unwrap_or(""));
+        let manifest_txt = fs::read_to_string(&manifest_path)?;
+        if let Ok(doc) = toml::from_str::<toml::Value>(&manifest_txt)
+            && let Some(deps) = doc.get("dependencies").and_then(toml::Value::as_table)
+            && let Some(physdb) = deps.get("siloom-physdb").and_then(toml::Value::as_table)
+            && let Some(feats) = physdb.get("features").and_then(toml::Value::as_array)
+            && feats.iter().any(|f| f.as_str() == Some("testing"))
+        {
+            violations.push(format!(
+                "`{name}` enables `siloom-physdb` feature `testing` in [dependencies] (only [dev-dependencies] allowed)"
+            ));
+        }
     }
 
     if !violations.is_empty() {
@@ -335,6 +372,113 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         packages.len()
     );
     Ok(())
+}
+
+fn legal_design_has_deserialize(src: &str) -> bool {
+    let Ok(file) = syn::parse_file(src) else {
+        return false;
+    };
+    for item in &file.items {
+        match item {
+            syn::Item::Struct(s) if s.ident == "LegalDesign" => {
+                for attr in &s.attrs {
+                    if attr.path().is_ident("derive") {
+                        let mut found = false;
+                        let _ = attr.parse_nested_meta(|meta| {
+                            if meta.path.is_ident("Deserialize") {
+                                found = true;
+                            }
+                            Ok(())
+                        });
+                        if found {
+                            return true;
+                        }
+                    }
+                }
+            }
+            syn::Item::Impl(imp) => {
+                let is_deser = imp
+                    .trait_
+                    .as_ref()
+                    .and_then(|(_, path, _)| path.segments.last())
+                    .is_some_and(|seg| seg.ident == "Deserialize");
+                let is_legal = match &*imp.self_ty {
+                    syn::Type::Path(tp) => tp
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|seg| seg.ident == "LegalDesign"),
+                    _ => false,
+                };
+                if is_deser && is_legal {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let mut is_test = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("test") {
+                is_test = true;
+            }
+            Ok(())
+        });
+        is_test
+    })
+}
+
+fn has_non_test_unchecked_legal_design(src: &str) -> bool {
+    if !src.contains("LegalDesign::unchecked") {
+        return false;
+    }
+    let Ok(file) = syn::parse_file(src) else {
+        return true;
+    };
+    use syn::visit::Visit;
+    struct Checker {
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Checker {
+        fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+            if is_cfg_test_attr(&i.attrs) {
+                return;
+            }
+            syn::visit::visit_item_mod(self, i);
+        }
+        fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
+            if is_cfg_test_attr(&i.attrs) {
+                return;
+            }
+            syn::visit::visit_item_fn(self, i);
+        }
+        fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            if segs
+                .windows(2)
+                .any(|w| w[0] == "LegalDesign" && w[1] == "unchecked")
+            {
+                self.found = true;
+            }
+            syn::visit::visit_expr_path(self, p);
+        }
+    }
+    let mut checker = Checker { found: false };
+    checker.visit_file(&file);
+    checker.found
 }
 
 fn run_cmd(
@@ -557,5 +701,25 @@ unsafe_code = "allow"
         ));
         assert!(lib_declares_module("mod device;\npub mod pack;", "device"));
         assert!(!lib_declares_module("// mod device;\n", "device"));
+    }
+
+    #[test]
+    fn proof_type_drift_detectors_catch_deserialize_and_non_test_unchecked() {
+        assert!(legal_design_has_deserialize(
+            "#[derive(Debug, Deserialize)] pub struct LegalDesign {}"
+        ));
+        assert!(legal_design_has_deserialize(
+            "impl<'de> serde::Deserialize<'de> for LegalDesign {}"
+        ));
+        assert!(!legal_design_has_deserialize(
+            "#[derive(Debug, Clone)] pub struct LegalDesign {}"
+        ));
+
+        assert!(has_non_test_unchecked_legal_design(
+            "fn emit() { let _ = LegalDesign::unchecked(p, r, m); }"
+        ));
+        assert!(!has_non_test_unchecked_legal_design(
+            "#[cfg(test)] mod tests { fn t() { let _ = LegalDesign::unchecked(p, r, m); } }"
+        ));
     }
 }
