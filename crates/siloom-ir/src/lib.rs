@@ -115,6 +115,14 @@ impl StringInterner {
     pub fn resolve(&self, id: SymId) -> &str {
         &self.strings[id.0 as usize]
     }
+
+    pub fn len(&self) -> usize {
+        self.strings.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.strings.is_empty()
+    }
 }
 
 /// Many-to-many provenance side-table mapping netlist objects to HDL spans.
@@ -336,6 +344,8 @@ pub enum IrError {
         existing: PinRef,
         new: PinRef,
     },
+    #[error("inconsistent netlist: {0}")]
+    Inconsistent(String),
 }
 
 fn json_scalar_to_string(v: &serde_json::Value) -> String {
@@ -742,6 +752,136 @@ impl Netlist {
 
         Ok(nl)
     }
+
+    /// Verify internal double-bookkeeping invariants between `cells`, `nets`,
+    /// `top_ports`, and `interner`.
+    pub fn check_consistency(&self) -> Result<(), IrError> {
+        let num_syms = self.interner.len();
+        let num_cells = self.cells.len();
+        let num_nets = self.nets.len();
+
+        let mut expected_drivers: Vec<Option<PinRef>> = vec![None; num_nets];
+        let mut expected_users: Vec<BTreeMap<(CellId, SymId), usize>> =
+            vec![BTreeMap::new(); num_nets];
+
+        for (idx, cell) in self.cells.iter().enumerate() {
+            if cell.id != CellId(idx as u32) {
+                return Err(IrError::Inconsistent(format!(
+                    "cell at index {idx} has mismatched id {:?}",
+                    cell.id
+                )));
+            }
+            if (cell.kind.0 as usize) >= num_syms {
+                return Err(IrError::Inconsistent(format!(
+                    "cell {:?} has out-of-range kind {:?}",
+                    cell.id, cell.kind
+                )));
+            }
+            for conn in &cell.ports {
+                if (conn.port.0 as usize) >= num_syms {
+                    return Err(IrError::Inconsistent(format!(
+                        "cell {:?} has out-of-range port {:?}",
+                        cell.id, conn.port
+                    )));
+                }
+                let Signal::Net(nid) = conn.signal else {
+                    continue;
+                };
+                if nid.index() >= num_nets {
+                    return Err(IrError::Inconsistent(format!(
+                        "cell {:?} port {:?} references out-of-range net {:?}",
+                        cell.id, conn.port, nid
+                    )));
+                }
+                let pin = PinRef {
+                    cell: cell.id,
+                    port: conn.port,
+                };
+                match conn.dir {
+                    PortDir::Output => {
+                        if let Some(prev) = &expected_drivers[nid.index()] {
+                            return Err(IrError::Inconsistent(format!(
+                                "net {:?} has multiple output cell ports: {:?} and {:?}",
+                                nid, prev, pin
+                            )));
+                        }
+                        expected_drivers[nid.index()] = Some(pin);
+                    }
+                    PortDir::Input | PortDir::Inout => {
+                        *expected_users[nid.index()]
+                            .entry((cell.id, conn.port))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        for (idx, net) in self.nets.iter().enumerate() {
+            if net.id != NetId(idx as u32) {
+                return Err(IrError::Inconsistent(format!(
+                    "net at index {idx} has mismatched id {:?}",
+                    net.id
+                )));
+            }
+            if let Some(driver) = &net.driver {
+                if driver.cell.index() >= num_cells {
+                    return Err(IrError::Inconsistent(format!(
+                        "net {:?} driver references out-of-range cell {:?}",
+                        net.id, driver.cell
+                    )));
+                }
+                if (driver.port.0 as usize) >= num_syms {
+                    return Err(IrError::Inconsistent(format!(
+                        "net {:?} driver references out-of-range port {:?}",
+                        net.id, driver.port
+                    )));
+                }
+            }
+            if net.driver != expected_drivers[idx] {
+                return Err(IrError::Inconsistent(format!(
+                    "net {:?} driver {:?} disagrees with cell ports {:?}",
+                    net.id, net.driver, expected_drivers[idx]
+                )));
+            }
+            let mut actual_users: BTreeMap<(CellId, SymId), usize> = BTreeMap::new();
+            for user in &net.users {
+                if user.cell.index() >= num_cells {
+                    return Err(IrError::Inconsistent(format!(
+                        "net {:?} user references out-of-range cell {:?}",
+                        net.id, user.cell
+                    )));
+                }
+                if (user.port.0 as usize) >= num_syms {
+                    return Err(IrError::Inconsistent(format!(
+                        "net {:?} user references out-of-range port {:?}",
+                        net.id, user.port
+                    )));
+                }
+                *actual_users.entry((user.cell, user.port)).or_insert(0) += 1;
+            }
+            if actual_users != expected_users[idx] {
+                return Err(IrError::Inconsistent(format!(
+                    "net {:?} users {:?} disagree with cell ports {:?}",
+                    net.id, actual_users, expected_users[idx]
+                )));
+            }
+        }
+
+        for tp in &self.top_ports {
+            for &sig in &tp.bits {
+                if let Signal::Net(nid) = sig
+                    && nid.index() >= num_nets
+                {
+                    return Err(IrError::Inconsistent(format!(
+                        "top port `{}` references out-of-range net {:?}",
+                        tp.name, nid
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -808,5 +948,42 @@ mod tests {
         nl.connect(c0, "F", PortDir::Output, n).unwrap();
         let err = nl.connect(c1, "F", PortDir::Output, n).unwrap_err();
         assert!(matches!(err, IrError::DuplicateDriver { .. }));
+    }
+
+    #[test]
+    fn check_consistency_catches_double_bookkeeping_drift() {
+        let mut nl = Netlist::new("top");
+        let n0 = nl.add_net("n0");
+        let n1 = nl.add_net("n1");
+        let c0 = nl.add_cell("c0", "LUT4");
+        let c1 = nl.add_cell("c1", "LUT4");
+        nl.connect(c0, "F", PortDir::Output, n0).unwrap();
+        nl.connect(c1, "I0", PortDir::Input, n0).unwrap();
+        nl.connect(c1, "F", PortDir::Output, n1).unwrap();
+        nl.check_consistency().unwrap();
+
+        // Break net.users without updating cell.ports.
+        let mut broken_users = nl.clone();
+        broken_users.nets[n0].users.clear();
+        assert!(matches!(
+            broken_users.check_consistency(),
+            Err(IrError::Inconsistent(_))
+        ));
+
+        // Break net.driver without updating cell.ports.
+        let mut broken_driver = nl.clone();
+        broken_driver.nets[n0].driver = None;
+        assert!(matches!(
+            broken_driver.check_consistency(),
+            Err(IrError::Inconsistent(_))
+        ));
+
+        // Dangling net ID on a cell port.
+        let mut broken_port = nl.clone();
+        broken_port.cells[c1].ports[0].signal = Signal::Net(NetId(99));
+        assert!(matches!(
+            broken_port.check_consistency(),
+            Err(IrError::Inconsistent(_))
+        ));
     }
 }
