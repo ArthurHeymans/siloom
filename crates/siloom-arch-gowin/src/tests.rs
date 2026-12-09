@@ -153,7 +153,12 @@ fn emitter_rejects_incompatible_dffs_in_same_cls() {
     pr.cell_to_bel.insert(c1, BelId(1));
 
     let emitter = GowinEmitter { device: &db };
-    let err = emitter.emit_config(&db, &packed, &pr).unwrap_err();
+    let err = emitter
+        .emit_config(
+            &db,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), db.meta().clone()),
+        )
+        .unwrap_err();
     assert!(err.to_string().contains("incompatible DFFs"));
 
     // GowinArch::check_placement_legality must also reject this placement during PnR.
@@ -716,7 +721,14 @@ fn names_archive_round_trips_and_archived_device_emits_identical_json() {
             pr.net_pips.insert(d, vec![pip]);
         }
         GowinEmitter { device: dev }
-            .emit_config(dev, &packed, &pr)
+            .emit_config(
+                dev,
+                &siloom_physdb::LegalDesign::unchecked(
+                    packed.clone(),
+                    pr.clone(),
+                    dev.meta().clone(),
+                ),
+            )
             .unwrap()
     };
     let a = emit(&db);
@@ -1015,7 +1027,10 @@ fn wide_lut_clusters_place_legally_and_emit_mux_bels() {
         .unwrap();
 
     let json = GowinEmitter { device: &db }
-        .emit_config(&db, &packed, &pr)
+        .emit_config(
+            &db,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), db.meta().clone()),
+        )
         .unwrap();
     let doc: Value = serde_json::from_str(&json).unwrap();
     let cells = &doc["modules"]["wide"]["cells"];
@@ -1140,7 +1155,10 @@ fn iobuf_tbuf_and_io_port_pack_and_emit_with_default_gsr() {
         pr.cell_to_bel.insert(c, b);
     }
     let json = GowinEmitter { device: &db }
-        .emit_config(&db, &packed, &pr)
+        .emit_config(
+            &db,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), db.meta().clone()),
+        )
         .unwrap();
     let doc: Value = serde_json::from_str(&json).unwrap();
     let cells = &doc["modules"]["io_tri"]["cells"];
@@ -1330,7 +1348,10 @@ fn sp_bram_and_rpll_pack_place_and_emit() {
     pr.cell_to_bel.insert(pll_id, BelId(3));
 
     let json = GowinEmitter { device: &db }
-        .emit_config(&db, &packed, &pr)
+        .emit_config(
+            &db,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), db.meta().clone()),
+        )
         .unwrap();
     let doc: Value = serde_json::from_str(&json).unwrap();
     let cells = &doc["modules"]["bram_pll"]["cells"];
@@ -1567,7 +1588,10 @@ fn bufg_and_osc_pack_place_and_emit() {
         .unwrap();
     let pr = state.to_placed_routed();
     let json = GowinEmitter { device: &db }
-        .emit_config(&db, &packed, &pr)
+        .emit_config(
+            &db,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), db.meta().clone()),
+        )
         .unwrap();
     let doc: Value = serde_json::from_str(&json).unwrap();
     let cells = &doc["modules"]["osc_bufg"]["cells"];
@@ -1777,7 +1801,10 @@ fn dsp_mult18x18_and_multalu18x18_pack_place_legality_and_emit() {
         .unwrap();
 
     let json = GowinEmitter { device: &db }
-        .emit_config(&db, &packed, &pr)
+        .emit_config(
+            &db,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), db.meta().clone()),
+        )
         .unwrap();
     let doc: Value = serde_json::from_str(&json).unwrap();
     let cells = &doc["modules"]["dsp_test"]["cells"];
@@ -1950,7 +1977,10 @@ fn gw5a_plla_pincfg_dp_and_sdp36_split_pack_and_emit() {
     pr.cell_to_bel.insert(sdp_id, BelId(5));
     pr.cell_to_bel.insert(aux_id, BelId(6));
     let json = GowinEmitter { device: &db }
-        .emit_config(&db, &packed, &pr)
+        .emit_config(
+            &db,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), db.meta().clone()),
+        )
         .unwrap();
     let doc: Value = serde_json::from_str(&json).unwrap();
     let cells = &doc["modules"]["gw5a_top"]["cells"];
@@ -2388,7 +2418,10 @@ fn ram16sdp4_pack_place_legality_and_emit() {
     check_gowin_slice_legality(&db, &packed.netlist, &pr.cell_to_bel)
         .expect("standalone RAM16SDP4 is legal");
     let json_txt = GowinEmitter { device: &db }
-        .emit_config(&db, &packed, &pr)
+        .emit_config(
+            &db,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), db.meta().clone()),
+        )
         .expect("emit PNR JSON");
     let v: Value = serde_json::from_str(&json_txt).unwrap();
     let u_ram = &v["modules"]["ram16_test"]["cells"]["u_ram"];
@@ -2835,7 +2868,7 @@ fn ddr3_phy_dll_dqs_iologic_diff_io_and_ins_loc_pack_place_and_emit() {
     )
     .unwrap();
     let json_str = GowinEmitter { device: &db }
-        .emit_config(&db, &res.packed, &res.pr)
+        .emit_config(&db, &res.legal)
         .unwrap();
     let doc: serde_json::Value = serde_json::from_str(&json_str).unwrap();
     let cells = &doc["modules"]["top"]["cells"];
@@ -4231,7 +4264,10 @@ fn dhcen_pack_route_and_emit() {
         .route(RouteTarget::new(&db, &arch, &packed), &mut pr)
         .unwrap();
     let emitted = GowinEmitter { device: &db }
-        .emit_config(&db, &packed, &pr)
+        .emit_config(
+            &db,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), db.meta().clone()),
+        )
         .unwrap();
     let json: serde_json::Value = serde_json::from_str(&emitted).unwrap();
     assert_eq!(

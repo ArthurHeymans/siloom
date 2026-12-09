@@ -11,5 +11,9 @@ serde.workspace = true
 thiserror.workspace = true
 siloom-ir.workspace = true
 
+[features]
+# Enables `LegalDesign::unchecked` for synthetic unit-test fixtures only.
+testing = []
+
 [lints]
 workspace = true

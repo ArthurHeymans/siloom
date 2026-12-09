@@ -141,7 +141,7 @@ pub(crate) fn implement(
     for msg in &outcome.internal_errors {
         eprintln!("siloom: internal error (please report): {msg}");
     }
-    let config = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
+    let config = emitter.emit_config(view, &outcome.legal)?;
     fs::write(output, &config)?;
     Ok(Implemented {
         outcome,
@@ -187,9 +187,9 @@ pub(crate) fn print_summary(
     };
     println!(
         "siloom {target} OK: {device} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{phys_remap} wns={}ps whs={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}){clocks} unconstrained={} unmatched_clocks={:?}{derived_clocks} device={archive_use} {db_load} place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
-        o.packed.netlist.cells.len(),
-        o.packed.netlist.nets.len(),
-        o.pr.total_pips(),
+        o.packed().netlist.cells.len(),
+        o.packed().netlist.nets.len(),
+        o.pr().total_pips(),
         o.hpwl,
         o.pin_swaps,
         if o.td_place { "yes" } else { "no" },

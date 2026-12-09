@@ -3,7 +3,7 @@
 use crate::device::InterchangeDevice;
 use serde_json::{Value, json};
 use siloom_pack::{BitstreamEmitter, EmitError};
-use siloom_physdb::{DeviceView, PackedDesign, PlacedRouted};
+use siloom_physdb::DeviceView;
 
 /// Emits Siloom's FPGA Interchange `PhysicalNetlist` JSON document containing
 /// `cell -> tile/site/bel` placements (with cell parameters/attributes) and routed PIP trees.
@@ -20,10 +20,20 @@ impl<'a> InterchangeEmitter<'a> {
 impl BitstreamEmitter for InterchangeEmitter<'_> {
     fn emit_config(
         &self,
-        _db: &dyn DeviceView,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
+        db: &dyn DeviceView,
+        design: &siloom_physdb::LegalDesign,
     ) -> Result<String, EmitError> {
+        if design.device_meta() != db.meta() {
+            return Err(EmitError::Failed(format!(
+                "LegalDesign was validated for {}/{} but emitting for {}/{}",
+                design.device_meta().family,
+                design.device_meta().part,
+                db.meta().family,
+                db.meta().part,
+            )));
+        }
+        let packed = design.packed();
+        let pr = design.pr();
         let nl = &packed.netlist;
 
         let mut placements: Vec<Value> = Vec::with_capacity(nl.cells.len());

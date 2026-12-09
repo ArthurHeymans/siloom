@@ -2,7 +2,7 @@
 //! (`BitstreamEmitter`), and a mock packer for the synthetic mock grid.
 
 use siloom_ir::{IrError, Netlist};
-use siloom_physdb::{DeviceView, PackedDesign, PlacedRouted};
+use siloom_physdb::{DeviceView, LegalDesign, PackedDesign};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -48,13 +48,11 @@ pub trait Packer: Send + Sync {
 
 /// Family-specific textual/binary configuration emitter (e.g. IceStorm `.asc`
 /// for `icepack`, or Apicula JSON/FASM for `gowin_pack`).
+///
+/// Requires a [`LegalDesign`] proof token produced by [`siloom_physdb::archcheck_into`]
+/// so unrouted or illegal designs cannot be emitted.
 pub trait BitstreamEmitter: Send + Sync {
-    fn emit_config(
-        &self,
-        db: &dyn DeviceView,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
-    ) -> Result<String, EmitError>;
+    fn emit_config(&self, db: &dyn DeviceView, design: &LegalDesign) -> Result<String, EmitError>;
 }
 
 /// Mock packer that validates every cell kind exists in the mock `DeviceView`.

@@ -158,7 +158,7 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         archive_use,
         t0,
     );
-    let (packed, pr) = (&done.outcome.packed, &done.outcome.pr);
+    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
     if args.run.report_timing > 0 {
         crate::report::print_timing_paths(
             "ice40",

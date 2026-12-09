@@ -661,14 +661,10 @@ pub fn run_real_bench(
                 Effort::Default,
                 4,
             )?;
-            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let archcheck_ok = archcheck(&device, &arch, outcome.packed(), outcome.pr()).is_ok();
             ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
-            let asc = Ice40Emitter { device: &device }.emit_config(
-                &device,
-                &outcome.packed,
-                &outcome.pr,
-            )?;
+            let asc = Ice40Emitter { device: &device }.emit_config(&device, &outcome.legal)?;
             let emit_ms = t_emit.elapsed().as_millis();
             let pnr_ms = pack_ms
                 + outcome.timings.place_ms
@@ -692,12 +688,12 @@ pub fn run_real_bench(
                 target: "ice40",
                 design: "inv_and".into(),
                 part: device.meta.part.clone(),
-                cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: ice40_dff_count(&outcome.packed.netlist),
-                nets: outcome.packed.netlist.nets.len(),
+                cells: outcome.packed().netlist.cells.len(),
+                luts: count_cells(&outcome.packed().netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed().netlist),
+                nets: outcome.packed().netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: outcome.pr.total_pips(),
+                total_pips: outcome.pr().total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -756,14 +752,10 @@ pub fn run_real_bench(
                 Effort::Default,
                 4,
             )?;
-            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let archcheck_ok = archcheck(&device, &arch, outcome.packed(), outcome.pr()).is_ok();
             ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
-            let asc = Ice40Emitter { device: &device }.emit_config(
-                &device,
-                &outcome.packed,
-                &outcome.pr,
-            )?;
+            let asc = Ice40Emitter { device: &device }.emit_config(&device, &outcome.legal)?;
             let emit_ms = t_emit.elapsed().as_millis();
             let pnr_ms = pack_ms
                 + outcome.timings.place_ms
@@ -804,12 +796,12 @@ pub fn run_real_bench(
                 target: "ice40",
                 design: "counter12_sv".into(),
                 part: device.meta.part.clone(),
-                cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: ice40_dff_count(&outcome.packed.netlist),
-                nets: outcome.packed.netlist.nets.len(),
+                cells: outcome.packed().netlist.cells.len(),
+                luts: count_cells(&outcome.packed().netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed().netlist),
+                nets: outcome.packed().netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: outcome.pr.total_pips(),
+                total_pips: outcome.pr().total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -892,14 +884,10 @@ pub fn run_real_bench(
                 Effort::Default,
                 4,
             )?;
-            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let archcheck_ok = archcheck(&device, &arch, outcome.packed(), outcome.pr()).is_ok();
             ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
-            let asc = Ice40Emitter { device: &device }.emit_config(
-                &device,
-                &outcome.packed,
-                &outcome.pr,
-            )?;
+            let asc = Ice40Emitter { device: &device }.emit_config(&device, &outcome.legal)?;
             let emit_ms = t_emit.elapsed().as_millis();
             let pnr_ms = pack_ms
                 + outcome.timings.place_ms
@@ -921,12 +909,12 @@ pub fn run_real_bench(
                 target: "ice40",
                 design: "picorv32_attosoc".into(),
                 part: device.meta.part.clone(),
-                cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: ice40_dff_count(&outcome.packed.netlist),
-                nets: outcome.packed.netlist.nets.len(),
+                cells: outcome.packed().netlist.cells.len(),
+                luts: count_cells(&outcome.packed().netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed().netlist),
+                nets: outcome.packed().netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: outcome.pr.total_pips(),
+                total_pips: outcome.pr().total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -1012,14 +1000,11 @@ pub fn run_real_bench(
                 Effort::Default,
                 4,
             )?;
-            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let archcheck_ok = archcheck(&device, &arch, outcome.packed(), outcome.pr()).is_ok();
             ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
-            let _pnr_json = GowinEmitter { device: &device }.emit_config(
-                &device,
-                &outcome.packed,
-                &outcome.pr,
-            )?;
+            let _pnr_json =
+                GowinEmitter { device: &device }.emit_config(&device, &outcome.legal)?;
             let emit_ms = t_emit.elapsed().as_millis();
             let pnr_ms = pack_ms
                 + outcome.timings.place_ms
@@ -1038,12 +1023,12 @@ pub fn run_real_bench(
                 target: "gowin",
                 design: name.into(),
                 part: device.meta().part.clone(),
-                cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells(&outcome.packed.netlist, |k| k.starts_with("LUT")),
-                dffs: count_cells(&outcome.packed.netlist, |k| k.starts_with("DFF")),
-                nets: outcome.packed.netlist.nets.len(),
+                cells: outcome.packed().netlist.cells.len(),
+                luts: count_cells(&outcome.packed().netlist, |k| k.starts_with("LUT")),
+                dffs: count_cells(&outcome.packed().netlist, |k| k.starts_with("DFF")),
+                nets: outcome.packed().netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: outcome.pr.total_pips(),
+                total_pips: outcome.pr().total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,

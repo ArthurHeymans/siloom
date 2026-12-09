@@ -11,7 +11,7 @@ pub use refine::place_route_and_refine;
 pub use remap::maybe_phys_remap;
 
 use siloom_ir::Netlist;
-use siloom_physdb::{PackedDesign, PlacedRouted};
+use siloom_physdb::{LegalDesign, PackedDesign, PlacedRouted};
 use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
@@ -379,8 +379,8 @@ pub struct StageTimings {
 }
 
 pub struct PnrOutcome {
-    pub packed: PackedDesign,
-    pub pr: PlacedRouted,
+    /// Proof-carrying placed & routed design validated by [`siloom_physdb::archcheck_into`].
+    pub legal: LegalDesign,
     pub hpwl: u64,
     pub report: TimingReport,
     pub initial_reg_fmax: u32,
@@ -398,6 +398,16 @@ pub struct PnrOutcome {
     /// any entry here is a defect in the router, placer, or timing engine and
     /// should be reported. Empty on a healthy run.
     pub internal_errors: Vec<String>,
+}
+
+impl PnrOutcome {
+    pub fn packed(&self) -> &PackedDesign {
+        self.legal.packed()
+    }
+
+    pub fn pr(&self) -> &PlacedRouted {
+        self.legal.pr()
+    }
 }
 
 /// Whether an STA failure on an otherwise legal candidate is a property of

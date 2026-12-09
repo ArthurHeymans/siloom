@@ -142,7 +142,7 @@ pub fn maybe_phys_remap(
     outcome
         .internal_errors
         .extend(std::mem::take(&mut cand_outcome.internal_errors));
-    if let Err(err) = archcheck(view, arch, &cand_outcome.packed, &cand_outcome.pr) {
+    if let Err(err) = archcheck(view, arch, cand_outcome.packed(), cand_outcome.pr()) {
         outcome.internal_errors.push(format!(
             "phys-remap PnR reported success but failed archcheck ({err}); keeping baseline"
         ));
@@ -150,10 +150,10 @@ pub fn maybe_phys_remap(
     }
     if td_candidate_better(
         &cand_outcome.report,
-        cand_outcome.pr.total_pips(),
+        cand_outcome.pr().total_pips(),
         cand_outcome.hpwl,
         &outcome.report,
-        outcome.pr.total_pips(),
+        outcome.pr().total_pips(),
         outcome.hpwl,
     ) {
         let mut prior_diag = std::mem::take(&mut outcome.diagnostics);
@@ -345,9 +345,9 @@ mod tests {
             4,
         )
         .unwrap();
-        assert_eq!(a.pr.cell_to_bel, b.pr.cell_to_bel);
-        assert_eq!(a.pr.net_pips, b.pr.net_pips);
-        archcheck(&db, &arch, &a.packed, &a.pr).unwrap();
+        assert_eq!(a.pr().cell_to_bel, b.pr().cell_to_bel);
+        assert_eq!(a.pr().net_pips, b.pr().net_pips);
+        archcheck(&db, &arch, a.packed(), a.pr()).unwrap();
     }
 
     #[test]
@@ -434,8 +434,7 @@ mod tests {
                 1,
             )
             .unwrap();
-            let mut pr = outcome.pr;
-            let packed = outcome.packed;
+            let (packed, mut pr) = outcome.legal.into_parts();
             let mut router = RouterCtx::new(&db, &arch, 1);
             let mut inc_sta = StaEngine::default();
             let mut report = inc_sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();

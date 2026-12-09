@@ -5,7 +5,7 @@ use crate::legality::check_gowin_placement_legality;
 use serde_json::{Map, Value, json};
 use siloom_ir::{PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, EmitError};
-use siloom_physdb::{DeviceView, PackedDesign, PlacedRouted};
+use siloom_physdb::DeviceView;
 
 /// Emits `gowin_pack`-compatible PNR JSON (`NEXTPNR_BEL` + `ROUTING`).
 pub struct GowinEmitter<'a> {
@@ -15,10 +15,20 @@ pub struct GowinEmitter<'a> {
 impl BitstreamEmitter for GowinEmitter<'_> {
     fn emit_config(
         &self,
-        _db: &dyn DeviceView,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
+        db: &dyn DeviceView,
+        design: &siloom_physdb::LegalDesign,
     ) -> Result<String, EmitError> {
+        if design.device_meta() != db.meta() {
+            return Err(EmitError::Failed(format!(
+                "LegalDesign was validated for {}/{} but emitting for {}/{}",
+                design.device_meta().family,
+                design.device_meta().part,
+                db.meta().family,
+                db.meta().part,
+            )));
+        }
+        let packed = design.packed();
+        let pr = design.pr();
         let nl = &packed.netlist;
 
         let mut ports_obj = Map::new();

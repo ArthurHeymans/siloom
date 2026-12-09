@@ -539,7 +539,16 @@ mod tests {
 
         // 8. Emit FPGA Interchange PhysicalNetlist JSON and validate structure.
         let emitter = InterchangeEmitter::new(&dev);
-        let out_json = emitter.emit_config(&dev, &packed, &pr).unwrap();
+        let out_json = emitter
+            .emit_config(
+                &dev,
+                &siloom_physdb::LegalDesign::unchecked(
+                    packed.clone(),
+                    pr.clone(),
+                    dev.meta().clone(),
+                ),
+            )
+            .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&out_json).unwrap();
         assert_eq!(parsed["format"], "fpga-interchange-physical-netlist-json");
         assert_eq!(parsed["topModule"], "versal_top");
