@@ -114,7 +114,7 @@ pub struct TimingReport {
     pub derived_clocks: BTreeMap<String, i32>,
     /// Raw physical arrival time at each net's driver pin (max corner, ps,
     /// SDC-independent). For SDC-aware arrivals (including I/O delays and
-    /// exceptions), inspect [`TimingDetails`] via `full_analyze_detailed` / `timing_details`.
+    /// exceptions), inspect [`TimingDetails`] via `full_analyze_detailed`.
     pub driver_arrival_max: BTreeMap<NetId, DelayPs>,
     /// Raw physical arrival time at each sink pin (max corner, ps, SDC-independent)
     /// including sink-specific route delay.
@@ -137,29 +137,6 @@ pub struct TimingReport {
     pub net_criticality: BTreeMap<NetId, u32>,
 }
 
-/// Shared timing engine interface queried by mapping, placement, and routing.
-pub trait TimingEngine {
-    fn full_analyze(
-        &mut self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
-        sdc: &SdcConstraints,
-    ) -> Result<TimingReport, StaError>;
-
-    /// Incrementally update arrival times starting from `dirty_nets`.
-    fn incremental_update(
-        &mut self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
-        sdc: &SdcConstraints,
-        dirty_nets: &[NetId],
-    ) -> Result<TimingReport, StaError>;
-}
-
 /// Internal alias kept for the STA's interned per-pin maps.
 type SymPinKey = PinKey;
 
@@ -169,8 +146,6 @@ type SymPinKey = PinKey;
 pub struct StaEngine {
     driver_arrival_max: BTreeMap<NetId, DelayPs>,
     driver_arrival_min: BTreeMap<NetId, DelayPs>,
-    sink_arrival_max: BTreeMap<SinkPinKey, DelayPs>,
-    sink_arrival_min: BTreeMap<SinkPinKey, DelayPs>,
     /// Internal zero-allocation arrival & route-delay maps keyed by `(CellId, Sym)`.
     sink_arrival_max_sym: FxHashMap<SymPinKey, DelayPs>,
     sink_arrival_min_sym: FxHashMap<SymPinKey, DelayPs>,
@@ -185,6 +160,41 @@ pub struct StaEngine {
 }
 
 impl StaEngine {
+    /// Run a full analysis and return the summary [`TimingReport`].
+    pub fn full_analyze(
+        &mut self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &PlacedRouted,
+        sdc: &SdcConstraints,
+    ) -> Result<TimingReport, StaError> {
+        self.clear_state();
+        let all_nets: Vec<NetId> = packed.netlist.nets.iter().map(|n| n.id).collect();
+        self.update_physical_cone(db, arch, packed, pr, &all_nets)?;
+        let (report, _) = self.analyze_with_cache(arch, &packed.netlist, sdc, 0, false)?;
+        self.primed = true;
+        Ok(report)
+    }
+
+    /// Incrementally update arrival times starting from `dirty_nets`.
+    pub fn incremental_update(
+        &mut self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &PlacedRouted,
+        sdc: &SdcConstraints,
+        dirty_nets: &[NetId],
+    ) -> Result<TimingReport, StaError> {
+        if !self.primed {
+            return Err(StaError::NotInitialized);
+        }
+        self.update_physical_cone(db, arch, packed, pr, dirty_nets)?;
+        let (report, _) = self.analyze_with_cache(arch, &packed.netlist, sdc, 0, false)?;
+        Ok(report)
+    }
+
     /// Run a full analysis and return both the summary [`TimingReport`] and
     /// [`TimingDetails`] (hold WNS/TNS, per-sink hold slack, and up to
     /// `max_paths` worst setup & hold paths with HDL provenance).
@@ -228,25 +238,9 @@ impl StaEngine {
         Ok(DetailedTimingReport { report, details })
     }
 
-    /// Extract [`TimingDetails`] (hold WNS/TNS and worst setup/hold paths with
-    /// resolved HDL provenance) using the physical delays cached by a prior
-    /// `full_analyze` or `incremental_update`.
-    pub fn timing_details(
-        &self,
-        arch: &dyn Arch,
-        netlist: &Netlist,
-        sdc: &SdcConstraints,
-        max_paths: usize,
-    ) -> Result<TimingDetails, StaError> {
-        let (_, details) = self.analyze_core(arch, netlist, sdc, max_paths, true)?;
-        Ok(details)
-    }
-
     fn clear_state(&mut self) {
         self.driver_arrival_max.clear();
         self.driver_arrival_min.clear();
-        self.sink_arrival_max.clear();
-        self.sink_arrival_min.clear();
         self.sink_arrival_max_sym.clear();
         self.sink_arrival_min_sym.clear();
         self.sink_route_delay_sym.clear();
@@ -512,47 +506,10 @@ impl StaEngine {
                 self.sink_route_delay_sym.insert(sym_key, route_d);
                 self.sink_arrival_max_sym.insert(sym_key, arr_max);
                 self.sink_arrival_min_sym.insert(sym_key, arr_min);
-                self.sink_arrival_max.insert(sym_key, arr_max);
-                self.sink_arrival_min.insert(sym_key, arr_min);
             }
         }
 
         Ok(())
-    }
-}
-
-impl TimingEngine for StaEngine {
-    fn full_analyze(
-        &mut self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
-        sdc: &SdcConstraints,
-    ) -> Result<TimingReport, StaError> {
-        self.clear_state();
-        let all_nets: Vec<NetId> = packed.netlist.nets.iter().map(|n| n.id).collect();
-        self.update_physical_cone(db, arch, packed, pr, &all_nets)?;
-        let (report, _) = self.analyze_with_cache(arch, &packed.netlist, sdc, 0, false)?;
-        self.primed = true;
-        Ok(report)
-    }
-
-    fn incremental_update(
-        &mut self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
-        sdc: &SdcConstraints,
-        dirty_nets: &[NetId],
-    ) -> Result<TimingReport, StaError> {
-        if !self.primed {
-            return Err(StaError::NotInitialized);
-        }
-        self.update_physical_cone(db, arch, packed, pr, dirty_nets)?;
-        let (report, _) = self.analyze_with_cache(arch, &packed.netlist, sdc, 0, false)?;
-        Ok(report)
     }
 }
 

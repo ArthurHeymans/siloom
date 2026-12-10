@@ -2,7 +2,7 @@
 
 use siloom_ir::{Netlist, PortDir};
 use siloom_physdb::{ChipDb, MockArch, PackedDesign, PipId, PlacedRouted};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::bench::measure;
 use std::hint::black_box;
 

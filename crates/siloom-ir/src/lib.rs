@@ -274,7 +274,56 @@ pub enum Signal {
 pub struct TopPort {
     pub name: String,
     pub dir: PortDir,
+    /// LSB first.
     pub bits: Vec<Signal>,
+    pub range: PortRange,
+}
+
+impl TopPort {
+    /// Name of `bits[bit]` in pin constraints: `name` for a 1-bit port at
+    /// index 0, else `name[i]` with `i` the HDL index. This is the IO cell
+    /// name nextpnr's JSON frontend gives the bit (`get_bit_name`).
+    pub fn bit_name(&self, bit: usize) -> String {
+        self.range.bit_name(&self.name, self.bits.len(), bit)
+    }
+
+    /// `(bit_name(bit), name, bit)` for each bit, LSB first: the port bits a
+    /// pin constraint can name.
+    pub fn bit_names(&self) -> impl Iterator<Item = (String, &str, usize)> {
+        (0..self.bits.len()).map(|bit| (self.bit_name(bit), self.name.as_str(), bit))
+    }
+}
+
+/// HDL index range of a top-level port, as Yosys `write_json` records it in
+/// the port's `offset` and `upto`. The default is `[N-1:0]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortRange {
+    /// Lowest index: `1` for `[4:1]`.
+    pub offset: i64,
+    /// Ascending, such as `[0:7]`: the LSB has the highest index.
+    pub upto: bool,
+}
+
+impl PortRange {
+    /// The range declared `[left:right]`.
+    pub fn from_bounds(left: i64, right: i64) -> Self {
+        Self {
+            offset: left.min(right),
+            upto: left < right,
+        }
+    }
+
+    /// Name of bit `bit` (LSB first) of `width`-bit vector `name` with this
+    /// range, as nextpnr's `get_bit_name`. Port bits and vector nets are both
+    /// named this way, as in nextpnr, so SDC `get_ports`, `get_nets` and a
+    /// bare name agree on which bit `name[i]` is.
+    pub fn bit_name(self, name: &str, width: usize, bit: usize) -> String {
+        if width == 1 && self.offset == 0 {
+            return name.to_owned();
+        }
+        let from_lsb = if self.upto { width - 1 - bit } else { bit };
+        format!("{name}[{}]", self.offset + from_lsb as i64)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,6 +643,10 @@ impl Netlist {
         struct YosysPort {
             direction: String,
             bits: Vec<serde_json::Value>,
+            #[serde(default)]
+            offset: i64,
+            #[serde(default)]
+            upto: i64,
         }
         #[derive(Deserialize)]
         struct YosysCell {
@@ -614,6 +667,10 @@ impl Netlist {
             bits: Vec<serde_json::Value>,
             #[serde(default)]
             attributes: BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            offset: i64,
+            #[serde(default)]
+            upto: i64,
         }
 
         let parsed: YosysFile = serde_json::from_str(json)?;
@@ -680,15 +737,14 @@ impl Netlist {
                 .and_then(|v| v.as_str())
                 .map(|s| nl.provenance.parse_yosys_src(s))
                 .unwrap_or_default();
+            let range = PortRange {
+                offset: info.offset,
+                upto: info.upto != 0,
+            };
             for (bit_idx, bit_val) in info.bits.iter().enumerate() {
                 if let Some(bit_num) = bit_val.as_u64() {
                     let net_id = *bit_to_net.entry(bit_num).or_insert_with(|| {
-                        let name = if info.bits.len() == 1 {
-                            net_name.clone()
-                        } else {
-                            format!("{net_name}[{bit_idx}]")
-                        };
-                        nl.add_net(name)
+                        nl.add_net(range.bit_name(net_name, info.bits.len(), bit_idx))
                     });
                     for &sp in &spans {
                         nl.provenance.attach_net_span(net_id, sp);
@@ -708,6 +764,10 @@ impl Netlist {
                 name: port_name.clone(),
                 dir,
                 bits,
+                range: PortRange {
+                    offset: yp.offset,
+                    upto: yp.upto != 0,
+                },
             });
         }
 

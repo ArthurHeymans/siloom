@@ -8,10 +8,10 @@ Siloom is designed for deterministic, parallel, architecture-neutral FPGA place-
 
 | Target | Crate | Status | Inputs / Outputs |
 |---|---|---|---|
-| Synthetic Mock Grid | `siloom-physdb` | Active (CI oracle) | Synthetic netlist -> `archcheck` + STA |
+| Synthetic Mock Grid | `siloom-physdb` | Synthetic test device | Synthetic netlist -> `archcheck` + STA |
 | Lattice iCE40 (HX/LP/UP5K) | `siloom-arch-ice40` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + IceStorm `chipdb-*.txt` (optional `.slmar` cache) + `.pcf` + `.sdc` -> `.asc` (hard primitives: `SB_GB*`, `SB_RAM40_4K*`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_PLL40_*`, `SB_HFOSC`/`LFOSC`) |
 | Gowin (GW1N / GW2A / GW5A) | `siloom-arch-gowin` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + Apycula `.msgpack.xz` / `.gwdb` + `.cst` + `.sdc` -> `gowin_pack` PNR JSON |
-| FPGA Interchange (Xilinx) | `siloom-arch-interchange` | Experimental (library only, synthetic devices; not in the CLI) | Cap'n Proto device resources + `.xdc` -> PhysicalNetlist JSON |
+| FPGA Interchange (Xilinx) | `siloom-arch-interchange` | Experimental (library only, synthetic devices; not in the CLI) | Siloom-specific Cap'n Proto device layout + `.xdc` -> PhysicalNetlist JSON. The layout is not the upstream `DeviceResources` schema. |
 
 Long-term goals and the original design rationale are in [docs/vision.md](docs/vision.md).
 
@@ -22,10 +22,10 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 | `siloom-ir` | Leaf IR | Typed netlist IR, string interning, hierarchical IDs, HDL source provenance, Yosys JSON import |
 | `siloom-board` | Core | Board-aware electrical & PCB preflight checker (Tang Nano 9K, MCH2022, custom TOML profiles, explicit `unchecked` reporting) |
 | `siloom-physdb` | Core | Storage-neutral `DeviceView` & `Arch` traits, `ChipDb`, `TileBelIndex`, independent `archcheck` legality validator |
-| `siloom-archive` | Core | Zero-copy `rkyv` + `memmap2` `.slmar` binary device archive (sole crate allowed `unsafe_code`) |
+| `siloom-archive` | Core | Zero-copy `rkyv` `.slmar` binary device archive (sole crate allowed `unsafe_code`) |
 | `siloom-sta` | Core | Incremental setup + hold STA, expanded SDC subset (`create_clock`, `create_generated_clock`, `set_input/output_delay`, `set_clock_groups`, `set_false_path`, `set_multicycle_path`), and HDL `file:line:col` provenance |
 | `siloom-synth` | Core | `TechLibrary`, AIG LUT mapper, combinational equivalence oracle, and the generic primitive cell set (`siloom_synth::generic`); depends only on `siloom-ir` |
-| `siloom-frontend` | Core | Pure-Rust SystemVerilog/Verilog frontend (`svlang`) lowering to generic cells; optional block-RAM/DSP inference emits Gowin primitives |
+| `siloom-frontend` | Core | Pure-Rust SystemVerilog/Verilog frontend (`svlang`) lowering to generic cells; optional block-RAM/DSP inference emits generic `$siloom_sdp_ram`, `$siloom_dist_ram` and `$siloom_mul` macro cells, which the Gowin packer lowers |
 | `siloom-pack` | Core | `Packer` & `BitstreamEmitter` traits plus mock packer |
 | `siloom-place` | Core | Dense `PhysState`, transactional moves, analytical + timing-driven placement |
 | `siloom-route` | Core | Deterministic negotiated-congestion A* router (`RouterCtx`), parallel disjoint-batch routing |
@@ -104,8 +104,9 @@ cargo xtask bench --fast             # Fast synthetic subset (used by CI)
 cargo xtask bench --real             # Real iCE40 UP5K + Gowin GW1N-9C QoR & stage-timing suite (add --compare-nextpnr)
 cargo bench --workspace              # Hot-loop microbenchmarks (router A*, placer, incremental STA, AIG mapper)
 
-# Real-device end-to-end tests (skip without device databases; CI requires them)
-nix-shell --run 'SILOOM_REQUIRE_REAL_DB=1 cargo test --release -p siloom-cli --test real_device_e2e'
+# Workspace tests with the real-device tests required (they skip without device databases; CI requires them).
+# The PicoRV32 test also needs nextpnr's ice40/smoketest/attosoc: set SILOOM_ATTOSOC_DIR or check out nextpnr next to this repo.
+nix-shell --run 'SILOOM_REQUIRE_REAL_DB=1 cargo test --workspace --release'
 ```
 
 ### Workspace Invariants

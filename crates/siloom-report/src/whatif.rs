@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, NetId};
 use siloom_physdb::{BelId, DeviceView, TileBelIndex, archcheck};
 use siloom_route::{Criticality, RouteTarget, RouterCtx};
-use siloom_sta::{StaEngine, TimingEngine};
+use siloom_sta::StaEngine;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 

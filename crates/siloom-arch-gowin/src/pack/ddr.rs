@@ -2,7 +2,7 @@
 
 use super::{ConstNets, iob_net_class, rewire_port, strip_port_brackets};
 use crate::arch::{GowinArch, is_gowin_dff, is_gowin_lut};
-use crate::device::GowinDb;
+use crate::device::{GowinDb, GowinFamily};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_pack::PackError;
@@ -83,7 +83,7 @@ pub(super) fn pack_dll_cell(
     device: &dyn GowinDb,
 ) -> Result<(), PackError> {
     let cell_name = nl.cells[cell].hier_name.clone();
-    if device.is_gw5a() {
+    if device.family() == GowinFamily::Gw5a {
         return Err(PackError::Failed(format!(
             "DLL `{cell_name}` is not yet supported on GW5A family `{}`",
             device.family_code()
@@ -269,7 +269,7 @@ pub(super) fn pack_dqs_cell_place_and_validate(
     dll_to_dqs_coords: &mut FxHashMap<CellId, Vec<siloom_physdb::TileCoord>>,
 ) -> Result<(u32, NetId), PackError> {
     let cell_name = nl.cells[cell].hier_name.clone();
-    if device.is_gw5a() {
+    if device.family() == GowinFamily::Gw5a {
         return Err(PackError::Failed(format!(
             "DQS `{cell_name}` is not yet supported on GW5A family `{}`",
             device.family_code()
@@ -501,7 +501,7 @@ pub(super) fn pack_iologic_cell(
     let kind = nl.cell_kind(cell).to_owned();
     let is_out = matches!(kind.as_str(), "OSER8" | "OSER8_MEM");
     let is_mem = matches!(kind.as_str(), "OSER8_MEM" | "IDES8_MEM");
-    if device.is_gw5a() {
+    if device.family() == GowinFamily::Gw5a {
         return Err(PackError::Failed(format!(
             "{kind} `{cell_name}` is not yet supported on GW5A family `{}`",
             device.family_code()
@@ -939,7 +939,11 @@ pub(super) fn pack_iologic_cell(
         }
         // 5. Remap IDES8 / IDES8_MEM logical Q0..Q7 -> physical Q2..Q9 (Q8..Q15 on GW5A),
         // matching nextpnr `pack_iologic.cc:reconnect_ides_outs`.
-        let offset: usize = if device.is_gw5a() { 8 } else { 2 };
+        let offset: usize = if device.family() == GowinFamily::Gw5a {
+            8
+        } else {
+            2
+        };
         for bit in (0..8usize).rev() {
             let old_name = format!("Q{bit}");
             let new_name = format!("Q{}", bit + offset);

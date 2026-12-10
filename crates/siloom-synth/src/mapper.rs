@@ -1,5 +1,5 @@
 use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
-use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, TechLibrary};
+use crate::{Aig, AigLit, AigNode, SynthError, TechLibrary};
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, ProvenanceTable, Signal, SpanId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,19 +10,14 @@ pub struct AigLutMapper {
     library: TechLibrary,
 }
 
-impl LogicPass for AigLutMapper {
-    fn name(&self) -> &str {
-        "aig-lut-mapper"
-    }
-
-    fn run(&self, netlist: &mut Netlist) -> Result<(), SynthError> {
-        self.map_with_arrivals(netlist, &BTreeMap::new(), 1)
-    }
-}
-
 impl AigLutMapper {
     pub fn with_library(library: TechLibrary) -> Self {
         Self { library }
+    }
+
+    /// Map with unit LUT delay and zero boundary arrivals.
+    pub fn run(&self, netlist: &mut Netlist) -> Result<(), SynthError> {
+        self.map_with_arrivals(netlist, &BTreeMap::new(), 1)
     }
 
     /// Map using a uniform LUT delay and max-corner boundary input arrivals.
@@ -130,8 +125,7 @@ fn map(
     for cell in &nl.cells {
         if by_cell[cell.id.0 as usize].is_none() {
             let kind = nl.interner.resolve(cell.kind);
-            let is_wide_mux = lib.mux5_kind == Some(kind)
-                || matches!(kind, "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8");
+            let is_wide_mux = lib.wide_mux.is_hard_mux(kind);
             let id = out.add_cell(Some(cell.id), kind);
             for pin in &cell.ports {
                 let pname = nl.interner.resolve(pin.port);
@@ -235,7 +229,7 @@ fn map(
         &[(&snap0, &fam0), (&snap1, &fam1), (&snap2, &fam2)],
         default_family,
     );
-    let max_k = if lib.mux5_enabled && lib.mux5_kind.is_some() {
+    let max_k = if lib.wide_mux.emitted_mux5().is_some() {
         5
     } else {
         4
@@ -1317,8 +1311,9 @@ impl<'a> Emitter<'a> {
         if leaves.len() == 5 {
             let mux_kind = self
                 .lib
-                .mux5_kind
-                .ok_or("5-input cut emitted without mux5_kind in TechLibrary")?;
+                .wide_mux
+                .emitted_mux5()
+                .ok_or("5-input cut emitted without WideMux::Enabled in TechLibrary")?;
             let split = select_k5_split(leaves, table, arrivals, delay);
             let s_net = nets[leaves[split.s_idx]].ok_or_else(|| {
                 format!("missing net for K=5 select leaf {}", leaves[split.s_idx])

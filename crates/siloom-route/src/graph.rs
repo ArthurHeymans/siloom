@@ -1,7 +1,7 @@
 //! Flat CSR routing graph, uphill transpose, per-wire state, and wire-class lookahead.
 
+use crate::COST_SCALE;
 use crate::heap::{HeapEntry, MinHeap4};
-use crate::{COST_SCALE, FABRIC_PIP_MAX_SPAN};
 use siloom_physdb::{
     DelayTable, DeviceView, FAST_EDGE_CLOCK, FastEdge, FastRouterGraph, PipId, TileCoord, WireId,
 };
@@ -22,11 +22,6 @@ pub struct PreparedGraph {
 }
 
 impl PreparedGraph {
-    /// Build a flat CSR routing graph and compute exact A* heuristics once.
-    pub fn new(db: &dyn DeviceView) -> Self {
-        Self::new_with_max_span(db, FABRIC_PIP_MAX_SPAN)
-    }
-
     /// Build a flat CSR routing graph using `max_fabric_span` to classify fabric vs. global PIPs.
     pub fn new_with_max_span(db: &dyn DeviceView, max_fabric_span: i64) -> Self {
         let meta = db.meta();

@@ -13,9 +13,7 @@ use siloom_arch_gowin::gowin_tech_library;
 use siloom_arch_ice40::ice40_tech_library;
 use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_source};
 use siloom_ir::Signal;
-use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass,
-};
+use siloom_synth::{AigLutMapper, ConeEquivOracle, EquivalenceResult};
 
 #[test]
 fn gowin_sv_minisoc_qor_and_primitive_budget() {
