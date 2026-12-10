@@ -10,10 +10,13 @@
 //!   determinism (1T vs 4T), and incremental-STA oracle suite.
 //! - `cargo xtask bench --real [--compare-nextpnr]`: QoR and stage timing on real iCE40/Gowin
 //!   device databases (see `benchmarks/README.md`).
+//! - `cargo xtask fuzz [--smoke | --seeds-only] [TARGET...]`: build real-artifact seed corpora
+//!   and run the cargo-fuzz targets in `fuzz/` for 60 s each (10 s with `--smoke`).
 //! - `cargo xtask hw-selftest`: Tang Nano 9K self-test host verifier (`--dry-run` or `--port`).
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 mod bench;
+mod fuzz;
 mod hw_selftest;
 
 use serde_json::Value;
@@ -605,29 +608,9 @@ fn run_miri() -> Result<(), Box<dyn std::error::Error>> {
     )
 }
 
-fn run_fuzz(smoke: bool) -> Result<(), Box<dyn std::error::Error>> {
-    const TARGETS: &[&str] = &[
-        "fuzz_archive",
-        "fuzz_yosys_json",
-        "fuzz_sdc",
-        "fuzz_pcf",
-        "fuzz_cst",
-        "fuzz_asc",
-    ];
-    let max_time = if smoke {
-        "-max_total_time=10"
-    } else {
-        "-max_total_time=60"
-    };
-    for &target in TARGETS {
-        run_cmd("cargo", &["fuzz", "run", target, "--", max_time], &[])?;
-    }
-    Ok(())
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke] | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
+    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke | --seeds-only] [TARGET...] | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
     let Some(cmd) = args.next() else {
         eprintln!("{USAGE}");
         std::process::exit(2);
@@ -660,17 +643,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ci" => run_ci(),
         "miri" => run_miri(),
         "fuzz" => {
-            let mut smoke = false;
+            let mut mode = fuzz::Mode::Full;
+            let mut targets = Vec::new();
             for arg in args {
-                match arg.as_str() {
-                    "--smoke" => smoke = true,
-                    other => {
-                        eprintln!("unknown flag `{other}` (expected `--smoke`)");
+                let flag_mode = match arg.as_str() {
+                    "--smoke" => fuzz::Mode::Smoke,
+                    "--seeds-only" => fuzz::Mode::SeedsOnly,
+                    flag if flag.starts_with('-') => {
+                        eprintln!("unknown flag `{flag}` (expected `--smoke` or `--seeds-only`)");
                         std::process::exit(2);
                     }
+                    _ => {
+                        targets.push(arg);
+                        continue;
+                    }
+                };
+                if mode != fuzz::Mode::Full {
+                    eprintln!("`--smoke` and `--seeds-only` are mutually exclusive");
+                    std::process::exit(2);
                 }
+                mode = flag_mode;
             }
-            run_fuzz(smoke)
+            fuzz::run_fuzz(&workspace_root(), mode, &targets)
         }
         "hw-selftest" => hw_selftest::run_hw_selftest(args),
         other => {
