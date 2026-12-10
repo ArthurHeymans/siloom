@@ -1,12 +1,11 @@
-//! Siloom design analysis, speculative what-if moves, and self-contained HTML reports.
+//! Siloom design analysis and self-contained HTML reports.
 //!
-//! Provides structured design summary, timing, congestion, speculative what-if
-//! move evaluation, and offline single-file HTML/SVG visualization APIs.
+//! Provides structured design summary, timing, and congestion APIs, plus
+//! offline single-file HTML/SVG visualization.
 
 pub mod analysis;
 pub mod design;
 pub mod html;
-pub mod whatif;
 
 pub use analysis::{
     BelKindUtilization, CellKindCount, CellSummary, CongestionMap, CriticalPath, DerivedClockEntry,
@@ -14,12 +13,8 @@ pub use analysis::{
     TileBBox, TileCongestion, TimingHeadline, TimingReportOutput, compute_endpoint_tns,
     congestion_map, design_summary, timing_report,
 };
-pub use design::{Design, DesignError, mock_design, mock_design_with_period_ns};
+pub use design::{Design, DesignError};
 pub use html::{escape_html, escape_json_for_script, render_html_report};
-pub use whatif::{
-    AppliedMove, BelLocation, MoveMetrics, MoveMetricsDelta, MoveSpec, ToolError, WhatIfMoveArgs,
-    WhatIfMoveResult, what_if_move,
-};
 
 #[cfg(test)]
 mod tests;

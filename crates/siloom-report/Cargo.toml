@@ -11,6 +11,8 @@ thiserror.workspace = true
 siloom-ir.workspace = true
 siloom-physdb.workspace = true
 siloom-sta.workspace = true
+
+[dev-dependencies]
 siloom-pack.workspace = true
 siloom-place.workspace = true
 siloom-route.workspace = true

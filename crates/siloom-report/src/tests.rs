@@ -1,23 +1,118 @@
 //! Focused unit tests for `siloom-report` covering design summaries, TNS/path
-//! reconstruction, transactional what-if moves, and XSS-safe offline HTML report
-//! generation.
+//! reconstruction, and XSS-safe offline HTML report generation.
 
 use crate::analysis::{congestion_map, design_summary, timing_report};
-use crate::design::{Design, mock_design, mock_design_with_period_ns};
+use crate::design::Design;
 use crate::html::{render_html_report, sha256_base64};
-use crate::whatif::{MoveSpec, ToolError, WhatIfMoveArgs, what_if_move};
 use serde_json::Value;
 use siloom_ir::{Netlist, PortDir, Signal, TopPort};
 use siloom_pack::{MockPacker, Packer};
 use siloom_physdb::{
-    BelId, BelInfo, ChipDb, DelayPair, DeviceMeta, MockArch, PackedDesign, PipId, PipInfo,
-    PlacedRouted, RelativeCluster, TileCoord, WireId, WireInfo,
+    Arch, BelId, BelInfo, ChipDb, DelayPair, DeviceMeta, MockArch, PackedDesign, PipId, PipInfo,
+    PlacedRouted, TileCoord, WireId, WireInfo,
 };
 use siloom_place::{BaselinePlacer, Placer};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::SdcConstraints;
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::sync::Arc;
+
+/// Build the deterministic synthetic mock design used by unit tests.
+///
+/// Contains an 8x8 mock grid with a clock-constrained 6-LUT pipeline plus a
+/// branching side path sharing the upstream logic cone, with HDL source
+/// provenance spans attached.
+fn mock_design() -> Result<Design, Box<dyn Error>> {
+    mock_design_with_period_ns(10.0)
+}
+
+/// Build the deterministic mock design with a custom clock period in nanoseconds.
+fn mock_design_with_period_ns(period_ns: f64) -> Result<Design, Box<dyn Error>> {
+    let db = Arc::new(ChipDb::mock_grid(8, 8));
+    let arch: Arc<dyn Arch> = Arc::new(MockArch);
+
+    let mut nl = Netlist::new("mock_pipeline");
+    let clk_net = nl.add_net("clk");
+    nl.nets[clk_net].is_clock = true;
+    nl.top_ports.push(TopPort {
+        name: "clk".to_owned(),
+        dir: PortDir::Input,
+        bits: vec![Signal::Net(clk_net)],
+    });
+
+    let clk_iob = nl.add_cell("u_clk_iob", "IOB");
+    nl.connect(clk_iob, "O", PortDir::Output, clk_net)?;
+    for span in nl.provenance.parse_yosys_src("rtl/pipeline.sv:4.10-4.24") {
+        nl.provenance.attach_cell_span(clk_iob, span);
+        nl.provenance.attach_net_span(clk_net, span);
+    }
+
+    let src_dff = nl.add_cell("u_src_dff", "DFF");
+    nl.connect(src_dff, "CLK", PortDir::Input, clk_net)?;
+    let mut prev_net = nl.add_net("n_stage_0");
+    nl.connect(src_dff, "Q", PortDir::Output, prev_net)?;
+    for span in nl.provenance.parse_yosys_src("rtl/pipeline.sv:12.5-12.32") {
+        nl.provenance.attach_cell_span(src_dff, span);
+        nl.provenance.attach_net_span(prev_net, span);
+    }
+
+    let mut tap_net = prev_net;
+    for i in 0..6usize {
+        let lut = nl.add_cell(format!("u_lut_{i}"), "LUT4");
+        let next_net = nl.add_net(format!("n_stage_{}", i + 1));
+        nl.connect(lut, "I0", PortDir::Input, prev_net)?;
+        nl.connect(lut, "F", PortDir::Output, next_net)?;
+        let line = 20 + i * 3;
+        let src_str = format!("rtl/pipeline.sv:{line}.5-{line}.40");
+        for span in nl.provenance.parse_yosys_src(&src_str) {
+            nl.provenance.attach_cell_span(lut, span);
+            nl.provenance.attach_net_span(next_net, span);
+        }
+        if i == 2 {
+            tap_net = next_net;
+        }
+        prev_net = next_net;
+    }
+
+    let dst_main = nl.add_cell("u_dst_main_dff", "DFF");
+    nl.connect(dst_main, "CLK", PortDir::Input, clk_net)?;
+    nl.connect(dst_main, "D", PortDir::Input, prev_net)?;
+    for span in nl.provenance.parse_yosys_src("rtl/pipeline.sv:44.5-44.36") {
+        nl.provenance.attach_cell_span(dst_main, span);
+    }
+
+    // Side branch sharing the first 3 LUTs so two capture endpoints exist.
+    let side_lut = nl.add_cell("u_lut_side", "LUT4");
+    let side_net = nl.add_net("n_side_out");
+    nl.connect(side_lut, "I0", PortDir::Input, tap_net)?;
+    nl.connect(side_lut, "F", PortDir::Output, side_net)?;
+    for span in nl.provenance.parse_yosys_src("rtl/pipeline.sv:50.5-50.34") {
+        nl.provenance.attach_cell_span(side_lut, span);
+        nl.provenance.attach_net_span(side_net, span);
+    }
+
+    let dst_side = nl.add_cell("u_dst_side_dff", "DFF");
+    nl.connect(dst_side, "CLK", PortDir::Input, clk_net)?;
+    nl.connect(dst_side, "D", PortDir::Input, side_net)?;
+    for span in nl.provenance.parse_yosys_src("rtl/pipeline.sv:54.5-54.36") {
+        nl.provenance.attach_cell_span(dst_side, span);
+    }
+
+    let packed = MockPacker.pack(&nl, &*db)?;
+    let state = BaselinePlacer.place(&*db, &*arch, &packed, 42)?;
+    let mut pr = state.to_placed_routed();
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
+    router.route(
+        RouteTarget::new(&*db, &*arch, &packed),
+        &mut pr,
+        Criticality::NONE,
+        RouteOptions::new(64),
+    )?;
+
+    let sdc = SdcConstraints::parse_subset(&format!("create_clock -period {period_ns} clk"))?;
+    Ok(Design::new(db, arch, packed, pr, sdc)?)
+}
 
 #[test]
 fn summary_hpwl_matches_phys_state_hpwl() {
@@ -383,239 +478,6 @@ fn congestion_map_is_legal_and_deterministic() {
     assert!(grid.iter().all(|row| row.len() == 8));
     assert_eq!(c1.top_tiles, c2.top_tiles);
     assert_eq!(c1.top_nets, c2.top_nets);
-}
-
-#[test]
-fn what_if_move_is_transactional_and_never_mutates_base() {
-    let design = mock_design().expect("mock design");
-    let orig_cell_to_bel = design.pr.cell_to_bel.clone();
-    let orig_net_pips = design.pr.net_pips.clone();
-
-    // 1. No-op move to current BEL -> zero deltas.
-    let lut0_id = design
-        .packed
-        .netlist
-        .cells
-        .iter()
-        .find(|c| c.hier_name == "u_lut_0")
-        .unwrap()
-        .id;
-    let lut0_bel = design.pr.cell_to_bel[&lut0_id];
-    let noop = what_if_move(
-        &design,
-        &WhatIfMoveArgs {
-            moves: vec![MoveSpec {
-                cell: "u_lut_0".to_owned(),
-                bel: Some(lut0_bel.0),
-                x: None,
-                y: None,
-            }],
-            max_route_iters: None,
-        },
-    )
-    .expect("no-op move succeeds");
-    assert!(!noop.committed);
-    assert!(noop.rerouted_nets.is_empty());
-    assert_eq!(noop.delta.hpwl, 0);
-    assert_eq!(noop.delta.wns_ps, 0);
-    assert_eq!(noop.delta.tns_ps, 0);
-    assert_eq!(noop.delta.fmax_mhz, 0);
-    assert_eq!(noop.delta.total_pips, 0);
-
-    // 2. Relocate u_lut_0 to an empty tile (5, 5).
-    let moved = what_if_move(
-        &design,
-        &WhatIfMoveArgs {
-            moves: vec![MoveSpec {
-                cell: "u_lut_0".to_owned(),
-                bel: None,
-                x: Some(5),
-                y: Some(5),
-            }],
-            max_route_iters: Some(64),
-        },
-    )
-    .expect("relocation to (5, 5) succeeds");
-    assert!(!moved.committed);
-    assert_eq!(moved.applied[0].to.x, 5);
-    assert_eq!(moved.applied[0].to.y, 5);
-    assert!(!moved.rerouted_nets.is_empty());
-    assert_eq!(
-        moved.delta.hpwl,
-        moved.after.hpwl as i64 - moved.before.hpwl as i64
-    );
-
-    // 3. Swap u_lut_0 with u_lut_1's BEL.
-    let lut1_id = design
-        .packed
-        .netlist
-        .cells
-        .iter()
-        .find(|c| c.hier_name == "u_lut_1")
-        .unwrap()
-        .id;
-    let lut1_bel = design.pr.cell_to_bel[&lut1_id];
-    let swapped = what_if_move(
-        &design,
-        &WhatIfMoveArgs {
-            moves: vec![MoveSpec {
-                cell: "u_lut_0".to_owned(),
-                bel: Some(lut1_bel.0),
-                x: None,
-                y: None,
-            }],
-            max_route_iters: Some(64),
-        },
-    )
-    .expect("swap succeeds");
-    assert_eq!(swapped.applied[0].displaced.as_deref(), Some("u_lut_1"));
-
-    // 4. Incompatible BEL (moving LUT4 onto a DFF BEL).
-    let dff_bel = design.pr.cell_to_bel[&design
-        .packed
-        .netlist
-        .cells
-        .iter()
-        .find(|c| c.hier_name == "u_src_dff")
-        .unwrap()
-        .id];
-    let incompat = what_if_move(
-        &design,
-        &WhatIfMoveArgs {
-            moves: vec![MoveSpec {
-                cell: "u_lut_0".to_owned(),
-                bel: Some(dff_bel.0),
-                x: None,
-                y: None,
-            }],
-            max_route_iters: None,
-        },
-    );
-    assert!(matches!(incompat, Err(ToolError::IncompatibleBel { .. })));
-
-    // Base design must be completely untouched.
-    assert_eq!(design.pr.cell_to_bel, orig_cell_to_bel);
-    assert_eq!(design.pr.net_pips, orig_net_pips);
-}
-
-#[test]
-fn what_if_move_excludes_sinkless_nets_from_rerouted_nets() {
-    let db = Arc::new(ChipDb::mock_grid(6, 6));
-    let arch: Arc<dyn siloom_physdb::Arch> = Arc::new(MockArch);
-
-    let mut nl = Netlist::new("mixed_sinkless_test");
-    let src = nl.add_cell("u_src", "LUT4");
-    let dst = nl.add_cell("u_dst", "LUT4");
-    // Routable net from u_src -> u_dst so reroute_nets actually runs when u_src moves.
-    let n_routable = nl.add_net("n_routable");
-    nl.connect(src, "F", PortDir::Output, n_routable).unwrap();
-    nl.connect(dst, "I0", PortDir::Input, n_routable).unwrap();
-    // Sinkless net driven by u_dst with an explicit empty net_pips entry.
-    let n_sinkless = nl.add_net("n_sinkless");
-    nl.connect(dst, "F", PortDir::Output, n_sinkless).unwrap();
-
-    let packed = MockPacker.pack(&nl, &*db).unwrap();
-    let state = BaselinePlacer.place(&*db, &*arch, &packed, 1).unwrap();
-    let mut pr = state.to_placed_routed();
-    let mut router = RouterCtx::new(&*db, &*arch, 1);
-    router
-        .route(
-            RouteTarget::new(&*db, &*arch, &packed),
-            &mut pr,
-            Criticality::NONE,
-            RouteOptions::new(32),
-        )
-        .unwrap();
-    // Explicit empty net_pips entry on a sinkless net must survive reroute_nets
-    // and not be reported as rerouted.
-    pr.net_pips.insert(n_sinkless, Vec::new());
-    let design = Design::new(db, arch, packed, pr, SdcConstraints::default()).unwrap();
-
-    let res = what_if_move(
-        &design,
-        &WhatIfMoveArgs {
-            moves: vec![MoveSpec {
-                cell: "u_dst".to_owned(),
-                bel: None,
-                x: Some(3),
-                y: Some(3),
-            }],
-            max_route_iters: Some(32),
-        },
-    )
-    .expect("move succeeds");
-    assert_eq!(res.rerouted_nets, vec!["n_routable".to_owned()]);
-}
-
-#[test]
-fn what_if_move_rejects_fixed_and_clustered_cells() {
-    let mut design = mock_design().expect("mock design");
-    let lut0_id = design
-        .packed
-        .netlist
-        .cells
-        .iter()
-        .find(|c| c.hier_name == "u_lut_0")
-        .unwrap()
-        .id;
-    let lut1_id = design
-        .packed
-        .netlist
-        .cells
-        .iter()
-        .find(|c| c.hier_name == "u_lut_1")
-        .unwrap()
-        .id;
-    let lut0_bel = design.pr.cell_to_bel[&lut0_id];
-
-    design.packed.fixed_bels.insert(lut0_id, lut0_bel);
-    design.packed.clusters.push(RelativeCluster {
-        root: lut1_id,
-        require_root_z: None,
-        members: Vec::new(),
-    });
-
-    let err_fixed = what_if_move(
-        &design,
-        &WhatIfMoveArgs {
-            moves: vec![MoveSpec {
-                cell: "u_lut_0".to_owned(),
-                bel: None,
-                x: Some(4),
-                y: Some(4),
-            }],
-            max_route_iters: None,
-        },
-    );
-    assert!(matches!(err_fixed, Err(ToolError::CellFixed(_))));
-
-    let err_cluster = what_if_move(
-        &design,
-        &WhatIfMoveArgs {
-            moves: vec![MoveSpec {
-                cell: "u_lut_1".to_owned(),
-                bel: None,
-                x: Some(4),
-                y: Some(4),
-            }],
-            max_route_iters: None,
-        },
-    );
-    assert!(matches!(err_cluster, Err(ToolError::CellInCluster(_))));
-
-    let err_bel = what_if_move(
-        &design,
-        &WhatIfMoveArgs {
-            moves: vec![MoveSpec {
-                cell: "u_lut_2".to_owned(),
-                bel: Some(BelId(999_999).0),
-                x: None,
-                y: None,
-            }],
-            max_route_iters: None,
-        },
-    );
-    assert!(matches!(err_bel, Err(ToolError::UnknownBel(999_999))));
 }
 
 #[test]
