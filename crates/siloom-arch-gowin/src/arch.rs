@@ -229,6 +229,13 @@ impl Arch for GowinArch {
             "IBUF" | "OBUF" | "IOBUF" | "TBUF"
         )
     }
+    fn is_pad_pin(&self, cell_kind: &str, port: &str) -> bool {
+        // The pad ports `lock_io_buffer` leaves on their top-port nets.
+        matches!(
+            (cell_kind, port),
+            ("IBUF", "I") | ("IOBUF", "IO") | ("OBUF" | "TBUF", "O")
+        )
+    }
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
         matches!(
             port,

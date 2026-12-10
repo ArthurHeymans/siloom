@@ -561,7 +561,7 @@ fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
         &[("RUSTDOCFLAGS", "-D warnings")],
     )?;
     check_workspace()?;
-    bench::run_synthetic_bench(true)?;
+    bench::run_bench(bench::BenchMode::SyntheticFast, &workspace_root())?;
     hw_selftest::run_hw_selftest(std::iter::once("--dry-run".to_owned()))?;
     println!("==> CI OK");
     Ok(())
@@ -634,27 +634,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     match cmd.as_str() {
         "bench" => {
-            let mut fast = false;
-            let mut real = false;
-            let mut compare_nextpnr = false;
-            for arg in args {
-                match arg.as_str() {
-                    "--fast" => fast = true,
-                    "--real" => real = true,
-                    "--compare-nextpnr" => compare_nextpnr = true,
-                    other => {
-                        eprintln!(
-                            "unknown flag `{other}` (expected `--fast`, `--real`, or `--compare-nextpnr`)"
-                        );
-                        std::process::exit(2);
-                    }
-                }
-            }
-            if real {
-                bench::run_real_bench(&workspace_root(), compare_nextpnr)
-            } else {
-                bench::run_synthetic_bench(fast)
-            }
+            let mode = bench::BenchMode::from_args(args).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
+            bench::run_bench(mode, &workspace_root())
         }
         "check-workspace" => check_workspace(),
         "ci" => run_ci(),
