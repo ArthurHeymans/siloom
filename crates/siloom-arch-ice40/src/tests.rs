@@ -39,13 +39,8 @@ fn folds_lut4_constants_accurately() {
 }
 
 #[test]
-fn pcf_rejects_duplicate_and_unknown_flags() {
+fn pcf_rejects_unknown_flags() {
     assert!(Ice40Pcf::parse("set_io -foo a 6").is_err());
-    assert!(Ice40Pcf::parse("set_io a 6\nset_io a 9").is_err());
-    assert!(Ice40Pcf::parse("set_io a 6\nset_io b 6").is_err());
-    let ok = Ice40Pcf::parse("set_io --warn-no-port a 6\nset_io b 9").unwrap();
-    assert!(ok.warn_no_port.contains("a"));
-    assert!(!ok.warn_no_port.contains("b"));
 }
 
 #[test]

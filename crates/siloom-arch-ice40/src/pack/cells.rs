@@ -2,6 +2,7 @@
 
 use super::PackCtx;
 use super::params::{classify_sb_dff, fold_lut4_const, parse_exact_bin_param, parse_u32_param};
+use siloom_board::constraints::ice40_port_bit_name;
 use siloom_ir::{Cell, CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_pack::PackError;
 use std::collections::BTreeMap;
@@ -32,13 +33,13 @@ impl<'a> PackCtx<'a> {
                 ))
             })?
             .clone();
-        let pcf: &'a _ = self.pcf;
-        let pin_name = pcf.port_to_pin.get(&port_key).ok_or_else(|| {
+        let pcf_pins: &'a _ = self.pcf_pins;
+        let binding = pcf_pins.get(&port_key).ok_or_else(|| {
             PackError::Failed(format!(
                 "missing PCF `set_io` for {kind} {pin_port} `{port_key}`"
             ))
         })?;
-        Ok((pad_net, port_key, pin_name))
+        Ok((pad_net, port_key, binding.pin.as_str()))
     }
 
     /// Copy the `PIN_TYPE`, `PULLUP` and `NEG_TRIGGER` parameters of an
@@ -273,7 +274,6 @@ impl PackCtx<'_> {
                         "pad BEL {bel_id:?} (pin `{pin_name}`) already occupied"
                     )));
                 }
-                self.matched_pcf_ports.insert(port_key.clone());
                 self.handled_top_ports.insert(port_key.clone());
 
                 let io_cid = self.out.add_cell(cell.hier_name.clone(), "SB_IO");
@@ -358,7 +358,6 @@ impl PackCtx<'_> {
                         "global network {glb} already driven by another dedicated buffer"
                     )));
                 }
-                self.matched_pcf_ports.insert(port_key.clone());
                 self.handled_top_ports.insert(port_key.clone());
 
                 // 1) Companion SB_IO locked to the pad with IE forced on.
@@ -428,22 +427,21 @@ impl PackCtx<'_> {
     }
 
     pub(super) fn pack_bare_top_ports(&mut self) -> Result<(), PackError> {
-        // 3. Insert SB_IO cells for remaining bare top-level ports and reject surplus/typo PCF entries.
+        // 3. Insert SB_IO cells for remaining bare top-level ports.
         let top_ports = self.out.top_ports.clone();
         for tp in &top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
-                let port_key = if tp.bits.len() == 1 {
-                    tp.name.clone()
-                } else {
-                    format!("{}[{bit_idx}]", tp.name)
-                };
+                let port_key = ice40_port_bit_name(&tp.name, tp.bits.len(), bit_idx);
                 if self.handled_top_ports.contains(&port_key) {
                     continue;
                 }
-                let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
-                    PackError::Failed(format!("missing PCF `set_io` for top port `{port_key}`"))
-                })?;
-                self.matched_pcf_ports.insert(port_key.clone());
+                let pin_name = &self
+                    .pcf_pins
+                    .get(&port_key)
+                    .ok_or_else(|| {
+                        PackError::Failed(format!("missing PCF `set_io` for top port `{port_key}`"))
+                    })?
+                    .pin;
                 let bel_id = self.device.pin_bel(pin_name)?;
                 if !self.used_pad_bels.insert(bel_id) {
                     return Err(PackError::Failed(format!(
@@ -489,16 +487,6 @@ impl PackCtx<'_> {
                     }
                 }
                 self.fixed_bels.insert(io_cid, bel_id);
-            }
-        }
-
-        for pcf_port in self.pcf.port_to_pin.keys() {
-            if !self.matched_pcf_ports.contains(pcf_port)
-                && !self.pcf.warn_no_port.contains(pcf_port)
-            {
-                return Err(PackError::Failed(format!(
-                    "PCF binds unknown port `{pcf_port}` (not in top module; pass `--warn-no-port` if intentional)"
-                )));
             }
         }
         Ok(())

@@ -392,10 +392,10 @@ fn checked_in_ice40_smoke_asc_fixtures_parse_and_decode_lc_bits() {
     assert_eq!(golden_asc.device_code, "5k");
     assert_eq!(siloom_asc.tiles.len(), golden_asc.tiles.len());
 
-    let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse mch2022.pcf");
-    assert_eq!(pcf.port_to_pin.len(), 3);
     let ref_nl = Netlist::from_yosys_json(&ref_json_txt, None).expect("parse inv_and.json");
     assert_eq!(ref_nl.top_module, "top");
+    let pcf = Ice40Pcf::parse(&pcf_txt, &ref_nl.top_ports).expect("parse mch2022.pcf");
+    assert_eq!(pcf.port_to_pin.len(), 3);
 
     let t11 = siloom_asc.tiles.get(&(1, 1)).expect("logic_tile 1 1");
     assert_eq!((t11.rows(), t11.cols()), (16, 54));
