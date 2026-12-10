@@ -1,5 +1,5 @@
 use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
-use crate::{Aig, AigLit, AigNode, SynthError, TechLibrary, truth_mask};
+use crate::{Aig, AigLit, AigNode, SynthError, TechLibrary};
 use siloom_ir::param::widen_lut_table;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, ProvenanceTable, Signal, SpanId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -175,8 +175,7 @@ fn map(
     let fam = remap_families(&origins, remap1, aig.nodes().len());
     let remap1b = aig.fraig();
     let fam0 = remap_families(&fam, remap1b, aig.nodes().len());
-    let snap0 = aig.clone();
-
+    let snap0 = aig;
     // Build Snapshot 1 (unconstrained area) and Snapshot 2 (depth-balanced) in parallel.
     let ((snap1, fam1), (snap2, fam2)) = std::thread::scope(|s| {
         let h1 = s.spawn(|| {
@@ -235,7 +234,7 @@ fn map(
     let model = CutModel::for_library(lib, &formats);
     // The wide mux only helps a four-input library.
     let max_k = if model.native_k == 4 && lib.wide_mux.emitted_mux5().is_some() {
-        5
+        7
     } else {
         model.native_k
     };
@@ -340,7 +339,7 @@ fn emit_cover(
         };
         let table = table
             ^ if lit.is_inverted() {
-                truth_mask(leaves.len())
+                truth_mask128(leaves.len())
             } else {
                 0
             };
@@ -362,7 +361,7 @@ fn emit_cover(
 /// How the mapper implements a cut of a given size on the target library.
 ///
 /// A cut of up to `native_k` leaves is one LUT. A wider cut only occurs on a
-/// four-input library with a hard wide mux, where five leaves cost two LUTs
+/// four-input library with a hard wide mux, where 5..=7 leaves cost two LUTs
 /// and the mux (or a LUT pair when a cofactor is constant).
 #[derive(Clone, Copy)]
 struct CutModel {
@@ -371,7 +370,7 @@ struct CutModel {
 
 impl CutModel {
     /// The widest LUT of every family in use, at least 4 and at most
-    /// [`MAX_CUT_LEAVES`].
+    /// [`MAX_NATIVE_K`].
     fn for_library(lib: &TechLibrary, formats: &[usize]) -> Self {
         let family_max = |idx: usize| {
             let family = lib.luts[idx].family;
@@ -388,7 +387,7 @@ impl CutModel {
             .min()
             .unwrap_or(4);
         Self {
-            native_k: native_k.clamp(4, MAX_CUT_LEAVES),
+            native_k: native_k.clamp(4, MAX_NATIVE_K),
         }
     }
 
@@ -417,17 +416,122 @@ impl CutModel {
     }
 
     #[inline]
-    fn arrival_ps(self, leaves: &[usize], table: u64, arrivals: &[i64], delay: i64) -> i64 {
+    fn arrival_ps(self, leaves: &[usize], table: u128, arrivals: &[i64], delay: i64) -> i64 {
         if self.is_native(leaves.len()) {
             leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0) + delay
         } else {
-            select_k5_split(leaves, table, arrivals, delay).arrival
+            select_mux5_split(leaves, table, arrivals, delay).map_or(i64::MAX / 4, |s| s.arrival)
         }
     }
 }
 
-/// Most leaves a cut can have: the widest truth table is 64 bits.
-const MAX_CUT_LEAVES: usize = 6;
+/// Most leaves a single native LUT can have (64-bit truth table).
+const MAX_NATIVE_K: usize = 6;
+/// Most leaves any cut can have (up to 7 for `MUX2_LUT5` Shannon-split cuts).
+const MAX_CUT_LEAVES: usize = 7;
+
+#[inline]
+fn truth_mask128(k: usize) -> u128 {
+    if k >= 7 {
+        u128::MAX
+    } else {
+        (1u128 << (1usize << k)) - 1
+    }
+}
+
+#[inline]
+fn truth_mask64(k: usize) -> u64 {
+    if k >= 6 {
+        u64::MAX
+    } else {
+        (1u64 << (1usize << k)) - 1
+    }
+}
+
+const VAR7: [u128; 7] = [
+    0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA,
+    0xCCCC_CCCC_CCCC_CCCC_CCCC_CCCC_CCCC_CCCC,
+    0xF0F0_F0F0_F0F0_F0F0_F0F0_F0F0_F0F0_F0F0,
+    0xFF00_FF00_FF00_FF00_FF00_FF00_FF00_FF00,
+    0xFFFF_0000_FFFF_0000_FFFF_0000_FFFF_0000,
+    0xFFFF_FFFF_0000_0000_FFFF_FFFF_0000_0000,
+    0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000,
+];
+
+const MASK7: [u128; 7] = [
+    !VAR7[0], !VAR7[1], !VAR7[2], !VAR7[3], !VAR7[4], !VAR7[5], !VAR7[6],
+];
+
+/// Fast O(1) check whether a 6-input truth table Shannon-splits on some variable
+/// `s` into two cofactors each having support size `<= 4` (i.e. mappable to a
+/// single `MUX2_LUT5` + two `LUT4` leaves, such as any 4:1 mux).
+#[inline]
+fn can_split_k6_mux5(tt: u64) -> bool {
+    let diff = [
+        (tt ^ (tt >> 1)) & MASK6[0],
+        (tt ^ (tt >> 2)) & MASK6[1],
+        (tt ^ (tt >> 4)) & MASK6[2],
+        (tt ^ (tt >> 8)) & MASK6[3],
+        (tt ^ (tt >> 16)) & MASK6[4],
+        (tt ^ (tt >> 32)) & MASK6[5],
+    ];
+    for (s, &m0) in MASK6.iter().enumerate() {
+        let m1 = !m0;
+        let mut ok0 = false;
+        let mut ok1 = false;
+        for (v, &dv) in diff.iter().enumerate() {
+            if v == s {
+                continue;
+            }
+            if (dv & m0) == 0 {
+                ok0 = true;
+            }
+            if (dv & m1) == 0 {
+                ok1 = true;
+            }
+            if ok0 && ok1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fast O(1) check whether a 7-input truth table Shannon-splits on some variable
+/// `s` into two cofactors each having support size `<= 4` (e.g. an enabled or
+/// reset-gated 4:1 mux `en & mux4(s1, s0, d0..d3)`).
+#[inline]
+fn can_split_k7_mux5(tt: u128) -> bool {
+    let diff = [
+        (tt ^ (tt >> 1)) & MASK7[0],
+        (tt ^ (tt >> 2)) & MASK7[1],
+        (tt ^ (tt >> 4)) & MASK7[2],
+        (tt ^ (tt >> 8)) & MASK7[3],
+        (tt ^ (tt >> 16)) & MASK7[4],
+        (tt ^ (tt >> 32)) & MASK7[5],
+        (tt ^ (tt >> 64)) & MASK7[6],
+    ];
+    for (s, &m0) in MASK7.iter().enumerate() {
+        let m1 = !m0;
+        let mut red0 = 0u32;
+        let mut red1 = 0u32;
+        for (v, &dv) in diff.iter().enumerate() {
+            if v == s {
+                continue;
+            }
+            if (dv & m0) == 0 {
+                red0 += 1;
+            }
+            if (dv & m1) == 0 {
+                red1 += 1;
+            }
+            if red0 >= 2 && red1 >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 struct K5Split {
     s_idx: usize,
@@ -439,26 +543,34 @@ struct K5Split {
     arrival: i64,
 }
 
-/// Choose the timing-optimal Shannon split for a 5-input cut:
+/// Choose the timing-optimal Shannon split for a 5- or 6-input `MUX2_LUT5` cut:
 /// 1. Prefer non-constant cofactors (hard `MUX2_LUT5`) over constant cofactors (`LUT4 -> LUT2`).
 /// 2. Among non-constant splits, place the latest-arriving leaf on `S0` (which bypasses the
 ///    leaf LUT4: `arr = max(max_{k!=s} arr[k] + delay + delay/4, arr[s] + delay/4)`).
 /// 3. Constant-cofactor fallback is costed as two full LUT stages (`max arr + 2*delay`).
-fn select_k5_split(leaves: &[usize], table: u64, arrivals: &[i64], delay: i64) -> K5Split {
-    let cofactor4 = |tt: u64, var: usize, val: usize| -> u16 {
-        let mut out = 0u16;
-        for m in 0..16usize {
+fn select_mux5_split(
+    leaves: &[usize],
+    table: u128,
+    arrivals: &[i64],
+    delay: i64,
+) -> Option<K5Split> {
+    let k_in = leaves.len();
+    debug_assert!((5..=7).contains(&k_in));
+    let cofactor = |tt: u128, var: usize, val: usize| -> u64 {
+        let mut out = 0u64;
+        let n_rows = 1usize << (k_in - 1);
+        for m in 0..n_rows {
             let low = m & ((1 << var) - 1);
             let high = (m >> var) << (var + 1);
             let idx = high | (val << var) | low;
-            out |= (((tt >> idx) & 1) as u16) << m;
+            out |= (((tt >> idx) & 1) as u64) << m;
         }
         out
     };
-    let reduce4 = |mut lvs: Vec<usize>, mut tt: u16| -> (Vec<usize>, u16) {
+    let reduce = |mut lvs: Vec<usize>, mut tt: u64| -> (Vec<usize>, u64) {
         for bit in (0..lvs.len()).rev() {
             let stride = 1usize << bit;
-            let mut compact = 0u16;
+            let mut compact = 0u64;
             let mut redundant = true;
             for i in 0..(1usize << (lvs.len() - 1)) {
                 let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
@@ -478,14 +590,20 @@ fn select_k5_split(leaves: &[usize], table: u64, arrivals: &[i64], delay: i64) -
     };
     let d_mux = delay / 4;
     let mut best: Option<K5Split> = None;
-    for s_idx in 0..5usize {
+    for s_idx in 0..k_in {
         let rem: Vec<usize> = leaves
             .iter()
             .enumerate()
             .filter_map(|(k, &l)| (k != s_idx).then_some(l))
             .collect();
-        let (l0, t0) = reduce4(rem.clone(), cofactor4(table, s_idx, 0));
-        let (l1, t1) = reduce4(rem, cofactor4(table, s_idx, 1));
+        let (l0, t0) = reduce(rem.clone(), cofactor(table, s_idx, 0));
+        if l0.len() > 4 {
+            continue;
+        }
+        let (l1, t1) = reduce(rem, cofactor(table, s_idx, 1));
+        if l1.len() > 4 {
+            continue;
+        }
         let is_const_split = l0.is_empty() || l1.is_empty();
         let s_arr = arrivals[leaves[s_idx]];
         let other_max = leaves
@@ -512,29 +630,40 @@ fn select_k5_split(leaves: &[usize], table: u64, arrivals: &[i64], delay: i64) -
             best = Some(K5Split {
                 s_idx,
                 l0,
-                t0,
+                t0: t0 as u16,
                 l1,
-                t1,
+                t1: t1 as u16,
                 is_const_split,
                 arrival,
             });
         }
     }
-    best.expect("5-input cut always has 5 select candidates")
+    best
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CutLeaves {
     len: u8,
     leaves: [u32; MAX_CUT_LEAVES],
+    sig: u64,
 }
 
 impl CutLeaves {
+    #[inline]
+    fn from_parts(len: u8, leaves: [u32; MAX_CUT_LEAVES]) -> Self {
+        let mut sig = 0u64;
+        for &v in &leaves[..len as usize] {
+            sig |= 1u64 << (v & 63);
+        }
+        Self { len, leaves, sig }
+    }
+
     #[inline]
     fn empty() -> Self {
         Self {
             len: 0,
             leaves: [0; MAX_CUT_LEAVES],
+            sig: 0,
         }
     }
 
@@ -547,6 +676,7 @@ impl CutLeaves {
                 leaves[0] = i as u32;
                 leaves
             },
+            sig: 1u64 << (i & 63),
         }
     }
 
@@ -557,7 +687,7 @@ impl CutLeaves {
 
     #[inline]
     fn is_subset_of(&self, other: &Self) -> bool {
-        if self.len > other.len {
+        if self.len > other.len || (self.sig & !other.sig) != 0 {
             return false;
         }
         let sa = self.as_slice();
@@ -580,20 +710,232 @@ impl CutLeaves {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CutWithTt {
     leaves: CutLeaves,
-    table: u64,
+    table: u128,
 }
 
 struct Cut {
     leaves: Vec<usize>,
-    table: u64,
+    table: u128,
     arrival: i64,
     area_flow: f64,
 }
 
 const MAX_STORED_CUTS: usize = 32;
 
+const VAR6: [u64; 6] = [
+    0xAAAA_AAAA_AAAA_AAAA,
+    0xCCCC_CCCC_CCCC_CCCC,
+    0xF0F0_F0F0_F0F0_F0F0,
+    0xFF00_FF00_FF00_FF00,
+    0xFFFF_0000_FFFF_0000,
+    0xFFFF_FFFF_0000_0000,
+];
+
+const MASK6: [u64; 6] = [
+    0x5555_5555_5555_5555,
+    0x3333_3333_3333_3333,
+    0x0f0f_0f0f_0f0f_0f0f,
+    0x00ff_00ff_00ff_00ff,
+    0x0000_ffff_0000_ffff,
+    0x0000_0000_ffff_ffff,
+];
+
+#[inline(always)]
+fn bmask(b: u64) -> u64 {
+    (b & 1).wrapping_neg()
+}
+
+#[inline(always)]
+fn eval1_tt6(tt: u64, v0: u64) -> u64 {
+    (bmask(tt) & !v0) | (bmask(tt >> 1) & v0)
+}
+
+#[inline(always)]
+fn eval2_tt6(tt: u64, v0: u64, v1: u64) -> u64 {
+    (eval1_tt6(tt, v0) & !v1) | (eval1_tt6(tt >> 2, v0) & v1)
+}
+
+#[inline(always)]
+fn eval3_tt6(tt: u64, v0: u64, v1: u64, v2: u64) -> u64 {
+    (eval2_tt6(tt, v0, v1) & !v2) | (eval2_tt6(tt >> 4, v0, v1) & v2)
+}
+
+#[inline(always)]
+fn eval4_tt6(tt: u64, v0: u64, v1: u64, v2: u64, v3: u64) -> u64 {
+    (eval3_tt6(tt, v0, v1, v2) & !v3) | (eval3_tt6(tt >> 8, v0, v1, v2) & v3)
+}
+
+#[inline(always)]
+fn eval5_tt6(tt: u64, v0: u64, v1: u64, v2: u64, v3: u64, v4: u64) -> u64 {
+    (eval4_tt6(tt, v0, v1, v2, v3) & !v4) | (eval4_tt6(tt >> 16, v0, v1, v2, v3) & v4)
+}
+
+#[inline(always)]
+fn bmask128(b: u128) -> u128 {
+    (b & 1).wrapping_neg()
+}
+
+#[inline(always)]
+fn eval1_tt7(tt: u128, v0: u128) -> u128 {
+    (bmask128(tt) & !v0) | (bmask128(tt >> 1) & v0)
+}
+
+#[inline(always)]
+fn eval2_tt7(tt: u128, v0: u128, v1: u128) -> u128 {
+    (eval1_tt7(tt, v0) & !v1) | (eval1_tt7(tt >> 2, v0) & v1)
+}
+
+#[inline(always)]
+fn eval3_tt7(tt: u128, v0: u128, v1: u128, v2: u128) -> u128 {
+    (eval2_tt7(tt, v0, v1) & !v2) | (eval2_tt7(tt >> 4, v0, v1) & v2)
+}
+
+#[inline(always)]
+fn eval4_tt7(tt: u128, v0: u128, v1: u128, v2: u128, v3: u128) -> u128 {
+    (eval3_tt7(tt, v0, v1, v2) & !v3) | (eval3_tt7(tt >> 8, v0, v1, v2) & v3)
+}
+
+#[inline(always)]
+fn eval5_tt7(tt: u128, v0: u128, v1: u128, v2: u128, v3: u128, v4: u128) -> u128 {
+    (eval4_tt7(tt, v0, v1, v2, v3) & !v4) | (eval4_tt7(tt >> 16, v0, v1, v2, v3) & v4)
+}
+
+#[inline(always)]
+fn eval6_tt7(tt: u128, v0: u128, v1: u128, v2: u128, v3: u128, v4: u128, v5: u128) -> u128 {
+    (eval5_tt7(tt, v0, v1, v2, v3, v4) & !v5) | (eval5_tt7(tt >> 32, v0, v1, v2, v3, v4) & v5)
+}
+
+#[inline(always)]
+fn expand_tt7(tt: u128, k: usize, len: usize, pos: &[u8; MAX_CUT_LEAVES]) -> u128 {
+    if k == len {
+        return tt;
+    }
+    match k {
+        0 => bmask128(tt),
+        1 => eval1_tt7(tt, VAR7[pos[0] as usize]),
+        2 => eval2_tt7(tt, VAR7[pos[0] as usize], VAR7[pos[1] as usize]),
+        3 => eval3_tt7(
+            tt,
+            VAR7[pos[0] as usize],
+            VAR7[pos[1] as usize],
+            VAR7[pos[2] as usize],
+        ),
+        4 => eval4_tt7(
+            tt,
+            VAR7[pos[0] as usize],
+            VAR7[pos[1] as usize],
+            VAR7[pos[2] as usize],
+            VAR7[pos[3] as usize],
+        ),
+        5 => eval5_tt7(
+            tt,
+            VAR7[pos[0] as usize],
+            VAR7[pos[1] as usize],
+            VAR7[pos[2] as usize],
+            VAR7[pos[3] as usize],
+            VAR7[pos[4] as usize],
+        ),
+        6 => eval6_tt7(
+            tt,
+            VAR7[pos[0] as usize],
+            VAR7[pos[1] as usize],
+            VAR7[pos[2] as usize],
+            VAR7[pos[3] as usize],
+            VAR7[pos[4] as usize],
+            VAR7[pos[5] as usize],
+        ),
+        _ => tt,
+    }
+}
+
+/// Expand a `k`-variable truth table (`k <= 6`) into the `len`-variable merged
+/// space (`len <= 6`) using branchless bitwise Shannon expansion.
+#[inline(always)]
+fn expand_tt6(tt: u64, k: usize, len: usize, pos: &[u8; MAX_CUT_LEAVES]) -> u64 {
+    if k == len {
+        return tt;
+    }
+    match k {
+        0 => bmask(tt),
+        1 => eval1_tt6(tt, VAR6[pos[0] as usize]),
+        2 => eval2_tt6(tt, VAR6[pos[0] as usize], VAR6[pos[1] as usize]),
+        3 => eval3_tt6(
+            tt,
+            VAR6[pos[0] as usize],
+            VAR6[pos[1] as usize],
+            VAR6[pos[2] as usize],
+        ),
+        4 => eval4_tt6(
+            tt,
+            VAR6[pos[0] as usize],
+            VAR6[pos[1] as usize],
+            VAR6[pos[2] as usize],
+            VAR6[pos[3] as usize],
+        ),
+        5 => eval5_tt6(
+            tt,
+            VAR6[pos[0] as usize],
+            VAR6[pos[1] as usize],
+            VAR6[pos[2] as usize],
+            VAR6[pos[3] as usize],
+            VAR6[pos[4] as usize],
+        ),
+        _ => tt,
+    }
+}
+
+/// Branchlessly remove variable `bit` (`0..7`) from a `<= 7`-variable truth table,
+/// keeping the `bit == 0` half and packing it contiguously into the lower half.
+#[inline(always)]
+fn compact_tt128(tt: u128, bit: usize) -> u128 {
+    match bit {
+        6 => tt & 0xFFFF_FFFF_FFFF_FFFF,
+        5 => {
+            let x = tt & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFFu128;
+            (x | (x >> 32)) & 0xFFFF_FFFF_FFFF_FFFFu128
+        }
+        4 => {
+            let mut x = tt & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFFu128;
+            x = (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFFu128;
+            (x | (x >> 32)) & 0xFFFF_FFFF_FFFF_FFFFu128
+        }
+        3 => {
+            let mut x = tt & 0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FFu128;
+            x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFFu128;
+            x = (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFFu128;
+            (x | (x >> 32)) & 0xFFFF_FFFF_FFFF_FFFFu128
+        }
+        2 => {
+            let mut x = tt & 0x0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0Fu128;
+            x = (x | (x >> 4)) & 0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FFu128;
+            x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFFu128;
+            x = (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFFu128;
+            (x | (x >> 32)) & 0xFFFF_FFFF_FFFF_FFFFu128
+        }
+        1 => {
+            let mut x = tt & 0x3333_3333_3333_3333_3333_3333_3333_3333u128;
+            x = (x | (x >> 2)) & 0x0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0Fu128;
+            x = (x | (x >> 4)) & 0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FFu128;
+            x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFFu128;
+            x = (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFFu128;
+            (x | (x >> 32)) & 0xFFFF_FFFF_FFFF_FFFFu128
+        }
+        0 => {
+            let mut x = tt & 0x5555_5555_5555_5555_5555_5555_5555_5555u128;
+            x = (x | (x >> 1)) & 0x3333_3333_3333_3333_3333_3333_3333_3333u128;
+            x = (x | (x >> 2)) & 0x0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0Fu128;
+            x = (x | (x >> 4)) & 0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FFu128;
+            x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFFu128;
+            x = (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFFu128;
+            (x | (x >> 32)) & 0xFFFF_FFFF_FFFF_FFFFu128
+        }
+        _ => tt,
+    }
+}
+
 /// Merge two `max_k`-feasible cuts (`max_k <= MAX_CUT_LEAVES`) with O(1) truth-table
-/// composition and inline redundant-support reduction.
+/// composition, inline redundant-support reduction, and K=6/K=7 `MUX2_LUT5`
+/// Shannon-split filtering when wider than `model.native_k`.
 #[inline]
 fn merge_cut_with_tt(
     a: CutWithTt,
@@ -601,7 +943,11 @@ fn merge_cut_with_tt(
     b: CutWithTt,
     inv_b: bool,
     max_k: usize,
+    model: CutModel,
 ) -> Option<CutWithTt> {
+    if (a.leaves.sig | b.leaves.sig).count_ones() as usize > max_k {
+        return None;
+    }
     let sa = a.leaves.as_slice();
     let sb = b.leaves.as_slice();
     let (mut ia, mut ib) = (0usize, 0usize);
@@ -646,52 +992,48 @@ fn merge_cut_with_tt(
         leaves[len] = next;
         len += 1;
     }
-    let ka = sa.len();
-    let kb = sb.len();
-    let inv_a_bit = u64::from(inv_a);
-    let inv_b_bit = u64::from(inv_b);
-    let mut table = 0u64;
-    for m in 0..(1usize << len) {
-        let mut ma = 0usize;
-        for (j, &p) in pos_a[..ka].iter().enumerate() {
-            ma |= ((m >> p) & 1) << j;
+    let mut table: u128 = if len <= 6 {
+        let mut ta = expand_tt6(a.table as u64, sa.len(), len, &pos_a);
+        let mut tb = expand_tt6(b.table as u64, sb.len(), len, &pos_b);
+        if inv_a {
+            ta = !ta;
         }
-        let mut mb = 0usize;
-        for (j, &p) in pos_b[..kb].iter().enumerate() {
-            mb |= ((m >> p) & 1) << j;
+        if inv_b {
+            tb = !tb;
         }
-        let va = ((a.table >> ma) & 1) ^ inv_a_bit;
-        let vb = ((b.table >> mb) & 1) ^ inv_b_bit;
-        table |= (va & vb) << m;
-    }
-    // Inline support reduction so collapsed leaves never pollute downstream cuts.
+        u128::from((ta & tb) & truth_mask64(len))
+    } else {
+        let mut ta = expand_tt7(a.table, sa.len(), len, &pos_a);
+        let mut tb = expand_tt7(b.table, sb.len(), len, &pos_b);
+        if inv_a {
+            ta = !ta;
+        }
+        if inv_b {
+            tb = !tb;
+        }
+        ta & tb
+    };
+    // Inline support reduction using O(1) bitwise check and branchless compaction.
     for bit in (0..len).rev() {
         let stride = 1usize << bit;
-        let mut compact = 0u64;
-        let mut redundant = true;
-        for i in 0..(1usize << (len - 1)) {
-            let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
-            let v = (table >> low) & 1;
-            if ((table >> (low | stride)) & 1) != v {
-                redundant = false;
-                break;
-            }
-            compact |= v << i;
-        }
-        if redundant {
+        let check_mask = MASK7[bit] & truth_mask128(len);
+        if ((table ^ (table >> stride)) & check_mask) == 0 {
+            table = compact_tt128(table, bit) & truth_mask128(len - 1);
             for k in bit..(len - 1) {
                 leaves[k] = leaves[k + 1];
             }
             len -= 1;
             leaves[len] = 0;
-            table = compact;
         }
     }
+    if len == 7 && !can_split_k7_mux5(table) {
+        return None;
+    }
+    if len == 6 && !model.is_native(6) && !can_split_k6_mux5(table as u64) {
+        return None;
+    }
     Some(CutWithTt {
-        leaves: CutLeaves {
-            len: len as u8,
-            leaves,
-        },
+        leaves: CutLeaves::from_parts(len as u8, leaves),
         table,
     })
 }
@@ -745,10 +1087,10 @@ fn enumerate_cuts(
                     for &ca in &cuts[ia] {
                         for &cb in &cuts[ib] {
                             if let Some(mut cut) =
-                                merge_cut_with_tt(ca, inv_a, cb, inv_b, node_max_k)
+                                merge_cut_with_tt(ca, inv_a, cb, inv_b, node_max_k, model)
                             {
                                 if inv_m {
-                                    cut.table ^= truth_mask(cut.leaves.len as usize);
+                                    cut.table ^= truth_mask128(cut.leaves.len as usize);
                                 }
                                 merged.push(cut);
                             }
@@ -766,10 +1108,7 @@ fn enumerate_cuts(
                     larr[k] = v as u32;
                 }
                 merged.push(CutWithTt {
-                    leaves: CutLeaves {
-                        len: c0.leaves.len() as u8,
-                        leaves: larr,
-                    },
+                    leaves: CutLeaves::from_parts(c0.leaves.len() as u8, larr),
                     table: c0.table,
                 });
             }
@@ -784,8 +1123,17 @@ fn enumerate_cuts(
             });
             merged.dedup_by(|x, y| x.leaves == y.leaves && x.table == y.table);
             let mut undominated: Vec<CutWithTt> = Vec::with_capacity(merged.len());
+            let mut prev_len_end = 0usize;
+            let mut cur_len = 0u8;
             for &c in &merged {
-                if !undominated.iter().any(|u| u.leaves.is_subset_of(&c.leaves)) {
+                if c.leaves.len != cur_len {
+                    prev_len_end = undominated.len();
+                    cur_len = c.leaves.len;
+                }
+                if !undominated[..prev_len_end]
+                    .iter()
+                    .any(|u| u.leaves.is_subset_of(&c.leaves))
+                {
                     undominated.push(c);
                 }
             }
@@ -890,14 +1238,14 @@ fn enumerate_cuts(
                 }
                 k4_cands = pruned;
             }
-            // Keep up to 8 best K=5 cuts (strictly by area-flow within required time).
+            // Keep up to 16 best K=5..7 cuts (strictly by area-flow within required time).
             k5_cands.sort_by(|(a, _), (b, _)| {
                 (a.arrival > req_i)
                     .cmp(&(b.arrival > req_i))
                     .then_with(|| a.area_flow.total_cmp(&b.area_flow))
                     .then_with(|| a.arrival.cmp(&b.arrival))
             });
-            k5_cands.truncate(8);
+            k5_cands.truncate(16);
 
             let mut stored_cuts: Vec<CutWithTt> =
                 Vec::with_capacity(k4_cands.len() + k5_cands.len() + 1);
@@ -1115,7 +1463,7 @@ fn recover_area_with_state(
     let mut best_selected = selected.clone();
     let mut best_refs = refs.clone();
     let mut best_luts = count_active_luts(&refs, &selected);
-    for af_pass in 0..2 {
+    for af_pass in 0..3 {
         let mut required = vec![i64::MAX; choices.len()];
         for &lit in &aig.pos {
             let idx = lit.node_index();
@@ -1150,8 +1498,7 @@ fn recover_area_with_state(
             let mut best_arr = i64::MAX;
             let mut best_len = usize::MAX;
             for (j, cut) in choices[i].iter().enumerate() {
-                let arr = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0)
-                    + model.delay_ps(cut.leaves.len(), delay);
+                let arr = model.arrival_ps(&cut.leaves, cut.table, &dyn_arr, delay);
                 if arr > req_i {
                     continue;
                 }
@@ -1177,8 +1524,7 @@ fn recover_area_with_state(
                 dyn_arr[i] = best_arr;
             } else {
                 let cut = &choices[i][selected[i]];
-                dyn_arr[i] = cut.leaves.iter().map(|&l| dyn_arr[l]).max().unwrap_or(0)
-                    + model.delay_ps(cut.leaves.len(), delay);
+                dyn_arr[i] = model.arrival_ps(&cut.leaves, cut.table, &dyn_arr, delay);
                 let mut af = model.area_cost(cut.leaves.len());
                 for &l in &cut.leaves {
                     if !choices[l].is_empty() {
@@ -1376,7 +1722,7 @@ impl<'a> Emitter<'a> {
         output: NetId,
         leaves: &[usize],
         nets: &[Option<NetId>],
-        table: u64,
+        table: u128,
         arrivals: &[i64],
         delay: i64,
         model: CutModel,
@@ -1387,9 +1733,13 @@ impl<'a> Emitter<'a> {
                 .wide_mux
                 .emitted_mux5()
                 .ok_or("5-input cut emitted without WideMux::Enabled in TechLibrary")?;
-            let split = select_k5_split(leaves, table, arrivals, delay);
+            let split = select_mux5_split(leaves, table, arrivals, delay)
+                .ok_or("MUX2_LUT5 cut has no <=4-input cofactor split")?;
             let s_net = nets[leaves[split.s_idx]].ok_or_else(|| {
-                format!("missing net for K=5 select leaf {}", leaves[split.s_idx])
+                format!(
+                    "missing net for MUX2_LUT5 select leaf {}",
+                    leaves[split.s_idx]
+                )
             })?;
             // If every split has a constant cofactor (0-input), emit 1 LUT for the
             // non-constant cofactor plus a 2-input LUT combining it with `s`.
@@ -1406,7 +1756,7 @@ impl<'a> Emitter<'a> {
                     nc_net,
                     &non_const_l,
                     nets,
-                    u64::from(non_const_t),
+                    u128::from(non_const_t),
                     arrivals,
                     delay,
                     model,
@@ -1452,7 +1802,7 @@ impl<'a> Emitter<'a> {
                 n0,
                 &split.l0,
                 nets,
-                u64::from(split.t0),
+                u128::from(split.t0),
                 arrivals,
                 delay,
                 model,
@@ -1463,7 +1813,7 @@ impl<'a> Emitter<'a> {
                 n1,
                 &split.l1,
                 nets,
-                u64::from(split.t1),
+                u128::from(split.t1),
                 arrivals,
                 delay,
                 model,
@@ -1487,7 +1837,7 @@ impl<'a> Emitter<'a> {
         }
         let id = self.add_cell(source, spec.kind);
         let width = 1usize << pin_count;
-        let init = widen_lut_table(table, leaves.len(), pin_count);
+        let init = widen_lut_table(table as u64, leaves.len(), pin_count);
         self.nl.cells[id]
             .params
             .insert(spec.init_param.into(), format!("{init:0width$b}"));
