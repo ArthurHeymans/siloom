@@ -575,14 +575,10 @@ pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
     simplified
 }
 
-/// Remove constant-driven flip-flops and merge structurally identical flip-flops.
+/// Remove constant-driven flip-flops and merge structurally identical flip-flops,
+/// leaving alone any cell whose `hier_name` matches an entry in
+/// `protected_instances` (e.g. Gowin `INS_LOC` constraints).
 /// Returns `(const_removed, dups_merged)`.
-pub fn optimize_dffs(nl: &mut Netlist, lib: &TechLibrary) -> (usize, usize) {
-    optimize_dffs_with_protected(nl, lib, &[])
-}
-
-/// Like [`optimize_dffs`], additionally protecting any cell whose `hier_name`
-/// matches an entry in `protected_instances` (e.g. Gowin `INS_LOC` constraints).
 pub fn optimize_dffs_with_protected(
     nl: &mut Netlist,
     lib: &TechLibrary,
@@ -859,7 +855,7 @@ mod tests {
         nl.connect(sink, "F", PortDir::Output, out).unwrap();
 
         let lib = TechLibrary::generic();
-        let (const_rem, dups) = optimize_dffs(&mut nl, &lib);
+        let (const_rem, dups) = optimize_dffs_with_protected(&mut nl, &lib, &[]);
         assert_eq!(const_rem, 1);
         assert_eq!(dups, 1);
         // Only 1 DFF + 1 LUT3 should remain.
