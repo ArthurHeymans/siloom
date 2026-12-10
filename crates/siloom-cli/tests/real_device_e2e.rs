@@ -32,7 +32,7 @@ use siloom_testkit::devices::{
     env_flag, find_apycula_db, find_attosoc_dir, find_ice40_chipdb, repo_root, require_real_db,
     skip_or_fail, tool_in_path,
 };
-use siloom_verify::{Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
+use siloom_verify::{BoundaryMap, Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -234,9 +234,10 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
 }
 
 /// PnR and `--verify` must accept or reject a PCF together, as nextpnr-ice40
-/// does: `--warn-no-port` drops a line that names no port, `a[0]` names a
-/// 1-bit port `a`, and a second line for one port bit is an error. A line
-/// naming no port without `--warn-no-port` is an error here, unlike nextpnr.
+/// does: `--warn-no-port` drops a line that names no port and leaves its pin
+/// free, `a[0]` names a 1-bit port `a`, and a second line for one port bit is
+/// an error. A line naming no port without `--warn-no-port` is an error here,
+/// unlike nextpnr.
 #[test]
 fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
@@ -267,8 +268,8 @@ fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
         pcf.replacen(from, to, 1)
     };
 
-    // What `siloom ice40 --verify` runs.
-    let pnr_and_verify = |nl: &Netlist, pcf_txt: &str| -> Result<(), String> {
+    // The two halves of `siloom ice40 --verify`.
+    let pnr = |nl: &Netlist, pcf_txt: &str| -> Result<(String, BoundaryMap), String> {
         let pcf = Ice40Pcf::parse(pcf_txt).map_err(|e| e.to_string())?;
         let packed = Ice40Packer {
             device: &device,
@@ -283,68 +284,100 @@ fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
         let asc = Ice40Emitter { device: &device }
             .emit_config(&device, &out.legal)
             .map_err(|e| e.to_string())?;
-        let bmap = ice40_boundary_map(nl, out.packed(), out.pr(), &device);
-        let bmap = (!bmap.ref_flop_to_site.is_empty()).then_some(&bmap);
-        let verdict = verify_ice40_asc(nl, &asc, &bit_db, pcf_txt, "sg48", bmap);
+        Ok((asc, ice40_boundary_map(nl, out.packed(), out.pr(), &device)))
+    };
+    let verify = |nl: &Netlist, (asc, bmap): &(String, BoundaryMap), pcf_txt: &str| {
+        let bmap = (!bmap.ref_flop_to_site.is_empty()).then_some(bmap);
+        let verdict = verify_ice40_asc(nl, asc, &bit_db, pcf_txt, "sg48", bmap);
         match verdict.is_fully_verified() {
             true => Ok(()),
             false => Err(format!("verify: {:?}", verdict.outcome)),
         }
     };
+    // Bitstreams routed with the checked-in PCFs, to show that `--verify`
+    // alone rejects the PCFs that PnR rejects.
+    let inv_and_asc = pnr(&inv_and, &inv_pcf).expect("PnR inv_and");
+    let counter12_asc = pnr(&counter12, &c12_pcf).expect("PnR counter12");
 
+    // (case, design, baseline bitstream, PCF, `None` to accept or the PnR error)
     let cases = [
         (
             "--warn-no-port on no port",
             &inv_and,
+            &inv_and_asc,
             format!("{inv_pcf}set_io --warn-no-port nope 11\n"),
-            true,
+            None,
         ),
         (
             "-nowarn on no port",
             &inv_and,
+            &inv_and_asc,
             format!("{inv_pcf}set_io -nowarn nope 11\n"),
-            true,
+            None,
+        ),
+        (
+            "--warn-no-port on no port, reusing a's pin",
+            &inv_and,
+            &inv_and_asc,
+            format!("{inv_pcf}set_io --warn-no-port nope 6\n"),
+            None,
         ),
         (
             "--warn-no-port on a missing bit",
             &inv_and,
+            &inv_and_asc,
             format!("{inv_pcf}set_io --warn-no-port a[1] 11\n"),
-            true,
+            None,
         ),
         (
             "--warn-no-port on a vector's base name",
             &counter12,
+            &counter12_asc,
             format!("{c12_pcf}set_io --warn-no-port cnt 26\n"),
-            true,
+            None,
         ),
         (
             "a[0] for 1-bit a",
             &inv_and,
+            &inv_and_asc,
             replace(&inv_pcf, "set_io a 6", "set_io a[0] 6"),
-            true,
+            None,
         ),
         (
             "a and a[0] for 1-bit a",
             &inv_and,
+            &inv_and_asc,
             format!("{inv_pcf}set_io a[0] 11\n"),
-            false,
+            Some("duplicate binding for port `a` (`a[0]`)"),
         ),
         (
             "base name for cnt[0]",
             &counter12,
+            &counter12_asc,
             replace(&c12_pcf, "set_io cnt[0] ", "set_io cnt "),
-            false,
+            Some("unknown port `cnt`"),
         ),
         (
             "no port without --warn-no-port",
             &inv_and,
+            &inv_and_asc,
             format!("{inv_pcf}set_io nope 11\n"),
-            false,
+            Some("unknown port `nope`"),
         ),
     ];
-    for (what, nl, pcf, accept) in cases {
-        let got = pnr_and_verify(nl, &pcf);
-        assert_eq!(got.is_ok(), accept, "{what}: {got:?}\n{pcf}");
+    for (what, nl, baseline, pcf, reject) in cases {
+        let got = pnr(nl, &pcf).and_then(|implemented| verify(nl, &implemented, &pcf));
+        match reject {
+            None => assert!(got.is_ok(), "{what}: {got:?}\n{pcf}"),
+            Some(err) => {
+                assert!(
+                    got.as_ref().is_err_and(|e| e.contains(err)),
+                    "{what}: {got:?}\n{pcf}"
+                );
+                let alone = verify(nl, baseline, &pcf);
+                assert!(alone.is_err(), "{what}: verify alone accepted\n{pcf}");
+            }
+        }
     }
 }
 
