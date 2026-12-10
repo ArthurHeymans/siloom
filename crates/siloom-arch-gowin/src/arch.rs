@@ -1,6 +1,6 @@
 //! Gowin `Arch` timing/legality implementation, primitive predicates, and tech library.
 
-use crate::device::GowinDb;
+use crate::device::{GowinDb, GowinFamily};
 use crate::legality::{
     check_gowin_move_legality, check_gowin_placement_legality, is_registered_dsp,
 };
@@ -123,13 +123,13 @@ pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
 }
 
 /// Gowin placement, timing, and legality rules. [`Default`] is the reference
-/// `GW1N-9C` (timing table and non-GW5A legality); use [`GowinArch::from_device`]
+/// `GW1N-9C` (timing table and GW1N legality); use [`GowinArch::from_device`]
 /// for a real device.
 #[derive(Debug, Clone, Default)]
 pub struct GowinArch {
     pub timing: GowinTiming,
-    /// Arora V (`GW5A*`) legality rules apply.
-    is_gw5a: bool,
+    /// Selects the family-specific legality rules.
+    family: GowinFamily,
 }
 
 impl GowinArch {
@@ -193,7 +193,7 @@ impl GowinArch {
     pub fn from_device(db: &dyn GowinDb) -> Self {
         Self {
             timing: db.timing().clone(),
-            is_gw5a: db.is_gw5a(),
+            family: db.family(),
         }
     }
 }
@@ -550,7 +550,7 @@ impl Arch for GowinArch {
         packed: &PackedDesign,
         cell_to_bel: &BTreeMap<CellId, BelId>,
     ) -> Result<(), String> {
-        check_gowin_placement_legality(db, self.is_gw5a, &packed.netlist, cell_to_bel)
+        check_gowin_placement_legality(db, self.family, &packed.netlist, cell_to_bel)
     }
     fn check_move_legality(
         &self,
@@ -563,7 +563,7 @@ impl Arch for GowinArch {
     ) -> Result<(), String> {
         check_gowin_move_legality(
             db,
-            self.is_gw5a,
+            self.family,
             packed,
             cell_to_bel,
             bel_to_cell,

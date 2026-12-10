@@ -3,7 +3,7 @@
 //! Reads Apycula's XZ-compressed MessagePack `Device` struct directly without
 //! Python or intermediate `.gwdb` files.
 
-use crate::{GowinBel, GowinDevice, GowinError, GowinPip, GowinTiming};
+use crate::{GowinBel, GowinDevice, GowinError, GowinFamily, GowinPip, GowinTiming};
 use rmpv::Value;
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_physdb::{BelId, DelayPair, DelayPs, DeviceMeta, PipId, TileCoord, WireId};
@@ -261,6 +261,7 @@ impl GowinDevice {
         part: &str,
         expected_package: Option<&str>,
     ) -> Result<Self, GowinError> {
+        let family = GowinFamily::from_chip_code(family_code)?;
         let mut decompressed = Vec::new();
         lzma_rs::xz_decompress(&mut Cursor::new(xz_bytes), &mut decompressed)
             .map_err(|e| db_err(format!("xz decompress failed: {e}")))?;
@@ -916,7 +917,7 @@ impl GowinDevice {
                             }
                             // Only GW5A (Arora V) has a `SEL{idx} -> XD{idx}` direct-to-DFF bypass.
                             let sel_name = format!("SEL{idx}");
-                            if family_code.starts_with("GW5A") && t.pips.contains_key(&sel_name) {
+                            if family == GowinFamily::Gw5a && t.pips.contains_key(&sel_name) {
                                 let sel_w = get_wire(r, c, &sel_name);
                                 if sel_w != xd_w && seen_pips.insert((sel_w, xd_w)) {
                                     pips.push(GowinPip {
@@ -937,7 +938,7 @@ impl GowinDevice {
                             // directly into `DFF{idx}.D` (`REG{idx%2}_SD = 0`); bridge the
                             // internal `DI{idx} -> XD{idx}` pin connection here.
                             let di_name = format!("DI{idx}");
-                            if !family_code.starts_with("GW5A") && t.pips.contains_key(&di_name) {
+                            if family != GowinFamily::Gw5a && t.pips.contains_key(&di_name) {
                                 let di_w = get_wire(r, c, &di_name);
                                 if di_w != xd_w && seen_pips.insert((di_w, xd_w)) {
                                     pips.push(GowinPip {
@@ -1356,6 +1357,7 @@ impl GowinDevice {
                 height,
             },
             family_code: family_code.to_owned(),
+            family,
             bels,
             bel_by_loc_name,
             pin_to_bel,

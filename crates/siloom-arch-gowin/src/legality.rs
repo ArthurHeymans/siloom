@@ -6,7 +6,7 @@
 //! can never drift apart.
 
 use crate::pack::net_driven_by;
-use crate::{ALU0_Z, DSP_BASE_Z};
+use crate::{ALU0_Z, DSP_BASE_Z, GowinFamily};
 use siloom_ir::{Cell, CellId, NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, TileBelIndex};
 use std::collections::BTreeMap;
@@ -93,7 +93,7 @@ pub(crate) fn is_registered_dsp(cell: &Cell) -> bool {
 
 fn check_single_tile(
     db: &dyn DeviceView,
-    is_gw5a: bool,
+    family: GowinFamily,
     nl: &Netlist,
     x: u16,
     y: u16,
@@ -275,7 +275,7 @@ fn check_single_tile(
                             name(ff)
                         ));
                     }
-                    if is_gw5a && i % 2 == 0 {
+                    if family == GowinFamily::Gw5a && i % 2 == 0 {
                         // On GW5A, even `SEL0/2/4/6` share `X05..X08` with `CE0..2`/`LSR0..2`;
                         // restrict standalone `SEL->XD` DFFs to odd slices (`SEL1/3/5/7`),
                         // which use `X01..X04` and never contend with `CE`/`LSR`.
@@ -287,7 +287,7 @@ fn check_single_tile(
                     continue;
                 }
             };
-            if !is_gw5a && i < 6 && d.is_some() && d == mux_of_net[i] {
+            if family != GowinFamily::Gw5a && i < 6 && d.is_some() && d == mux_of_net[i] {
                 continue;
             }
             if d.is_none() || d != nl.port_net(src, src_port) {
@@ -344,7 +344,7 @@ fn check_alu_carry(
 /// Check whole-design Gowin placement legality (CLS, slice, ALU carry, DSP).
 pub fn check_gowin_placement_legality(
     db: &dyn DeviceView,
-    is_gw5a: bool,
+    family: GowinFamily,
     nl: &Netlist,
     cell_to_bel: &BTreeMap<CellId, BelId>,
 ) -> Result<(), String> {
@@ -360,7 +360,7 @@ pub fn check_gowin_placement_legality(
         check_alu_carry(db, nl, cid, bid, |c| cell_to_bel.get(&c).copied())?;
     }
     for ((x, y), occ) in by_tile {
-        check_single_tile(db, is_gw5a, nl, x, y, occ.into_iter())?;
+        check_single_tile(db, family, nl, x, y, occ.into_iter())?;
     }
     Ok(())
 }
@@ -368,7 +368,7 @@ pub fn check_gowin_placement_legality(
 /// O(1) incremental per-tile move legality check using the same unified core.
 pub(crate) fn check_gowin_move_legality(
     db: &dyn DeviceView,
-    is_gw5a: bool,
+    family: GowinFamily,
     packed: &PackedDesign,
     cell_to_bel: &[Option<BelId>],
     bel_to_cell: &[Option<CellId>],
@@ -393,7 +393,7 @@ pub(crate) fn check_gowin_move_legality(
             .tile_bels(x, y)
             .iter()
             .filter_map(|&bid| bel_to_cell[bid.0 as usize].map(|cid| (cid, bid)));
-        check_single_tile(db, is_gw5a, nl, x, y, occupants)?;
+        check_single_tile(db, family, nl, x, y, occupants)?;
     }
     Ok(())
 }
