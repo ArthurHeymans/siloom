@@ -114,7 +114,7 @@ pub struct TimingReport {
     pub derived_clocks: BTreeMap<String, i32>,
     /// Raw physical arrival time at each net's driver pin (max corner, ps,
     /// SDC-independent). For SDC-aware arrivals (including I/O delays and
-    /// exceptions), inspect [`TimingDetails`] via `full_analyze_detailed` / `timing_details`.
+    /// exceptions), inspect [`TimingDetails`] via `full_analyze_detailed`.
     pub driver_arrival_max: BTreeMap<NetId, DelayPs>,
     /// Raw physical arrival time at each sink pin (max corner, ps, SDC-independent)
     /// including sink-specific route delay.
@@ -238,20 +238,6 @@ impl StaEngine {
         let (report, details) =
             self.analyze_with_cache(arch, &packed.netlist, sdc, max_paths, true)?;
         Ok(DetailedTimingReport { report, details })
-    }
-
-    /// Extract [`TimingDetails`] (hold WNS/TNS and worst setup/hold paths with
-    /// resolved HDL provenance) using the physical delays cached by a prior
-    /// `full_analyze` or `incremental_update`.
-    pub fn timing_details(
-        &self,
-        arch: &dyn Arch,
-        netlist: &Netlist,
-        sdc: &SdcConstraints,
-        max_paths: usize,
-    ) -> Result<TimingDetails, StaError> {
-        let (_, details) = self.analyze_core(arch, netlist, sdc, max_paths, true)?;
-        Ok(details)
     }
 
     fn clear_state(&mut self) {

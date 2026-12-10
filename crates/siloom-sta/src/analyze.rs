@@ -418,25 +418,6 @@ impl StaEngine {
         self.analyze_with_prep(arch, netlist, sdc, prep, max_paths, need_details)
     }
 
-    pub(crate) fn analyze_core(
-        &self,
-        arch: &dyn Arch,
-        netlist: &Netlist,
-        sdc: &SdcConstraints,
-        max_paths: usize,
-        need_details: bool,
-    ) -> Result<(TimingReport, TimingDetails), StaError> {
-        if let Some(prep) = self
-            .cached_prep
-            .as_ref()
-            .filter(|p| p.matches(arch, netlist, sdc))
-        {
-            return self.analyze_with_prep(arch, netlist, sdc, prep, max_paths, need_details);
-        }
-        let prep = PreparedSta::build(arch, netlist, sdc)?;
-        self.analyze_with_prep(arch, netlist, sdc, &prep, max_paths, need_details)
-    }
-
     fn analyze_with_prep(
         &self,
         arch: &dyn Arch,
