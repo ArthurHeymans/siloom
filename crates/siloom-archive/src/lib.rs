@@ -369,10 +369,10 @@ impl LoadedArchive {
     pub fn from_bytes(raw: &[u8]) -> Result<Self, ArchiveError> {
         let mut bytes = AlignedVec::<16>::with_capacity(raw.len());
         bytes.extend_from_slice(raw);
-        Self::from_backing(bytes, true)
+        Self::from_backing(bytes)
     }
 
-    fn from_backing(backing: AlignedVec<16>, deep_validate: bool) -> Result<Self, ArchiveError> {
+    fn from_backing(backing: AlignedVec<16>) -> Result<Self, ArchiveError> {
         let arch = rkyv::access::<ArchivedChipArchive, RancorError>(&backing)
             .map_err(|e| ArchiveError::Validate(e.to_string()))?;
 
@@ -419,86 +419,82 @@ impl LoadedArchive {
             return Err(ArchiveError::Corrupt("corrupt CSR boundary offsets".into()));
         }
 
-        if deep_validate {
-            for s in arch.bel_kind_sym.iter() {
-                if (u32::from(*s) as usize) >= num_strings {
-                    return Err(ArchiveError::Corrupt("BEL kind sym out of bounds".into()));
-                }
+        for s in arch.bel_kind_sym.iter() {
+            if (u32::from(*s) as usize) >= num_strings {
+                return Err(ArchiveError::Corrupt("BEL kind sym out of bounds".into()));
             }
-            let mut prev_off = 0usize;
-            for o in arch.bel_pin_offsets.iter() {
-                let cur = u32::from(*o) as usize;
-                if cur < prev_off || cur > arch.bel_pin_sym.len() {
+        }
+        let mut prev_off = 0usize;
+        for o in arch.bel_pin_offsets.iter() {
+            let cur = u32::from(*o) as usize;
+            if cur < prev_off || cur > arch.bel_pin_sym.len() {
+                return Err(ArchiveError::Corrupt(
+                    "non-monotonic or OOB BEL pin offset".into(),
+                ));
+            }
+            prev_off = cur;
+        }
+        for (&sym_le, &w_le) in arch.bel_pin_sym.iter().zip(arch.bel_pin_wire.iter()) {
+            if (u32::from(sym_le) as usize) >= num_strings
+                || (u32::from(w_le) as usize) >= num_wires
+            {
+                return Err(ArchiveError::Corrupt(
+                    "BEL pin sym/wire out of bounds".into(),
+                ));
+            }
+        }
+        for (&s_le, &d_le) in arch.pip_src.iter().zip(arch.pip_dst.iter()) {
+            if (u32::from(s_le) as usize) >= num_wires || (u32::from(d_le) as usize) >= num_wires {
+                return Err(ArchiveError::Corrupt(
+                    "PIP src/dst wire out of bounds".into(),
+                ));
+            }
+        }
+        let mut prev_w = 0usize;
+        for o in arch.wire_downhill_offsets.iter() {
+            let cur = u32::from(*o) as usize;
+            if cur < prev_w || cur > num_pips {
+                return Err(ArchiveError::Corrupt(
+                    "non-monotonic or OOB wire CSR offset".into(),
+                ));
+            }
+            prev_w = cur;
+        }
+        let mut seen_pip = vec![false; num_pips];
+        for w_idx in 0..num_wires {
+            let start = u32::from(arch.wire_downhill_offsets[w_idx]) as usize;
+            let end = u32::from(arch.wire_downhill_offsets[w_idx + 1]) as usize;
+            for k in start..end {
+                let pid = u32::from(arch.wire_downhill_pips[k]) as usize;
+                if pid >= num_pips {
                     return Err(ArchiveError::Corrupt(
-                        "non-monotonic or OOB BEL pin offset".into(),
+                        "downhill PIP ID out of bounds".into(),
                     ));
                 }
-                prev_off = cur;
-            }
-            for (&sym_le, &w_le) in arch.bel_pin_sym.iter().zip(arch.bel_pin_wire.iter()) {
-                if (u32::from(sym_le) as usize) >= num_strings
-                    || (u32::from(w_le) as usize) >= num_wires
+                if u32::from(arch.pip_src[pid]) as usize != w_idx {
+                    return Err(ArchiveError::Corrupt(
+                        "downhill CSR lists PIP under wrong source wire".into(),
+                    ));
+                }
+                if seen_pip[pid] {
+                    return Err(ArchiveError::Corrupt(
+                        "duplicate PIP ID in downhill CSR".into(),
+                    ));
+                }
+                let edge = &arch.wire_downhill_edges[k];
+                let expected_dst = u32::from(arch.pip_dst[pid]);
+                let expected_delay = i32::from(arch.pip_delay_max[pid]).max(1);
+                let expected_flags = u32::from(arch.pip_flags[pid]);
+                if u32::from(edge.pip) as usize != pid
+                    || u32::from(edge.dst) != expected_dst
+                    || i32::from(edge.delay_max) != expected_delay
+                    || u32::from(edge.flags) != expected_flags
                 {
                     return Err(ArchiveError::Corrupt(
-                        "BEL pin sym/wire out of bounds".into(),
+                        "downhill fast-router edge mismatches canonical PIP table".into(),
                     ));
                 }
-            }
-            for (&s_le, &d_le) in arch.pip_src.iter().zip(arch.pip_dst.iter()) {
-                if (u32::from(s_le) as usize) >= num_wires
-                    || (u32::from(d_le) as usize) >= num_wires
-                {
-                    return Err(ArchiveError::Corrupt(
-                        "PIP src/dst wire out of bounds".into(),
-                    ));
-                }
-            }
-            let mut prev_w = 0usize;
-            for o in arch.wire_downhill_offsets.iter() {
-                let cur = u32::from(*o) as usize;
-                if cur < prev_w || cur > num_pips {
-                    return Err(ArchiveError::Corrupt(
-                        "non-monotonic or OOB wire CSR offset".into(),
-                    ));
-                }
-                prev_w = cur;
-            }
-            let mut seen_pip = vec![false; num_pips];
-            for w_idx in 0..num_wires {
-                let start = u32::from(arch.wire_downhill_offsets[w_idx]) as usize;
-                let end = u32::from(arch.wire_downhill_offsets[w_idx + 1]) as usize;
-                for k in start..end {
-                    let pid = u32::from(arch.wire_downhill_pips[k]) as usize;
-                    if pid >= num_pips {
-                        return Err(ArchiveError::Corrupt(
-                            "downhill PIP ID out of bounds".into(),
-                        ));
-                    }
-                    if u32::from(arch.pip_src[pid]) as usize != w_idx {
-                        return Err(ArchiveError::Corrupt(
-                            "downhill CSR lists PIP under wrong source wire".into(),
-                        ));
-                    }
-                    if seen_pip[pid] {
-                        return Err(ArchiveError::Corrupt(
-                            "duplicate PIP ID in downhill CSR".into(),
-                        ));
-                    }
-                    let edge = &arch.wire_downhill_edges[k];
-                    let expected_dst = u32::from(arch.pip_dst[pid]);
-                    let expected_delay = i32::from(arch.pip_delay_max[pid]).max(1);
-                    let expected_flags = u32::from(arch.pip_flags[pid]);
-                    if u32::from(edge.pip) as usize != pid
-                        || u32::from(edge.dst) != expected_dst
-                        || i32::from(edge.delay_max) != expected_delay
-                        || u32::from(edge.flags) != expected_flags
-                    {
-                        return Err(ArchiveError::Corrupt(
-                            "downhill fast-router edge mismatches canonical PIP table".into(),
-                        ));
-                    }
-                    seen_pip[pid] = true;
-                }
+                seen_pip[pid] = true;
             }
         }
 
