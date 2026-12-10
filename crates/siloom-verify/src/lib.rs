@@ -199,7 +199,7 @@ pub fn verify_ice40_asc(
         Ok(a) => a,
         Err(err) => return Verdict::inconclusive(format!("asc parse: {err}"), contract),
     };
-    let pcf = match Ice40Pcf::parse(pcf_text) {
+    let pcf = match Ice40Pcf::parse(pcf_text, &reference.top_ports) {
         Ok(p) => p,
         Err(err) => return Verdict::inconclusive(format!("pcf parse: {err}"), contract),
     };

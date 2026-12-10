@@ -328,7 +328,6 @@ impl PackCtx<'_> {
                         cell.hier_name
                     )));
                 }
-                self.matched_pcf_ports.insert(port_key.clone());
                 self.handled_top_ports.insert(port_key);
                 self.fixed_bels.insert(pll_cid, pll_bel);
                 // Preserve PACKAGEPIN on pad_net (zero sinks, verified above) so STA can

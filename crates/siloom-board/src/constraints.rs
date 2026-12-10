@@ -653,6 +653,108 @@ pub fn parse_ice40_pcf_directives(src: &str) -> Vec<PcfDirective> {
     out
 }
 
+/// One iCE40 `set_io`, before it is matched against the design.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ice40SetIo {
+    pub line: usize,
+    pub port: String,
+    pub pin: String,
+    /// `--warn-no-port` or `-nowarn`: skip the line if no port matches.
+    pub warn_no_port: bool,
+}
+
+/// A `set_io` bound to one top-level port bit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ice40IoBinding {
+    pub port: String,
+    pub bit: usize,
+    pub pin: String,
+}
+
+/// A `set_io` that [`bind_ice40_set_io`] rejects.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("PCF line {line}: {message}")]
+pub struct Ice40BindError {
+    pub line: usize,
+    pub message: String,
+}
+
+/// Name of bit `bit` of a `width`-bit top-level port, as nextpnr names the IO
+/// cell: `port` for a 1-bit port, `port[bit]` otherwise.
+pub fn ice40_port_bit_name(port: &str, width: usize, bit: usize) -> String {
+    if width == 1 {
+        port.to_owned()
+    } else {
+        format!("{port}[{bit}]")
+    }
+}
+
+/// Bind `set_io` lines to the design's top-level port bits, keyed by
+/// [`ice40_port_bit_name`]. PnR and the verifier both call this, so they
+/// cannot disagree on which pin a port bit uses.
+///
+/// Follows nextpnr-ice40 `apply_pcf` and `Context::getCellForPinConstraint`:
+/// a name matches a port bit exactly, or, failing that, a trailing `[0]`
+/// matches a 1-bit port. A second line for the same port bit is an error.
+/// One deliberate difference: nextpnr ignores a line that matches no port,
+/// while here it is an error unless the line carries `--warn-no-port` or
+/// `-nowarn`, so a constraint for a misspelled or removed port fails.
+/// Ignored lines are skipped entirely, as in nextpnr, so their pins stay free.
+pub fn bind_ice40_set_io<'a>(
+    set_io: &[Ice40SetIo],
+    top_ports: impl IntoIterator<Item = (&'a str, usize)>,
+) -> Result<BTreeMap<String, Ice40IoBinding>, Ice40BindError> {
+    let mut bits: BTreeMap<String, (&str, usize)> = BTreeMap::new();
+    for (port, width) in top_ports {
+        for bit in 0..width {
+            bits.insert(ice40_port_bit_name(port, width, bit), (port, bit));
+        }
+    }
+    let mut out: BTreeMap<String, Ice40IoBinding> = BTreeMap::new();
+    let mut pin_users: BTreeMap<&str, &str> = BTreeMap::new();
+    for io in set_io {
+        let err = |message: String| Ice40BindError {
+            line: io.line,
+            message,
+        };
+        let found = bits.get_key_value(io.port.as_str()).or_else(|| {
+            io.port
+                .strip_suffix("[0]")
+                .and_then(|scalar| bits.get_key_value(scalar))
+        });
+        let Some((name, &(port, bit))) = found else {
+            if io.warn_no_port {
+                continue;
+            }
+            return Err(err(format!(
+                "unknown port `{}` (not in top module; pass `--warn-no-port` if intentional)",
+                io.port
+            )));
+        };
+        if out.contains_key(name) {
+            return Err(err(format!(
+                "duplicate binding for port `{name}` (`{}`)",
+                io.port
+            )));
+        }
+        if let Some(prev) = pin_users.insert(&io.pin, &io.port) {
+            return Err(err(format!(
+                "duplicate binding for pin `{}` (already bound to `{prev}`)",
+                io.pin
+            )));
+        }
+        out.insert(
+            name.clone(),
+            Ice40IoBinding {
+                port: port.to_owned(),
+                bit,
+                pin: io.pin.clone(),
+            },
+        );
+    }
+    Ok(out)
+}
+
 /// Parse an iCE40 `.pcf` constraint file into [`ParsedConstraints`].
 ///
 /// Supports `set_io` with `--warn-no-port`, `-nowarn`, `-pullup <yes|no>`, and

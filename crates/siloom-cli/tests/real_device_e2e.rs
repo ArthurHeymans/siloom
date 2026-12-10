@@ -433,7 +433,8 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     );
     // Independent external simulation cross-check via iverilog (breaks shared-semantics TCB).
     let parsed_asc = siloom_verify::AscFile::parse(&asc).expect("parse inv_and.asc");
-    let parsed_pcf = siloom_verify::Ice40Pcf::parse(&inv_pcf_txt).expect("parse inv_and.pcf");
+    let parsed_pcf =
+        siloom_verify::Ice40Pcf::parse(&inv_pcf_txt, &inv_nl.top_ports).expect("parse inv_and.pcf");
     let decoded = siloom_verify::decode_asc(
         &parsed_asc,
         &bit_db,
