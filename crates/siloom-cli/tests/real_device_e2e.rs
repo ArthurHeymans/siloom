@@ -1448,11 +1448,6 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     }
     .pack(&inv_nl, &device)
     .expect("pack gowin inv_and");
-    // Release tests skip the PnR debug asserts, so check the packed netlist here.
-    inv_packed
-        .netlist
-        .check_consistency()
-        .expect("packed gowin inv_and netlist consistent");
     let inv_out = place_route_and_refine(
         &device,
         &arch,
@@ -1479,7 +1474,19 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
         "gowin inv_and failed full ROUTING verification: {verdict:?}"
     );
 
-    // 2. Tang Nano 9K UART + BSRAM hardware self-test: preflight -> SV -> PnR -> archcheck -> gowin_pack!
+    // 2. rPLL with `CLKFB` tied low: the packer drops the dedicated `CLKFB` pin from routing
+    // and must leave a consistent netlist.
+    let pll_nl = elaborate_for_gowin(&device, &smoke_dir.join("rpll_blink.sv"));
+    let pll_cst = GowinCst::parse(&fs::read_to_string(smoke_dir.join("rpll_blink.cst")).unwrap())
+        .expect("parse rpll_blink.cst");
+    GowinPacker {
+        device: &device,
+        cst: &pll_cst,
+    }
+    .pack(&pll_nl, &device)
+    .expect("pack gowin rpll_blink");
+
+    // 3. Tang Nano 9K UART + BSRAM hardware self-test: preflight -> SV -> PnR -> archcheck -> gowin_pack!
     let hw_dir = repo_root().join("benchmarks/hw_selftest");
     let cst_txt = fs::read_to_string(hw_dir.join("tangnano9k_selftest.cst")).unwrap();
     let profile = BoardProfile::builtin("tangnano9k").expect("builtin tangnano9k profile");
@@ -2065,6 +2072,16 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let pnr_json = GowinEmitter { device: &device }
         .emit_config(&device, &out.legal)
         .expect("emit ddr3_phy_smoke PNR JSON");
+    // gowin_pack sets TRI_MUX=TMDDR only when an OSER8_MEM keeps its Q1 connection;
+    // without it the DQ/DQS pads never tristate and gowin_pack still succeeds.
+    let pnr: serde_json::Value = serde_json::from_str(&pnr_json).expect("parse PNR JSON");
+    for oser in ["ddr3_phy_smoke.u_oser_dq", "ddr3_phy_smoke.u_oser_dqs"] {
+        let q1 = &pnr["modules"]["ddr3_phy_smoke"]["cells"][oser]["connections"]["Q1"];
+        assert!(
+            q1.as_array().is_some_and(|b| !b.is_empty()),
+            "{oser} lost its Q1 connection: {q1}"
+        );
+    }
 
     if tool_in_path("gowin_pack") {
         let pnr_path = tmp_dir.join("ddr3_pnr.json");

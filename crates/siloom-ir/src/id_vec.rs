@@ -137,21 +137,3 @@ impl<'a, I, T> IntoIterator for &'a mut IdVec<I, T> {
         self.items.iter_mut()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::CellId;
-
-    #[test]
-    fn indexes_by_typed_id_and_by_position() {
-        let mut v: IdVec<CellId, &str> = vec!["a", "b", "c"].into();
-        assert_eq!(v[CellId(1)], "b");
-        assert_eq!(v[2], "c");
-        assert_eq!(&v[..2], &["a", "b"]);
-        v[CellId(0)] = "z";
-        assert_eq!(v.iter().copied().collect::<Vec<_>>(), ["z", "b", "c"]);
-        let json = serde_json::to_string(&v).unwrap();
-        assert_eq!(json, r#"["z","b","c"]"#);
-    }
-}

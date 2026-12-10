@@ -8,6 +8,8 @@
 
 use std::fmt::Write as _;
 
+use crate::trivia;
+
 /// Rewrite Verilog escaped identifiers (`\<non-ws>+` followed by whitespace)
 /// into injective plain identifiers (`__sv_esc_...`). Returns `None` if no
 /// escaped identifiers were present.
@@ -24,42 +26,10 @@ pub fn rewrite_escaped_identifiers(src: &str) -> Option<String> {
 
     while i < len {
         let b = bytes[i];
-        // Line comment: copy verbatim through newline.
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            let start = i;
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        // Block comment: copy verbatim through `*/`.
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        // String literal: copy verbatim, respecting `\"` and `\\`.
-        if b == b'"' {
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&src[start..i]);
+        // Comments and string literals: copy verbatim.
+        if let Some((_, end)) = trivia::skip(bytes, i) {
+            out.push_str(&src[i..end]);
+            i = end;
             continue;
         }
         // Escaped identifier: `\` followed by printable non-whitespace ASCII up to whitespace.
