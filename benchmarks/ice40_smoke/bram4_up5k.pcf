@@ -1,0 +1,11 @@
+# iCE40UP5K-SG48 pins for bram4.sv
+set_io clk     35
+set_io we      6
+set_io din[0]  9
+set_io din[1]  10
+set_io din[2]  11
+set_io din[3]  12
+set_io dout[0] 13
+set_io dout[1] 18
+set_io dout[2] 19
+set_io dout[3] 20
