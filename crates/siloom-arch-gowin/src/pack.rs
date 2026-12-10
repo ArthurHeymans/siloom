@@ -748,11 +748,8 @@ impl GowinPacker<'_> {
             cells.diff_n_companions.push(companion);
         }
 
-        if let Some((n_port, n_net)) = pad_n_net {
-            st.nl.nets[n_net].driver = None;
-            st.nl.nets[n_net].users.clear();
-            let n_sym = st.nl.interner.intern(n_port);
-            st.nl.cells[ci].ports.retain(|p| p.port != n_sym);
+        if let Some((n_port, _)) = pad_n_net {
+            st.nl.disconnect_port(cell_id, n_port);
         }
         // The P pad port stays on its top-port net (`Arch::is_pad_pin`), so the net
         // keeps the matching terminal. The router skips nets without a driver or users.

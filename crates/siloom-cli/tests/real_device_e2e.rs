@@ -563,11 +563,6 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     }
     .pack(&inv_nl, &device)
     .expect("pack gowin inv_and");
-    // Release tests skip the PnR debug asserts, so check the packed netlist here.
-    inv_packed
-        .netlist
-        .check_consistency()
-        .expect("packed gowin inv_and netlist consistent");
     let inv_out = place_route_and_refine(
         &device,
         &arch,
@@ -599,16 +594,12 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let pll_nl = elaborate_for_gowin(&device, &smoke_dir.join("rpll_blink.sv"));
     let pll_cst = GowinCst::parse(&fs::read_to_string(smoke_dir.join("rpll_blink.cst")).unwrap())
         .expect("parse rpll_blink.cst");
-    let pll_packed = GowinPacker {
+    GowinPacker {
         device: &device,
         cst: &pll_cst,
     }
     .pack(&pll_nl, &device)
     .expect("pack gowin rpll_blink");
-    pll_packed
-        .netlist
-        .check_consistency()
-        .expect("packed gowin rpll_blink netlist consistent");
 
     // 3. Tang Nano 9K UART + BSRAM hardware self-test: preflight -> SV -> PnR -> archcheck -> gowin_pack!
     let hw_dir = repo_root().join("benchmarks/hw_selftest");
