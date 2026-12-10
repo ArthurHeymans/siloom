@@ -783,11 +783,12 @@ pub(crate) fn lower_sv_netlist_with_elab(
             } else {
                 format!("{}_{i}$dff", st.name)
             };
-            if let Some((rst_sig, val_id)) = async_rst {
-                let rst_val = val_bits[val_id.0 as usize][i];
-                let is_one = match rst_val {
-                    Signal::Const(ConstBit::One) => true,
-                    Signal::Const(ConstBit::Zero | ConstBit::X | ConstBit::Z) => false,
+            let reset = if let Some((rst_sig, val_id)) = async_rst {
+                let kind = match val_bits[val_id.0 as usize][i] {
+                    Signal::Const(ConstBit::One) => DffReset::AsyncPreset,
+                    Signal::Const(ConstBit::Zero | ConstBit::X | ConstBit::Z) => {
+                        DffReset::AsyncClear
+                    }
                     Signal::Net(_) => {
                         return Err(FrontendError::Unsupported(format!(
                             "non-constant asynchronous reset value on `{}`[{i}]",
@@ -795,67 +796,44 @@ pub(crate) fn lower_sv_netlist_with_elab(
                         )));
                     }
                 };
-                let dff = GenericDff {
-                    negedge,
-                    enable: bit_ce_opt.is_some(),
-                    reset: if is_one {
-                        DffReset::AsyncPreset
-                    } else {
-                        DffReset::AsyncClear
-                    },
-                };
-                let rst_port = dff.reset.port().expect("async reset has a port");
-                let cid = b.nl.add_cell(&cell_name, dff.kind());
-                let d_net = b.ensure_net(d_sig)?;
-                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
-                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
-                b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
-                if let Some(ce_sig) = bit_ce_opt {
-                    b.connect(cid, "CE", PortDir::Input, ce_sig)?;
-                }
-                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+                Some((kind, rst_sig))
             } else if let Some((rst_sig, cv)) = sync_rst {
-                let is_one = cv.bit_state(i as u32) == BitState::One;
-                let dff = GenericDff {
-                    negedge,
-                    enable: bit_ce_opt.is_some(),
-                    reset: if is_one {
-                        DffReset::SyncSet
-                    } else {
-                        DffReset::SyncReset
-                    },
+                let kind = if cv.bit_state(i as u32) == BitState::One {
+                    DffReset::SyncSet
+                } else {
+                    DffReset::SyncReset
                 };
-                let rst_port = dff.reset.port().expect("sync reset has a port");
-                let cid = b.nl.add_cell(&cell_name, dff.kind());
-                let d_net = b.ensure_net(d_sig)?;
-                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
-                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
-                b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
-                if let Some(ce_sig) = bit_ce_opt {
-                    b.connect(cid, "CE", PortDir::Input, ce_sig)?;
-                }
-                b.connect(cid, "Q", PortDir::Output, q_sig)?;
-            } else if let Some(ce_sig) = bit_ce_opt {
-                let dff = GenericDff {
-                    negedge,
-                    enable: true,
-                    reset: DffReset::None,
-                };
-                let cid = b.nl.add_cell(&cell_name, dff.kind());
-                let d_net = b.ensure_net(d_sig)?;
-                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
-                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
-                b.connect(cid, "CE", PortDir::Input, ce_sig)?;
-                b.connect(cid, "Q", PortDir::Output, q_sig)?;
-            } else if negedge {
-                let cid = b.nl.add_cell(&cell_name, "DFFN");
-                let d_net = b.ensure_net(d_sig)?;
-                b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
-                b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
-                b.connect(cid, "Q", PortDir::Output, q_sig)?;
+                Some((kind, rst_sig))
             } else {
+                None
+            };
+            let dff = GenericDff {
+                negedge,
+                enable: bit_ce_opt.is_some(),
+                reset: reset.map_or(DffReset::None, |(kind, _)| kind),
+            };
+            // The plain posedge flop comes from the target's TechLibrary.
+            const PLAIN: GenericDff = GenericDff {
+                negedge: false,
+                enable: false,
+                reset: DffReset::None,
+            };
+            if dff == PLAIN {
                 b.emit_dff(&cell_name, clk_sig, d_sig, q_sig)?;
+                continue;
             }
+            let cid = b.nl.add_cell(&cell_name, dff.kind());
+            let d_net = b.ensure_net(d_sig)?;
+            b.connect(cid, "CLK", PortDir::Input, clk_sig)?;
+            b.connect(cid, "D", PortDir::Input, Signal::Net(d_net))?;
+            if let Some((kind, rst_sig)) = reset {
+                let rst_port = kind.port().expect("reset kind has a port");
+                b.connect(cid, rst_port, PortDir::Input, rst_sig)?;
+            }
+            if let Some(ce_sig) = bit_ce_opt {
+                b.connect(cid, "CE", PortDir::Input, ce_sig)?;
+            }
+            b.connect(cid, "Q", PortDir::Output, q_sig)?;
         }
     }
 
