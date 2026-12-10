@@ -623,6 +623,77 @@ fn ice40_real_sdc_get_ports_names_hdl_port_bits() {
     assert_eq!(starts, ["$io_b[4]"], "{:#?}", detailed.details.setup_paths);
 }
 
+/// SDC `get_nets {top.q[i]}` names the Q net of HDL bit `q[i]` of a register
+/// declared `[4:1]`: cutting paths from `top.q[1]` leaves those to the IO
+/// cells of q[2], q[3] and q[4].
+#[test]
+fn ice40_real_sdc_get_nets_names_hdl_register_bits() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48").expect("parse chipdb-5k");
+    let arch = Ice40Arch::for_device(&device);
+    let lib = ice40_tech_library();
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let sv = smoke_dir
+        .join("port_ranges_reg.sv")
+        .to_string_lossy()
+        .into_owned();
+    let nl = OptFlags {
+        lut_opt: LutOpt::On,
+        phys_remap: false,
+    }
+    .optimize(
+        elaborate_sv_args(&[sv], &ice40_frontend_options()).expect("elaborate port_ranges_reg.sv"),
+        &lib,
+    )
+    .expect("optimize port_ranges_reg.sv")
+    .netlist;
+    let pcf_txt = fs::read_to_string(smoke_dir.join("port_ranges_reg.pcf")).unwrap();
+    let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse port_ranges_reg.pcf");
+    let packed = Ice40Packer {
+        device: &device,
+        pcf: &pcf,
+    }
+    .pack(&nl, &device)
+    .expect("pack port_ranges_reg.sv");
+    let out = place_route_and_refine(
+        &device,
+        &arch,
+        packed,
+        lib,
+        &SdcConstraints::default(),
+        Effort::Fast,
+        1,
+    )
+    .expect("PnR port_ranges_reg.sv");
+    let sdc = SdcConstraints::parse_subset(
+        "create_clock -period 20 -name clk [get_ports clk]\n\
+         set_output_delay -clock clk 2 [get_ports {q[1] q[2] q[3] q[4]}]\n\
+         set_false_path -from [get_nets {top.q[1]}]\n",
+    )
+    .expect("parse SDC");
+    let detailed = StaEngine::default()
+        .full_analyze_detailed(&device, &arch, out.packed(), out.pr(), &sdc, 8)
+        .unwrap_or_else(|e| panic!("STA: {e}"));
+    let mut ends: Vec<_> = detailed
+        .details
+        .setup_paths
+        .iter()
+        .map(|p| p.endpoint_name.as_str())
+        .filter(|e| e.starts_with("$io_q"))
+        .collect();
+    ends.sort_unstable();
+    assert_eq!(
+        ends,
+        ["$io_q[2]/D_OUT_0", "$io_q[3]/D_OUT_0", "$io_q[4]/D_OUT_0"],
+        "{:#?}",
+        detailed.details.setup_paths
+    );
+}
+
 #[test]
 fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
