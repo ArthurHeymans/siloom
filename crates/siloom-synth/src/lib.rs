@@ -1,8 +1,7 @@
-//! Dense And-Inverter Graph (AIG), synthesis pass traits, and formal
-//! equivalence oracle contract.
+//! Dense And-Inverter Graph (AIG), synthesis passes, and the formal
+//! equivalence oracle result.
 
 use rustc_hash::FxHashMap;
-use siloom_ir::Netlist;
 use thiserror::Error;
 
 mod cone;
@@ -439,11 +438,6 @@ pub enum SynthError {
     Failed(String),
 }
 
-pub trait LogicPass: Send + Sync {
-    fn name(&self) -> &str;
-    fn run(&self, netlist: &mut Netlist) -> Result<(), SynthError>;
-}
-
 /// Explicit formal verification outcome—timeouts and unsupported constructs
 /// must return `NotVerified`, never silently pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,8 +445,4 @@ pub enum EquivalenceResult {
     Verified,
     Counterexample(String),
     NotVerified(String),
-}
-
-pub trait EquivalenceOracle: Send + Sync {
-    fn check_combinational(&self, reference: &Netlist, candidate: &Netlist) -> EquivalenceResult;
 }

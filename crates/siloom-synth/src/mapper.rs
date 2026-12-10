@@ -1,5 +1,5 @@
 use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
-use crate::{Aig, AigLit, AigNode, LogicPass, SynthError, TechLibrary};
+use crate::{Aig, AigLit, AigNode, SynthError, TechLibrary};
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, ProvenanceTable, Signal, SpanId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,19 +10,14 @@ pub struct AigLutMapper {
     library: TechLibrary,
 }
 
-impl LogicPass for AigLutMapper {
-    fn name(&self) -> &str {
-        "aig-lut-mapper"
-    }
-
-    fn run(&self, netlist: &mut Netlist) -> Result<(), SynthError> {
-        self.map_with_arrivals(netlist, &BTreeMap::new(), 1)
-    }
-}
-
 impl AigLutMapper {
     pub fn with_library(library: TechLibrary) -> Self {
         Self { library }
+    }
+
+    /// Map with unit LUT delay and zero boundary arrivals.
+    pub fn run(&self, netlist: &mut Netlist) -> Result<(), SynthError> {
+        self.map_with_arrivals(netlist, &BTreeMap::new(), 1)
     }
 
     /// Map using a uniform LUT delay and max-corner boundary input arrivals.

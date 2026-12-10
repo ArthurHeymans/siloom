@@ -2195,7 +2195,7 @@ mod tests {
 
     #[test]
     fn pack_luts_fuzz_verified_by_cone_equiv_oracle() {
-        use crate::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult};
+        use crate::{ConeEquivOracle, EquivalenceResult};
 
         let lib = TechLibrary::generic();
         let mut seed = 0x5EED_CAFE_1234_5678u64;

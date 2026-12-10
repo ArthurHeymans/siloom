@@ -31,7 +31,7 @@ pub use verilog::{
 };
 
 use siloom_ir::Netlist;
-use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult};
+use siloom_synth::{ConeEquivOracle, EquivalenceResult};
 
 /// Default SAT branching/inspection step budget per verification call.
 pub const DEFAULT_SAT_BUDGET: u64 = 10_000_000;

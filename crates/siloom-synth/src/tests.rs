@@ -1,5 +1,5 @@
 use super::*;
-use siloom_ir::{CellId, ConstBit, NetId, PortDir, Signal};
+use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_testkit::netlist::{add_lut, add_top_port, input_design, lut_depth};
 
 fn compare(a: &Netlist, b: &Netlist) -> EquivalenceResult {

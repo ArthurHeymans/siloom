@@ -15,9 +15,9 @@ use siloom_physdb::{LegalDesign, PackedDesign, PlacedRouted};
 use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, TechLibrary,
-    factor_dff_controls, optimize_dffs_with_protected, pack_luts, scorr_dffs_with_protected,
-    simplify_dff_d_dont_cares, verify_dff_factoring,
+    AigLutMapper, ConeEquivOracle, EquivalenceResult, TechLibrary, factor_dff_controls,
+    optimize_dffs_with_protected, pack_luts, scorr_dffs_with_protected, simplify_dff_d_dont_cares,
+    verify_dff_factoring,
 };
 
 /// Failure of a flow stage.
