@@ -628,6 +628,47 @@ impl CostModel<'_> {
             .saturating_mul(COST_SCALE)
     }
 
+    /// Unweighted A* cost per tile: the fabric lower bound, floored at one
+    /// eighth of the device's one-tile lookahead delay.
+    #[inline]
+    fn base_h_per_tile(&self) -> i64 {
+        self.fabric_h_per_tile.max(self.min_h_per_tile())
+    }
+
+    /// Weighted-A* `(h_per_tile, h_scale_q8)` for a non-clock sink.
+    ///
+    /// `fabric_h_per_tile` is a conservative lower bound set by span-8 wires
+    /// (~40 ps/tile vs ~250 ps/tile actual), so mild inflation keeps paths
+    /// near-optimal while cutting search pops dramatically. Only genuinely
+    /// critical sinks need the tighter heuristic; slack-rich and high-fanout
+    /// sinks route at full speed. Non-critical sinks get a further 2x boost on
+    /// middle iterations (pres_fac 4x..24x) only, so final convergence can
+    /// always take longer detours around stubborn switchbox conflicts.
+    fn sink_heuristic(&self, eff_sink_crit: i64) -> (i64, i64) {
+        let base_h = self.base_h_per_tile();
+        let late_boost = if eff_sink_crit < 500
+            && self.pres_fac_fp > COST_SCALE * 4
+            && self.pres_fac_fp <= COST_SCALE * 24
+        {
+            2
+        } else {
+            1
+        };
+        if eff_sink_crit >= 800 {
+            (base_h.saturating_mul(3) / 2, 256)
+        } else if eff_sink_crit >= 500 {
+            (
+                base_h.saturating_mul(2).saturating_mul(late_boost),
+                294 * late_boost,
+            )
+        } else {
+            (
+                base_h.saturating_mul(3).saturating_mul(late_boost),
+                346 * late_boost,
+            )
+        }
+    }
+
     #[inline(always)]
     fn step_wire(&self, ws: WireState, base: i64, crit: i64) -> i64 {
         let delay = base.saturating_mul(COST_SCALE);
@@ -1158,30 +1199,9 @@ fn route_net<P: RoutePolicy>(
             if target == spec.drv {
                 return Some(Vec::new());
             }
-            let eff_sink_crit = spec.sink_crit[0].min(cost.crit_cap);
             let edge_crit = spec.edge_crit[0];
-            let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
-            let late_boost = if eff_sink_crit < 500
-                && cost.pres_fac_fp > COST_SCALE * 4
-                && cost.pres_fac_fp <= COST_SCALE * 24
-            {
-                2
-            } else {
-                1
-            };
-            let (h_per_tile, h_scale_q8) = if eff_sink_crit >= 800 {
-                (base_h.saturating_mul(3) / 2, 256)
-            } else if eff_sink_crit >= 500 {
-                (
-                    base_h.saturating_mul(2).saturating_mul(late_boost),
-                    294 * late_boost,
-                )
-            } else {
-                (
-                    base_h.saturating_mul(3).saturating_mul(late_boost),
-                    346 * late_boost,
-                )
-            };
+            let (h_per_tile, h_scale_q8) =
+                cost.sink_heuristic(spec.sink_crit[0].min(cost.crit_cap));
             let bbox = bb_margin.map(|m| {
                 (
                     spec.bbox.0 - m,
@@ -1202,7 +1222,7 @@ fn route_net<P: RoutePolicy>(
                         cost,
                         s,
                         edge_crit,
-                        base_h.saturating_mul(2),
+                        cost.base_h_per_tile().saturating_mul(2),
                         256,
                         None,
                     )
@@ -1313,37 +1333,11 @@ fn route_net<P: RoutePolicy>(
                 }
             }
         }
-        // Weighted A*: `fabric_h_per_tile` is a conservative lower bound set by
-        // span-8 wires (~40 ps/tile vs ~250 ps/tile actual), so mild inflation
-        // keeps paths near-optimal while cutting search pops dramatically.
-        // Only genuinely critical sinks need the tighter heuristic; slack-rich
-        // and high-fanout sinks route at full speed.
-        let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
-        // Mild heuristic boost only on middle iterations (pres_fac 4x..16x) for
-        // non-critical sinks; reverts to 1x on late iterations so final convergence
-        // can always take longer detours around stubborn switchbox conflicts.
-        let late_boost = if eff_sink_crit < 500
-            && cost.pres_fac_fp > COST_SCALE * 4
-            && cost.pres_fac_fp <= COST_SCALE * 24
-        {
-            2
-        } else {
-            1
-        };
+        let base_h = cost.base_h_per_tile();
         let (h_per_tile, h_scale_q8) = if spec.is_clock {
             (base_h.saturating_mul(2), 0)
-        } else if eff_sink_crit >= 800 {
-            (base_h.saturating_mul(3) / 2, 256)
-        } else if eff_sink_crit >= 500 {
-            (
-                base_h.saturating_mul(2).saturating_mul(late_boost),
-                294 * late_boost,
-            )
         } else {
-            (
-                base_h.saturating_mul(3).saturating_mul(late_boost),
-                346 * late_boost,
-            )
+            cost.sink_heuristic(eff_sink_crit)
         };
         let fallback_h = base_h.saturating_mul(2);
         let fallback_h_scale_q8 = 256;
@@ -1934,7 +1928,6 @@ pub struct RouterCtx {
     batch_wire_stamp: Vec<u32>,
     cur_batch_stamp: u32,
     pool: Option<rayon::ThreadPool>,
-    num_threads: usize,
     last_stats: RouteStats,
     last_pin_moves: BTreeMap<SinkCritKey, String>,
 }
@@ -1958,11 +1951,6 @@ impl RouterCtx {
     ) -> Self {
         let max_span = i64::from(arch.max_fabric_pip_span().max(1));
         Self::new_with_parts(db, delay_table, max_span, num_threads)
-    }
-
-    /// Return the prebuilt `(dx, dy)` delay table held by this routing context.
-    pub fn delay_table(&self) -> &DelayTable {
-        &self.delay_table
     }
 
     fn new_with_parts(
@@ -2003,7 +1991,6 @@ impl RouterCtx {
             batch_wire_stamp: vec![0u32; num_wires],
             cur_batch_stamp: 0,
             pool,
-            num_threads: threads,
             last_stats: RouteStats::default(),
             last_pin_moves: BTreeMap::new(),
         }
@@ -2854,7 +2841,7 @@ impl RouterCtx {
                 pres_fac_fp,
                 crit_cap,
             );
-            let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
+            let base_h = cost.base_h_per_tile();
             let found = astar_to_target::<ClassAwarePolicy>(
                 &graph,
                 target_spec,
@@ -2950,10 +2937,6 @@ impl RouterCtx {
         self.owned_graph = owned;
         res
     }
-
-    pub fn num_threads(&self) -> usize {
-        self.num_threads
-    }
 }
 
 /// Deterministic PathFinder router using fixed-point integer costs and a
@@ -3008,6 +2991,9 @@ impl PathFinderRouter {
 
     /// Selectively rip up and reroute only `dirty_nets` (plus any nets that become
     /// congested with them during PathFinder negotiation).
+    ///
+    /// `num_threads` only parallelizes the lookahead table builds; the net
+    /// repair loop itself is serial.
     pub fn reroute_nets(
         &self,
         target: RouteTarget<'_>,
@@ -3015,7 +3001,7 @@ impl PathFinderRouter {
         dirty_nets: &[NetId],
         crit: Criticality<'_>,
     ) -> Result<RouteDiff, RouteError> {
-        let mut ctx = RouterCtx::new(target.db, target.arch, 1);
+        let mut ctx = RouterCtx::new(target.db, target.arch, self.num_threads);
         ctx.reroute_nets(target, pr, dirty_nets, crit, self.max_iters)
     }
 }
