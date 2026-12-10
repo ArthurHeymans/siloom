@@ -26,7 +26,7 @@ use siloom_ir::{Netlist, TopPort};
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
-use siloom_sta::SdcConstraints;
+use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::arch::StrictTimingArch;
 use siloom_testkit::devices::{
     env_flag, find_apycula_db, find_attosoc_dir, find_ice40_chipdb, repo_root, require_real_db,
@@ -521,6 +521,82 @@ fn ice40_real_pcf_names_hdl_port_bits_like_nextpnr() {
             );
         }
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+/// SDC `get_ports {x[i]}` names HDL bit `x[i]` of a port declared `[0:1]` or
+/// `[4:1]`, as nextpnr's `get_ports` does: the worst setup path starts at the
+/// IO cell of the input bit with the input delay and ends at the IO cell of
+/// the output bit with the output delay.
+#[test]
+fn ice40_real_sdc_get_ports_names_hdl_port_bits() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48").expect("parse chipdb-5k");
+    let arch = Ice40Arch::for_device(&device);
+    let lib = ice40_tech_library();
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let sv = smoke_dir
+        .join("port_ranges.v")
+        .to_string_lossy()
+        .into_owned();
+    let nl = OptFlags {
+        lut_opt: LutOpt::On,
+        phys_remap: false,
+    }
+    .optimize(
+        elaborate_sv_args(&[sv], &ice40_frontend_options()).expect("elaborate port_ranges.v"),
+        &lib,
+    )
+    .expect("optimize port_ranges.v")
+    .netlist;
+    let pcf_txt = fs::read_to_string(smoke_dir.join("port_ranges.pcf")).unwrap();
+    let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse port_ranges.pcf");
+    let packed = Ice40Packer {
+        device: &device,
+        pcf: &pcf,
+    }
+    .pack(&nl, &device)
+    .expect("pack port_ranges.v");
+    let out = place_route_and_refine(
+        &device,
+        &arch,
+        packed,
+        lib,
+        &SdcConstraints::default(),
+        Effort::Fast,
+        1,
+    )
+    .expect("PnR port_ranges.v");
+
+    // `z = b ^ {a, a}`: z[3] reads b[1] and z[0] reads b[4]. `a` also feeds
+    // `y` directly, so the clock goes on `a`, not an input delay.
+    for (input, output) in [("b[1]", "z[3]"), ("b[4]", "z[0]")] {
+        let sdc = SdcConstraints::parse_subset(&format!(
+            "create_clock -period 20 -name clk [get_ports {{a[0]}}]\n\
+             set_input_delay -clock clk 8 [get_ports {{{input}}}]\n\
+             set_output_delay -clock clk 2 [get_ports {{{output}}}]\n"
+        ))
+        .expect("parse SDC");
+        let detailed = StaEngine::default()
+            .full_analyze_detailed(&device, &arch, out.packed(), out.pr(), &sdc, 1)
+            .unwrap_or_else(|e| panic!("{input} -> {output}: STA: {e}"));
+        let path = &detailed.details.setup_paths[0];
+        let start = &path.stages[0];
+        assert_eq!(
+            (path.launch_clock.as_deref(), start.cell_name.as_str()),
+            (Some("clk"), format!("$io_{input}").as_str()),
+            "{input} -> {output}: {path:#?}"
+        );
+        assert!(start.arrival_ps >= 8000, "{input}: {path:#?}");
+        assert_eq!(
+            path.endpoint_name,
+            format!("$io_{output}/D_OUT_0"),
+            "{input} -> {output}: {path:#?}"
+        );
     }
 }
 
