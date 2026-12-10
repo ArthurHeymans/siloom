@@ -1432,11 +1432,6 @@ impl DelayTable {
         }
     }
 
-    #[inline]
-    pub fn is_calibrated(&self) -> bool {
-        self.calibrated
-    }
-
     /// Estimated BEL-to-BEL fabric wire delay (ps) between two tiles.
     #[inline]
     pub fn est_delay_ps(&self, a: TileCoord, b: TileCoord) -> i32 {
