@@ -778,10 +778,7 @@ dependencies = [
  "serde",
  "serde_json",
  "siloom-ir",
- "siloom-pack",
  "siloom-physdb",
- "siloom-place",
- "siloom-route",
  "siloom-sta",
  "thiserror",
 ]
