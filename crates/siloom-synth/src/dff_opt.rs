@@ -15,6 +15,7 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
 use crate::cone::{INPUTS, parse_lut};
 use crate::generic::GenericDff;
+use crate::lut_pack::{Tt10, eval_lut_on_10vars, fit_lut_under_care, var_tt10};
 use crate::mapper::is_keep_attr;
 use crate::{TechLibrary, truth_mask};
 
@@ -162,84 +163,6 @@ fn cofactor_tt(tt: u16, arity: usize, var: usize, val: bool) -> u16 {
 }
 
 const MAX_SEQ_DC_LEAVES: usize = 10;
-type Tt10 = [u64; 16];
-
-const VAR_TT_6_DC: [u64; 6] = [
-    0xAAAA_AAAA_AAAA_AAAA,
-    0xCCCC_CCCC_CCCC_CCCC,
-    0xF0F0_F0F0_F0F0_F0F0,
-    0xFF00_FF00_FF00_FF00,
-    0xFFFF_0000_FFFF_0000,
-    0xFFFF_FFFF_0000_0000,
-];
-
-fn seq_var_tt10(v: usize) -> Tt10 {
-    let mut t = [0u64; 16];
-    match v {
-        0..=5 => t.fill(VAR_TT_6_DC[v]),
-        6..=9 => {
-            let bit = 1usize << (v - 6);
-            for (i, slot) in t.iter_mut().enumerate() {
-                if (i & bit) != 0 {
-                    *slot = u64::MAX;
-                }
-            }
-        }
-        _ => unreachable!(),
-    }
-    t
-}
-
-fn seq_eval_lut10(table: u16, arity: usize, in_tts: &[Tt10]) -> Tt10 {
-    let mut out = [0u64; 16];
-    for row in 0..(1usize << arity) {
-        if ((table >> row) & 1) == 0 {
-            continue;
-        }
-        let mut prod = [u64::MAX; 16];
-        for (bit, tt) in in_tts.iter().take(arity).enumerate() {
-            let pos = ((row >> bit) & 1) != 0;
-            for w in 0..16 {
-                prod[w] &= if pos { tt[w] } else { !tt[w] };
-            }
-        }
-        for w in 0..16 {
-            out[w] |= prod[w];
-        }
-    }
-    out
-}
-
-fn seq_fit_under_care(f_tt: &Tt10, care: &Tt10, cand_tts: &[Tt10]) -> Option<u16> {
-    let k = cand_tts.len();
-    let mut table = 0u16;
-    for row in 0..(1usize << k) {
-        let mut mask = *care;
-        for (bit, tt) in cand_tts.iter().enumerate() {
-            let pos = ((row >> bit) & 1) != 0;
-            for w in 0..16 {
-                mask[w] &= if pos { tt[w] } else { !tt[w] };
-            }
-        }
-        let mut has_one = false;
-        let mut has_zero = false;
-        for w in 0..16 {
-            if (mask[w] & f_tt[w]) != 0 {
-                has_one = true;
-            }
-            if (mask[w] & !f_tt[w]) != 0 {
-                has_zero = true;
-            }
-        }
-        if has_one && has_zero {
-            return None;
-        }
-        if has_one {
-            table |= 1u16 << row;
-        }
-    }
-    Some(table)
-}
 
 /// Windowed `<= 10`-leaf care-set (`CE = 1 ∧ sync_RESET = 0`) pin-removal for a
 /// single-fanout D-LUT whose `CE`/`RESET` cone shares upstream support with `D`.
@@ -352,7 +275,7 @@ fn try_windowed_seq_dc(
     sig_tts.insert(Signal::Const(ConstBit::Zero), [0u64; 16]);
     sig_tts.insert(Signal::Const(ConstBit::One), [u64::MAX; 16]);
     for (vi, &leaf) in w_leaves.iter().enumerate() {
-        sig_tts.insert(leaf, seq_var_tt10(vi));
+        sig_tts.insert(leaf, var_tt10(vi));
     }
     for (nid, g) in expanded_luts.iter().rev() {
         let in_tts: Vec<Tt10> = g
@@ -360,7 +283,7 @@ fn try_windowed_seq_dc(
             .iter()
             .map(|s| sig_tts.get(s).copied().unwrap_or([0u64; 16]))
             .collect();
-        let tt = seq_eval_lut10(g.table, g.inputs.len(), &in_tts);
+        let tt = eval_lut_on_10vars(g.table, g.inputs.len(), &in_tts);
         sig_tts.insert(Signal::Net(*nid), tt);
     }
 
@@ -382,7 +305,7 @@ fn try_windowed_seq_dc(
         .iter()
         .map(|s| sig_tts.get(s).copied())
         .collect::<Option<Vec<_>>>()?;
-    let d_tt10 = seq_eval_lut10(d_tt, d_inputs.len(), &d_in_tts);
+    let d_tt10 = eval_lut_on_10vars(d_tt, d_inputs.len(), &d_in_tts);
 
     let mut cur_in: Vec<Signal> = d_inputs.to_vec();
     let mut cur_tts: Vec<Tt10> = d_in_tts;
@@ -397,7 +320,7 @@ fn try_windowed_seq_dc(
                 .filter(|&(j, _)| j != drop_idx)
                 .map(|(_, &t)| t)
                 .collect();
-            if let Some(new_tt) = seq_fit_under_care(&d_tt10, &care, &sub_tts) {
+            if let Some(new_tt) = fit_lut_under_care(&d_tt10, &care, &sub_tts) {
                 cur_in.remove(drop_idx);
                 cur_tts.remove(drop_idx);
                 cur_table = new_tt;

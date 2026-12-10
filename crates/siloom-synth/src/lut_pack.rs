@@ -506,9 +506,9 @@ fn eval_lut_on_7vars(table: u16, arity: usize, in_tts: &[u128]) -> u128 {
 }
 
 const MAX_ODC_LEAVES: usize = 10;
-type Tt10 = [u64; 16];
+pub(crate) type Tt10 = [u64; 16];
 
-fn var_tt10(v: usize) -> Tt10 {
+pub(crate) fn var_tt10(v: usize) -> Tt10 {
     let mut t = [0u64; 16];
     match v {
         0..=5 => {
@@ -528,7 +528,7 @@ fn var_tt10(v: usize) -> Tt10 {
     t
 }
 
-fn eval_lut_on_10vars(table: u16, arity: usize, in_tts: &[Tt10]) -> Tt10 {
+pub(crate) fn eval_lut_on_10vars(table: u16, arity: usize, in_tts: &[Tt10]) -> Tt10 {
     let mut out = [0u64; 16];
     for row in 0..(1usize << arity) {
         if ((table >> row) & 1) == 0 {
@@ -550,7 +550,7 @@ fn eval_lut_on_10vars(table: u16, arity: usize, in_tts: &[Tt10]) -> Tt10 {
 
 /// Fit a `<= 4`-input truth table to `(f_tt, care)` using `cand_tts` (up to 4 inputs).
 /// Returns `Some(table)` iff no care-set minterms conflict on any input assignment.
-fn fit_lut_under_care(f_tt: &Tt10, care: &Tt10, cand_tts: &[Tt10]) -> Option<u16> {
+pub(crate) fn fit_lut_under_care(f_tt: &Tt10, care: &Tt10, cand_tts: &[Tt10]) -> Option<u16> {
     let k = cand_tts.len();
     debug_assert!(k <= 4);
     let mut table = 0u16;
