@@ -357,7 +357,7 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     };
                     match (reference_pin(pname, clocks), p.dir) {
                         (Some(RefPin::Input(input)), PortDir::Input) => {
-                            if inputs.insert(input.pin(), map_sig(p.signal)?).is_some() {
+                            if inputs.insert(input, map_sig(p.signal)?).is_some() {
                                 return Err(dup());
                             }
                         }
@@ -383,7 +383,7 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     &cell.hier_name,
                     &config,
                     clocks,
-                    inputs,
+                    &inputs,
                     &rdata,
                 )?;
             }

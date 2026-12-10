@@ -247,21 +247,21 @@ pub(crate) fn ram_data_row(line: &str) -> Option<String> {
 }
 
 /// Add the canonical box `name` for one block RAM. `inputs` holds the driven
-/// logical inputs (by [`RamInput::pin`]); missing ones take their hardware
-/// default. `rdata[i]` is the net of `RDATA[i]`.
+/// logical inputs; missing ones take their hardware default. `rdata[i]` is
+/// the net of `RDATA[i]`.
 pub(crate) fn add_ram_box(
     builder: &mut CanonicalBuilder,
     name: &str,
     config: &RamConfig,
     clocks: RamClocks,
-    mut inputs: BTreeMap<String, Signal>,
+    inputs: &BTreeMap<RamInput, Signal>,
     rdata: &[NetId; RDATA_BITS as usize],
 ) -> Result<(), VerifyError> {
     let mut pins = Vec::new();
     for input in RamInput::all() {
-        let pin = input.pin();
         let mut sig = inputs
-            .remove(&pin)
+            .get(&input)
+            .copied()
             .unwrap_or(crate::canon::const_sig(input.default()));
         let negated = match input.bus {
             "RCLK" => clocks.neg_read,
@@ -271,12 +271,7 @@ pub(crate) fn add_ram_box(
         if negated {
             sig = builder.add_inv("ram_nclk", sig)?;
         }
-        pins.push((pin, sig));
-    }
-    if let Some(pin) = inputs.keys().next() {
-        return Err(VerifyError::Decode(format!(
-            "block RAM `{name}` has unknown input `{pin}`"
-        )));
+        pins.push((input.pin(), sig));
     }
     let outputs: Vec<(String, NetId)> = (0..RDATA_BITS)
         .map(|bit| (rdata_pin(bit), rdata[bit as usize]))

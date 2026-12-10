@@ -1148,7 +1148,7 @@ pub fn decode_asc(
             let wire = input.wire();
             let tile_y = ram_wire_tile(db, x, y, &wire)?;
             if let Some(src) = trace_wire(x, tile_y, &wire, &mut uf)? {
-                inputs.insert(input.pin(), source_to_signal(src)?);
+                inputs.insert(input, source_to_signal(src)?);
             }
         }
         add_ram_box(
@@ -1156,7 +1156,7 @@ pub fn decode_asc(
             &site_ram_name(x, y),
             &ram.config,
             ram.clocks,
-            inputs,
+            &inputs,
             &ram_rdata_nets[&(x, y)],
         )?;
     }
