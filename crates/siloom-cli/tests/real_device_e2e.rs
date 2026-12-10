@@ -233,6 +233,121 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
     );
 }
 
+/// PnR and `--verify` must accept or reject a PCF together, as nextpnr-ice40
+/// does: `--warn-no-port` drops a line that names no port, `a[0]` names a
+/// 1-bit port `a`, and a second line for one port bit is an error. A line
+/// naming no port without `--warn-no-port` is an error here, unlike nextpnr.
+#[test]
+fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48").expect("parse chipdb-5k");
+    let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
+    let arch = Ice40Arch::for_device(&device);
+    let lib = ice40_tech_library();
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let read = |name: &str| fs::read_to_string(smoke_dir.join(name)).expect(name);
+    let elaborate = |name: &str| {
+        let path = smoke_dir.join(name).to_string_lossy().into_owned();
+        let raw = elaborate_sv_args(&[path], &ice40_frontend_options()).expect(name);
+        let flags = OptFlags {
+            lut_opt: LutOpt::On,
+            phys_remap: false,
+        };
+        flags.optimize(raw, &lib).expect(name).netlist
+    };
+    let inv_and = elaborate("inv_and.v");
+    let counter12 = elaborate("counter12.v");
+    let (inv_pcf, c12_pcf) = (read("mch2022.pcf"), read("counter12.pcf"));
+    let replace = |pcf: &str, from: &str, to: &str| {
+        assert!(pcf.contains(from), "{from:?} not in {pcf}");
+        pcf.replacen(from, to, 1)
+    };
+
+    // What `siloom ice40 --verify` runs.
+    let pnr_and_verify = |nl: &Netlist, pcf_txt: &str| -> Result<(), String> {
+        let pcf = Ice40Pcf::parse(pcf_txt).map_err(|e| e.to_string())?;
+        let packed = Ice40Packer {
+            device: &device,
+            pcf: &pcf,
+        }
+        .pack(nl, &device)
+        .map_err(|e| e.to_string())?;
+        let sdc = SdcConstraints::default();
+        let out =
+            place_route_and_refine(&device, &arch, packed, lib.clone(), &sdc, Effort::Fast, 1)
+                .map_err(|e| e.to_string())?;
+        let asc = Ice40Emitter { device: &device }
+            .emit_config(&device, &out.legal)
+            .map_err(|e| e.to_string())?;
+        let bmap = ice40_boundary_map(nl, out.packed(), out.pr(), &device);
+        let bmap = (!bmap.ref_flop_to_site.is_empty()).then_some(&bmap);
+        let verdict = verify_ice40_asc(nl, &asc, &bit_db, pcf_txt, "sg48", bmap);
+        match verdict.is_fully_verified() {
+            true => Ok(()),
+            false => Err(format!("verify: {:?}", verdict.outcome)),
+        }
+    };
+
+    let cases = [
+        (
+            "--warn-no-port on no port",
+            &inv_and,
+            format!("{inv_pcf}set_io --warn-no-port nope 11\n"),
+            true,
+        ),
+        (
+            "-nowarn on no port",
+            &inv_and,
+            format!("{inv_pcf}set_io -nowarn nope 11\n"),
+            true,
+        ),
+        (
+            "--warn-no-port on a missing bit",
+            &inv_and,
+            format!("{inv_pcf}set_io --warn-no-port a[1] 11\n"),
+            true,
+        ),
+        (
+            "--warn-no-port on a vector's base name",
+            &counter12,
+            format!("{c12_pcf}set_io --warn-no-port cnt 26\n"),
+            true,
+        ),
+        (
+            "a[0] for 1-bit a",
+            &inv_and,
+            replace(&inv_pcf, "set_io a 6", "set_io a[0] 6"),
+            true,
+        ),
+        (
+            "a and a[0] for 1-bit a",
+            &inv_and,
+            format!("{inv_pcf}set_io a[0] 11\n"),
+            false,
+        ),
+        (
+            "base name for cnt[0]",
+            &counter12,
+            replace(&c12_pcf, "set_io cnt[0] ", "set_io cnt "),
+            false,
+        ),
+        (
+            "no port without --warn-no-port",
+            &inv_and,
+            format!("{inv_pcf}set_io nope 11\n"),
+            false,
+        ),
+    ];
+    for (what, nl, pcf, accept) in cases {
+        let got = pnr_and_verify(nl, &pcf);
+        assert_eq!(got.is_ok(), accept, "{what}: {got:?}\n{pcf}");
+    }
+}
+
 #[test]
 fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
