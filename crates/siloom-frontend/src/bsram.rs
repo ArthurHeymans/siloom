@@ -1,12 +1,17 @@
-//! Gowin 18Kbit BSRAM (`SDPB` / `SDPX9B`) inference from word-level
+//! Block-RAM and distributed-RAM inference from word-level
 //! [`svlang::netlist::Memory`] arrays.
 //!
-//! Recognizes synchronous 1-write-port, 1..=8-synchronous-read-port memories
-//! (`depth >= 32`, fitting within a single 18Kbit block) whose every
-//! `ValueKind::MemRead` feeds directly into a rising-edge [`State`] (with
-//! optional clock-enable hold mux). Each inferred read port becomes a Gowin
-//! `SDPB` (widths 1..=8, 16, 32) or `SDPX9B` (widths 9, 18, 36) primitive in
-//! bypass mode (`READ_MODE = "0"`), replacing the read register's DFFs.
+//! [`analyze_sdp_bsrams`] recognizes synchronous 1-write-port,
+//! 1..=8-synchronous-read-port memories (`depth >= 32`, fitting within a single
+//! 18Kbit block) whose every `ValueKind::MemRead` feeds directly into a
+//! rising-edge [`State`] (with optional clock-enable hold mux). Each inferred
+//! read port becomes one generic `$siloom_sdp_ram` cell per width slice
+//! (`BIT_WIDTH` 1..=8, 16, 32, or 9, 18, 36 with `IS_X9 = "1"`) in bypass mode
+//! (`READ_MODE = "0"`), replacing the read register's DFFs.
+//!
+//! [`analyze_ram16s`] maps shallow memories to generic 16-deep
+//! `$siloom_dist_ram` cells. Target packers lower both cell kinds; see
+//! [`siloom_synth::generic`].
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use svlang::netlist::{
@@ -474,7 +479,7 @@ fn try_infer_one(
     })
 }
 
-/// One asynchronous read port on an inferred Gowin `RAM16SDP4` distributed RAM.
+/// One asynchronous read port on an inferred `$siloom_dist_ram` distributed RAM.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InferredRam16Read {
     /// The `ValueId` of the `ValueKind::MemRead` node.
@@ -483,7 +488,7 @@ pub(crate) struct InferredRam16Read {
     pub rd_addr: ValueId,
 }
 
-/// One Gowin `RAM16SDP4` distributed SSRAM plan for a small [`Memory`] (`depth <= 16`).
+/// One `$siloom_dist_ram` distributed RAM plan for a small [`Memory`] (`depth <= 16`).
 #[derive(Debug, Clone)]
 pub(crate) struct InferredRam16 {
     pub mem_id: MemId,
@@ -495,8 +500,8 @@ pub(crate) struct InferredRam16 {
 }
 
 /// Compute backward reachability from primary outputs and `extra_roots` (e.g.
-/// black-box inputs) so dead `ValueKind::MemRead` nodes never allocate physical
-/// `RAM16SDP4` banks.
+/// black-box inputs) so dead `ValueKind::MemRead` nodes never allocate
+/// `$siloom_dist_ram` banks.
 fn reachable_values(sv: &SvNetlist, extra_roots: &[ValueId]) -> Vec<bool> {
     let mut live = vec![false; sv.values.len()];
     let mut live_state = vec![false; sv.states.len()];
@@ -560,7 +565,7 @@ fn reachable_values(sv: &SvNetlist, extra_roots: &[ValueId]) -> Vec<bool> {
     live
 }
 
-/// Infer Gowin `RAM16SDP4` distributed SSRAMs from shallow memories
+/// Infer `$siloom_dist_ram` distributed RAMs from shallow memories
 /// (`4 <= depth <= 16`, `1 <= width <= 256`, `width * depth >= 32`, 1 rising-edge
 /// write port, `1..=4` live read ports). Memories already claimed are skipped via
 /// `excluded`.
