@@ -1,6 +1,11 @@
-//! Strict Lattice iCE40 PCF (`set_io`) parser.
+//! Strict Lattice iCE40 PCF (`set_io`) port-to-pin map.
+//!
+//! Tokenizing (quotes, comments, flags) is shared with PnR through
+//! `siloom-board`, so both sides read the same PCF; the port-bit parsing and
+//! the bijection checks stay here.
 
 use crate::canon::VerifyError;
+use siloom_board::constraints::{PcfDirectiveKind, parse_ice40_pcf_directives};
 use std::collections::BTreeMap;
 
 /// Logical top-level port bit identifier (`port_name`, `bit_index`).
@@ -51,41 +56,37 @@ pub struct Ice40Pcf {
 }
 
 impl Ice40Pcf {
-    /// Parse a strict `set_io <port> <pin>` PCF document.
+    /// Parse a strict `set_io [--warn-no-port] <port> <pin>` PCF document.
     pub fn parse(text: &str) -> Result<Self, VerifyError> {
         let mut pcf = Self::default();
-        for (line_idx, raw_line) in text.lines().enumerate() {
-            let line_no = line_idx + 1;
-            let no_comment = raw_line.split('#').next().unwrap_or("").trim();
-            if no_comment.is_empty() {
-                continue;
-            }
-            let tokens: Vec<&str> = no_comment.split_whitespace().collect();
-            if tokens[0] != "set_io" {
-                return Err(VerifyError::Unsupported(format!(
-                    "PCF line {line_no}: unsupported directive `{}`",
-                    tokens[0]
-                )));
-            }
-            // Allow optional `--warn-no-port` flag only if followed by port and pin; reject unknown flags.
-            let mut arg_idx = 1;
-            while arg_idx < tokens.len() && tokens[arg_idx].starts_with('-') {
-                match tokens[arg_idx] {
-                    "--warn-no-port" | "-nowarn" => arg_idx += 1,
-                    flag => {
+        for dir in parse_ice40_pcf_directives(text) {
+            let line_no = dir.line;
+            let (port, pin) = match dir.kind {
+                PcfDirectiveKind::SetIo { port, pin, attrs } => {
+                    if let Some(attr) = attrs.keys().find(|k| *k != "WARN_NO_PORT") {
                         return Err(VerifyError::Unsupported(format!(
-                            "PCF line {line_no}: unsupported set_io flag `{flag}`"
+                            "PCF line {line_no}: unsupported set_io flag `{attr}`"
                         )));
                     }
+                    (port, pin)
                 }
-            }
-            if tokens.len() != arg_idx + 2 {
-                return Err(VerifyError::Decode(format!(
-                    "PCF line {line_no}: expected `set_io <port> <pin>`, got `{no_comment}`"
-                )));
-            }
-            let key = PortBitKey::parse(tokens[arg_idx])?;
-            let pin = tokens[arg_idx + 1].to_owned();
+                PcfDirectiveKind::SetFrequency { .. } => {
+                    return Err(VerifyError::Unsupported(format!(
+                        "PCF line {line_no}: unsupported directive `set_frequency`"
+                    )));
+                }
+                PcfDirectiveKind::Unknown { cmd, .. } => {
+                    return Err(VerifyError::Unsupported(format!(
+                        "PCF line {line_no}: unsupported directive `{cmd}`"
+                    )));
+                }
+                PcfDirectiveKind::SyntaxError { message } => {
+                    return Err(VerifyError::Decode(format!(
+                        "PCF line {line_no}: {message}"
+                    )));
+                }
+            };
+            let key = PortBitKey::parse(&port)?;
             if pcf.port_to_pin.insert(key.clone(), pin.clone()).is_some() {
                 return Err(VerifyError::Decode(format!(
                     "PCF line {line_no}: duplicate assignment for port `{}[{}]`",
