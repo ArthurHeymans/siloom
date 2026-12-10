@@ -198,6 +198,15 @@ impl Arch for InterchangeArch {
         is_interchange_io(netlist.interner.resolve(cell.kind))
     }
 
+    fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
+        match cell_kind {
+            "IBUF" => Some("I"),
+            "OBUF" => Some("O"),
+            "IOBUF" => Some("IO"),
+            _ => None,
+        }
+    }
+
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
         if is_interchange_ff(cell_kind) {
             matches!(port, "C" | "CLK")

@@ -310,16 +310,19 @@ mod tests {
             name: "a".into(),
             dir: PortDir::Input,
             bits: vec![Signal::Net(a)],
+            range: Default::default(),
         });
         nl.top_ports.push(TopPort {
             name: "b".into(),
             dir: PortDir::Input,
             bits: vec![Signal::Net(b)],
+            range: Default::default(),
         });
         nl.top_ports.push(TopPort {
             name: "y".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(y)],
+            range: Default::default(),
         });
         let lut = nl.add_cell("u_nand", "LUT2");
         nl.cells[lut].params.insert("INIT".into(), "0111".into());

@@ -183,7 +183,7 @@ impl InterchangeDevice {
 
     /// Convert this device into a compact zero-copy `rkyv` [`ChipArchive`].
     pub fn to_chip_archive(&self, upstream_digest: u64) -> ChipArchive {
-        ChipArchive::from_device_view(self, upstream_digest)
+        ChipArchive::from_device_view(self, &crate::InterchangeArch, upstream_digest)
     }
 
     /// Serialize this device to validated `rkyv` archive bytes.

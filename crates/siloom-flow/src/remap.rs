@@ -10,7 +10,7 @@ use siloom_ir::Netlist;
 use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView, archcheck};
 use siloom_sta::SdcConstraints;
-use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult, TechLibrary};
+use siloom_synth::{ConeEquivOracle, EquivalenceResult, TechLibrary};
 
 /// Estimate a device-calibrated LUT + local interconnect stage delay (ps) for
 /// `--phys-remap` cut mapping from `arch` cell arcs and `DelayTable`.
@@ -355,7 +355,7 @@ mod tests {
         use siloom_ir::PortDir;
         use siloom_pack::{MockPacker, Packer};
         use siloom_physdb::{ChipDb, MockArch};
-        use siloom_sta::{StaEngine, StaError, TimingEngine};
+        use siloom_sta::{StaEngine, StaError};
 
         let db = ChipDb::mock_grid(4, 4);
         let arch = MockArch;
@@ -388,7 +388,7 @@ mod tests {
             use siloom_pack::{MockPacker, Packer};
             use siloom_physdb::{ChipDb, MockArch};
             use siloom_route::{Criticality, RouteTarget, RouterCtx};
-            use siloom_sta::{StaEngine, TimingEngine};
+            use siloom_sta::StaEngine;
 
             let db = ChipDb::mock_grid(8, 8);
             let arch = MockArch;

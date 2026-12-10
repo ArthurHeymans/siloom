@@ -161,7 +161,10 @@ fn parse_u32(tok: &str, line: usize, what: &str) -> Result<u32, VerifyError> {
 }
 
 enum Section {
+    /// After a header without a body (`.device`, `.<kind>_tile X Y`).
     None,
+    /// Body of a section the verifier does not decode (`.extra_cell`, `.sym`).
+    Ignored,
     Pins(String),
     TileBits(TileKind),
     Net(u32),
@@ -233,10 +236,7 @@ impl Ice40BitDb {
                     ".colbuf" => section = Section::ColBuf,
                     ".iolatch" => section = Section::IoLatch,
                     ".extra_bits" => section = Section::ExtraBits,
-                    ".extra_cell" | ".sym" => {
-                        // Ignore diagnostic/unused metadata sections if present.
-                        section = Section::None;
-                    }
+                    ".extra_cell" | ".sym" => section = Section::Ignored,
                     ".net" => {
                         if toks.len() < 2 {
                             return Err(VerifyError::Decode(format!(
@@ -331,15 +331,22 @@ impl Ice40BitDb {
 
             let toks: Vec<&str> = line.split_whitespace().collect();
             match &section {
-                Section::None => {}
+                Section::None => {
+                    return Err(VerifyError::Decode(format!(
+                        "chipdb line {line_no}: data line `{line}` outside a section"
+                    )));
+                }
+                Section::Ignored => {}
                 Section::ExtraBits => {
-                    if toks.len() >= 4 {
-                        let name = toks[0].to_owned();
-                        let bank = parse_u8(toks[1], line_no, "extra_bit bank")?;
-                        let ax = parse_u16(toks[2], line_no, "extra_bit x")?;
-                        let ay = parse_u16(toks[3], line_no, "extra_bit y")?;
-                        extra_bits.insert((bank, ax, ay), name);
-                    }
+                    let &[name, bank, ax, ay] = toks.as_slice() else {
+                        return Err(VerifyError::Decode(format!(
+                            "chipdb line {line_no}: expected `<function> <bank> <x> <y>` in .extra_bits"
+                        )));
+                    };
+                    let bank = parse_u8(bank, line_no, "extra_bit bank")?;
+                    let ax = parse_u16(ax, line_no, "extra_bit x")?;
+                    let ay = parse_u16(ay, line_no, "extra_bit y")?;
+                    extra_bits.insert((bank, ax, ay), name.to_owned());
                 }
                 Section::Pins(pkg) => {
                     if toks.len() < 4 {

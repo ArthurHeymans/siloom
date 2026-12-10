@@ -7,7 +7,7 @@ use siloom_physdb::{
 };
 use siloom_place::{BaselinePlacer, PlaceError, Placer};
 use siloom_route::{Criticality, RouteError, RouteOptions, RouteTarget, RouterCtx};
-use siloom_sta::{SdcConstraints, SdcError, StaEngine, StaError, TimingEngine, TimingReport};
+use siloom_sta::{SdcConstraints, SdcError, StaEngine, StaError, TimingReport};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -87,6 +87,7 @@ pub fn mock_design_with_period_ns(period_ns: f64) -> Result<Design, DesignError>
         name: "clk".to_owned(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(clk_net)],
+        range: Default::default(),
     });
 
     let clk_iob = nl.add_cell("u_clk_iob", "IOB");

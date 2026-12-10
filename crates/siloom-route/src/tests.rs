@@ -2,6 +2,9 @@ use super::*;
 use siloom_ir::{CellId, Netlist, PortDir};
 use siloom_physdb::{BelId, ChipDb, MockArch, archcheck};
 
+/// [`MockArch`]'s `max_fabric_pip_span`, which every test here routes with.
+const FABRIC_PIP_MAX_SPAN: i64 = 8;
+
 #[test]
 fn parallel_router_is_bit_exact_across_1_and_4_threads() {
     let db = ChipDb::mock_grid(8, 8);
@@ -722,8 +725,8 @@ fn high_fanout_wave_is_legal_and_bit_exact_across_1_and_4_threads() {
 
     // Verify prepared graph heuristic is positive and deterministic.
     assert!(db.num_pips() > 1024);
-    let g1 = PreparedGraph::new(&db);
-    let g2 = PreparedGraph::new(&db);
+    let g1 = PreparedGraph::new_with_max_span(&db, FABRIC_PIP_MAX_SPAN);
+    let g2 = PreparedGraph::new_with_max_span(&db, FABRIC_PIP_MAX_SPAN);
     assert!(g1.fabric_h_per_tile > 0);
     assert_eq!(g1.fabric_h_per_tile, g2.fabric_h_per_tile);
     assert_eq!(g1.global_h_per_tile, g2.global_h_per_tile);
@@ -1211,7 +1214,7 @@ fn dead_end_tile_local_flags_prune_trapped_wires_only() {
     add_p(&mut db, drv, trapped_a);
     add_p(&mut db, trapped_a, trapped_b);
 
-    let pg = PreparedGraph::new(&db);
+    let pg = PreparedGraph::new_with_max_span(&db, FABRIC_PIP_MAX_SPAN);
     let fg = pg.as_fast();
     let up = UphillGraph::build(&fg);
     let mut st = RouteState::new(db.wires.len(), FABRIC_PIP_MAX_SPAN);
@@ -1419,7 +1422,7 @@ impl DeviceView for ClassedDb {
 fn tile_lookahead_sparse_ids_empty_targets_and_reuse() {
     let db = ClassedDb::from_mock_grid(8, 8, true);
     let arch = MockArch;
-    let prepared = PreparedGraph::new(&db);
+    let prepared = PreparedGraph::new_with_max_span(&db, FABRIC_PIP_MAX_SPAN);
     let graph = prepared.as_fast();
     let uphill = UphillGraph::build(&graph);
     let mut state = RouteState::new(graph.wire_coords.len(), FABRIC_PIP_MAX_SPAN);
@@ -1584,7 +1587,7 @@ fn compute_keep_preserves_clean_branch_and_rejects_contested_driver() {
             },
         ],
     };
-    let prepared = PreparedGraph::new(&db);
+    let prepared = PreparedGraph::new_with_max_span(&db, FABRIC_PIP_MAX_SPAN);
     let graph = prepared.as_fast();
     let mut state = RouteState::new(3, FABRIC_PIP_MAX_SPAN);
     let spec = NetSpec {

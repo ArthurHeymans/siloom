@@ -58,9 +58,6 @@ fn bb_margin_for_iter(iter: usize, max_iters: usize) -> Option<i32> {
         _ => Some(12),
     }
 }
-/// Maximum Manhattan span (tiles) considered a fabric PIP when computing the
-/// admissible fabric A* heuristic (excludes chip-spanning clock spines).
-const FABRIC_PIP_MAX_SPAN: i64 = 8;
 /// Maximum tree wires seeded per sink when a net's Steiner tree grows large,
 /// avoiding quadratic per-sink reseeding on high-fanout nets.
 const MAX_ZERO_CRIT_SEEDS: usize = 128;
@@ -795,7 +792,7 @@ fn resolve_la_targets<'a>(
 /// Run a single-sink A* search from `tree` to `target`.
 ///
 /// When `bbox` is `Some`, only wires inside `bbox` and edges with Manhattan span
-/// `<= FABRIC_PIP_MAX_SPAN` are traversed, keeping `fabric_h_per_tile` strictly
+/// `<= cost.max_fabric_span` are traversed, keeping `fabric_h_per_tile` strictly
 /// admissible on the searched subgraph. When `seed_all_tree` is `true`, every
 /// wire in `tree` is seeded so no tap can be missed on fallback.
 #[allow(clippy::too_many_arguments)]
@@ -2055,7 +2052,7 @@ impl RouterCtx {
         } else if let Some(ref og) = owned {
             og.as_fast()
         } else {
-            fallback = PreparedGraph::new(db);
+            fallback = PreparedGraph::new_with_max_span(db, self.max_fabric_span);
             fallback.as_fast()
         };
         self.last_pin_moves.clear();
@@ -2563,7 +2560,7 @@ impl RouterCtx {
         } else if let Some(ref og) = owned {
             og.as_fast()
         } else {
-            fallback = PreparedGraph::new(db);
+            fallback = PreparedGraph::new_with_max_span(db, self.max_fabric_span);
             fallback.as_fast()
         };
         let res = (|| {
@@ -2717,7 +2714,7 @@ impl RouterCtx {
         } else if let Some(ref og) = owned {
             og.as_fast()
         } else {
-            fallback = PreparedGraph::new(db);
+            fallback = PreparedGraph::new_with_max_span(db, self.max_fabric_span);
             fallback.as_fast()
         };
         let res = (|| {

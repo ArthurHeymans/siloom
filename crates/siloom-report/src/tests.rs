@@ -81,6 +81,7 @@ fn timing_report_handles_mixed_io_reg_launch_and_unconstrained_endpoints() {
         name: "clk".to_owned(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(clk_net)],
+        range: Default::default(),
     });
     let clk_iob = nl.add_cell("u_clk_iob", "IOB");
     nl.connect(clk_iob, "O", PortDir::Output, clk_net).unwrap();
@@ -159,6 +160,7 @@ fn timing_report_fallback_without_reg_to_reg_matches_wns() {
         name: "clk".to_owned(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(clk_net)],
+        range: Default::default(),
     });
     let clk_iob = nl.add_cell("u_clk_iob", "IOB");
     nl.connect(clk_iob, "O", PortDir::Output, clk_net).unwrap();
@@ -640,6 +642,7 @@ fn html_report_is_self_contained_xss_safe_and_uses_strict_csp_hashes() {
         name: "clk".to_owned(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(clk_net)],
+        range: Default::default(),
     });
 
     let clk_iob = nl.add_cell("u_clk", "IOB");

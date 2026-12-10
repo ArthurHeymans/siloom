@@ -138,11 +138,14 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
                             );
                         }
                     }
-                    let pkg_cd = arch.cell_delay(kind, pname, "PACKAGE_PIN");
-                    mix_u64(
-                        &mut h,
-                        (u64::from(pkg_cd.min.0 as u32) << 32) | u64::from(pkg_cd.max.0 as u32),
-                    );
+                    if let Some(pad) = arch.io_pad_port(kind) {
+                        mix_bytes(&mut h, pad.as_bytes());
+                        let pkg_cd = arch.cell_delay(kind, pname, pad);
+                        mix_u64(
+                            &mut h,
+                            (u64::from(pkg_cd.min.0 as u32) << 32) | u64::from(pkg_cd.max.0 as u32),
+                        );
+                    }
                 }
             }
         }
@@ -178,6 +181,9 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
         mix_u64(&mut h, 0xff);
         mix_u64(&mut h, tp.dir as u64);
         mix_u64(&mut h, tp.bits.len() as u64);
+        // `get_ports` names bits by the HDL range.
+        mix_u64(&mut h, tp.range.offset as u64);
+        mix_u64(&mut h, u64::from(tp.range.upto));
         for &sig in &tp.bits {
             match sig {
                 Signal::Net(n) => mix_u64(&mut h, (u64::from(n.0) << 1) | 1),
@@ -418,25 +424,6 @@ impl StaEngine {
         self.analyze_with_prep(arch, netlist, sdc, prep, max_paths, need_details)
     }
 
-    pub(crate) fn analyze_core(
-        &self,
-        arch: &dyn Arch,
-        netlist: &Netlist,
-        sdc: &SdcConstraints,
-        max_paths: usize,
-        need_details: bool,
-    ) -> Result<(TimingReport, TimingDetails), StaError> {
-        if let Some(prep) = self
-            .cached_prep
-            .as_ref()
-            .filter(|p| p.matches(arch, netlist, sdc))
-        {
-            return self.analyze_with_prep(arch, netlist, sdc, prep, max_paths, need_details);
-        }
-        let prep = PreparedSta::build(arch, netlist, sdc)?;
-        self.analyze_with_prep(arch, netlist, sdc, &prep, max_paths, need_details)
-    }
-
     fn analyze_with_prep(
         &self,
         arch: &dyn Arch,
@@ -503,8 +490,16 @@ impl StaEngine {
             unmatched_clocks: prep.unmatched_clocks.clone(),
             derived_clocks: prep.derived_clocks.clone(),
             driver_arrival_max: self.driver_arrival_max.clone(),
-            sink_arrival_max: self.sink_arrival_max.clone(),
-            sink_arrival_min: self.sink_arrival_min.clone(),
+            sink_arrival_max: self
+                .sink_arrival_max_sym
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            sink_arrival_min: self
+                .sink_arrival_min_sym
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
             sink_slack_ps: bwd.sink_slack_ps,
             sink_criticality: bwd.sink_criticality,
             net_criticality: bwd.net_criticality,
@@ -626,12 +621,8 @@ impl StaEngine {
                                 clock: Some(idelay.clock_info.name.clone()),
                                 from_matches,
                             });
-                            let max_v = idelay
-                                .has_max
-                                .then_some(i64::from(idelay.delay.max.0) + i64::from(cd.max.0));
-                            let min_v = idelay
-                                .has_min
-                                .then_some(i64::from(idelay.delay.min.0) + i64::from(cd.min.0));
+                            let max_v = idelay.max.map(|d| i64::from(d.0) + i64::from(cd.max.0));
+                            let min_v = idelay.min.map(|d| i64::from(d.0) + i64::from(cd.min.0));
                             seed_net(
                                 &mut net_arrivals,
                                 core_net,
@@ -674,12 +665,8 @@ impl StaEngine {
                     clock: Some(idelay.clock_info.name.clone()),
                     from_matches,
                 });
-                let max_v = idelay
-                    .has_max
-                    .then_some(i64::from(idelay.delay.max.0) + i64::from(cd.max.0));
-                let min_v = idelay
-                    .has_min
-                    .then_some(i64::from(idelay.delay.min.0) + i64::from(cd.min.0));
+                let max_v = idelay.max.map(|d| i64::from(d.0) + i64::from(cd.max.0));
+                let min_v = idelay.min.map(|d| i64::from(d.0) + i64::from(cd.min.0));
                 seed_net(
                     &mut net_arrivals,
                     pad_net,
@@ -713,8 +700,8 @@ impl StaEngine {
                     clock: Some(idelay.clock_info.name.clone()),
                     from_matches,
                 });
-                let max_v = idelay.has_max.then_some(i64::from(idelay.delay.max.0));
-                let min_v = idelay.has_min.then_some(i64::from(idelay.delay.min.0));
+                let max_v = idelay.max.map(|d| i64::from(d.0));
+                let min_v = idelay.min.map(|d| i64::from(d.0));
                 seed_net(
                     &mut net_arrivals,
                     pad_net,
@@ -1016,7 +1003,7 @@ impl StaEngine {
         let mut has_reg_paths = false;
         let mut has_constrained_setup_paths = false;
         for cap in &prep.captures {
-            let check_max = cap.output_delay.is_none_or(|(_, _, hmax, _)| hmax);
+            let check_max = cap.output_delay.is_none_or(|(omax, _)| omax.is_some());
             for &(cid, ref arr) in &fwd.net_arrivals[cap.net.0 as usize] {
                 if eval_exceptions(cid, cap).is_none() {
                     continue;
@@ -1087,20 +1074,15 @@ impl StaEngine {
                 let launch_clk_info = ck.clock.as_ref().and_then(|ln| prep.clock_infos.get(ln));
                 let is_constrained_launch =
                     ck.kind != LaunchKind::IoUnconstrained && launch_clk_info.is_some();
-                let (setup_off, hold_off, check_max, check_min) = match cap.output_delay {
-                    Some((omax, omin, hmax, hmin)) => (omax, omin, hmax, hmin),
-                    None => (
-                        cap.setup_time_ps,
-                        i64::from(DEFAULT_HOLD_TIME_PS),
-                        true,
-                        true,
-                    ),
-                };
+                let (setup_off, hold_off) = cap.output_delay.unwrap_or((
+                    Some(cap.setup_time_ps),
+                    Some(i64::from(DEFAULT_HOLD_TIME_PS)),
+                ));
                 let io_cd_max = i64::from(cap.io_cell_delay.max.0);
                 let io_cd_min = i64::from(cap.io_cell_delay.min.0);
 
                 if let Some(drv_max) = arr.max
-                    && check_max
+                    && let Some(setup_off) = setup_off
                 {
                     let pin_max = drv_max.saturating_add(i64::from(route_d.max.0));
                     let arr_max = pin_max.saturating_add(io_cd_max);
@@ -1235,7 +1217,7 @@ impl StaEngine {
                 // Hold check: only on constrained clocked launch -> clocked capture.
                 if let (Some(drv_min), Some(l_info), Some(c_info)) =
                     (arr.min, launch_clk_info, &cap.capture_clock)
-                    && check_min
+                    && let Some(hold_off) = hold_off
                     && is_constrained_launch
                 {
                     let pin_min = drv_min.saturating_add(i64::from(route_d.min.0));
@@ -1718,10 +1700,11 @@ fn collect_capture_endpoints(
                     let key = (cell.id, pname.to_owned());
                     let io_od = if is_io {
                         pad_output_delay.clone().or_else(|| {
+                            let pad = arch.io_pad_port(kind)?;
                             output_delay_by_net
                                 .get(&nid)
                                 .copied()
-                                .map(|od| (od, "PACKAGE_PIN".to_owned()))
+                                .map(|od| (od, pad.to_owned()))
                         })
                     } else {
                         None
@@ -1740,10 +1723,8 @@ fn collect_capture_endpoints(
                             capture_clock: Some(od.clock_info.clone()),
                             is_io: true,
                             output_delay: Some((
-                                i64::from(od.delay.max.0),
-                                i64::from(od.delay.min.0),
-                                od.has_max,
-                                od.has_min,
+                                od.max.map(|d| i64::from(d.0)),
+                                od.min.map(|d| i64::from(d.0)),
                             )),
                             io_cell_delay,
                             setup_time_ps: 0,
@@ -1790,10 +1771,8 @@ fn collect_capture_endpoints(
                 capture_clock: Some(od.clock_info.clone()),
                 is_io: true,
                 output_delay: Some((
-                    i64::from(od.delay.max.0),
-                    i64::from(od.delay.min.0),
-                    od.has_max,
-                    od.has_min,
+                    od.max.map(|d| i64::from(d.0)),
+                    od.min.map(|d| i64::from(d.0)),
                 )),
                 io_cell_delay: DelayPair::default(),
                 setup_time_ps: 0,

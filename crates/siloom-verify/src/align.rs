@@ -1,24 +1,28 @@
 //! Port and sequential-register boundary alignment between a canonical
 //! reference netlist and a canonical decoded candidate netlist.
 
-use crate::canon::{CANON_DFF_KIND, VerifyError};
+use crate::canon::{CANON_BOX_KIND, CANON_DFF_KIND, VerifyError};
+use crate::signature::align_by_function;
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Physical logic-cell coordinate `(x, y, z)` on iCE40.
 pub type TileSite = (u16, u16, u8);
 
-/// Untrusted register-correspondence witness mapping reference flip-flop
-/// hierarchical names to decoded physical sites `(x, y, z)`.
+/// Untrusted register-correspondence witness mapping reference flip-flop and
+/// block RAM hierarchical names to decoded physical sites.
 ///
 /// The verifier treats this purely as a naming hint: after renaming decoded
-/// flops according to the bijection, every combinational cone (`D`, `CLK`,
-/// `ARST`, `ARVAL`, `INITVAL`, and all primary outputs) is formally proved
-/// equivalent. A wrong map can never cause a false `Verified` result.
+/// flops and RAM boxes according to the bijection, every combinational cone
+/// (`D`, `CLK`, `ARST`, `ARVAL`, `INITVAL`, every box input, and all primary
+/// outputs) is formally proved equivalent and box parameters must match. A
+/// wrong map can never cause a false `Verified` result.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BoundaryMap {
     /// Reference flip-flop `hier_name` -> decoded physical site `(x, y, z)`.
     pub ref_flop_to_site: BTreeMap<String, TileSite>,
+    /// Reference block RAM `hier_name` -> decoded RAMB tile `(x, y)`.
+    pub ref_ram_to_site: BTreeMap<String, (u16, u16)>,
 }
 
 impl BoundaryMap {
@@ -29,11 +33,25 @@ impl BoundaryMap {
     pub fn insert(&mut self, ref_flop: impl Into<String>, site: TileSite) {
         self.ref_flop_to_site.insert(ref_flop.into(), site);
     }
+
+    pub fn insert_ram(&mut self, ref_ram: impl Into<String>, ramb_tile: (u16, u16)) {
+        self.ref_ram_to_site.insert(ref_ram.into(), ramb_tile);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ref_flop_to_site.is_empty() && self.ref_ram_to_site.is_empty()
+    }
 }
 
 /// Format the canonical physical flop name produced by the iCE40 `.asc` decoder.
 pub fn site_flop_name(x: u16, y: u16, z: u8) -> String {
     format!("LC_X{x}_Y{y}_Z{z}")
+}
+
+/// Format the canonical block RAM box name produced by the iCE40 `.asc`
+/// decoder for the RAM whose RAMB tile is `(x, y)`.
+pub fn site_ram_name(x: u16, y: u16) -> String {
+    format!("RAM_X{x}_Y{y}")
 }
 
 /// Validate that primary I/O top ports match exactly in name, direction, and
@@ -42,7 +60,7 @@ pub fn site_flop_name(x: u16, y: u16, z: u8) -> String {
 ///
 /// Alignment strategy for flip-flops:
 /// 1. If `reference` and `candidate` have zero flops, nothing to align.
-/// 2. If `boundary_map` is provided, apply its strict bijection
+/// 2. If `boundary_map` names any flop, apply its strict bijection
 ///    `ref_flop -> site_flop_name(x, y, z)`.
 /// 3. Else if the exact set of flop `hier_name`s already matches (as in Gowin
 ///    PNR JSON), keep them as-is.
@@ -50,13 +68,25 @@ pub fn site_flop_name(x: u16, y: u16, z: u8) -> String {
 ///    in both netlists directly drives a unique primary output port bit (for
 ///    example `cnt[0]..cnt[3]` in a counter), infer the unique bijection from
 ///    matching `(port_name, bit_idx)`.
-/// 5. Otherwise fail closed with [`VerifyError::Alignment`].
+/// 5. Otherwise pair flops and boxes by function (`signature.rs`), or fail
+///    closed with [`VerifyError::Alignment`] if that is ambiguous.
+///
+/// With a `boundary_map`, block RAM boxes are renamed through
+/// `ref_ram_to_site`; boxes it does not name keep their names, and the oracle
+/// fails closed unless both sides then have the same box names. Without one,
+/// box names that differ are paired by function, along with the flops.
 pub fn align_boundaries(
     reference: &Netlist,
     candidate: &mut Netlist,
     boundary_map: Option<&BoundaryMap>,
 ) -> Result<(), VerifyError> {
     check_top_ports(reference, candidate)?;
+    if let Some(map) = boundary_map {
+        align_rams(reference, candidate, map)?;
+    } else if cell_names(reference, CANON_BOX_KIND) != cell_names(candidate, CANON_BOX_KIND) {
+        align_by_function(reference, candidate)?;
+    }
+    check_box_params(reference, candidate)?;
 
     let ref_flops = collect_flops(reference)?;
     let cand_flops = collect_flops(candidate)?;
@@ -72,7 +102,7 @@ pub fn align_boundaries(
         return Ok(());
     }
 
-    if let Some(map) = boundary_map {
+    if let Some(map) = boundary_map.filter(|m| !m.ref_flop_to_site.is_empty()) {
         return apply_boundary_map(&ref_flops, &cand_flops, candidate, map);
     }
 
@@ -103,10 +133,15 @@ pub fn align_boundaries(
         return Ok(());
     }
 
-    Err(VerifyError::Alignment(format!(
-        "cannot unambiguously align {} flip-flop(s) between reference and candidate; supply a BoundaryMap",
-        ref_flops.len()
-    )))
+    align_by_function(reference, candidate)
+}
+
+fn cell_names<'a>(nl: &'a Netlist, kind: &str) -> BTreeSet<&'a str> {
+    nl.cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == kind)
+        .map(|c| c.hier_name.as_str())
+        .collect()
 }
 
 fn check_top_ports(reference: &Netlist, candidate: &Netlist) -> Result<(), VerifyError> {
@@ -265,6 +300,79 @@ fn direct_po_flop_map(
         }
     }
     po_to_flop
+}
+
+/// Report the first configuration difference between same-named boxes (the
+/// oracle also rejects it, without saying which parameter differs).
+fn check_box_params(reference: &Netlist, candidate: &Netlist) -> Result<(), VerifyError> {
+    let boxes = |nl: &Netlist| -> BTreeMap<String, BTreeMap<String, String>> {
+        nl.cells
+            .iter()
+            .filter(|c| nl.interner.resolve(c.kind) == CANON_BOX_KIND)
+            .map(|c| (c.hier_name.clone(), c.params.clone()))
+            .collect()
+    };
+    let cand_boxes = boxes(candidate);
+    for (name, ref_params) in boxes(reference) {
+        let Some(cand_params) = cand_boxes.get(&name) else {
+            continue;
+        };
+        let keys: BTreeSet<&String> = ref_params.keys().chain(cand_params.keys()).collect();
+        if let Some(key) = keys
+            .into_iter()
+            .find(|&k| ref_params.get(k) != cand_params.get(k))
+        {
+            return Err(VerifyError::Alignment(format!(
+                "block `{name}` parameter `{key}` differs: reference={:?}, candidate={:?}",
+                ref_params.get(key),
+                cand_params.get(key)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rename decoded RAM boxes to the reference names `map` gives them.
+fn align_rams(
+    reference: &Netlist,
+    candidate: &mut Netlist,
+    map: &BoundaryMap,
+) -> Result<(), VerifyError> {
+    let boxes = |nl: &Netlist| -> BTreeSet<String> {
+        nl.cells
+            .iter()
+            .filter(|c| nl.interner.resolve(c.kind) == CANON_BOX_KIND)
+            .map(|c| c.hier_name.clone())
+            .collect()
+    };
+    let (ref_boxes, cand_boxes) = (boxes(reference), boxes(candidate));
+    let mut rename: BTreeMap<String, String> = BTreeMap::new();
+    for (ref_name, &(x, y)) in &map.ref_ram_to_site {
+        let site_name = site_ram_name(x, y);
+        if !ref_boxes.contains(ref_name) {
+            return Err(VerifyError::Alignment(format!(
+                "BoundaryMap names `{ref_name}`, which is not a reference block RAM"
+            )));
+        }
+        if !cand_boxes.contains(&site_name) {
+            return Err(VerifyError::Alignment(format!(
+                "BoundaryMap maps `{ref_name}` to `{site_name}`, which is not a decoded block RAM"
+            )));
+        }
+        if rename.insert(site_name.clone(), ref_name.clone()).is_some() {
+            return Err(VerifyError::Alignment(format!(
+                "BoundaryMap maps multiple reference block RAMs to `{site_name}`"
+            )));
+        }
+    }
+    for cell in &mut candidate.cells {
+        if candidate.interner.resolve(cell.kind) == CANON_BOX_KIND
+            && let Some(new_name) = rename.get(&cell.hier_name)
+        {
+            cell.hier_name = new_name.clone();
+        }
+    }
+    Ok(())
 }
 
 fn rename_flops(candidate: &mut Netlist, rename: &BTreeMap<String, String>) {

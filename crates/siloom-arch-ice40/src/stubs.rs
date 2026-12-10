@@ -528,17 +528,3 @@ endmodule
         ),
     ]
 }
-
-/// Alias for [`ice40_primitive_stub_list`].
-pub fn ice40_black_box_stubs() -> &'static [(&'static str, &'static str)] {
-    ice40_primitive_stub_list()
-}
-
-/// Module names in [`ice40_primitive_stub_list`] that should be preserved as
-/// black-box cells during `svlang` netlist lowering.
-pub fn ice40_blackbox_module_names() -> Vec<String> {
-    ice40_primitive_stub_list()
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
-        .collect()
-}

@@ -21,7 +21,7 @@ openFPGALoader -b tangnano9k tangnano9k_selftest.fs
 ## Verify (Pure-Rust Host Runner)
 
 ```bash
-# Protocol dry-run (CI / no hardware attached; sets hardware_verified: false)
+# Protocol dry-run (CI / no hardware attached; reports hardware_oracle: not_verified)
 cargo xtask hw-selftest --dry-run
 
 # Live Tang Nano 9K verification over USB-UART
