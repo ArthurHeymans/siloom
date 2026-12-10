@@ -1,7 +1,7 @@
 //! Siloom design analysis and self-contained HTML reports.
 //!
-//! Provides structured design summary, timing, and congestion APIs, plus
-//! offline single-file HTML/SVG visualization.
+//! Validates a placed-and-routed [`Design`] and renders it as one offline
+//! HTML/SVG file with [`render_html_report`].
 
 mod analysis;
 mod design;
