@@ -1,6 +1,6 @@
 //! Gowin DDR3 PHY (`DLL`, `DQS`, `OSER8*`, `IDES8*`), `rPLL`/`OSC*`, differential IO, and `INS_LOC` packing.
 
-use super::{ConstNets, detach_port_from_routing, strip_port_brackets};
+use super::{ConstNets, iob_net_class, rewire_port, strip_port_brackets};
 use crate::arch::{GowinArch, is_gowin_dff, is_gowin_lut};
 use crate::device::GowinDb;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -9,7 +9,8 @@ use siloom_pack::PackError;
 use siloom_physdb::{Arch, BelId};
 use std::collections::BTreeMap;
 
-/// and detach unused constant `CLKFB` when `CLKFB_SEL` is `"internal"`.
+/// Pack a PLL cell: strip bus brackets and disconnect an unused constant `CLKFB`
+/// when `CLKFB_SEL` is `"internal"`.
 pub(super) fn pack_pll_cell(
     nl: &mut Netlist,
     consts: &ConstNets,
@@ -24,9 +25,22 @@ pub(super) fn pack_pll_cell(
         && let Some(fb_net) = nl.port_net(cell, "CLKFB")
         && (consts.is_gnd(Some(fb_net)) || consts.is_vcc(Some(fb_net)))
     {
-        detach_port_from_routing(nl, cell, "CLKFB");
+        nl.disconnect_port(cell, "CLKFB");
     }
     Ok(())
+}
+
+/// Disconnect an IO buffer port that IOLOGIC drives or reads over a dedicated
+/// path, keeping the `NET_<port>` class `gowin_pack` reads (nextpnr runs
+/// `make_iob_nets` before `disconnectPort`).
+fn disconnect_iob_port(nl: &mut Netlist, iob: CellId, port: &str) {
+    if let Some(sig) = nl.port_signal(iob, port) {
+        let class = iob_net_class(nl, sig);
+        nl.cells[iob]
+            .params
+            .insert(format!("NET_{port}"), class.into());
+        nl.disconnect_port(iob, port);
+    }
 }
 
 fn lut_pin_index(kind: &str, port: &str) -> Option<usize> {
@@ -445,28 +459,20 @@ pub(super) fn pack_dqs_cell_place_and_validate(
         nl.connect(lut, "I0", PortDir::Input, gnd_net)?;
         nl.connect(lut, "F", PortDir::Output, lut_out)?;
         for pname in &gnd_ctrl_ports {
-            detach_port_from_routing(nl, cell, pname);
-            for p in &mut nl.cells[cell].ports {
-                if nl.interner.resolve(p.port) == pname {
-                    p.signal = Signal::Net(lut_out);
-                    nl.nets[lut_out]
-                        .users
-                        .push(siloom_ir::PinRef { cell, port: p.port });
-                }
-            }
+            rewire_port(nl, cell, pname, PortDir::Input, lut_out)?;
         }
     }
     Ok((group_id, dqs_fclk))
 }
 
-/// Phase 2 of Gowin `DQS` packing: detach validated dedicated non-fabric DQS pins.
-pub(super) fn detach_dqs_dedicated_ports(nl: &mut Netlist, cell: CellId) {
+/// Phase 2 of Gowin `DQS` packing: disconnect validated dedicated non-fabric DQS pins.
+pub(super) fn disconnect_dqs_dedicated_ports(nl: &mut Netlist, cell: CellId) {
     for p in [
         "DQSIN", "FCLK", "DQSR90", "DQSW0", "DQSW270", "DLLSTEP0", "DLLSTEP1", "DLLSTEP2",
         "DLLSTEP3", "DLLSTEP4", "DLLSTEP5", "DLLSTEP6", "DLLSTEP7", "WPOINT0", "WPOINT1",
         "WPOINT2", "RPOINT0", "RPOINT1", "RPOINT2",
     ] {
-        detach_port_from_routing(nl, cell, p);
+        nl.disconnect_port(cell, p);
     }
 }
 
@@ -840,9 +846,13 @@ pub(super) fn pack_iologic_cell(
     }
 
     // 4. Validate Q1 -> IOB.OEN polarity/fanout and detach ONLY validated dedicated edges.
+    // nextpnr has no OSER8_MEM. Its Q1 stays connected when it drives the IOB's OEN,
+    // as the driver of a net left without sinks: `gowin_pack`'s `get_OSER8_MEM_fuses`
+    // sets `TRI_MUX=TMDDR` only when `connections["Q1"]` is non-empty. Plain OSER8
+    // disconnects Q1 like nextpnr.
     if is_out {
-        detach_port_from_routing(nl, cell, "Q0");
-        detach_port_from_routing(nl, iob_cid, "I");
+        nl.disconnect_port(cell, "Q0");
+        disconnect_iob_port(nl, iob_cid, "I");
 
         let q1_net = nl.port_net(cell, "Q1");
         let iob_oen_net = nl.port_net(iob_cid, "OEN");
@@ -861,8 +871,10 @@ pub(super) fn pack_iologic_cell(
             let u = &users[0];
             let up = nl.interner.resolve(u.port).to_owned();
             if u.cell == iob_cid && up == "OEN" {
-                detach_port_from_routing(nl, cell, "Q1");
-                detach_port_from_routing(nl, iob_cid, "OEN");
+                if !is_mem {
+                    nl.disconnect_port(cell, "Q1");
+                }
+                disconnect_iob_port(nl, iob_cid, "OEN");
             } else {
                 // Only allow an exact identity buffer LUT (`F == <pin>`), rejecting inverters
                 // or non-identity logic so polarity inversions are never silently discarded.
@@ -887,10 +899,12 @@ pub(super) fn pack_iologic_cell(
                             nl.cells[u.cell].hier_name
                         )));
                     }
-                    detach_port_from_routing(nl, cell, "Q1");
-                    detach_port_from_routing(nl, u.cell, &up);
-                    detach_port_from_routing(nl, u.cell, "F");
-                    detach_port_from_routing(nl, iob_cid, "OEN");
+                    if !is_mem {
+                        nl.disconnect_port(cell, "Q1");
+                    }
+                    nl.disconnect_port(u.cell, &up);
+                    nl.disconnect_port(u.cell, "F");
+                    disconnect_iob_port(nl, iob_cid, "OEN");
                     absorbed_luts.insert(u.cell);
                 } else {
                     return Err(PackError::Failed(format!(
@@ -900,7 +914,7 @@ pub(super) fn pack_iologic_cell(
             }
         } else {
             if q1_net.is_some() {
-                detach_port_from_routing(nl, cell, "Q1");
+                nl.disconnect_port(cell, "Q1");
             }
             // Never silently detach an independent fabric OEN when Q1 is not driving it.
             let iob_kind = nl.cell_kind(iob_cid);
@@ -912,15 +926,15 @@ pub(super) fn pack_iologic_cell(
             }
         }
         if is_mem {
-            detach_port_from_routing(nl, cell, "TCLK");
+            nl.disconnect_port(cell, "TCLK");
         }
     } else {
-        detach_port_from_routing(nl, cell, "D");
+        nl.disconnect_port(cell, "D");
         if is_mem {
             for p in [
                 "ICLK", "WADDR0", "WADDR1", "WADDR2", "RADDR0", "RADDR1", "RADDR2",
             ] {
-                detach_port_from_routing(nl, cell, p);
+                nl.disconnect_port(cell, p);
             }
         }
         // 5. Remap IDES8 / IDES8_MEM logical Q0..Q7 -> physical Q2..Q9 (Q8..Q15 on GW5A),

@@ -1063,6 +1063,16 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let pnr_json = GowinEmitter { device: &device }
         .emit_config(&device, &out.legal)
         .expect("emit ddr3_phy_smoke PNR JSON");
+    // gowin_pack sets TRI_MUX=TMDDR only when an OSER8_MEM keeps its Q1 connection;
+    // without it the DQ/DQS pads never tristate and gowin_pack still succeeds.
+    let pnr: serde_json::Value = serde_json::from_str(&pnr_json).expect("parse PNR JSON");
+    for oser in ["ddr3_phy_smoke.u_oser_dq", "ddr3_phy_smoke.u_oser_dqs"] {
+        let q1 = &pnr["modules"]["ddr3_phy_smoke"]["cells"][oser]["connections"]["Q1"];
+        assert!(
+            q1.as_array().is_some_and(|b| !b.is_empty()),
+            "{oser} lost its Q1 connection: {q1}"
+        );
+    }
 
     if tool_in_path("gowin_pack") {
         let pnr_path = tmp_dir.join("ddr3_pnr.json");
