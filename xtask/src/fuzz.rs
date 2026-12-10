@@ -41,11 +41,23 @@ const TARGETS: &[&str] = &[
     "fuzz_ice40_chipdb",
 ];
 
-/// IceStorm chipdbs excerpted into `fuzz_ice40_chipdb` seeds.
-const ICE40_CHIPDBS: &[&str] = &["384", "1k", "5k", "8k"];
+/// IceStorm chipdbs excerpted into `fuzz_ice40_chipdb` seeds, each with the
+/// variable that overrides that one device's path (the 5k and 8k names match
+/// the real-device tests).
+const ICE40_CHIPDBS: &[(&str, &str)] = &[
+    ("384", "SILOOM_ICE40_CHIPDB_384"),
+    ("1k", "SILOOM_ICE40_CHIPDB_1K"),
+    ("5k", "SILOOM_ICE40_CHIPDB"),
+    ("8k", "SILOOM_ICE40_CHIPDB_8K"),
+];
 /// Apycula families excerpted into `fuzz_apycula` seeds (GW5A exercises the
-/// family-specific import paths).
-const APYCULA_FAMILIES: &[&str] = &["GW1NZ-1", "GW1N-9C", "GW2A-18C", "GW5A-25A"];
+/// family-specific import paths), each with its per-device override variable.
+const APYCULA_FAMILIES: &[(&str, &str)] = &[
+    ("GW1NZ-1", "SILOOM_GOWIN_DB_1NZ1"),
+    ("GW1N-9C", "SILOOM_GOWIN_DB"),
+    ("GW2A-18C", "SILOOM_GOWIN_DB_2A18C"),
+    ("GW5A-25A", "SILOOM_GOWIN_DB_5A25A"),
+];
 
 /// Chipdb excerpt: the first `EXCERPT_BLOCKS` sections of each `.kind`, each
 /// cut to `EXCERPT_LINES` lines.
@@ -269,8 +281,8 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res<()> {
 }
 
 fn ice40_seeds(seeds: &mut Seeds) -> Res<()> {
-    for &code in ICE40_CHIPDBS {
-        let Some(path) = find_ice40_chipdb(code, "SILOOM_ICE40_CHIPDB") else {
+    for &(code, env_var) in ICE40_CHIPDBS {
+        let Some(path) = find_ice40_chipdb(code, env_var) else {
             missing(&format!("iCE40 chipdb-{code}.txt"))?;
             continue;
         };
@@ -322,8 +334,8 @@ fn chipdb_excerpt(chipdb: &str) -> String {
 }
 
 fn gowin_seeds(seeds: &mut Seeds) -> Res<()> {
-    for &family in APYCULA_FAMILIES {
-        let Some(path) = find_apycula_db(family, "SILOOM_GOWIN_DB") else {
+    for &(family, env_var) in APYCULA_FAMILIES {
+        let Some(path) = find_apycula_db(family, env_var) else {
             missing(&format!("Apycula {family}.msgpack.xz"))?;
             continue;
         };
