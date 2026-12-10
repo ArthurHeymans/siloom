@@ -400,22 +400,24 @@ fn checked_in_ice40_smoke_asc_fixtures_parse_and_decode_lc_bits() {
     let t11 = siloom_asc.tiles.get(&(1, 1)).expect("logic_tile 1 1");
     assert_eq!((t11.rows(), t11.cols()), (16, 54));
 
-    if let Ok(chipdb_path) = std::env::var("SILOOM_ICE40_CHIPDB") {
-        let chipdb_txt = std::fs::read_to_string(&chipdb_path).expect("read SILOOM_ICE40_CHIPDB");
-        let db = Ice40BitDb::parse(&chipdb_txt).expect("parse chipdb-5k.txt");
-        let v_siloom = verify_ice40_asc(&ref_nl, &siloom_asc_txt, &db, &pcf_txt, "sg48", None);
-        assert!(
-            v_siloom.is_fully_verified(),
-            "inv_and_siloom.asc failed: {:?}",
-            v_siloom.outcome
-        );
-        let v_golden = verify_ice40_asc(&ref_nl, &golden_asc_txt, &db, &pcf_txt, "sg48", None);
-        assert!(
-            v_golden.is_fully_verified(),
-            "inv_and_golden.asc failed: {:?}",
-            v_golden.outcome
-        );
-    }
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let chipdb_txt = std::fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let db = Ice40BitDb::parse(&chipdb_txt).expect("parse chipdb-5k.txt");
+    let v_siloom = verify_ice40_asc(&ref_nl, &siloom_asc_txt, &db, &pcf_txt, "sg48", None);
+    assert!(
+        v_siloom.is_fully_verified(),
+        "inv_and_siloom.asc failed: {:?}",
+        v_siloom.outcome
+    );
+    let v_golden = verify_ice40_asc(&ref_nl, &golden_asc_txt, &db, &pcf_txt, "sg48", None);
+    assert!(
+        v_golden.is_fully_verified(),
+        "inv_and_golden.asc failed: {:?}",
+        v_golden.outcome
+    );
 }
 
 /// PnR accepts `set_io "a" 6`, so `--verify` must accept the same PCF.
