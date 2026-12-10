@@ -5,7 +5,7 @@ use siloom_arch_gowin::{
     GowinDb, gowin_explicit_io_pad_ports, gowin_primitive_stub_list, gowin_tech_library,
 };
 use siloom_arch_ice40::{ice40_primitive_stub_list, ice40_tech_library};
-use siloom_frontend::{FrontendOptions, TargetCapabilities};
+use siloom_frontend::{Budget, FrontendOptions, TargetCapabilities};
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, PlacedRouted};
 use siloom_synth::generic::GenericDff;
@@ -26,7 +26,7 @@ pub fn ice40_frontend_options() -> FrontendOptions {
         lib: ice40_tech_library(),
         single_unit: true,
         target: TargetCapabilities {
-            alu_carry_chains: true,
+            alu_carry_chains: Some(5),
             ..TargetCapabilities::default()
         },
         black_box_stubs: owned_stubs(ice40_primitive_stub_list()),
@@ -40,11 +40,13 @@ pub fn ice40_frontend_options() -> FrontendOptions {
 /// With `device`, DSP and `RAM16SDP4` inference is limited to the hard blocks
 /// that device has; with `None`, it is unlimited.
 pub fn gowin_frontend_options(device: Option<&dyn DeviceView>) -> FrontendOptions {
-    let bel_count = |kind: &str| {
-        device.map_or(usize::MAX, |view| {
-            (0..view.num_bels())
-                .filter(|&i| view.bel_kind(BelId(i as u32)) == Some(kind))
-                .count()
+    let bel_budget = |kind: &str| {
+        device.map_or(Budget::Unlimited, |view| {
+            Budget::at_most(
+                (0..view.num_bels())
+                    .filter(|&i| view.bel_kind(BelId(i as u32)) == Some(kind))
+                    .count(),
+            )
         })
     };
     FrontendOptions {
@@ -54,10 +56,10 @@ pub fn gowin_frontend_options(device: Option<&dyn DeviceView>) -> FrontendOption
         iobuf_kind: Some("IOBUF".into()),
         blast_memories_up_to: 256,
         target: TargetCapabilities {
-            alu_min_width: 7,
-            max_dsp_mult9x9: bel_count("MULT9X9"),
-            max_dsp_mult18x18: bel_count("MULT18X18"),
-            infer_ram16: bel_count("RAM16SDP4") > 0,
+            alu_carry_chains: Some(7),
+            // A Gowin DSP macro's MULT18X18 slot doubles as two MULT9X9 slots.
+            dsp_macros: bel_budget("MULT18X18"),
+            infer_ram16: bel_budget("RAM16SDP4") != Budget::Off,
             ..TargetCapabilities::all()
         },
         black_box_stubs: owned_stubs(gowin_primitive_stub_list()),

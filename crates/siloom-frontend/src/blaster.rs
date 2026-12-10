@@ -1,6 +1,6 @@
 //! Word-level expression bit-blaster and mux-tree CE flattener.
 
-use crate::FrontendError;
+use crate::{Budget, FrontendError};
 use rustc_hash::FxHashMap;
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_synth::TechLibrary;
@@ -368,11 +368,12 @@ pub(crate) struct Blaster<'a> {
     pub(crate) nl: Netlist,
     lib: &'a TechLibrary,
     next_id: u32,
-    alu_carry_chains: bool,
-    alu_min_width: usize,
-    rem_mult9x9: usize,
-    rem_mult18x18: usize,
-    shared_dsp_macros: bool,
+    /// Minimum `+`/`-` operand width for `ALU` chains; `None` disables them.
+    alu_min_width: Option<usize>,
+    /// Unused DSP macros.
+    dsp_macros: Budget,
+    /// Whether one 9x9 half of an already used DSP macro is still free.
+    dsp_half_free: bool,
     onehot_cache: FxHashMap<ValueId, Vec<Signal>>,
     lut_memo: FxHashMap<(Vec<Signal>, u16), NetId>,
     alu_memo: FxHashMap<AluMemoKey, AluMemoVal>,
@@ -382,33 +383,36 @@ impl<'a> Blaster<'a> {
     pub(crate) fn new(
         top: &str,
         lib: &'a TechLibrary,
-        alu_carry_chains: bool,
-        alu_min_width: usize,
-        max_dsp_mult9x9: usize,
-        max_dsp_mult18x18: usize,
+        alu_min_width: Option<usize>,
+        dsp_macros: Budget,
     ) -> Result<Self, FrontendError> {
         if lib.luts.is_empty() || lib.flops.is_empty() {
             return Err(FrontendError::Unsupported(
                 "TechLibrary must define at least one LUT and one flip-flop".into(),
             ));
         }
-        // On GW1N/GW2A, each DSP macro holds either 1 MULT18X18 or 2 MULT9X9s.
-        let shared_dsp_macros = max_dsp_mult18x18 > 0
-            && max_dsp_mult18x18 < usize::MAX
-            && max_dsp_mult9x9 == max_dsp_mult18x18.saturating_mul(2);
         Ok(Self {
             nl: Netlist::new(top),
             lib,
             next_id: 0,
-            alu_carry_chains,
-            alu_min_width: if alu_min_width == 0 { 5 } else { alu_min_width },
-            rem_mult9x9: max_dsp_mult9x9,
-            rem_mult18x18: max_dsp_mult18x18,
-            shared_dsp_macros,
+            alu_min_width,
+            dsp_macros,
+            dsp_half_free: false,
             onehot_cache: FxHashMap::default(),
             lut_memo: FxHashMap::default(),
             alu_memo: FxHashMap::default(),
         })
+    }
+
+    /// Claim a 9x9 multiplier: the free half of a used DSP macro, else a new macro.
+    fn take_mult9x9(&mut self) -> bool {
+        if self.dsp_half_free {
+            self.dsp_half_free = false;
+            true
+        } else {
+            self.dsp_half_free = self.dsp_macros.take();
+            self.dsp_half_free
+        }
     }
 
     pub(crate) fn fresh_name(&mut self, prefix: &str) -> String {
@@ -713,8 +717,8 @@ impl<'a> Blaster<'a> {
     }
 
     pub(crate) fn supports_addsub(&self, width: usize) -> bool {
-        self.alu_carry_chains
-            && (self.alu_min_width..=48).contains(&width)
+        self.alu_min_width
+            .is_some_and(|min| (min..=48).contains(&width))
             && self.lib.luts.iter().any(|l| l.kind == "LUT4")
     }
 
@@ -807,7 +811,10 @@ impl<'a> Blaster<'a> {
     }
 
     pub(crate) fn use_alu_for(&self, a: &[Signal], b: &[Signal]) -> bool {
-        if !self.alu_carry_chains || a.len() < self.alu_min_width {
+        let Some(min) = self.alu_min_width else {
+            return false;
+        };
+        if a.len() < min {
             return false;
         }
         let non_const = a
@@ -815,7 +822,7 @@ impl<'a> Blaster<'a> {
             .zip(b.iter())
             .filter(|(ab, bb)| !matches!(ab, Signal::Const(_)) || !matches!(bb, Signal::Const(_)))
             .count();
-        non_const >= self.alu_min_width
+        non_const >= min
     }
 
     /// Carry-chain threshold for COUT-only magnitude comparators (`<`, `<=`).
@@ -824,7 +831,7 @@ impl<'a> Blaster<'a> {
     /// as balanced LUT trees.
     pub(crate) fn use_alu_for_cmp(&self, a: &[Signal], b: &[Signal]) -> bool {
         let hi = Self::active_hi(a, b);
-        if !self.alu_carry_chains || !(7..=48).contains(&hi) {
+        if self.alu_min_width.is_none() || !(7..=48).contains(&hi) {
             return false;
         }
         let non_const = a[..hi]
@@ -911,7 +918,8 @@ impl<'a> Blaster<'a> {
     /// If an operand vector is bitwise-inverted (`~x`) with at least `alu_min_width`
     /// inverted net bits (and remaining bits two-state constants), return `Some(x)`.
     fn try_peel_bitwise_not(&self, bits: &[Signal]) -> Option<Vec<Signal>> {
-        if !self.alu_carry_chains || bits.len() < self.alu_min_width {
+        let min = self.alu_min_width?;
+        if bits.len() < min {
             return None;
         }
         let mut orig = Vec::with_capacity(bits.len());
@@ -923,11 +931,7 @@ impl<'a> Blaster<'a> {
             }
             orig.push(u);
         }
-        if inv_nets >= self.alu_min_width {
-            Some(orig)
-        } else {
-            None
-        }
+        if inv_nets >= min { Some(orig) } else { None }
     }
 
     /// If `bits` is a two-state constant >= 1, return `bits - 1`.
@@ -1398,21 +1402,9 @@ impl<'a> Blaster<'a> {
                     && !is_const(raw_a)
                     && !is_const(raw_b)
                 {
-                    if aw <= 9 && bw <= 9 && self.rem_mult9x9 > 0 {
-                        if self.rem_mult9x9 != usize::MAX {
-                            self.rem_mult9x9 -= 1;
-                            if self.shared_dsp_macros && self.rem_mult9x9 % 2 == 1 {
-                                self.rem_mult18x18 = self.rem_mult18x18.saturating_sub(1);
-                            }
-                        }
+                    if aw <= 9 && bw <= 9 && self.take_mult9x9() {
                         Some((9usize, 18usize))
-                    } else if self.rem_mult18x18 > 0 {
-                        if self.rem_mult18x18 != usize::MAX {
-                            self.rem_mult18x18 -= 1;
-                            if self.shared_dsp_macros {
-                                self.rem_mult9x9 = self.rem_mult9x9.saturating_sub(2);
-                            }
-                        }
+                    } else if self.dsp_macros.take() {
                         Some((18usize, 36usize))
                     } else {
                         None

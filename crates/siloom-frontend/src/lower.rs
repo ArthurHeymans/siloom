@@ -55,9 +55,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
         &sv.top,
         &opts.lib,
         opts.target.alu_carry_chains,
-        opts.target.alu_min_width,
-        opts.target.max_dsp_mult9x9,
-        opts.target.max_dsp_mult18x18,
+        opts.target.dsp_macros,
     )?;
     let mut bsram_mem_read_nets: FxHashMap<ValueId, Vec<Signal>> = FxHashMap::default();
     for plan in &bsram_plans {

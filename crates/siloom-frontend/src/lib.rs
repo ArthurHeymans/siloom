@@ -27,6 +27,7 @@ mod trivia;
 pub(crate) use affine::{effective_shift_affine, try_fold_affine_cmp};
 use lower::lower_sv_netlist_with_elab;
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use siloom_ir::Netlist;
@@ -58,20 +59,18 @@ pub enum FrontendError {
 /// target packers lower to architecture-specific primitives.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TargetCapabilities {
-    /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry chains.
-    pub alu_carry_chains: bool,
-    /// Minimum operand width (bits) to use `ALU` carry chains for `+`/`-` when
-    /// `alu_carry_chains` is enabled (`0` uses the default threshold of `5`).
-    pub alu_min_width: usize,
+    /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry
+    /// chains. `Some(min_width)` uses them for `+`/`-` on operands at least
+    /// `min_width` bits wide; `None` keeps all arithmetic in LUTs.
+    pub alu_carry_chains: Option<usize>,
     /// Emit the full generic flip-flop set (negative edge, clock enable,
     /// synchronous and asynchronous reset/set; see [`siloom_synth::generic::GenericDff`]).
     pub extended_dffs: bool,
     /// Infer generic 18Kbit SDP block RAMs (`$siloom_sdp_ram`) before memory blasting.
     pub infer_block_ram: bool,
-    /// Maximum number of small (`<= 9x9`) hard multiplier macros (`$siloom_mul`) to infer (`0` disables).
-    pub max_dsp_mult9x9: usize,
-    /// Maximum number of wide (`<= 18x18`) hard multiplier macros (`$siloom_mul`) to infer (`0` disables).
-    pub max_dsp_mult18x18: usize,
+    /// DSP macros available for hard multipliers (`$siloom_mul`). Each macro
+    /// holds one `<= 18x18` or two `<= 9x9` multipliers.
+    pub dsp_macros: Budget,
     /// Infer generic 16-deep distributed RAMs (`$siloom_dist_ram`) for small (`4..=16`-deep) memories.
     pub infer_ram16: bool,
 }
@@ -80,13 +79,45 @@ impl TargetCapabilities {
     /// Enable all optional target-assisted lowering passes (carry ALU, extended DFFs, block RAM, DSP, RAM16).
     pub const fn all() -> Self {
         Self {
-            alu_carry_chains: true,
-            alu_min_width: 5,
+            alu_carry_chains: Some(5),
             extended_dffs: true,
             infer_block_ram: true,
-            max_dsp_mult9x9: usize::MAX,
-            max_dsp_mult18x18: usize::MAX,
+            dsp_macros: Budget::Unlimited,
             infer_ram16: true,
+        }
+    }
+}
+
+/// How many units of a hard resource lowering may use.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Budget {
+    /// None.
+    #[default]
+    Off,
+    /// At most this many.
+    AtMost(NonZeroUsize),
+    /// As many as the design needs.
+    Unlimited,
+}
+
+impl Budget {
+    /// `AtMost(n)`, or `Off` when `n` is 0.
+    pub const fn at_most(n: usize) -> Self {
+        match NonZeroUsize::new(n) {
+            Some(n) => Self::AtMost(n),
+            None => Self::Off,
+        }
+    }
+
+    /// Use one unit. Returns `false`, and changes nothing, when none is left.
+    pub(crate) fn take(&mut self) -> bool {
+        match *self {
+            Self::Off => false,
+            Self::AtMost(n) => {
+                *self = Self::at_most(n.get() - 1);
+                true
+            }
+            Self::Unlimited => true,
         }
     }
 }
