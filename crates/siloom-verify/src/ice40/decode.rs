@@ -16,7 +16,7 @@
 //!   enabled-but-undriven routes fail closed across all active components.
 
 use crate::align::site_flop_name;
-use crate::canon::{CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig};
+use crate::canon::{CanonDffSpec, CanonicalBuilder, Reset, SyncPriority, VerifyError, const_sig};
 use crate::ice40::asc::AscFile;
 use crate::ice40::chipdb::{CBit, Ice40BitDb, SwitchKind, TileKind};
 use crate::ice40::pcf::{Ice40Pcf, PortBitKey};
@@ -970,10 +970,7 @@ pub fn decode_asc(
                 clk,
                 neg_clk: lc.neg_clk,
                 ce,
-                sr,
-                sr_val: lc.set_noreset,
-                async_sr: lc.async_sr,
-                sync_priority: SyncPriority::CeGatesSr,
+                reset: Reset::new(sr, lc.set_noreset, lc.async_sr, SyncPriority::CeGatesSr),
                 init_val: false,
             })?;
         }

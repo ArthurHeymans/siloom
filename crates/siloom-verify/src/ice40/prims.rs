@@ -1,7 +1,7 @@
 //! Lowering of pre-PnR Lattice iCE40 reference netlists (`SB_LUT4`,
 //! `SB_CARRY`, `SB_DFF*`, `SB_GB`, `SB_IO`, `VCC`, `GND`) into canonical form.
 
-use crate::canon::{CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig};
+use crate::canon::{CanonDffSpec, CanonicalBuilder, Reset, SyncPriority, VerifyError, const_sig};
 use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 
@@ -395,10 +395,7 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     clk,
                     neg_clk: info.neg_clk,
                     ce,
-                    sr,
-                    sr_val: info.sr_val,
-                    async_sr: info.async_sr,
-                    sync_priority: SyncPriority::CeGatesSr,
+                    reset: Reset::new(sr, info.sr_val, info.async_sr, SyncPriority::CeGatesSr),
                     init_val: false,
                 })?;
             }
@@ -467,10 +464,7 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     clk,
                     neg_clk: info.neg_clk,
                     ce,
-                    sr,
-                    sr_val: info.sr_val,
-                    async_sr: info.async_sr,
-                    sync_priority: SyncPriority::CeGatesSr,
+                    reset: Reset::new(sr, info.sr_val, info.async_sr, SyncPriority::CeGatesSr),
                     init_val: false,
                 })?;
             }
