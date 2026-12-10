@@ -210,6 +210,25 @@ pub(crate) const WIDE_LUT_BELS: [WideLutBel; 8] = [
     wl("MUX2_LUT8", "MUX7", 29, "OF30", "OF3", "OF7", "SEL7"),
 ];
 
+/// Apycula BELs whose port map is the BEL pinout and whose name is the BEL
+/// kind: `(name, z)`.
+const PORTMAP_BELS: &[(&str, u16)] = &[
+    ("DLL", crate::DLL_Z),
+    ("DQS", crate::DQS_Z),
+    ("BSRAM", crate::BSRAM_Z),
+];
+
+/// BEL pins from an Apycula port map (`pin -> tile-local wire`).
+fn portmap_pins(
+    portmap: &BTreeMap<String, String>,
+    mut wire: impl FnMut(&str) -> WireId,
+) -> BTreeMap<String, WireId> {
+    portmap
+        .iter()
+        .map(|(pin, w)| (pin.clone(), wire(w)))
+        .collect()
+}
+
 pub(crate) struct ParsedTile {
     pub(crate) bels: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) iob_diff_true_lvds: BTreeMap<String, bool>,
@@ -876,10 +895,7 @@ impl GowinDevice {
                 for (bname, portmap) in &t.bels {
                     if let Some(rest) = bname.strip_prefix("LUT") {
                         if let Ok(idx) = rest.parse::<u16>() {
-                            let mut pins = BTreeMap::new();
-                            for (pn, wn) in portmap {
-                                pins.insert(pn.clone(), get_wire(r, c, wn));
-                            }
+                            let pins = portmap_pins(portmap, |w| get_wire(r, c, w));
                             push_bel(c as u16, r as u16, idx * 2, "LUT4", bname, pins);
                         }
                     } else if let Some(rest) = bname.strip_prefix("DFF") {
@@ -1017,42 +1033,23 @@ impl GowinDevice {
                         };
                         push_bel(c as u16, r as u16, z_o, "IOLOGICO", name_o, pins.clone());
                         push_bel(c as u16, r as u16, z_i, "IOLOGICI", name_i, pins);
-                    } else if bname == "DLL" && !portmap.is_empty() {
-                        let mut pins = BTreeMap::new();
-                        for (pn, wn) in portmap {
-                            pins.insert(pn.clone(), get_wire(r, c, wn));
-                        }
-                        push_bel(c as u16, r as u16, crate::DLL_Z, "DLL", "DLL", pins);
-                    } else if bname == "DQS" && !portmap.is_empty() {
-                        let mut pins = BTreeMap::new();
-                        for (pn, wn) in portmap {
-                            pins.insert(pn.clone(), get_wire(r, c, wn));
-                        }
-                        push_bel(c as u16, r as u16, crate::DQS_Z, "DQS", "DQS", pins);
-                    } else if bname == "BSRAM" && !portmap.is_empty() {
-                        let mut pins = BTreeMap::new();
-                        for (pn, wn) in portmap {
-                            pins.insert(pn.clone(), get_wire(r, c, wn));
-                        }
-                        push_bel(c as u16, r as u16, crate::BSRAM_Z, "BSRAM", "BSRAM", pins);
+                    } else if let Some(&(_, z)) = PORTMAP_BELS.iter().find(|(n, _)| n == bname)
+                        && !portmap.is_empty()
+                    {
+                        let pins = portmap_pins(portmap, |w| get_wire(r, c, w));
+                        push_bel(c as u16, r as u16, z, bname, bname, pins);
                     } else if (bname == "RPLLA" || bname == "PLLVR")
                         && !portmap.is_empty()
                         && !disabled_plls.contains(&(r, c))
                     {
                         let bel_kind = if bname == "PLLVR" { "PLLVR" } else { "rPLL" };
-                        let mut pins = BTreeMap::new();
-                        for (pn, wn) in portmap {
-                            pins.insert(pn.clone(), get_wire(r, c, wn));
-                        }
+                        let pins = portmap_pins(portmap, |w| get_wire(r, c, w));
                         push_bel(c as u16, r as u16, crate::PLL_Z, bel_kind, "PLL", pins);
                     } else if bname == "RAM16"
                         && !portmap.is_empty()
                         && ssram_tile_types.contains(tile_name)
                     {
-                        let mut pins = BTreeMap::new();
-                        for (pn, wn) in portmap {
-                            pins.insert(pn.clone(), get_wire(r, c, wn));
-                        }
+                        let pins = portmap_pins(portmap, |w| get_wire(r, c, w));
                         push_bel(
                             c as u16,
                             r as u16,
@@ -1064,10 +1061,7 @@ impl GowinDevice {
                     } else if let Some((dsp_kind, dsp_z)) = dsp_bel_spec(bname)
                         && !portmap.is_empty()
                     {
-                        let mut pins = BTreeMap::new();
-                        for (pn, wn) in portmap {
-                            pins.insert(pn.clone(), get_wire(r, c, wn));
-                        }
+                        let pins = portmap_pins(portmap, |w| get_wire(r, c, w));
                         push_bel(c as u16, r as u16, dsp_z, dsp_kind, bname, pins);
                     }
                 }
@@ -1179,19 +1173,13 @@ impl GowinDevice {
                 if let Some(pm) = plla_bels.get(&(r, c))
                     && !disabled_plls.contains(&(r, c))
                 {
-                    let mut pins = BTreeMap::new();
-                    for (pn, wn) in pm {
-                        pins.insert(pn.clone(), get_wire(r, c, wn));
-                    }
+                    let pins = portmap_pins(pm, |w| get_wire(r, c, w));
                     push_bel(c as u16, r as u16, crate::PLL_Z, "PLLA", "PLL", pins);
                 }
 
                 // GW5A `PINCFG` BEL from `extra_func[(r, c)]["pincfg"]`.
                 if let Some(pm) = pincfg_bels.get(&(r, c)) {
-                    let mut pins = BTreeMap::new();
-                    for (pn, wn) in pm {
-                        pins.insert(pn.clone(), get_wire(r, c, wn));
-                    }
+                    let pins = portmap_pins(pm, |w| get_wire(r, c, w));
                     push_bel(
                         c as u16,
                         r as u16,
@@ -1272,12 +1260,12 @@ impl GowinDevice {
             push_bel(gc as u16, gr as u16, 902, "GSR", "GSR", gsr_pins);
         }
         if let Some((or, oc, ref otype)) = osc_bel {
-            let mut osc_pins = BTreeMap::new();
-            if let Some(pm) = tiles.get(&grid[or][oc]).and_then(|t| t.bels.get(otype)) {
-                for (pn, wn) in pm {
-                    osc_pins.insert(pn.clone(), get_wire(or, oc, wn));
-                }
-            }
+            let osc_pins = tiles
+                .get(&grid[or][oc])
+                .and_then(|t| t.bels.get(otype))
+                .map_or_else(BTreeMap::new, |pm| {
+                    portmap_pins(pm, |w| get_wire(or, oc, w))
+                });
             push_bel(oc as u16, or as u16, crate::OSC_Z, otype, otype, osc_pins);
         }
         drop(get_wire);
