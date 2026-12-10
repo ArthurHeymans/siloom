@@ -760,9 +760,8 @@ fn is_mux5_data_net(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>, n
         if dead.contains(&u.cell) || !matches!(nl.interner.resolve(u.port), "I0" | "I1") {
             return false;
         }
-        let k = nl.interner.resolve(nl.cells[u.cell].kind);
-        lib.mux5_kind == Some(k)
-            || matches!(k, "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8")
+        lib.wide_mux
+            .is_hard_mux(nl.interner.resolve(nl.cells[u.cell].kind))
     })
 }
 

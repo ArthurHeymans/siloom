@@ -28,7 +28,7 @@ pub use lut_pack::pack_luts;
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;
 pub use scorr::scorr_dffs_with_protected;
-pub use tech::{CombCellSpec, FlopSchema, LutSpec, TechLibrary};
+pub use tech::{CombCellSpec, FlopSchema, HardMuxes, LutSpec, TechLibrary, WideMux};
 
 #[cfg(test)]
 mod tests;

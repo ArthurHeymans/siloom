@@ -86,8 +86,10 @@ pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
     let mut lib = siloom_synth::TechLibrary::generic();
     lib.supports_dff_control_factoring = true;
     lib.ff_d_pairable_drivers = vec![("ALU", "SUM")];
-    lib.mux5_kind = Some("MUX2_LUT5");
-    lib.mux5_enabled = true;
+    lib.wide_mux = siloom_synth::WideMux::Enabled(siloom_synth::HardMuxes {
+        mux5: "MUX2_LUT5",
+        wider: &["MUX2_LUT6", "MUX2_LUT7", "MUX2_LUT8"],
+    });
     lib.comb_cells.push(siloom_synth::CombCellSpec {
         kind: "MUX2_LUT5",
         inputs: &["I0", "I1", "S0"],
