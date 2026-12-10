@@ -563,6 +563,11 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     }
     .pack(&inv_nl, &device)
     .expect("pack gowin inv_and");
+    // Release tests skip the PnR debug asserts, so check the packed netlist here.
+    inv_packed
+        .netlist
+        .check_consistency()
+        .expect("packed gowin inv_and netlist consistent");
     let inv_out = place_route_and_refine(
         &device,
         &arch,
