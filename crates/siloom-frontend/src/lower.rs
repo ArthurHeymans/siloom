@@ -13,6 +13,57 @@ use svlang::semantic::elab_ir::{
     ElaboratedDesign, PortDir as SvPortDir, RtlType, SymbolId, SymbolKind,
 };
 
+/// Strip identity width-preserving wrappers (`CastFourState`, same-width
+/// `ZeroExt`/`SignExt`, full-width `Slice { lo: 0 }`) so resource sharing
+/// matches across `$signed(...)` and type-cast boundaries.
+fn strip_noop_cast(sv: &SvNetlist, mut v: ValueId) -> ValueId {
+    loop {
+        let w = sv.values[v.0 as usize].width;
+        match &sv.values[v.0 as usize].kind {
+            ValueKind::Op {
+                op: NetOp::CastFourState { .. },
+                args,
+            } if args.len() == 1 => v = args[0],
+            ValueKind::Op {
+                op: NetOp::ZeroExt { .. } | NetOp::SignExt { .. },
+                args,
+            } if args.len() == 1 && sv.values[args[0].0 as usize].width == w => v = args[0],
+            ValueKind::Op {
+                op: NetOp::Slice { lo: 0, .. },
+                args,
+            } if args.len() == 1 && sv.values[args[0].0 as usize].width == w => v = args[0],
+            _ => return v,
+        }
+    }
+}
+
+/// Unwrap matching `SignExt` (when `signed`) or `ZeroExt` (when `!signed`) on a
+/// pair of comparison operands when both originate from the same narrower width.
+fn strip_cmp_ext(sv: &SvNetlist, a: ValueId, b: ValueId, signed: bool) -> (ValueId, ValueId) {
+    let a = strip_noop_cast(sv, a);
+    let b = strip_noop_cast(sv, b);
+    let peel = |v: ValueId| -> Option<ValueId> {
+        match &sv.values[v.0 as usize].kind {
+            ValueKind::Op {
+                op: NetOp::SignExt { .. },
+                args,
+            } if signed && args.len() == 1 => Some(strip_noop_cast(sv, args[0])),
+            ValueKind::Op {
+                op: NetOp::ZeroExt { .. },
+                args,
+            } if !signed && args.len() == 1 => Some(strip_noop_cast(sv, args[0])),
+            _ => None,
+        }
+    };
+    if let (Some(na), Some(nb)) = (peel(a), peel(b))
+        && sv.values[na.0 as usize].width >= 2
+        && sv.values[na.0 as usize].width == sv.values[nb.0 as usize].width
+    {
+        return (na, nb);
+    }
+    (a, b)
+}
+
 pub(crate) fn lower_sv_netlist_with_elab(
     sv: &SvNetlist,
     elab: Option<&ElaboratedDesign>,
@@ -516,10 +567,407 @@ pub(crate) fn lower_sv_netlist_with_elab(
         }
     }
 
+    // 2d. Detect single-use common-operand `Mux(sel, Add(a, b), Add(a, c))` and
+    //     `Mux(sel, Sub(a, b), Sub(a, c))` (and `Sub(a, c)`/`Sub(b, c)`) so both
+    //     arms share a single carry chain (`a + mux(sel, b, c)`).
+    enum SharedArithPlan {
+        /// `Add(common, Mux(sel, b_t, b_f))`
+        Add {
+            sel: ValueId,
+            common: ValueId,
+            b_t: ValueId,
+            b_f: ValueId,
+        },
+        /// `Sub(common, Mux(sel, b_t, b_f))`
+        SubRhs {
+            sel: ValueId,
+            common: ValueId,
+            b_t: ValueId,
+            b_f: ValueId,
+        },
+        /// `Sub(Mux(sel, a_t, a_f), common)`
+        SubLhs {
+            sel: ValueId,
+            a_t: ValueId,
+            a_f: ValueId,
+            common: ValueId,
+        },
+        /// `Mux(sel, AShr(data, sh), LShr(data, sh))` (or reversed): single right
+        /// barrel shifter with `fill = (sel_is_arith ? sel : !sel) & data[MSB]`.
+        RightShift {
+            sel: ValueId,
+            sel_is_arith: bool,
+            data: ValueId,
+            sh: ValueId,
+        },
+    }
+    let mut absorbed_shared_arith = vec![false; sv.values.len()];
+    let mut shared_arith_mux: FxHashMap<usize, SharedArithPlan> = FxHashMap::default();
+    for (vi, v) in sv.values.iter().enumerate() {
+        if !live_val[vi] || addsub_mux.contains_key(&vi) {
+            continue;
+        }
+        let w = v.width as usize;
+        let allow_arith = opts.target.alu_carry_chains && w >= opts.target.alu_min_width;
+        let ValueKind::Op {
+            op: NetOp::Mux,
+            args,
+        } = &v.kind
+        else {
+            continue;
+        };
+        if args.len() != 3 {
+            continue;
+        }
+        let t_raw = args[1];
+        let f_raw = args[2];
+        let t_vid = strip_noop_cast(sv, t_raw);
+        let f_vid = strip_noop_cast(sv, f_raw);
+        let t_idx = t_vid.0 as usize;
+        let f_idx = f_vid.0 as usize;
+        if !live_val[t_idx]
+            || !live_val[f_idx]
+            || val_uses[t_idx] != 1
+            || val_uses[f_idx] != 1
+            || (t_raw != t_vid && val_uses[t_raw.0 as usize] != 1)
+            || (f_raw != f_vid && val_uses[f_raw.0 as usize] != 1)
+            || absorbed_addsub[t_idx]
+            || absorbed_addsub[f_idx]
+        {
+            continue;
+        }
+        let plan = match (&sv.values[t_idx].kind, &sv.values[f_idx].kind) {
+            (
+                ValueKind::Op {
+                    op: NetOp::Add,
+                    args: ta,
+                },
+                ValueKind::Op {
+                    op: NetOp::Add,
+                    args: fa,
+                },
+            ) if allow_arith && ta.len() == 2 && fa.len() == 2 => {
+                let (t0, t1) = (strip_noop_cast(sv, ta[0]), strip_noop_cast(sv, ta[1]));
+                let (f0, f1) = (strip_noop_cast(sv, fa[0]), strip_noop_cast(sv, fa[1]));
+                if t0 == f0 {
+                    Some(SharedArithPlan::Add {
+                        sel: args[0],
+                        common: t0,
+                        b_t: t1,
+                        b_f: f1,
+                    })
+                } else if t0 == f1 {
+                    Some(SharedArithPlan::Add {
+                        sel: args[0],
+                        common: t0,
+                        b_t: t1,
+                        b_f: f0,
+                    })
+                } else if t1 == f0 {
+                    Some(SharedArithPlan::Add {
+                        sel: args[0],
+                        common: t1,
+                        b_t: t0,
+                        b_f: f1,
+                    })
+                } else if t1 == f1 {
+                    Some(SharedArithPlan::Add {
+                        sel: args[0],
+                        common: t1,
+                        b_t: t0,
+                        b_f: f0,
+                    })
+                } else {
+                    None
+                }
+            }
+            (
+                ValueKind::Op {
+                    op: NetOp::Sub,
+                    args: ta,
+                },
+                ValueKind::Op {
+                    op: NetOp::Sub,
+                    args: fa,
+                },
+            ) if allow_arith && ta.len() == 2 && fa.len() == 2 => {
+                let (t0, t1) = (strip_noop_cast(sv, ta[0]), strip_noop_cast(sv, ta[1]));
+                let (f0, f1) = (strip_noop_cast(sv, fa[0]), strip_noop_cast(sv, fa[1]));
+                if t0 == f0 {
+                    Some(SharedArithPlan::SubRhs {
+                        sel: args[0],
+                        common: t0,
+                        b_t: t1,
+                        b_f: f1,
+                    })
+                } else if t1 == f1 {
+                    Some(SharedArithPlan::SubLhs {
+                        sel: args[0],
+                        a_t: t0,
+                        a_f: f0,
+                        common: t1,
+                    })
+                } else {
+                    None
+                }
+            }
+            (
+                ValueKind::Op {
+                    op: NetOp::AShr,
+                    args: ta,
+                },
+                ValueKind::Op {
+                    op: NetOp::LShr,
+                    args: fa,
+                },
+            ) if w >= 4
+                && ta.len() == 2
+                && fa.len() == 2
+                && strip_noop_cast(sv, ta[0]) == strip_noop_cast(sv, fa[0])
+                && strip_noop_cast(sv, ta[1]) == strip_noop_cast(sv, fa[1])
+                && sv.values[strip_noop_cast(sv, ta[0]).0 as usize].width == v.width =>
+            {
+                Some(SharedArithPlan::RightShift {
+                    sel: args[0],
+                    sel_is_arith: true,
+                    data: strip_noop_cast(sv, ta[0]),
+                    sh: strip_noop_cast(sv, ta[1]),
+                })
+            }
+            (
+                ValueKind::Op {
+                    op: NetOp::LShr,
+                    args: ta,
+                },
+                ValueKind::Op {
+                    op: NetOp::AShr,
+                    args: fa,
+                },
+            ) if w >= 4
+                && ta.len() == 2
+                && fa.len() == 2
+                && strip_noop_cast(sv, ta[0]) == strip_noop_cast(sv, fa[0])
+                && strip_noop_cast(sv, ta[1]) == strip_noop_cast(sv, fa[1])
+                && sv.values[strip_noop_cast(sv, ta[0]).0 as usize].width == v.width =>
+            {
+                Some(SharedArithPlan::RightShift {
+                    sel: args[0],
+                    sel_is_arith: false,
+                    data: strip_noop_cast(sv, ta[0]),
+                    sh: strip_noop_cast(sv, ta[1]),
+                })
+            }
+            _ => None,
+        };
+        if let Some(plan) = plan {
+            absorbed_mux[vi] = false;
+            absorbed_shared_arith[t_idx] = true;
+            absorbed_shared_arith[f_idx] = true;
+            if t_raw != t_vid {
+                absorbed_shared_arith[t_raw.0 as usize] = true;
+            }
+            if f_raw != f_vid {
+                absorbed_shared_arith[f_raw.0 as usize] = true;
+            }
+            shared_arith_mux.insert(vi, plan);
+        }
+    }
+
+    // 2e. Share a single bidirectional barrel shifter across `Shl(data, sh)` and
+    //     `LShr`/`AShr`/`RightShift(data, sh)` arms inside a single-use mux chain
+    //     (e.g. RISC-V ALU `case (funct3)`): reverse `data` on left-shift, run one
+    //     right barrel shifter, and wire-reverse the output for the `Shl` arm.
+    struct BidirShiftPlan {
+        shl_raw: ValueId,
+        shr_raw: ValueId,
+        sel_cond: ValueId,
+        sel_is_left: bool,
+        arith_sel: Option<(ValueId, bool)>,
+        always_arith: bool,
+        data: ValueId,
+        sh: ValueId,
+    }
+    let mut mux_chain_bidir_shift: FxHashMap<usize, BidirShiftPlan> = FxHashMap::default();
+    for (vi, v) in sv.values.iter().enumerate() {
+        if !live_val[vi]
+            || absorbed_mux[vi]
+            || absorbed_addsub[vi]
+            || absorbed_shared_arith[vi]
+            || addsub_mux.contains_key(&vi)
+            || shared_arith_mux.contains_key(&vi)
+        {
+            continue;
+        }
+        let w = v.width as usize;
+        if w < 8 {
+            continue;
+        }
+        let ValueKind::Op {
+            op: NetOp::Mux,
+            args,
+        } = &v.kind
+        else {
+            continue;
+        };
+        if args.len() != 3 || !absorbed_mux[args[2].0 as usize] {
+            continue;
+        }
+        // Walk the absorbed false-spine to collect `(Option<cond>, arm_raw)`.
+        let mut chain_arms: Vec<(Option<ValueId>, ValueId)> = Vec::new();
+        let mut cur = ValueId(vi as u32);
+        while let ValueKind::Op {
+            op: NetOp::Mux,
+            args: margs,
+        } = &sv.values[cur.0 as usize].kind
+        {
+            if margs.len() != 3 {
+                break;
+            }
+            chain_arms.push((Some(margs[0]), margs[1]));
+            if absorbed_mux[margs[2].0 as usize] {
+                cur = margs[2];
+            } else {
+                chain_arms.push((None, margs[2]));
+                break;
+            }
+        }
+        // Find a single-use dynamic `Shl(data, sh)` arm.
+        let mut shl_match: Option<(usize, ValueId, ValueId, ValueId, ValueId)> = None;
+        for (ai, &(_, arm_raw)) in chain_arms.iter().enumerate() {
+            let arm_vid = strip_noop_cast(sv, arm_raw);
+            let aidx = arm_vid.0 as usize;
+            if !live_val[aidx]
+                || val_uses[aidx] != 1
+                || (arm_raw != arm_vid && val_uses[arm_raw.0 as usize] != 1)
+                || absorbed_shared_arith[aidx]
+            {
+                continue;
+            }
+            if let ValueKind::Op {
+                op: NetOp::Shl,
+                args: sa,
+            } = &sv.values[aidx].kind
+                && sa.len() == 2
+                && !matches!(sv.values[sa[1].0 as usize].kind, ValueKind::Const(_))
+            {
+                let d = strip_noop_cast(sv, sa[0]);
+                let s = strip_noop_cast(sv, sa[1]);
+                if sv.values[d.0 as usize].width == v.width {
+                    shl_match = Some((ai, arm_raw, arm_vid, d, s));
+                    break;
+                }
+            }
+        }
+        let Some((shl_ai, shl_raw, shl_vid, data, sh)) = shl_match else {
+            continue;
+        };
+        // Find a matching single-use right shift (`RightShift`, `LShr`, or `AShr`)
+        // on the same `(data, sh)`.
+        struct ShrMatch {
+            ai: usize,
+            raw: ValueId,
+            vid: ValueId,
+            arith_sel: Option<(ValueId, bool)>,
+            always_arith: bool,
+        }
+        let mut shr_match: Option<ShrMatch> = None;
+        for (ai, &(_, arm_raw)) in chain_arms.iter().enumerate() {
+            if ai == shl_ai {
+                continue;
+            }
+            let arm_vid = strip_noop_cast(sv, arm_raw);
+            let aidx = arm_vid.0 as usize;
+            if !live_val[aidx]
+                || val_uses[aidx] != 1
+                || (arm_raw != arm_vid && val_uses[arm_raw.0 as usize] != 1)
+                || absorbed_shared_arith[aidx]
+            {
+                continue;
+            }
+            if let Some(SharedArithPlan::RightShift {
+                sel,
+                sel_is_arith,
+                data: rd,
+                sh: rs,
+            }) = shared_arith_mux.get(&aidx)
+                && *rd == data
+                && *rs == sh
+            {
+                shr_match = Some(ShrMatch {
+                    ai,
+                    raw: arm_raw,
+                    vid: arm_vid,
+                    arith_sel: Some((*sel, *sel_is_arith)),
+                    always_arith: false,
+                });
+                break;
+            }
+            if let ValueKind::Op {
+                op: op @ (NetOp::LShr | NetOp::AShr),
+                args: ra,
+            } = &sv.values[aidx].kind
+                && ra.len() == 2
+                && strip_noop_cast(sv, ra[0]) == data
+                && strip_noop_cast(sv, ra[1]) == sh
+            {
+                shr_match = Some(ShrMatch {
+                    ai,
+                    raw: arm_raw,
+                    vid: arm_vid,
+                    arith_sel: None,
+                    always_arith: matches!(op, NetOp::AShr),
+                });
+                break;
+            }
+        }
+        let Some(ShrMatch {
+            ai: shr_ai,
+            raw: shr_raw,
+            vid: shr_vid,
+            arith_sel,
+            always_arith,
+        }) = shr_match
+        else {
+            continue;
+        };
+        let (sel_cond, sel_is_left) = if shl_ai < shr_ai {
+            let Some(c) = chain_arms[shl_ai].0 else {
+                continue;
+            };
+            (c, true)
+        } else {
+            let Some(c) = chain_arms[shr_ai].0 else {
+                continue;
+            };
+            (c, false)
+        };
+        absorbed_shared_arith[shl_vid.0 as usize] = true;
+        absorbed_shared_arith[shl_raw.0 as usize] = true;
+        absorbed_shared_arith[shr_vid.0 as usize] = true;
+        absorbed_shared_arith[shr_raw.0 as usize] = true;
+        shared_arith_mux.remove(&(shr_vid.0 as usize));
+        mux_chain_bidir_shift.insert(
+            vi,
+            BidirShiftPlan {
+                shl_raw,
+                shr_raw,
+                sel_cond,
+                sel_is_left,
+                arith_sel,
+                always_arith,
+                data,
+                sh,
+            },
+        );
+    }
+
     // 3. Lower every live value node in topological order.
     let mut val_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.values.len());
+    // Cache `(a, b) -> (is_signed, out_sig)` so matching `ULt(a, b)` and `SLt(a, b)`
+    // share a single carry chain (`SLt = (a_msb ^ b_msb) ? a_msb : ULt`).
+    let mut cmp_lt_cache: FxHashMap<(ValueId, ValueId), (bool, Signal)> = FxHashMap::default();
     for (vi, v) in sv.values.iter().enumerate() {
-        if !live_val[vi] || absorbed_mux[vi] || absorbed_addsub[vi] {
+        if !live_val[vi] || absorbed_mux[vi] || absorbed_addsub[vi] || absorbed_shared_arith[vi] {
             val_bits.push(Vec::new());
             continue;
         }
@@ -532,6 +980,63 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 &val_bits[b_vid.0 as usize],
                 is_add,
             )?
+        } else if let Some(plan) = shared_arith_mux.get(&vi) {
+            match *plan {
+                SharedArithPlan::Add {
+                    sel,
+                    common,
+                    b_t,
+                    b_f,
+                } => {
+                    let s = val_bits[sel.0 as usize][0];
+                    let rhs =
+                        b.mux2_vec(s, &val_bits[b_t.0 as usize], &val_bits[b_f.0 as usize])?;
+                    b.ripple_add(
+                        &val_bits[common.0 as usize],
+                        &rhs,
+                        Signal::Const(ConstBit::Zero),
+                    )?
+                    .0
+                }
+                SharedArithPlan::SubRhs {
+                    sel,
+                    common,
+                    b_t,
+                    b_f,
+                } => {
+                    let s = val_bits[sel.0 as usize][0];
+                    let rhs =
+                        b.mux2_vec(s, &val_bits[b_t.0 as usize], &val_bits[b_f.0 as usize])?;
+                    b.ripple_sub(&val_bits[common.0 as usize], &rhs)?.0
+                }
+                SharedArithPlan::SubLhs {
+                    sel,
+                    a_t,
+                    a_f,
+                    common,
+                } => {
+                    let s = val_bits[sel.0 as usize][0];
+                    let lhs =
+                        b.mux2_vec(s, &val_bits[a_t.0 as usize], &val_bits[a_f.0 as usize])?;
+                    b.ripple_sub(&lhs, &val_bits[common.0 as usize])?.0
+                }
+                SharedArithPlan::RightShift {
+                    sel,
+                    sel_is_arith,
+                    data,
+                    sh,
+                } => {
+                    let s = val_bits[sel.0 as usize][0];
+                    let arith_en = if sel_is_arith { s } else { b.not1(s)? };
+                    let data_bits = &val_bits[data.0 as usize];
+                    let msb = data_bits
+                        .last()
+                        .copied()
+                        .unwrap_or(Signal::Const(ConstBit::Zero));
+                    let fill = b.and2(arith_en, msb)?;
+                    b.lower_right_shift_with_fill(data_bits, &val_bits[sh.0 as usize], fill)?
+                }
+            }
         } else {
             match &v.kind {
                 ValueKind::Input(idx) => input_bits[*idx].clone(),
@@ -547,6 +1052,40 @@ pub(crate) fn lower_sv_netlist_with_elab(
                     op: NetOp::Mux,
                     args,
                 } if args.len() == 3 && absorbed_mux[args[2].0 as usize] => {
+                    if let Some(plan) = mux_chain_bidir_shift.get(&vi) {
+                        let cond = val_bits[plan.sel_cond.0 as usize][0];
+                        let is_left = if plan.sel_is_left {
+                            cond
+                        } else {
+                            b.not1(cond)?
+                        };
+                        let data_bits = &val_bits[plan.data.0 as usize];
+                        let rev_data: Vec<Signal> = data_bits.iter().rev().copied().collect();
+                        let in_bits = b.mux2_vec(is_left, &rev_data, data_bits)?;
+                        let arith_en = match plan.arith_sel {
+                            Some((sel_v, pos)) => {
+                                let s = val_bits[sel_v.0 as usize][0];
+                                if pos { s } else { b.not1(s)? }
+                            }
+                            None if plan.always_arith => Signal::Const(ConstBit::One),
+                            None => Signal::Const(ConstBit::Zero),
+                        };
+                        let is_right = b.not1(is_left)?;
+                        let right_arith = b.and2(is_right, arith_en)?;
+                        let msb = data_bits
+                            .last()
+                            .copied()
+                            .unwrap_or(Signal::Const(ConstBit::Zero));
+                        let fill = b.and2(right_arith, msb)?;
+                        let shifted = b.lower_right_shift_with_fill(
+                            &in_bits,
+                            &val_bits[plan.sh.0 as usize],
+                            fill,
+                        )?;
+                        let shl_out: Vec<Signal> = shifted.iter().rev().copied().collect();
+                        val_bits[plan.shl_raw.0 as usize] = shl_out;
+                        val_bits[plan.shr_raw.0 as usize] = shifted;
+                    }
                     b.lower_mux_chain(sv, vid, &absorbed_mux, &val_bits)?
                 }
                 ValueKind::Op { op, args } => {
@@ -579,6 +1118,41 @@ pub(crate) fn lower_sv_netlist_with_elab(
                             offset,
                             v.width as usize,
                         )?
+                    } else if matches!(op, NetOp::ULt | NetOp::SLt | NetOp::ULe | NetOp::SLe)
+                        && args.len() == 2
+                        && sv.values[args[0].0 as usize].width >= 2
+                        && sv.values[args[0].0 as usize].width
+                            == sv.values[args[1].0 as usize].width
+                    {
+                        let (want_signed, invert, raw_lhs, raw_rhs) = match op {
+                            NetOp::ULt => (false, false, args[0], args[1]),
+                            NetOp::SLt => (true, false, args[0], args[1]),
+                            // `a <= b` iff `!(b < a)`
+                            NetOp::ULe => (false, true, args[1], args[0]),
+                            NetOp::SLe => (true, true, args[1], args[0]),
+                            _ => unreachable!(),
+                        };
+                        let (lhs_v, rhs_v) = strip_cmp_ext(sv, raw_lhs, raw_rhs, want_signed);
+                        let key = (lhs_v, rhs_v);
+                        if let Some(&(cached_signed, cached_sig)) = cmp_lt_cache.get(&key) {
+                            let lt_sig = if cached_signed == want_signed {
+                                cached_sig
+                            } else {
+                                let a_msb = *val_bits[lhs_v.0 as usize].last().unwrap();
+                                let b_msb = *val_bits[rhs_v.0 as usize].last().unwrap();
+                                let diff = b.xor2(a_msb, b_msb)?;
+                                let sign_pick = if want_signed { a_msb } else { b_msb };
+                                b.mux2(diff, sign_pick, cached_sig)?
+                            };
+                            vec![if invert { b.not1(lt_sig)? } else { lt_sig }]
+                        } else {
+                            let res = b.lower_op(op, args, v.width as usize, &val_bits)?;
+                            if let Some(&sig) = res.first() {
+                                let lt_sig = if invert { b.not1(sig)? } else { sig };
+                                cmp_lt_cache.insert(key, (want_signed, lt_sig));
+                            }
+                            res
+                        }
                     } else {
                         b.lower_op(op, args, v.width as usize, &val_bits)?
                     }
@@ -684,22 +1258,40 @@ pub(crate) fn lower_sv_netlist_with_elab(
             None => None,
         };
 
-        // Flatten single-use next-state mux trees into mutually exclusive
-        // `(path_cond, leaf)` arms so nested hold branches become native CE
-        // and sibling-hold selects are pruned from `D` conditions.
+        // Flatten single-use (and wide DAG) next-state mux trees into mutually
+        // exclusive `(path_cond, leaf)` arms so nested hold branches become
+        // native CE, shared clear arms become native sync RESET (when LSR is
+        // free), and sibling-hold selects are pruned from `D` conditions.
+        let allow_sync_rst = async_rst.is_none() && sync_rst.is_none();
         let flat = if opts.target.extended_dffs {
-            flatten_next_state_mux_tree(&mut b, sv, next_vid, q_bits, &val_bits, &val_uses)?
+            flatten_next_state_mux_tree(
+                &mut b,
+                sv,
+                next_vid,
+                q_bits,
+                &val_bits,
+                &val_uses,
+                allow_sync_rst,
+            )?
         } else {
             None
         };
 
-        // Fallback per-bit Q-feedback mux pre-scan when `flat` did not apply.
+        // Per-bit Q-feedback mux / AND-OR hold pre-scan (also covers bits where
+        // `flat` produced no CE, such as indexed partial-slice writes).
         let mut peeled_bits: Vec<(Signal, Vec<(Signal, bool)>)> =
             Vec::with_capacity(st.width as usize);
         let mut chain_counts: FxHashMap<Vec<(Signal, bool)>, usize> = FxHashMap::default();
-        if flat.is_none() && opts.target.extended_dffs {
+        if opts.target.extended_dffs {
             for i in 0..st.width as usize {
                 let mut cur_d = next_bits[i];
+                if let Some(fl) = &flat {
+                    if fl[i].ce.is_some() || fl[i].sync_rst.is_some() {
+                        peeled_bits.push((fl[i].d, Vec::new()));
+                        continue;
+                    }
+                    cur_d = fl[i].d;
+                }
                 let q_sig = q_bits[i];
                 let mut terms: Vec<(Signal, bool)> = Vec::new();
                 for _ in 0..4 {
@@ -722,9 +1314,15 @@ pub(crate) fn lower_sv_netlist_with_elab(
             let mut d_sig = next_bits[i];
             let q_sig = q_bits[i];
             let mut bit_ce_opt = ce_sig_opt;
-            if let Some(fl) = &flat {
-                d_sig = fl[i].0;
-                bit_ce_opt = match (base_ce_sig, fl[i].1) {
+            let mut bit_sync_rst: Option<(Signal, bool)> =
+                sync_rst.map(|(rst_sig, cv)| (rst_sig, cv.bit_state(i as u32) == BitState::One));
+            if let Some(fl) = &flat
+                && !(fl[i].ce.is_none()
+                    && fl[i].sync_rst.is_none()
+                    && peeled_bits.get(i).is_some_and(|p| !p.1.is_empty()))
+            {
+                d_sig = fl[i].d;
+                bit_ce_opt = match (base_ce_sig, fl[i].ce) {
                     (base, None) | (base, Some(Signal::Const(ConstBit::One))) => match base {
                         None | Some(Signal::Const(ConstBit::One)) => None,
                         Some(o) => Some(Signal::Net(b.ensure_net(o)?)),
@@ -737,6 +1335,22 @@ pub(crate) fn lower_sv_netlist_with_elab(
                         Some(Signal::Net(b.ensure_net(a)?))
                     }
                 };
+                if let Some(flat_rst) = fl[i].sync_rst {
+                    let eff_rst = match base_ce_sig {
+                        None | Some(Signal::Const(ConstBit::One)) => flat_rst,
+                        Some(Signal::Const(ConstBit::Zero)) => Signal::Const(ConstBit::Zero),
+                        Some(bce) => b.and2(bce, flat_rst)?,
+                    };
+                    if eff_rst != Signal::Const(ConstBit::Zero) {
+                        bit_sync_rst = match bit_sync_rst {
+                            None => Some((Signal::Net(b.ensure_net(eff_rst)?), false)),
+                            Some((sr, _)) => {
+                                let comb = b.or2(sr, eff_rst)?;
+                                Some((Signal::Net(b.ensure_net(comb)?), false))
+                            }
+                        };
+                    }
+                }
             } else if opts.target.extended_dffs
                 && let Some((peeled_d, terms)) = peeled_bits.get(i)
                 && !terms.is_empty()
@@ -810,8 +1424,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
                     b.connect(cid, "CE", PortDir::Input, ce_sig)?;
                 }
                 b.connect(cid, "Q", PortDir::Output, q_sig)?;
-            } else if let Some((rst_sig, cv)) = sync_rst {
-                let is_one = cv.bit_state(i as u32) == BitState::One;
+            } else if let Some((rst_sig, is_one)) = bit_sync_rst {
                 let dff = GenericDff {
                     negedge,
                     enable: bit_ce_opt.is_some(),
