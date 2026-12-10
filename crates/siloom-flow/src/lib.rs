@@ -16,8 +16,8 @@ use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceResult, TechLibrary, factor_dff_controls,
-    optimize_dffs_with_protected, pack_luts, scorr_dffs_with_protected, simplify_dff_d_dont_cares,
-    verify_dff_factoring,
+    optimize_dffs_with_protected, pack_luts_with_protected, scorr_dffs_with_protected,
+    simplify_dff_d_dont_cares, verify_dff_factoring,
 };
 
 /// Failure of a flow stage.
@@ -307,7 +307,7 @@ impl OptFlags {
             {
                 *nl = mapped;
             }
-            let _ = pack_luts(nl, map_lib);
+            let _ = pack_luts_with_protected(nl, map_lib, protected_instances);
             Ok(())
         };
         if !verify {
