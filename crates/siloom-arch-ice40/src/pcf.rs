@@ -1,7 +1,7 @@
 //! Strict `.pcf` pin constraint parser (`set_io [--warn-no-port] <signal> <pin>`).
 
 use crate::device::Ice40Error;
-use siloom_board::constraints::{Ice40SetIo, PcfDirectiveKind, parse_ice40_pcf_directives};
+use siloom_board::constraints::{Ice40SetIo, parse_ice40_set_io};
 
 /// Strict `.pcf` pin constraint parser (`set_io [--warn-no-port] <signal> <pin>`).
 ///
@@ -15,41 +15,10 @@ pub struct Ice40Pcf {
 
 impl Ice40Pcf {
     pub fn parse(src: &str) -> Result<Self, Ice40Error> {
-        let mut out = Self::default();
-        for dir in parse_ice40_pcf_directives(src) {
-            let line = dir.line;
-            match dir.kind {
-                PcfDirectiveKind::SetIo { port, pin, attrs } => {
-                    if let Some(key) = attrs.keys().find(|k| *k != "WARN_NO_PORT") {
-                        return Err(Ice40Error::PcfParse {
-                            line,
-                            msg: format!("unsupported PCF flag `{key}`"),
-                        });
-                    }
-                    out.set_io.push(Ice40SetIo {
-                        line,
-                        warn_no_port: attrs.contains_key("WARN_NO_PORT"),
-                        port,
-                        pin,
-                    });
-                }
-                PcfDirectiveKind::SetFrequency { .. } => {
-                    return Err(Ice40Error::PcfParse {
-                        line,
-                        msg: "unsupported PCF command `set_frequency`".into(),
-                    });
-                }
-                PcfDirectiveKind::Unknown { cmd, .. } => {
-                    return Err(Ice40Error::PcfParse {
-                        line,
-                        msg: format!("unsupported PCF command `{cmd}`"),
-                    });
-                }
-                PcfDirectiveKind::SyntaxError { message } => {
-                    return Err(Ice40Error::PcfParse { line, msg: message });
-                }
-            }
-        }
-        Ok(out)
+        let set_io = parse_ice40_set_io(src).map_err(|e| Ice40Error::PcfParse {
+            line: e.line,
+            msg: e.message,
+        })?;
+        Ok(Self { set_io })
     }
 }

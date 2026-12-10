@@ -1,4 +1,4 @@
-//! Independent Lattice iCE40 `.asc`, PCF, and `chipdb-*.txt` parsers and
+//! Lattice iCE40 `.asc`, PCF, and `chipdb-*.txt` parsers and the independent
 //! canonical post-emit decoder.
 
 pub mod asc;
