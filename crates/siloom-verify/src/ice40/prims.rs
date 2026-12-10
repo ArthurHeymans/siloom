@@ -7,18 +7,20 @@ use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
 
 /// iCE40 flip-flop semantics of a reference flip-flop cell, with its pin names.
 #[derive(Debug, Clone, Copy)]
-struct DffInfo {
-    has_en: bool,
-    has_sr: bool,
-    clk_pin: &'static str,
-    ce_pin: &'static str,
-    sr_pin: &'static str,
-    sr_val: bool,
-    async_sr: bool,
-    neg_clk: bool,
+pub struct DffInfo {
+    pub has_en: bool,
+    pub has_sr: bool,
+    pub clk_pin: &'static str,
+    pub ce_pin: &'static str,
+    pub sr_pin: &'static str,
+    pub sr_val: bool,
+    pub async_sr: bool,
+    pub neg_clk: bool,
 }
 
-fn classify_sb_dff(kind: &str) -> Option<DffInfo> {
+/// Classify an `SB_DFF*` primitive. This table is the verifier's own copy;
+/// `siloom-arch-ice40` tests that its packer table agrees.
+pub fn classify_sb_dff(kind: &str) -> Option<DffInfo> {
     let (base, neg_clk) = if let Some(rest) = kind.strip_prefix("SB_DFFN") {
         (rest, true)
     } else {

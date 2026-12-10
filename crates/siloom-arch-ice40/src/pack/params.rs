@@ -224,3 +224,42 @@ pub(super) fn encode_pllout_select(raw: &str, name: &str) -> Result<u32, PackErr
         other => parse_u32_param(other, name),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::classify_sb_dff;
+    use siloom_verify::ice40::{decode::LUT_PERM as VERIFY_LUT_PERM, prims};
+
+    /// `siloom-verify` keeps its own LC LUT permutation and `SB_DFF*` table so
+    /// it stays independent of this crate; both copies must agree.
+    #[test]
+    fn verifier_copies_of_lut_perm_and_sb_dff_table_agree() {
+        assert_eq!(crate::emit::LUT_PERM, VERIFY_LUT_PERM);
+
+        // Every `SB_DFF[N]` name with a suffix of up to three of `E`, `R`, `S`.
+        let mut suffixes = vec![String::new()];
+        for len in 1..=3 {
+            let prev: Vec<String> = suffixes
+                .iter()
+                .filter(|s| s.len() == len - 1)
+                .cloned()
+                .collect();
+            for s in prev {
+                suffixes.extend(['E', 'R', 'S'].map(|c| format!("{s}{c}")));
+            }
+        }
+        let mut accepted = 0;
+        for prefix in ["SB_DFF", "SB_DFFN"] {
+            for suffix in &suffixes {
+                let kind = format!("{prefix}{suffix}");
+                let packer = classify_sb_dff(&kind)
+                    .map(|d| (d.neg_clk, d.has_en, d.has_sr, d.set_noreset, d.async_sr));
+                let verifier = prims::classify_sb_dff(&kind)
+                    .map(|d| (d.neg_clk, d.has_en, d.has_sr, d.sr_val, d.async_sr));
+                assert_eq!(packer, verifier, "{kind}");
+                accepted += usize::from(packer.is_some());
+            }
+        }
+        assert_eq!(accepted, 20);
+    }
+}

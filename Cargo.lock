@@ -906,6 +906,7 @@ dependencies = [
  "siloom-sta",
  "siloom-synth",
  "siloom-testkit",
+ "siloom-verify",
  "thiserror 2.0.21",
 ]
 
