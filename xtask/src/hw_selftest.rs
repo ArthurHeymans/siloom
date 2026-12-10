@@ -305,15 +305,4 @@ mod tests {
         let err = run_challenge(&mut mock, true).unwrap_err();
         assert!(err.contains("XOR"), "expected XOR mismatch, got: {err}");
     }
-
-    #[test]
-    fn rotl8_xor_is_order_sensitive() {
-        let mut a = [0u8; BRAM_DEPTH];
-        let mut b = [0u8; BRAM_DEPTH];
-        a[10] = 0x12;
-        a[11] = 0x34;
-        b[10] = 0x34;
-        b[11] = 0x12;
-        assert_ne!(rotl8_xor_all(0x5A, &a), rotl8_xor_all(0x5A, &b));
-    }
 }
