@@ -45,6 +45,29 @@ struct Trial {
     edge_costs: Vec<u64>,
 }
 
+/// Policy for [`RelocCtx::staged_anneal`].
+struct AnnealSchedule<'p> {
+    seed: u64,
+    /// Units whose roots propose moves, drawn uniformly.
+    pool: &'p [usize],
+    stages: usize,
+    moves_per_stage: usize,
+    /// Proposals sampled to calibrate the starting temperature.
+    calibration_moves: usize,
+    /// Starting temperature (q8) as a multiple of the mean sampled `|delta|`.
+    temp_scale: u64,
+    radius: i32,
+    max_radius: i32,
+    /// Refresh timing weights every this many stages (`None` never refreshes).
+    refresh_every: Option<usize>,
+}
+
+/// Total HPWL plus critical-edge cost.
+fn placement_cost(costs: &[u64], crit_edges: &CritEdges) -> i64 {
+    costs.iter().map(|&c| c as i64).sum::<i64>()
+        + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>()
+}
+
 impl RelocCtx<'_, '_> {
     pub fn new<'a, 'db>(
         ctx: &'a PlacementCtx<'db>,
@@ -125,7 +148,6 @@ impl RelocCtx<'_, '_> {
             &mut weights,
             &mut costs,
             &mut crit_edges,
-            &mut trial,
             moves_per_unit,
             seed,
             timing,
@@ -177,22 +199,9 @@ impl RelocCtx<'_, '_> {
         let (live, mut raw_edges) = pt.placement_critical_edges(state, &self.ctx.coords, 850);
         raw_edges.extend_from_slice(ext_edges);
 
-        let mut weights: Vec<u64> = self
-            .nets
-            .nets
-            .iter()
-            .map(|net| {
-                let c = live
-                    .get(&net.id)
-                    .copied()
-                    .unwrap_or(0)
-                    .max(ext_crits.get(&net.id).copied().unwrap_or(0));
-                smooth_crit_weight(c, net.pins.len())
-            })
-            .collect();
-        let mut costs: Vec<u64> = (0..self.nets.nets.len())
-            .map(|n| self.net_cost(state, n, weights[n]))
-            .collect();
+        let mut weights = vec![0; self.nets.nets.len()];
+        let mut costs = vec![0; self.nets.nets.len()];
+        self.reweight_nets(state, &live, ext_crits, &mut weights, &mut costs);
         let mut crit_edges = CritEdges::default();
         self.rebuild_crit_edges(state, &raw_edges, &mut crit_edges);
 
@@ -234,95 +243,38 @@ impl RelocCtx<'_, '_> {
         };
 
         let meta = self.ctx.db.meta();
-        let mut radius = 10i32.min(i32::from(meta.width.max(meta.height) / 3).max(2));
-        let mut rng = XorShift64::new(seed);
         let mut trial = Trial::default();
         let per_stage = (pool.len().saturating_mul(120))
             .clamp(8_000, MAX_MOVES)
             .div_ceil(STAGES);
-
-        let (mut sum, mut samples) = (0u64, 0u64);
-        for _ in 0..(per_stage / 2).clamp(64, 512) {
-            let i = pool[rng.below(pool.len() as u64) as usize];
-            if self.random_trial_for(state, &crit_edges, &mut trial, &mut rng, i, radius)? {
-                if self.legal_trial(state, &mut trial) {
-                    let mag = self
-                        .score_trial(state, &mut trial, &weights, &costs, &crit_edges)
-                        .unsigned_abs();
-                    if mag != 0 {
-                        sum = sum.saturating_add(mag);
-                        samples += 1;
-                    }
-                }
-                state.rollback(&mut trial.journal);
-            }
-        }
-        // Low initial temperature (1/6 of normal SA) to preserve global placement.
-        let mut temp_q8 = (sum / samples.max(1)).saturating_mul(64).max(1);
-        let mut total_cost: i64 = costs.iter().map(|&c| c as i64).sum::<i64>()
-            + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
-        let mut best_cost = total_cost;
-        let mut best_state = state.clone();
-
-        for stage in 0..STAGES {
-            // Refresh live in-placer timing every 4 stages so secondary critical
-            // paths get pulled once the primary path shortens.
-            if stage > 0 && stage % 4 == 0 {
-                if total_cost > best_cost {
-                    state.restore_from(&best_state);
-                }
+        self.staged_anneal(
+            state,
+            &mut weights,
+            &mut costs,
+            &mut crit_edges,
+            AnnealSchedule {
+                seed,
+                pool,
+                stages: STAGES,
+                moves_per_stage: per_stage,
+                calibration_moves: (per_stage / 2).clamp(64, 512),
+                // Low initial temperature (1/6 of normal SA) to preserve global placement.
+                temp_scale: 64,
+                radius: 10i32.min(i32::from(meta.width.max(meta.height) / 3).max(2)),
+                max_radius: 8,
+                // Refresh live in-placer timing every 4 stages so secondary critical
+                // paths get pulled once the primary path shortens.
+                refresh_every: Some(4),
+            },
+            |state, weights, costs, crit_edges| {
                 let (live_now, mut refreshed_edges) =
                     pt.placement_critical_edges(state, &self.ctx.coords, 850);
                 refreshed_edges.extend_from_slice(ext_edges);
-                for (ni, net) in self.nets.nets.iter().enumerate() {
-                    let c = live_now
-                        .get(&net.id)
-                        .copied()
-                        .unwrap_or(0)
-                        .max(ext_crits.get(&net.id).copied().unwrap_or(0));
-                    weights[ni] = smooth_crit_weight(c, net.pins.len());
-                    costs[ni] = self.net_cost(state, ni, weights[ni]);
-                }
-                self.rebuild_crit_edges(state, &refreshed_edges, &mut crit_edges);
-                total_cost = costs.iter().map(|&c| c as i64).sum::<i64>()
-                    + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
-                best_cost = total_cost;
-                best_state.restore_from(state);
-            }
-            let greedy = stage + 1 == STAGES;
-            let (mut proposed, mut accepted) = (0, 0);
-            for _ in 0..per_stage {
-                let i = pool[rng.below(pool.len() as u64) as usize];
-                if !self.random_trial_for(state, &crit_edges, &mut trial, &mut rng, i, radius)? {
-                    continue;
-                }
-                proposed += 1;
-                let delta = self.score_trial(state, &mut trial, &weights, &costs, &crit_edges);
-                let accept = delta < 0
-                    || (!greedy
-                        && (delta == 0 || {
-                            let ratio_q8 = (delta as u64).saturating_mul(1 << 16) / temp_q8;
-                            u64::from(rng.next_u32()) < exp_neg_q8(ratio_q8)
-                        }));
-                if accept && self.legal_trial(state, &mut trial) {
-                    self.accept_trial(&mut trial, &mut costs, &mut crit_edges);
-                    total_cost += delta;
-                    accepted += 1;
-                } else {
-                    state.rollback(&mut trial.journal);
-                }
-            }
-            if total_cost < best_cost {
-                best_cost = total_cost;
-                best_state.restore_from(state);
-            }
-            temp_q8 = (temp_q8.saturating_mul(3) / 4).max(1);
-            let rate_pm = accepted * 1000 / proposed.max(1);
-            radius = ((radius * (560 + rate_pm) + 500) / 1000).clamp(1, 8);
-        }
-        if best_cost < total_cost {
-            state.restore_from(&best_state);
-        }
+                self.reweight_nets(state, &live_now, ext_crits, weights, costs);
+                self.rebuild_crit_edges(state, &refreshed_edges, crit_edges);
+                true
+            },
+        )?;
         self.tighten_critical(
             state,
             &mut weights,
@@ -756,13 +708,14 @@ impl RelocCtx<'_, '_> {
 
     fn random_trial(
         &self,
+        pool: &[usize],
         state: &mut PhysState,
         crit_edges: &CritEdges,
         trial: &mut Trial,
         rng: &mut XorShift64,
         radius: i32,
     ) -> Result<bool, PlaceError> {
-        let i = self.netted[rng.below(self.netted.len() as u64) as usize];
+        let i = pool[rng.below(pool.len() as u64) as usize];
         self.random_trial_for(state, crit_edges, trial, rng, i, radius)
     }
 
@@ -806,7 +759,6 @@ impl RelocCtx<'_, '_> {
         weights: &mut [u64],
         costs: &mut [u64],
         crit_edges: &mut CritEdges,
-        trial: &mut Trial,
         moves_per_unit: usize,
         seed: u64,
         timing: Option<&PlacementTiming>,
@@ -818,8 +770,6 @@ impl RelocCtx<'_, '_> {
             return Ok(());
         }
         let meta = self.ctx.db.meta();
-        let mut radius = i32::from(meta.width.max(meta.height) / 3).max(2);
-        let mut rng = XorShift64::new(seed);
         let n = self.movable.len();
         // VPR-style N^(4/3) attempt scaling, with a cap for larger designs.
         let scale = (4..=16usize).rev().find(|&s| s.pow(3) <= n).unwrap_or(4);
@@ -840,25 +790,54 @@ impl RelocCtx<'_, '_> {
             if crits.is_empty() && ext_crits.is_empty() {
                 return false;
             }
-            for (ni, net) in self.nets.nets.iter().enumerate() {
-                let c = crits
-                    .get(&net.id)
-                    .copied()
-                    .unwrap_or(0)
-                    .max(ext_crits.get(&net.id).copied().unwrap_or(0));
-                weights[ni] = smooth_crit_weight(c, net.pins.len());
-                costs[ni] = self.net_cost(state, ni, weights[ni]);
-            }
+            self.reweight_nets(state, &crits, ext_crits, weights, costs);
             self.rebuild_crit_edges(state, &raw_edges, crit_edges);
             true
         };
         refresh_timing(state, weights, costs, crit_edges);
 
-        // Sample random *legal* proposals at the starting placement without
-        // applying a greedy pass or otherwise biasing the sample by acceptance.
+        self.staged_anneal(
+            state,
+            weights,
+            costs,
+            crit_edges,
+            AnnealSchedule {
+                seed,
+                pool: &self.netted,
+                stages: STAGES,
+                moves_per_stage: per_stage,
+                calibration_moves: (per_stage / 2).clamp(96, 1024),
+                temp_scale: 384,
+                radius: i32::from(meta.width.max(meta.height) / 3).max(2),
+                max_radius: i32::from(meta.width.max(meta.height)).max(1),
+                // Refresh timing weights + per-edge critical delay terms every 3 stages
+                // (8x per anneal) so SA tracks shifting critical cones without churning.
+                refresh_every: timing.map(|_| 3),
+            },
+            refresh_timing,
+        )
+    }
+
+    /// Staged simulated annealing shared by global and incremental placement:
+    /// calibrate the temperature on unbiased legal proposals, cool by 3/4 per
+    /// stage while adapting the radius to the acceptance rate, `refresh` timing
+    /// from the best state (`false` if nothing changed), finish with a greedy
+    /// stage, and keep the best placement seen.
+    fn staged_anneal(
+        &self,
+        state: &mut PhysState,
+        weights: &mut [u64],
+        costs: &mut [u64],
+        crit_edges: &mut CritEdges,
+        sched: AnnealSchedule<'_>,
+        mut refresh: impl FnMut(&PhysState, &mut [u64], &mut [u64], &mut CritEdges) -> bool,
+    ) -> Result<(), PlaceError> {
+        let (pool, mut radius) = (sched.pool, sched.radius);
+        let rng = &mut XorShift64::new(sched.seed);
+        let trial = &mut Trial::default();
         let (mut sum, mut samples) = (0u64, 0u64);
-        for _ in 0..(per_stage / 2).clamp(96, 1024) {
-            if self.random_trial(state, crit_edges, trial, &mut rng, radius)? {
+        for _ in 0..sched.calibration_moves {
+            if self.random_trial(pool, state, crit_edges, trial, rng, radius)? {
                 if self.legal_trial(state, trial) {
                     let magnitude = self
                         .score_trial(state, trial, weights, costs, crit_edges)
@@ -871,38 +850,34 @@ impl RelocCtx<'_, '_> {
                 state.rollback(&mut trial.journal);
             }
         }
-        let mut temp_q8 = (sum / samples.max(1)).saturating_mul(384).max(1);
-        let mut total_cost: i64 = costs.iter().map(|&c| c as i64).sum::<i64>()
-            + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
+        let mut temp_q8 = (sum / samples.max(1))
+            .saturating_mul(sched.temp_scale)
+            .max(1);
+        let mut total_cost = placement_cost(costs, crit_edges);
         let mut best_cost = total_cost;
         let mut best_state = state.clone();
-        for stage in 0..STAGES {
-            // Refresh timing weights + per-edge critical delay terms every 3 stages
-            // (8x per anneal) so SA tracks shifting critical cones without churning.
-            if timing.is_some() && stage > 0 && stage % 3 == 0 {
+        for stage in 0..sched.stages {
+            if sched
+                .refresh_every
+                .is_some_and(|k| stage > 0 && stage % k == 0)
+            {
                 let restored = total_cost > best_cost;
                 if restored {
                     state.restore_from(&best_state);
                 }
-                if refresh_timing(state, weights, costs, crit_edges) {
-                    total_cost = costs.iter().map(|&c| c as i64).sum::<i64>()
-                        + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
+                if refresh(state, weights, costs, crit_edges) {
+                    total_cost = placement_cost(costs, crit_edges);
                     best_cost = total_cost;
                     best_state.restore_from(state);
                 } else if restored {
-                    for (n, cost) in costs.iter_mut().enumerate() {
-                        *cost = self.net_cost(state, n, weights[n]);
-                    }
-                    for (ei, &(drv, sink, w)) in crit_edges.edges.iter().enumerate() {
-                        crit_edges.costs[ei] = self.edge_cost(state, drv, sink, w);
-                    }
+                    self.recompute_costs(state, weights, costs, crit_edges);
                     total_cost = best_cost;
                 }
             }
-            let greedy = stage + 1 == STAGES;
+            let greedy = stage + 1 == sched.stages;
             let (mut proposed, mut accepted) = (0, 0);
-            for _ in 0..per_stage {
-                if !self.random_trial(state, crit_edges, trial, &mut rng, radius)? {
+            for _ in 0..sched.moves_per_stage {
+                if !self.random_trial(pool, state, crit_edges, trial, rng, radius)? {
                     continue;
                 }
                 proposed += 1;
@@ -928,19 +903,50 @@ impl RelocCtx<'_, '_> {
             temp_q8 = (temp_q8.saturating_mul(3) / 4).max(1);
             let rate_pm = accepted * 1000 / proposed.max(1);
             // Round to nearest so a ~44% acceptance rate maintains the window.
-            radius = ((radius * (560 + rate_pm) + 500) / 1000)
-                .clamp(1, i32::from(meta.width.max(meta.height)).max(1));
+            radius = ((radius * (560 + rate_pm) + 500) / 1000).clamp(1, sched.max_radius);
         }
         if best_cost < total_cost {
             state.restore_from(&best_state);
-            for (n, cost) in costs.iter_mut().enumerate() {
-                *cost = self.net_cost(state, n, weights[n]);
-            }
-            for (ei, &(drv, sink, w)) in crit_edges.edges.iter().enumerate() {
-                crit_edges.costs[ei] = self.edge_cost(state, drv, sink, w);
-            }
+            self.recompute_costs(state, weights, costs, crit_edges);
         }
         Ok(())
+    }
+
+    /// Set each net's weight from its criticality (the larger of `crits` and
+    /// `ext_crits`) and recompute its cost.
+    fn reweight_nets(
+        &self,
+        state: &PhysState,
+        crits: &BTreeMap<NetId, u32>,
+        ext_crits: &BTreeMap<NetId, u32>,
+        weights: &mut [u64],
+        costs: &mut [u64],
+    ) {
+        for (ni, net) in self.nets.nets.iter().enumerate() {
+            let c = crits
+                .get(&net.id)
+                .copied()
+                .unwrap_or(0)
+                .max(ext_crits.get(&net.id).copied().unwrap_or(0));
+            weights[ni] = smooth_crit_weight(c, net.pins.len());
+            costs[ni] = self.net_cost(state, ni, weights[ni]);
+        }
+    }
+
+    /// Recompute every net and critical-edge cost at the current placement.
+    fn recompute_costs(
+        &self,
+        state: &PhysState,
+        weights: &[u64],
+        costs: &mut [u64],
+        crit_edges: &mut CritEdges,
+    ) {
+        for (n, cost) in costs.iter_mut().enumerate() {
+            *cost = self.net_cost(state, n, weights[n]);
+        }
+        for (ei, &(drv, sink, w)) in crit_edges.edges.iter().enumerate() {
+            crit_edges.costs[ei] = self.edge_cost(state, drv, sink, w);
+        }
     }
 
     /// Search free anchors near the weighted median of incident external pins.
@@ -1094,15 +1100,7 @@ impl RelocCtx<'_, '_> {
             if live.is_empty() && ext_crits.is_empty() && raw_edges.is_empty() {
                 break;
             }
-            for (ni, net) in self.nets.nets.iter().enumerate() {
-                let c = live
-                    .get(&net.id)
-                    .copied()
-                    .unwrap_or(0)
-                    .max(ext_crits.get(&net.id).copied().unwrap_or(0));
-                weights[ni] = smooth_crit_weight(c, net.pins.len());
-                costs[ni] = self.net_cost(state, ni, weights[ni]);
-            }
+            self.reweight_nets(state, &live, ext_crits, weights, costs);
             self.rebuild_crit_edges(state, &raw_edges, crit_edges);
 
             let mut crit_units: Vec<(u32, usize)> = self

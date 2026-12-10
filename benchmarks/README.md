@@ -14,6 +14,7 @@ are git-ignored; the fixtures marked *checked in* below are the exceptions.
 | `ice40_smoke/mch2022.pcf` | MCH2022 badge pins for `inv_and` | preflight tests, real-device e2e |
 | `ice40_smoke/counter12.{v,pcf,sdc}` | 12-bit counter on the MCH2022 badge | real-device e2e, `xtask bench --real` |
 | `gowin_smoke/inv_and.v`, `tangnano9k.cst` | `inv_and` on the Tang Nano 9K | preflight tests, real-device e2e, `xtask bench --real` |
+| `gowin_smoke/rpll_blink.{sv,cst}` | rPLL with `CLKFB` tied low clocking a toggle flop on the Tang Nano 9K | real-device e2e |
 | `hw_selftest/` | Tang Nano 9K UART + BSRAM hardware self-test ([README](hw_selftest/README.md)) | `arch_conformance`, real-device e2e, `xtask hw-selftest` |
 
 ## Device databases
