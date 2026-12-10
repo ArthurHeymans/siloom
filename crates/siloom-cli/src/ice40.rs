@@ -146,30 +146,9 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         emitter: &Ice40Emitter { device: &device },
     };
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.asc)?;
-    run::print_summary(
-        "ice40",
-        &format!("part={} pkg={}", view.meta().part, view.meta().package),
-        &format!(
-            "text_db_load={}ms archive_load={}ms",
-            t_text.as_millis(),
-            t_arch.as_millis()
-        ),
-        &done,
-        archive_use,
-        t0,
-    );
     let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
-    if args.run.report_timing > 0 {
-        crate::report::print_timing_paths(
-            "ice40",
-            view,
-            &arch,
-            packed,
-            pr,
-            &sdc,
-            args.run.report_timing,
-        )?;
-    }
+    // Verify before printing OK. The `.asc` is already written, so a failed
+    // verdict leaves it on disk for debugging.
     if args.run.verify {
         let bit_db = Ice40BitDb::parse(chipdb_txt)?;
         let bmap = ice40_boundary_map(&netlist, packed, pr, view);
@@ -183,6 +162,29 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
             bmap,
         );
         crate::verify::report_verdict("ice40", &verdict)?;
+    }
+    run::print_summary(
+        "ice40",
+        &format!("part={} pkg={}", view.meta().part, view.meta().package),
+        &format!(
+            "text_db_load={}ms archive_load={}ms",
+            t_text.as_millis(),
+            t_arch.as_millis()
+        ),
+        &done,
+        archive_use,
+        t0,
+    );
+    if args.run.report_timing > 0 {
+        crate::report::print_timing_paths(
+            "ice40",
+            view,
+            &arch,
+            packed,
+            pr,
+            &sdc,
+            args.run.report_timing,
+        )?;
     }
     if let Some(html_path) = &args.run.html_report {
         let db: Arc<dyn DeviceView> = match archive {

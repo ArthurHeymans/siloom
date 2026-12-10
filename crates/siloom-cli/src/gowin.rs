@@ -165,6 +165,14 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         emitter: &GowinEmitter { device },
     };
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.pnr_json)?;
+    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
+    // Verify before printing OK. The PNR JSON is already written, so a failed
+    // verdict leaves it on disk for debugging.
+    if args.run.verify {
+        let resolver = gowin_wire_resolver(device, pr);
+        let verdict = verify_gowin_pnr_json(&netlist, &done.config, None, Some(&resolver));
+        crate::verify::report_verdict("gowin", &verdict)?;
+    }
     let meta = view.meta();
     run::print_summary(
         "gowin",
@@ -177,7 +185,6 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         archive_use,
         t0,
     );
-    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
     if args.run.report_timing > 0 {
         crate::report::print_timing_paths(
             "gowin",
@@ -188,11 +195,6 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
             &sdc,
             args.run.report_timing,
         )?;
-    }
-    if args.run.verify {
-        let resolver = gowin_wire_resolver(device, pr);
-        let verdict = verify_gowin_pnr_json(&netlist, &done.config, None, Some(&resolver));
-        crate::verify::report_verdict("gowin", &verdict)?;
     }
     if let Some(html_path) = &args.run.html_report {
         crate::report::write_html_report(
