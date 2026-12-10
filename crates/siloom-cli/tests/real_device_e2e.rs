@@ -524,10 +524,11 @@ fn ice40_real_pcf_names_hdl_port_bits_like_nextpnr() {
     }
 }
 
-/// SDC `get_ports {x[i]}` names HDL bit `x[i]` of a port declared `[0:1]` or
-/// `[4:1]`, as nextpnr's `get_ports` does: the worst setup path starts at the
+/// SDC `get_ports {x[i]}` names HDL bit `x[i]` of a port declared `[4:1]` or
+/// `[0:3]`, as nextpnr's `get_ports` does: the worst setup path starts at the
 /// IO cell of the input bit with the input delay and ends at the IO cell of
-/// the output bit with the output delay.
+/// the output bit with the output delay. A bare `x[i]` names the same bit, as
+/// the port's net has the same name.
 #[test]
 fn ice40_real_sdc_get_ports_names_hdl_port_bits() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
@@ -598,6 +599,28 @@ fn ice40_real_sdc_get_ports_names_hdl_port_bits() {
             "{input} -> {output}: {path:#?}"
         );
     }
+
+    // With both paths constrained, cutting the bare `b[1]` leaves only b[4]'s.
+    let sdc = SdcConstraints::parse_subset(
+        "create_clock -period 20 -name clk [get_ports {a[0]}]\n\
+         set_input_delay -clock clk 8 [get_ports {b[1]}]\n\
+         set_input_delay -clock clk 8 [get_ports {b[4]}]\n\
+         set_output_delay -clock clk 2 [get_ports {z[3]}]\n\
+         set_output_delay -clock clk 2 [get_ports {z[0]}]\n\
+         set_false_path -from {b[1]}\n",
+    )
+    .expect("parse SDC");
+    let detailed = StaEngine::default()
+        .full_analyze_detailed(&device, &arch, out.packed(), out.pr(), &sdc, 4)
+        .unwrap_or_else(|e| panic!("false path from b[1]: STA: {e}"));
+    let starts: Vec<_> = detailed
+        .details
+        .setup_paths
+        .iter()
+        .filter(|p| p.launch_clock.is_some())
+        .map(|p| p.stages[0].cell_name.as_str())
+        .collect();
+    assert_eq!(starts, ["$io_b[4]"], "{:#?}", detailed.details.setup_paths);
 }
 
 #[test]
