@@ -18,6 +18,7 @@ pub mod align;
 pub mod canon;
 pub mod gowin;
 pub mod ice40;
+mod signature;
 pub mod verilog;
 
 pub use align::{BoundaryMap, TileSite, align_boundaries, site_flop_name, site_ram_name};

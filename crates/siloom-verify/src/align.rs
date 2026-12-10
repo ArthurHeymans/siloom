@@ -2,6 +2,7 @@
 //! reference netlist and a canonical decoded candidate netlist.
 
 use crate::canon::{CANON_BOX_KIND, CANON_DFF_KIND, VerifyError};
+use crate::signature::align_by_function;
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,11 +68,14 @@ pub fn site_ram_name(x: u16, y: u16) -> String {
 ///    in both netlists directly drives a unique primary output port bit (for
 ///    example `cnt[0]..cnt[3]` in a counter), infer the unique bijection from
 ///    matching `(port_name, bit_idx)`.
-/// 5. Otherwise fail closed with [`VerifyError::Alignment`].
+/// 5. Otherwise pair flops and boxes by function
+///    ([`align_by_function`](crate::signature::align_by_function)), or fail
+///    closed with [`VerifyError::Alignment`] if that is ambiguous.
 ///
-/// Block RAM boxes are renamed through `boundary_map.ref_ram_to_site`; boxes
-/// it does not name keep their names, and the oracle fails closed unless
-/// both sides then have the same box names.
+/// With a `boundary_map`, block RAM boxes are renamed through
+/// `ref_ram_to_site`; boxes it does not name keep their names, and the oracle
+/// fails closed unless both sides then have the same box names. Without one,
+/// box names that differ are paired by function, along with the flops.
 pub fn align_boundaries(
     reference: &Netlist,
     candidate: &mut Netlist,
@@ -80,6 +84,8 @@ pub fn align_boundaries(
     check_top_ports(reference, candidate)?;
     if let Some(map) = boundary_map {
         align_rams(reference, candidate, map)?;
+    } else if cell_names(reference, CANON_BOX_KIND) != cell_names(candidate, CANON_BOX_KIND) {
+        align_by_function(reference, candidate)?;
     }
     check_box_params(reference, candidate)?;
 
@@ -128,10 +134,15 @@ pub fn align_boundaries(
         return Ok(());
     }
 
-    Err(VerifyError::Alignment(format!(
-        "cannot unambiguously align {} flip-flop(s) between reference and candidate; supply a BoundaryMap",
-        ref_flops.len()
-    )))
+    align_by_function(reference, candidate)
+}
+
+fn cell_names<'a>(nl: &'a Netlist, kind: &str) -> BTreeSet<&'a str> {
+    nl.cells
+        .iter()
+        .filter(|c| nl.interner.resolve(c.kind) == kind)
+        .map(|c| c.hier_name.as_str())
+        .collect()
 }
 
 fn check_top_ports(reference: &Netlist, candidate: &Netlist) -> Result<(), VerifyError> {

@@ -173,10 +173,11 @@ fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
     }
 }
 
-/// Registers that do not drive outputs directly cannot be matched by the
-/// verifier on its own; `siloom ice40 --verify` must supply a correct map.
+/// Registers that do not drive outputs directly verify with the map
+/// `siloom ice40 --verify` passes, and without one, as `siloom verify ice40`
+/// runs.
 #[test]
-fn ice40_real_verify_internal_registers_with_boundary_map() {
+fn ice40_real_verify_internal_registers() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
         skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
         return;
@@ -227,11 +228,14 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
 
     let bmap = ice40_boundary_map(&nl, out.packed(), out.pr(), &device);
     assert_eq!(bmap.ref_flop_to_site.len(), 8, "{bmap:?}");
-    let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "sg48", Some(&bmap));
-    assert!(
-        verdict.is_fully_verified(),
-        "parity counter failed ASC verification: {verdict:?}"
-    );
+    for map in [Some(&bmap), None] {
+        let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "sg48", map);
+        assert!(
+            verdict.is_fully_verified(),
+            "parity counter, map {}: {verdict:?}",
+            map.is_some()
+        );
+    }
 }
 
 /// Flip bit `B<row>[<col>]` of the `.asc` tile section headed `header`.
@@ -354,6 +358,9 @@ fn ice40_real_bram_verify_and_mutations() {
             let verdict = verify(&asc);
             assert!(verdict.is_fully_verified(), "{what}: {verdict:?}");
             assert_eq!(verdict.unmodeled().len(), rams, "{what}: {verdict:?}");
+            // `siloom verify ice40` has no map: flops and RAMs pair by function.
+            let alone = verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, package, None);
+            assert!(alone.is_fully_verified(), "{what} without map: {alone:?}");
             if design != "bram4" {
                 continue;
             }
@@ -933,6 +940,7 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
         siloom_arch_ice40::Ice40SpeedGrade::Hx,
     )
     .expect("parse chipdb-8k.txt");
+    let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
     let arch = Ice40Arch::for_device(&device);
     // Fail on any timing arc the model does not cover.
     let arch = StrictTimingArch::new(&arch);
@@ -974,6 +982,14 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
             .expect("emit attosoc.asc");
         let asc_path = tmp_dir.join(format!("attosoc_t{threads}.asc"));
         fs::write(&asc_path, &asc).unwrap();
+        // Without a map, as `siloom verify ice40` runs: every flop and RAM
+        // pairs by function (`instr_xor` and `instr_xori` are the hardest).
+        // The 1-thread placement exhausts the SAT budget at `reg_next_pc`,
+        // with or without a map.
+        if threads == 4 {
+            let verdict = verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "ct256", None);
+            assert!(verdict.is_fully_verified(), "attosoc: {verdict:?}");
+        }
 
         // 3. Decompile with icebox_vlog, simulate in iverilog/vvp, and diff against golden.txt.
         let vlog = Command::new("icebox_vlog")
