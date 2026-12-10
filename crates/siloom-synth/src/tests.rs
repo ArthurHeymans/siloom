@@ -1,5 +1,5 @@
 use super::*;
-use siloom_ir::{CellId, ConstBit, NetId, PortDir, Signal};
+use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_testkit::netlist::{add_lut, add_top_port, input_design, lut_depth};
 
 fn compare(a: &Netlist, b: &Netlist) -> EquivalenceResult {
@@ -561,6 +561,11 @@ fn oracle_checks_box_configuration_and_input_cones() {
     ));
 }
 
+const MUX2_LUT5: HardMuxes = HardMuxes {
+    mux5: "MUX2_LUT5",
+    wider: &[],
+};
+
 #[test]
 fn k5_mux5_mapping_emits_mux2_lut5_and_verifies_with_oracle() {
     // 5-input mux of two disjoint 4-input functions:
@@ -572,8 +577,7 @@ fn k5_mux5_mapping_emits_mux2_lut5_and_verifies_with_oracle() {
     add_top_port(&mut nl, "y", PortDir::Output, &[y]);
 
     let mut lib = TechLibrary::generic();
-    lib.mux5_kind = Some("MUX2_LUT5");
-    lib.mux5_enabled = true;
+    lib.wide_mux = WideMux::Enabled(MUX2_LUT5);
     lib.comb_cells.push(CombCellSpec {
         kind: "MUX2_LUT5",
         inputs: &["I0", "I1", "S0"],
@@ -647,8 +651,7 @@ fn k5_mapper_protects_existing_mux5_data_pins_and_pack_luts_preserves_distinct_l
     add_top_port(&mut nl, "y", PortDir::Output, &[mux_out, dup_leaf]);
 
     let mut lib = TechLibrary::generic();
-    lib.mux5_kind = Some("MUX2_LUT5");
-    lib.mux5_enabled = false;
+    lib.wide_mux = WideMux::Protected(MUX2_LUT5);
     lib.comb_cells.push(CombCellSpec {
         kind: "MUX2_LUT5",
         inputs: &["I0", "I1", "S0"],
@@ -656,7 +659,7 @@ fn k5_mapper_protects_existing_mux5_data_pins_and_pack_luts_preserves_distinct_l
         table: 0xCA,
     });
 
-    // Pass 1 (mux5_enabled = false): pack_luts must NOT merge i1_leaf with dup_leaf.
+    // Pass 1 (WideMux::Protected): pack_luts must NOT merge i1_leaf with dup_leaf.
     let before = nl.clone();
     let _ = crate::pack_luts(&mut nl, &lib);
     let i1_drv = nl.nets[i1_leaf].driver.as_ref().unwrap().cell;
@@ -666,8 +669,8 @@ fn k5_mapper_protects_existing_mux5_data_pins_and_pack_luts_preserves_distinct_l
         "pack_luts must not merge a MUX2_LUT5 data leaf"
     );
 
-    // Pass 2 (mux5_enabled = true): mapper must NOT emit a MUX2_LUT5 driving u_existing_mux.I0.
-    lib.mux5_enabled = true;
+    // Pass 2 (WideMux::Enabled): mapper must NOT emit a MUX2_LUT5 driving u_existing_mux.I0.
+    lib.wide_mux = WideMux::Enabled(MUX2_LUT5);
     AigLutMapper::with_library(lib.clone())
         .run(&mut nl)
         .unwrap();
@@ -809,7 +812,7 @@ fn four_input_passes_leave_wider_luts_alone() {
     let before = [nl.cells[wide].clone(), nl.cells[wide_d].clone()];
     assert!(pack_luts(&mut nl, &lib) > 0, "the small LUTs still merge");
     factor_dff_controls(&mut nl, &lib);
-    optimize_dffs(&mut nl, &lib);
+    optimize_dffs_with_protected(&mut nl, &lib, &[]);
     simplify_dff_d_dont_cares(&mut nl, &lib);
     // The passes may renumber cells, so find the wide LUTs by name.
     for before in &before {
@@ -1071,8 +1074,10 @@ fn mapper_cut_width_follows_families_and_ignores_the_wide_mux_on_wide_libraries(
     // A six-input library that also offers a wide mux has no use for it, and
     // the cone in front of an existing wide mux still gets a whole LUT6.
     let lib = TechLibrary {
-        mux5_kind: Some("MUX2_LUT5"),
-        mux5_enabled: true,
+        wide_mux: crate::WideMux::Enabled(crate::HardMuxes {
+            mux5: "MUX2_LUT5",
+            wider: &[],
+        }),
         ..lut6_library()
     };
     let (mut nl, x) = input_design(8);

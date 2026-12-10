@@ -4,7 +4,7 @@
 
 use super::bsram::{PinConn, is_sdp_kind, sdp_box_params, sdp_box_pins};
 use crate::canon::{
-    CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig, lut_depends_on,
+    CanonDffSpec, CanonicalBuilder, Reset, SyncPriority, VerifyError, const_sig, lut_depends_on,
 };
 use rustc_hash::FxHashMap;
 use siloom_ir::param::{parse_exact_lut_init, parse_lut_init};
@@ -601,10 +601,7 @@ pub fn lower_gowin_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                 clk,
                 neg_clk: info.neg_clk,
                 ce,
-                sr,
-                sr_val: info.sr_val,
-                async_sr: info.async_sr,
-                sync_priority: SyncPriority::SrOverridesCe,
+                reset: Reset::new(sr, info.sr_val, info.async_sr, SyncPriority::SrOverridesCe),
                 init_val,
             })?;
             continue;

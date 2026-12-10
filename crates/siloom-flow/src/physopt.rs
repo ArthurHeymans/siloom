@@ -9,7 +9,7 @@ use siloom_physdb::{
     WireId, archcheck,
 };
 use siloom_route::{Criticality, FreePinAlts, RouteTarget, RouterCtx};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
+use siloom_sta::{SdcConstraints, StaEngine, TimingReport};
 use siloom_synth::{
     AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut,
     parse_lut_partial,
@@ -581,33 +581,36 @@ impl PhysicalPinSwapper {
                         continue;
                     }
                     let new_table = swap_table(table, width, a, b);
-                    let Some(old_init) = packed.netlist.cells[idx]
-                        .params
-                        .get_mut(init_key)
-                        .map(|v| std::mem::replace(v, format!("{new_table:0width$b}")))
-                    else {
+                    let Some(guard) = PinSwapGuard::try_new(
+                        packed,
+                        id,
+                        pin_a,
+                        pin_b,
+                        init_key,
+                        format!("{new_table:0width$b}"),
+                    ) else {
                         continue;
                     };
-                    swap_inputs(&mut packed.netlist, id, pin_a, pin_b);
 
                     let dirty = [pin_a.net, pin_b.net];
                     let legal = arch
                         .check_move_legality(
                             db,
-                            packed,
+                            guard.packed(),
                             &cell_to_bel,
                             &bel_to_cell,
                             &tile_bels,
                             &[id],
                         )
                         .is_ok();
-                    let trial =
-                        legal.then(|| sta.incremental_update(db, arch, packed, pr, sdc, &dirty));
+                    let trial = legal
+                        .then(|| sta.incremental_update(db, arch, guard.packed(), pr, sdc, &dirty));
                     let failure = match trial {
                         Some(Ok(next))
                             if worst_arrival(&next) < worst_arrival(&report)
                                 && next.wns_ps >= report.wns_ps =>
                         {
+                            guard.commit();
                             accepted += 1;
                             table = new_table;
                             report = next;
@@ -617,10 +620,7 @@ impl PhysicalPinSwapper {
                         Some(Err(err)) if !sta_rejects_candidate(&err) => Some(err),
                         _ => None,
                     };
-                    swap_inputs(&mut packed.netlist, id, pin_a, pin_b);
-                    if let Some(slot) = packed.netlist.cells[idx].params.get_mut(init_key) {
-                        *slot = old_init;
-                    }
+                    drop(guard);
                     if let Some(err) = failure {
                         sta.full_analyze(db, arch, packed, pr, sdc)?;
                         return Err(err.into());
@@ -631,6 +631,11 @@ impl PhysicalPinSwapper {
                 }
             }
         }
+        debug_assert!(
+            packed.netlist.check_consistency().is_ok(),
+            "netlist inconsistent after pin swaps: {:?}",
+            packed.netlist.check_consistency()
+        );
         Ok(accepted)
     }
 
@@ -1070,6 +1075,11 @@ impl PhysicalPinSwapper {
                 total += changed;
             }
         }
+        debug_assert!(
+            packed.netlist.check_consistency().is_ok(),
+            "netlist inconsistent after apply_chosen_pin_moves: {:?}",
+            packed.netlist.check_consistency()
+        );
         total
     }
 }
@@ -1387,6 +1397,66 @@ fn swap_inputs(nl: &mut Netlist, id: CellId, a: InputPin, b: InputPin) {
     let port = a_user.port;
     let b_user = &mut nl.nets[b.net].users[b.user];
     nl.nets[a.net].users[a.user].port = std::mem::replace(&mut b_user.port, port);
+}
+
+/// RAII guard for a speculative LUT pin swap + `INIT` rewrite.
+///
+/// Automatically restores both the cell/net port links and the original `INIT`
+/// string on drop unless [`Self::commit`] is called.
+struct PinSwapGuard<'a> {
+    packed: &'a mut PackedDesign,
+    cell: CellId,
+    pin_a: InputPin,
+    pin_b: InputPin,
+    init_key: &'static str,
+    old_init: Option<String>,
+}
+
+impl<'a> PinSwapGuard<'a> {
+    fn try_new(
+        packed: &'a mut PackedDesign,
+        cell: CellId,
+        pin_a: InputPin,
+        pin_b: InputPin,
+        init_key: &'static str,
+        new_init: String,
+    ) -> Option<Self> {
+        let old_init = packed.netlist.cells[cell]
+            .params
+            .get_mut(init_key)
+            .map(|v| std::mem::replace(v, new_init))?;
+        swap_inputs(&mut packed.netlist, cell, pin_a, pin_b);
+        Some(Self {
+            packed,
+            cell,
+            pin_a,
+            pin_b,
+            init_key,
+            old_init: Some(old_init),
+        })
+    }
+
+    fn packed(&self) -> &PackedDesign {
+        self.packed
+    }
+
+    fn commit(mut self) {
+        self.old_init = None;
+    }
+}
+
+impl Drop for PinSwapGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(old_init) = self.old_init.take() {
+            swap_inputs(&mut self.packed.netlist, self.cell, self.pin_a, self.pin_b);
+            if let Some(slot) = self.packed.netlist.cells[self.cell]
+                .params
+                .get_mut(self.init_key)
+            {
+                *slot = old_init;
+            }
+        }
+    }
 }
 
 fn swap_table(table: u64, width: usize, a: usize, b: usize) -> u64 {

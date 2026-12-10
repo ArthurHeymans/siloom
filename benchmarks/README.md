@@ -21,5 +21,6 @@ are git-ignored; the fixtures marked *checked in* below are the exceptions.
 Real-device tests and `xtask bench --real` look for device databases as
 documented in [`siloom_testkit::devices`](../crates/siloom-testkit/src/devices.rs).
 `nix-shell` (see `shell.nix`) provides IceStorm, Apycula, Yosys, nextpnr and
-Icarus Verilog with the right environment. Without the databases those tests
-skip, unless `SILOOM_REQUIRE_REAL_DB=1` is set (as in CI).
+Icarus Verilog with the right environment. Without the databases the tests
+skip, unless `SILOOM_REQUIRE_REAL_DB=1` is set (as in CI). `xtask bench --real`
+fails if the iCE40 chipdb-5k or the Gowin GW1N-9C database is missing.

@@ -13,7 +13,7 @@
 
 use super::bsram::{PinConn, placed_sdp_x9, sdp_box_params, sdp_box_pins};
 use crate::RoutingCoverage;
-use crate::canon::{CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig};
+use crate::canon::{CanonDffSpec, CanonicalBuilder, Reset, SyncPriority, VerifyError, const_sig};
 use crate::gowin::json::{GowinPnrCell, GowinPnrDoc, JsonBit};
 use crate::gowin::prims::{
     classify_gowin_dff, emit_gowin_lut, gowin_lut_arity, is_gowin_mux2, lower_gowin_alu,
@@ -572,10 +572,7 @@ pub fn decode_gowin_pnr_json(
                 clk,
                 neg_clk: info.neg_clk,
                 ce,
-                sr,
-                sr_val: info.sr_val,
-                async_sr: info.async_sr,
-                sync_priority: SyncPriority::SrOverridesCe,
+                reset: Reset::new(sr, info.sr_val, info.async_sr, SyncPriority::SrOverridesCe),
                 init_val,
             })?;
             continue;

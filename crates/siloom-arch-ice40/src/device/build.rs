@@ -259,7 +259,6 @@ pub(super) fn build_device(
         extra_cell_meta,
         packages,
         ieren,
-        gbufin,
         gbufpin,
         colbuf,
         extra_bits,

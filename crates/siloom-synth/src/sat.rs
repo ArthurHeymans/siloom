@@ -370,4 +370,145 @@ mod tests {
         let mut budget = 10_000_000;
         assert_eq!(solve((next - 1) as usize, &refs, &mut budget), Ok(None));
     }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn range(&mut self, upper: usize) -> usize {
+            ((self.next_u64() >> 16) as usize) % upper
+        }
+    }
+
+    fn gen_random_cnf(
+        rng: &mut Lcg,
+        num_vars: usize,
+        num_clauses: usize,
+        max_k: usize,
+    ) -> Vec<Vec<i32>> {
+        (0..num_clauses)
+            .map(|_| {
+                let k = 1 + rng.range(max_k);
+                (0..k)
+                    .map(|_| {
+                        let v = 1 + rng.range(num_vars) as i32;
+                        if rng.range(2) == 0 { v } else { -v }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn bruteforce_sat(num_vars: usize, clauses: &[Vec<i32>]) -> bool {
+        debug_assert!(num_vars <= 16);
+        for mask in 0u32..(1u32 << num_vars) {
+            let sat = clauses.iter().all(|c| {
+                c.iter().any(|&lit| {
+                    let v = lit.unsigned_abs() - 1;
+                    let val = ((mask >> v) & 1) != 0;
+                    if lit > 0 { val } else { !val }
+                })
+            });
+            if sat {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn varisat_sat(clauses: &[Vec<i32>]) -> bool {
+        use varisat::{ExtendFormula, Lit, Solver as VariSolver};
+        let mut solver = VariSolver::new();
+        for c in clauses {
+            let lits: Vec<Lit> = c.iter().map(|&l| Lit::from_dimacs(l as isize)).collect();
+            solver.add_clause(&lits);
+        }
+        solver.solve().expect("varisat solve")
+    }
+
+    #[test]
+    fn differential_against_bruteforce_small_cnfs() {
+        let mut rng = Lcg(0x51a7_d1ff_0000_0001);
+        let mut sat_count = 0usize;
+        let mut unsat_count = 0usize;
+        for case in 0..300 {
+            let num_vars = 4 + rng.range(9); // 4..=12
+            let num_clauses = 1 + rng.range(num_vars * 6);
+            let clauses = gen_random_cnf(&mut rng, num_vars, num_clauses, 4);
+            let refs: Vec<&[i32]> = clauses.iter().map(Vec::as_slice).collect();
+            let got = check(num_vars, &refs).is_some();
+            let expected = bruteforce_sat(num_vars, &clauses);
+            assert_eq!(
+                got,
+                expected,
+                "case {case}: siloom sat={got}, bruteforce={expected} (vars={num_vars}, clauses={})",
+                clauses.len()
+            );
+            if expected {
+                sat_count += 1;
+            } else {
+                unsat_count += 1;
+            }
+        }
+        assert!(
+            sat_count > 50 && unsat_count > 50,
+            "weak mix: {sat_count}/{unsat_count}"
+        );
+    }
+
+    #[test]
+    fn differential_against_varisat_phase_transition() {
+        let mut rng = Lcg(0x51a7_d1ff_0000_0002);
+        let mut sat_count = 0usize;
+        let mut unsat_count = 0usize;
+        for case in 0..120 {
+            let num_vars = 18 + rng.range(22); // 18..=39
+            // Hover around the 3-SAT phase transition (~4.26x) to force deep CDCL + restarts.
+            let num_clauses = (num_vars * (38 + rng.range(12))) / 10;
+            let clauses: Vec<Vec<i32>> = (0..num_clauses)
+                .map(|_| {
+                    (0..3)
+                        .map(|_| {
+                            let v = 1 + rng.range(num_vars) as i32;
+                            if rng.range(2) == 0 { v } else { -v }
+                        })
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&[i32]> = clauses.iter().map(Vec::as_slice).collect();
+            let mut budget = 20_000_000;
+            let Ok(res) = solve(num_vars, &refs, &mut budget) else {
+                continue;
+            };
+            if let Some(model) = &res {
+                for c in &clauses {
+                    assert!(
+                        c.iter()
+                            .any(|&l| model[l.unsigned_abs() as usize] == l.signum() as i8),
+                        "case {case}: model violates {c:?}"
+                    );
+                }
+            }
+            let got = res.is_some();
+            let expected = varisat_sat(&clauses);
+            assert_eq!(
+                got, expected,
+                "case {case}: siloom sat={got}, varisat={expected} (vars={num_vars}, clauses={num_clauses})"
+            );
+            if expected {
+                sat_count += 1;
+            } else {
+                unsat_count += 1;
+            }
+        }
+        assert!(
+            sat_count > 20 && unsat_count > 20,
+            "weak mix: {sat_count}/{unsat_count}"
+        );
+    }
 }
