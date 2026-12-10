@@ -282,20 +282,30 @@ pub fn decode_asc(
             }
         };
 
-    // 2. Claim documented UP5K default bits ONLY when the exact default pattern is present.
+    // 2a. Claim `ColBufCtrl.glb_netwk_N` bits of fabric tiles and of the UP5K
+    //     column-buffer rows. They are read where a global is used
+    //     (`colbuf_enabled`).
+    for (&(x, y), &tk) in &db.tiles {
+        let fabric = matches!(
+            tk,
+            TileKind::Logic | TileKind::Io | TileKind::RamB | TileKind::RamT
+        );
+        let up5k_row = db.device_code == "5k" && matches!(y, 4 | 5 | 14 | 15 | 26 | 27);
+        if !(fabric || up5k_row) {
+            continue;
+        }
+        for g in 0..8 {
+            let name = format!("ColBufCtrl.glb_netwk_{g}");
+            for &cb in db.tile_bits[&tk].entries.get(&name).into_iter().flatten() {
+                claim_cbit(&mut claimed, (x, y), cb);
+            }
+        }
+    }
+
+    // 2b. Claim documented UP5K default bits ONLY when the exact default pattern is present.
     if db.device_code == "5k" {
         for (&(x, y), &tk) in &db.tiles {
             let desc = &db.tile_bits[&tk];
-            if matches!(y, 4 | 5 | 14 | 15 | 26 | 27) {
-                for g in 0..8 {
-                    let name = format!("ColBufCtrl.glb_netwk_{g}");
-                    if let Some(cbits) = desc.entries.get(&name) {
-                        for &cb in cbits {
-                            claim_cbit(&mut claimed, (x, y), cb);
-                        }
-                    }
-                }
-            }
             if matches!(
                 tk,
                 TileKind::Dsp0 | TileKind::Dsp1 | TileKind::Dsp2 | TileKind::Dsp3 | TileKind::IpCon
@@ -448,7 +458,7 @@ pub fn decode_asc(
         }
     }
 
-    // 4. Decode all `.logic_tile` LCs, `NegClk`, `CarryInSet`, and `ColBufCtrl`.
+    // 4. Decode all `.logic_tile` LCs, `NegClk`, and `CarryInSet`.
     let mut decoded_lcs: BTreeMap<(u16, u16, u8), DecodedLc> = BTreeMap::new();
     let mut tile_carry_in_set: BTreeMap<(u16, u16), bool> = BTreeMap::new();
 
@@ -478,15 +488,6 @@ pub fn decode_asc(
             false
         };
         tile_carry_in_set.insert((x, y), carry_in_set);
-
-        for g in 0..8 {
-            let name = format!("ColBufCtrl.glb_netwk_{g}");
-            if let Some(cbits) = desc.entries.get(&name) {
-                for &cb in cbits {
-                    claim_cbit(&mut claimed, (x, y), cb);
-                }
-            }
-        }
 
         for z in 0u8..8 {
             let entry = format!("LC_{z}");
@@ -537,16 +538,6 @@ pub fn decode_asc(
         let (ramb, ramt) = ((x, y), (x, y + 1));
         let powerup = entry_bits(ramb, TileKind::RamB, "RamConfig.PowerUp")?;
         claim_cbit(&mut claimed, powerup.0, powerup.1);
-        for (coord, kind) in [(ramb, TileKind::RamB), (ramt, TileKind::RamT)] {
-            for g in 0..8 {
-                let name = format!("ColBufCtrl.glb_netwk_{g}");
-                if let Some(cbits) = db.tile_bits[&kind].entries.get(&name) {
-                    for &cb in cbits {
-                        claim_cbit(&mut claimed, coord, cb);
-                    }
-                }
-            }
-        }
         let used = read_cbit(powerup.0, powerup.1)? == ram_powerup_active_high(&db.device_code)?;
         if !used {
             continue;
@@ -634,14 +625,6 @@ pub fn decode_asc(
             "IoCtrl.cf_bit_39",
         ] {
             if let Some(cbits) = desc.entries.get(name) {
-                for &cb in cbits {
-                    claim_cbit(&mut claimed, (x, y), cb);
-                }
-            }
-        }
-        for g in 0..8 {
-            let name = format!("ColBufCtrl.glb_netwk_{g}");
-            if let Some(cbits) = desc.entries.get(&name) {
                 for &cb in cbits {
                     claim_cbit(&mut claimed, (x, y), cb);
                 }
