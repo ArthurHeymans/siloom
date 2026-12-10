@@ -12,6 +12,7 @@ mod fraig;
 pub mod generic;
 mod lut_pack;
 mod mapper;
+mod mfs2;
 mod netlist_query;
 mod npn4_lib;
 mod refactor;
@@ -28,6 +29,7 @@ pub use equiv::ConeEquivOracle;
 pub use lut_pack::pack_luts;
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;
+pub use mfs2::optimize_mfs2;
 pub use scorr::scorr_dffs_with_protected;
 pub use tech::{CombCellSpec, FlopSchema, HardMuxes, LutSpec, TechLibrary, WideMux};
 

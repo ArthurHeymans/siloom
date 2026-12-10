@@ -18,7 +18,8 @@ use crate::netlist_query::{has_inout_user, top_port_nets};
 use crate::{TechLibrary, truth_mask};
 
 const MAX_COMPOSE_VARS: usize = 6;
-const MAX_COLLAPSE_FANOUT: usize = 2;
+const MAX_COLLAPSE_FANOUT: usize = 8;
+const MAX_COLLAPSE_FANOUT_LUT1: usize = 16;
 const MAX_LOCAL_DIVISORS: usize = 24;
 const MAX_PAIR_DIVISORS: usize = 12;
 const MAX_DIVISOR_SCAN_FANOUT: usize = 256;
@@ -203,9 +204,14 @@ fn canonical_lut_key(
     Some((family, keys, new_tt))
 }
 
-/// Compute combinational LUT depth of every net in `nl` (0 for non-LUT drivers
-/// and dead cells).
-fn compute_lut_levels(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>) -> Vec<u16> {
+/// Compute combinational LUT depth (`levels`) and backward required depth
+/// (`req_levels`, allowing up to +2 levels of slack on non-critical cones
+/// without increasing global max LUT depth) of every net in `nl`.
+fn compute_lut_levels(
+    nl: &Netlist,
+    lib: &TechLibrary,
+    dead: &FxHashSet<CellId>,
+) -> (Vec<u16>, Vec<u16>) {
     let mut levels = vec![0u16; nl.nets.len()];
     let mut lut_cells: Vec<CellId> = Vec::new();
     let mut lut_idx_by_cell: Vec<Option<usize>> = vec![None; nl.cells.len()];
@@ -216,7 +222,7 @@ fn compute_lut_levels(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>)
         }
     }
     if lut_cells.is_empty() {
-        return levels;
+        return (levels.clone(), levels);
     }
     let n = lut_cells.len();
     let mut indeg = vec![0u32; n];
@@ -235,7 +241,9 @@ fn compute_lut_levels(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>)
         }
     }
     let mut q: VecDeque<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut topo: Vec<usize> = Vec::with_capacity(n);
     while let Some(li) = q.pop_front() {
+        topo.push(li);
         let cid = lut_cells[li];
         let mut max_in = 0u16;
         let mut out_net = None;
@@ -260,7 +268,60 @@ fn compute_lut_levels(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>)
             }
         }
     }
-    levels
+    let max_lvl = levels.iter().copied().max().unwrap_or(0);
+    let mut req = vec![max_lvl; nl.nets.len()];
+    // Seed required levels at non-LUT sinks (DFFs, ALUs, BSRAMs, MUX2_LUT*, top ports).
+    for port in &nl.top_ports {
+        if port.dir != PortDir::Input {
+            for &sig in &port.bits {
+                if let Signal::Net(nid) = sig {
+                    let cap = levels[nid.0 as usize].saturating_add(3).min(max_lvl);
+                    req[nid.0 as usize] = req[nid.0 as usize].min(cap);
+                }
+            }
+        }
+    }
+    for cell in &nl.cells {
+        if dead.contains(&cell.id) || lut_idx_by_cell[cell.id.0 as usize].is_some() {
+            continue;
+        }
+        for p in &cell.ports {
+            if p.dir != PortDir::Output
+                && let Signal::Net(nid) = p.signal
+            {
+                let cap = levels[nid.0 as usize].saturating_add(3).min(max_lvl);
+                req[nid.0 as usize] = req[nid.0 as usize].min(cap);
+            }
+        }
+    }
+    // Propagate required levels backwards in reverse topological order.
+    for &li in topo.iter().rev() {
+        let cid = lut_cells[li];
+        let mut out_net = None;
+        for p in &nl.cells[cid].ports {
+            if p.dir == PortDir::Output
+                && let Signal::Net(nid) = p.signal
+            {
+                out_net = Some(nid);
+                break;
+            }
+        }
+        let Some(onid) = out_net else { continue };
+        let r_in = req[onid.0 as usize].saturating_sub(1);
+        for p in &nl.cells[cid].ports {
+            if p.dir == PortDir::Input
+                && let Signal::Net(nid) = p.signal
+            {
+                req[nid.0 as usize] = req[nid.0 as usize].min(r_in);
+            }
+        }
+    }
+    for (r, &l) in req.iter_mut().zip(&levels) {
+        if *r < l {
+            *r = l;
+        }
+    }
+    (levels, req)
 }
 
 /// Strip redundant variables from a `<= 4`-input `(inputs, table)`.
@@ -734,6 +795,360 @@ fn ashenhurst_decompose_2lut(
     None
 }
 
+type Tt9 = [u64; 8];
+
+#[inline]
+fn var_tt9(v: usize) -> Tt9 {
+    match v {
+        0..=5 => [VAR_TT_6[v]; 8],
+        6 => [0, u64::MAX, 0, u64::MAX, 0, u64::MAX, 0, u64::MAX],
+        7 => [0, 0, u64::MAX, u64::MAX, 0, 0, u64::MAX, u64::MAX],
+        8 => [0, 0, 0, 0, u64::MAX, u64::MAX, u64::MAX, u64::MAX],
+        _ => [0; 8],
+    }
+}
+
+#[inline]
+fn get_bit9(tt: &Tt9, m: usize) -> bool {
+    ((tt[m >> 6] >> (m & 63)) & 1) != 0
+}
+
+fn eval_lut_on_9vars(table: u16, arity: usize, in_tts: &[Tt9], words: usize) -> Tt9 {
+    let mut out = [0u64; 8];
+    for row in 0..(1usize << arity) {
+        if ((table >> row) & 1) == 0 {
+            continue;
+        }
+        let mut term = [u64::MAX; 8];
+        for (bit, iv) in in_tts.iter().enumerate().take(arity) {
+            if ((row >> bit) & 1) != 0 {
+                for w in 0..words {
+                    term[w] &= iv[w];
+                }
+            } else {
+                for w in 0..words {
+                    term[w] &= !iv[w];
+                }
+            }
+        }
+        for w in 0..words {
+            out[w] |= term[w];
+        }
+    }
+    out
+}
+
+fn reduce_9var_tt(tt: &Tt9, vars: &[Signal]) -> (Vec<Signal>, Tt9) {
+    let n = vars.len();
+    let total = 1usize << n;
+    let mut ess = Vec::with_capacity(n);
+    for v in 0..n {
+        let step = 1usize << v;
+        let mut dep = false;
+        for m in 0..total {
+            if (m & step) == 0 && get_bit9(tt, m) != get_bit9(tt, m | step) {
+                dep = true;
+                break;
+            }
+        }
+        if dep {
+            ess.push(v);
+        }
+    }
+    let mut out = [0u64; 8];
+    let new_total = 1usize << ess.len();
+    for m in 0..new_total {
+        let mut old_m = 0usize;
+        for (bit, &v) in ess.iter().enumerate() {
+            if ((m >> bit) & 1) != 0 {
+                old_m |= 1 << v;
+            }
+        }
+        if get_bit9(tt, old_m) {
+            out[m >> 6] |= 1u64 << (m & 63);
+        }
+    }
+    let out_vars = ess.into_iter().map(|v| vars[v]).collect();
+    (out_vars, out)
+}
+
+#[allow(clippy::type_complexity)]
+fn ashenhurst_decompose_3lut_9var(
+    f_tt: &Tt9,
+    vars: &[Signal],
+    var_levels: &[u16],
+    g_out_sig: Signal,
+    max_level: u16,
+) -> Option<(
+    Vec<Signal>,
+    u16,
+    u16,
+    Vec<Signal>,
+    u16,
+    u16,
+    Vec<Signal>,
+    u16,
+    u16,
+)> {
+    let n = vars.len();
+    if !(5..=9).contains(&n) {
+        return None;
+    }
+    // Try 4-variable disjoint bound sets first (reduces n -> n-3 <= 6),
+    // then 3-variable bound sets when n <= 8 (reduces n -> n-2 <= 6).
+    let try_bound = |bound: &[usize]| -> Option<(
+        Vec<Signal>,
+        u16,
+        u16,
+        Vec<Signal>,
+        u16,
+        u16,
+        Vec<Signal>,
+        u16,
+        u16,
+    )> {
+        let b_len = bound.len();
+        let f_len = n - b_len;
+        if f_len + 1 > 6 {
+            return None;
+        }
+        let g_lvl = bound
+            .iter()
+            .map(|&v| var_levels[v])
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        if g_lvl >= max_level {
+            return None;
+        }
+        let mut free = [0usize; 5];
+        let mut fi = 0usize;
+        for v in 0..n {
+            if !bound.contains(&v) {
+                free[fi] = v;
+                fi += 1;
+            }
+        }
+        let col_mask = if b_len >= 4 {
+            u16::MAX
+        } else {
+            (1u16 << (1usize << b_len)) - 1
+        };
+        let mut g_col: Option<u16> = None;
+        let mut h_tt6 = 0u64;
+        for fy in 0..(1usize << f_len) {
+            let mut base = 0usize;
+            for (bit, &fv) in free.iter().enumerate().take(f_len) {
+                if ((fy >> bit) & 1) != 0 {
+                    base |= 1 << fv;
+                }
+            }
+            let mut col = 0u16;
+            for bm in 0..(1usize << b_len) {
+                let mut m = base;
+                for (bit, &bv) in bound.iter().enumerate() {
+                    if ((bm >> bit) & 1) != 0 {
+                        m |= 1 << bv;
+                    }
+                }
+                if get_bit9(f_tt, m) {
+                    col |= 1u16 << bm;
+                }
+            }
+            let (h0, h1) = if col == 0 {
+                (false, false)
+            } else if col == col_mask {
+                (true, true)
+            } else {
+                let g = *g_col.get_or_insert(col);
+                if col == g {
+                    (false, true)
+                } else if col == (g ^ col_mask) {
+                    (true, false)
+                } else {
+                    return None;
+                }
+            };
+            if h0 {
+                h_tt6 |= 1u64 << (fy << 1);
+            }
+            if h1 {
+                h_tt6 |= 1u64 << ((fy << 1) | 1);
+            }
+        }
+        let g_raw_in: Vec<Signal> = bound.iter().map(|&v| vars[v]).collect();
+        let (g_in, g_red_tt) = reduce_lut4_inputs(&g_raw_in, g_col.unwrap_or(0));
+        let mut h_vars = Vec::with_capacity(f_len + 1);
+        let mut h_lvls = Vec::with_capacity(f_len + 1);
+        h_vars.push(g_out_sig);
+        h_lvls.push(g_lvl);
+        for &fv in free.iter().take(f_len) {
+            h_vars.push(vars[fv]);
+            h_lvls.push(var_levels[fv]);
+        }
+        // Expand h_tt6 to full 64 bits so `ashenhurst_decompose_2lut` sees valid bits.
+        let mut k = h_vars.len();
+        while k < 6 {
+            h_tt6 |= h_tt6 << (1 << k);
+            k += 1;
+        }
+        let (h1_in, h1_tt, h2_free, h2_tt, h1_lvl, h2_lvl) =
+            ashenhurst_decompose_2lut(h_tt6, &h_vars, &h_lvls, max_level)?;
+        Some((
+            g_in, g_red_tt, g_lvl, h1_in, h1_tt, h1_lvl, h2_free, h2_tt, h2_lvl,
+        ))
+    };
+
+    for b0 in 0..n {
+        for b1 in (b0 + 1)..n {
+            for b2 in (b1 + 1)..n {
+                for b3 in (b2 + 1)..n {
+                    if let Some(res) = try_bound(&[b0, b1, b2, b3]) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    }
+    if n <= 8 {
+        for b0 in 0..n {
+            for b1 in (b0 + 1)..n {
+                for b2 in (b1 + 1)..n {
+                    if let Some(res) = try_bound(&[b0, b1, b2]) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Shannon 3-LUT decomposition for a `5..=9`-variable function:
+/// find a select variable `s` such that both `f|s=0` and `f|s=1` depend on
+/// `<= 4` variables, yielding `c1 = f|s=0`, `c2 = f|s=1`, `top = s ? c2 : c1`.
+/// On Gowin, `match_mux2_lut` subsequently folds `top` into a hard `MUX2_LUT5` (2 LUT4s).
+#[allow(clippy::type_complexity)]
+fn shannon_decompose_3lut_9var(
+    f_tt: &Tt9,
+    vars: &[Signal],
+    var_levels: &[u16],
+    max_level: u16,
+) -> Option<(Vec<Signal>, u16, u16, Vec<Signal>, u16, u16, Signal, u16)> {
+    let n = vars.len();
+    if !(5..=9).contains(&n) {
+        return None;
+    }
+    let total = 1usize << n;
+    for s in 0..n {
+        let s_bit = 1usize << s;
+        let mut e0 = [0usize; 4];
+        let mut n0 = 0usize;
+        let mut ok0 = true;
+        for v in 0..n {
+            if v == s {
+                continue;
+            }
+            let step = 1usize << v;
+            let mut dep = false;
+            for m in 0..total {
+                if (m & s_bit) == 0
+                    && (m & step) == 0
+                    && get_bit9(f_tt, m) != get_bit9(f_tt, m | step)
+                {
+                    dep = true;
+                    break;
+                }
+            }
+            if dep {
+                if n0 >= 4 {
+                    ok0 = false;
+                    break;
+                }
+                e0[n0] = v;
+                n0 += 1;
+            }
+        }
+        if !ok0 {
+            continue;
+        }
+        let mut e1 = [0usize; 4];
+        let mut n1 = 0usize;
+        let mut ok1 = true;
+        for v in 0..n {
+            if v == s {
+                continue;
+            }
+            let step = 1usize << v;
+            let mut dep = false;
+            for m in 0..total {
+                if (m & s_bit) != 0
+                    && (m & step) == 0
+                    && get_bit9(f_tt, m) != get_bit9(f_tt, m | step)
+                {
+                    dep = true;
+                    break;
+                }
+            }
+            if dep {
+                if n1 >= 4 {
+                    ok1 = false;
+                    break;
+                }
+                e1[n1] = v;
+                n1 += 1;
+            }
+        }
+        if !ok1 {
+            continue;
+        }
+        let l0_lvl = e0[..n0]
+            .iter()
+            .map(|&v| var_levels[v])
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let l1_lvl = e1[..n1]
+            .iter()
+            .map(|&v| var_levels[v])
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let top_lvl = l0_lvl.max(l1_lvl).max(var_levels[s]).saturating_add(1);
+        if top_lvl > max_level {
+            continue;
+        }
+        let mut t0 = 0u16;
+        for r in 0..(1usize << n0) {
+            let mut m = 0usize;
+            for (bit, &v) in e0[..n0].iter().enumerate() {
+                if ((r >> bit) & 1) != 0 {
+                    m |= 1 << v;
+                }
+            }
+            if get_bit9(f_tt, m) {
+                t0 |= 1u16 << r;
+            }
+        }
+        let mut t1 = 0u16;
+        for r in 0..(1usize << n1) {
+            let mut m = s_bit;
+            for (bit, &v) in e1[..n1].iter().enumerate() {
+                if ((r >> bit) & 1) != 0 {
+                    m |= 1 << v;
+                }
+            }
+            if get_bit9(f_tt, m) {
+                t1 |= 1u16 << r;
+            }
+        }
+        let s0: Vec<Signal> = e0[..n0].iter().map(|&v| vars[v]).collect();
+        let s1: Vec<Signal> = e1[..n1].iter().map(|&v| vars[v]).collect();
+        return Some((s0, t0, l0_lvl, s1, t1, l1_lvl, vars[s], top_lvl));
+    }
+    None
+}
+
 fn is_mux5_data_net(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>, net: NetId) -> bool {
     nl.nets[net].users.iter().any(|u| {
         if dead.contains(&u.cell) || !matches!(nl.interner.resolve(u.port), "I0" | "I1") {
@@ -751,9 +1166,37 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
     let top_nets = top_port_nets(nl);
     let mut dead: FxHashSet<CellId> = FxHashSet::default();
     let mut total_removed = 0usize;
+    let mut dirty_odc = vec![true; nl.cells.len()];
 
-    for _round in 0..4 {
+    for round in 0..6 {
         let mut round_removed = 0usize;
+        let mut next_dirty = vec![false; nl.cells.len()];
+        let mark_neighborhood = |nl: &Netlist,
+                                 dead: &FxHashSet<CellId>,
+                                 dirty: &mut [bool],
+                                 cid: CellId,
+                                 out_net: NetId| {
+            if let Some(slot) = dirty.get_mut(cid.0 as usize) {
+                *slot = true;
+            }
+            for u in &nl.nets[out_net].users {
+                if !dead.contains(&u.cell)
+                    && let Some(slot) = dirty.get_mut(u.cell.0 as usize)
+                {
+                    *slot = true;
+                }
+            }
+            for p in &nl.cells[cid].ports {
+                if p.dir == PortDir::Input
+                    && let Signal::Net(in_n) = p.signal
+                    && let Some(drv) = &nl.nets[in_n].driver
+                    && !dead.contains(&drv.cell)
+                    && let Some(slot) = dirty.get_mut(drv.cell.0 as usize)
+                {
+                    *slot = true;
+                }
+            }
+        };
 
         // 1. Exact LUT CSE.
         let mut seen: FxHashMap<(&'static str, Vec<u64>, u16), NetId> = FxHashMap::default();
@@ -830,7 +1273,12 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 .map(|u| u.cell)
                 .filter(|c| !dead.contains(c))
                 .collect();
-            if users.is_empty() || users.len() > MAX_COLLAPSE_FANOUT {
+            let max_fo = if child_gate.inputs.len() <= 1 {
+                MAX_COLLAPSE_FANOUT_LUT1
+            } else {
+                MAX_COLLAPSE_FANOUT
+            };
+            if users.is_empty() || users.len() > max_fo {
                 continue;
             }
             // Deduplicate parent cell IDs (a parent might reference `child_out` on 2 pins).
@@ -949,7 +1397,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         }
 
         // Compute LUT levels once per round for depth-safe resub & 3->2 packing.
-        let mut levels = compute_lut_levels(nl, lib, &dead);
+        let (mut levels, req_levels) = compute_lut_levels(nl, lib, &dead);
 
         // 3. Exact local 1/2-divisor Boolean resubstitution: eliminate a fanout-1
         //    child LUT by replacing it with 1 or 2 existing strictly shallower
@@ -989,6 +1437,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             }
             let par_out = par_gate.output;
             let par_lvl = levels[par_out.0 as usize];
+            let par_req = req_levels[par_out.0 as usize].min(par_lvl.saturating_add(1));
             if par_lvl <= 1 {
                 continue;
             }
@@ -1073,7 +1522,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                         continue;
                     }
                     let dlvl = levels[dgate.output.0 as usize];
-                    if dlvl >= par_lvl {
+                    if dlvl >= par_req {
                         continue;
                     }
                     let mut all_in_vars = true;
@@ -1196,6 +1645,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             let par_fam = lib.luts[par_spec].family;
             let par_out = par_gate.output;
             let par_lvl = levels[par_out.0 as usize];
+            let par_req = req_levels[par_out.0 as usize].min(par_lvl.saturating_add(1));
 
             // Helper: check if `net` is driven by a live non-keep same-family LUT
             // whose only live users are within `allowed_users` and not a top port.
@@ -1358,7 +1808,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                         })
                         .collect();
                     let Some((g_in, g_red_tt, free_sigs, h_tt, g_lvl, h_lvl)) =
-                        ashenhurst_decompose_2lut_7var(f_tt7, &vars, &var_levels, par_lvl)
+                        ashenhurst_decompose_2lut_7var(f_tt7, &vars, &var_levels, par_req)
                     else {
                         continue;
                     };
@@ -1463,7 +1913,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                     })
                     .collect();
                 let Some((g_in, g_red_tt, free_sigs, h_tt, g_lvl, h_lvl)) =
-                    ashenhurst_decompose_2lut(f_tt6, &vars, &var_levels, par_lvl)
+                    ashenhurst_decompose_2lut(f_tt6, &vars, &var_levels, par_req)
                 else {
                     continue;
                 };
@@ -1497,6 +1947,289 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             }
         }
 
+        // 4b. 4..=6-LUT MFFC -> 1/2/3-LUT Ashenhurst-Curtis packing (`lutpack`).
+        for ci in 0..cell_count {
+            let par_id = CellId(ci as u32);
+            if dead.contains(&par_id) || is_keep_attr(&nl.cells[par_id]) {
+                continue;
+            }
+            let Ok(Some((par_spec, par_gate))) = parse_lut(nl, &nl.cells[par_id], lib) else {
+                continue;
+            };
+            let par_fam = lib.luts[par_spec].family;
+            let par_out = par_gate.output;
+            let par_lvl = levels[par_out.0 as usize];
+            let par_req = req_levels[par_out.0 as usize].min(par_lvl.saturating_add(1));
+            if !lib.luts.iter().any(|s| s.family == par_fam && s.arity >= 4) {
+                continue;
+            }
+
+            let mut cone: Vec<(CellId, crate::cone::Gate)> = vec![(par_id, par_gate)];
+            let mut cone_set: FxHashSet<CellId> = FxHashSet::default();
+            cone_set.insert(par_id);
+            let mut leaves: Vec<Signal> = Vec::with_capacity(9);
+            let mut has_bad_const = false;
+            for &sig in &cone[0].1.inputs {
+                match sig {
+                    Signal::Const(ConstBit::Zero | ConstBit::One) => {}
+                    Signal::Const(_) => {
+                        has_bad_const = true;
+                        break;
+                    }
+                    Signal::Net(_) => {
+                        if !leaves.contains(&sig) {
+                            leaves.push(sig);
+                        }
+                    }
+                }
+            }
+            if has_bad_const {
+                continue;
+            }
+
+            type MffcSnapshot = (Vec<(CellId, crate::cone::Gate)>, Vec<Signal>);
+            let mut snapshots: Vec<MffcSnapshot> = Vec::new();
+            while cone.len() < 6 {
+                let mut best: Option<(isize, usize, CellId, crate::cone::Gate, Vec<Signal>)> = None;
+                for (li, &sig) in leaves.iter().enumerate() {
+                    let Signal::Net(nid) = sig else { continue };
+                    if top_nets.contains(&nid)
+                        || has_inout_user(nl, &dead, nid)
+                        || is_mux5_data_net(nl, lib, &dead, nid)
+                    {
+                        continue;
+                    }
+                    let Some(drv) = nl.nets[nid].driver.as_ref() else {
+                        continue;
+                    };
+                    let dc = drv.cell;
+                    if dead.contains(&dc) || cone_set.contains(&dc) || is_keep_attr(&nl.cells[dc]) {
+                        continue;
+                    }
+                    if nl.nets[nid]
+                        .users
+                        .iter()
+                        .filter(|u| !dead.contains(&u.cell))
+                        .any(|u| !cone_set.contains(&u.cell))
+                    {
+                        continue;
+                    }
+                    let Ok(Some((dspec, dgate))) = parse_lut(nl, &nl.cells[dc], lib) else {
+                        continue;
+                    };
+                    if lib.luts[dspec].family != par_fam {
+                        continue;
+                    }
+                    let mut new_sigs: Vec<Signal> = Vec::with_capacity(4);
+                    let mut bad = false;
+                    for &inp in &dgate.inputs {
+                        match inp {
+                            Signal::Const(ConstBit::Zero | ConstBit::One) => {}
+                            Signal::Const(_) => {
+                                bad = true;
+                                break;
+                            }
+                            Signal::Net(_) => {
+                                if !leaves.contains(&inp) && !new_sigs.contains(&inp) {
+                                    new_sigs.push(inp);
+                                }
+                            }
+                        }
+                    }
+                    if bad || leaves.len() - 1 + new_sigs.len() > 9 {
+                        continue;
+                    }
+                    let delta = new_sigs.len() as isize - 1;
+                    if best.as_ref().is_none_or(|b| (delta, dc) < (b.0, b.2)) {
+                        best = Some((delta, li, dc, dgate, new_sigs));
+                    }
+                }
+                let Some((_, li, dc, dgate, new_sigs)) = best else {
+                    break;
+                };
+                leaves.remove(li);
+                leaves.extend(new_sigs);
+                cone_set.insert(dc);
+                cone.push((dc, dgate));
+                if cone.len() >= 4 && leaves.len() <= 9 {
+                    snapshots.push((cone.clone(), leaves.clone()));
+                }
+            }
+
+            if snapshots.is_empty() {
+                continue;
+            }
+
+            // Try largest MFFC (6 -> 5 -> 4) first so maximum LUT reduction wins,
+            // falling back to smaller sub-MFFCs if an extra child poisoned the cone.
+            for (cone, leaves) in snapshots.into_iter().rev() {
+                // Evaluate the MFFC cone in topological order on `Tt9`.
+                let words = (1usize << leaves.len()).div_ceil(64);
+                let mut sig_tt: FxHashMap<Signal, Tt9> = FxHashMap::default();
+                sig_tt.insert(Signal::Const(ConstBit::Zero), [0u64; 8]);
+                sig_tt.insert(Signal::Const(ConstBit::One), [u64::MAX; 8]);
+                for (i, &s) in leaves.iter().enumerate() {
+                    sig_tt.insert(s, var_tt9(i));
+                }
+                for _ in 0..cone.len() {
+                    let mut progress = false;
+                    for (_, g) in &cone {
+                        let out_sig = Signal::Net(g.output);
+                        if sig_tt.contains_key(&out_sig) {
+                            continue;
+                        }
+                        if g.inputs.iter().all(|s| sig_tt.contains_key(s)) {
+                            let mut ins = [[0u64; 8]; 4];
+                            for (k, s) in g.inputs.iter().enumerate() {
+                                ins[k] = sig_tt[s];
+                            }
+                            let tt = eval_lut_on_9vars(
+                                g.table,
+                                g.inputs.len(),
+                                &ins[..g.inputs.len()],
+                                words,
+                            );
+                            sig_tt.insert(out_sig, tt);
+                            progress = true;
+                        }
+                    }
+                    if !progress {
+                        break;
+                    }
+                }
+                let Some(&raw_tt) = sig_tt.get(&Signal::Net(par_out)) else {
+                    continue;
+                };
+                let (ess_vars, ess_tt) = reduce_9var_tt(&raw_tt, &leaves);
+                let n_ess = ess_vars.len();
+                let ess_lvls: Vec<u16> = ess_vars
+                    .iter()
+                    .map(|s| match *s {
+                        Signal::Net(n) => levels[n.0 as usize],
+                        _ => 0,
+                    })
+                    .collect();
+
+                // Case 1: entire 4..=6-LUT MFFC collapses into 1 LUT4!
+                if n_ess <= 4 {
+                    let tt4 = (ess_tt[0] as u16) & truth_mask(n_ess);
+                    let new_lvl = ess_lvls
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    if new_lvl <= par_req
+                        && rewrite_lut_cell(nl, lib, par_id, par_fam, par_out, &ess_vars, tt4)
+                    {
+                        levels[par_out.0 as usize] = new_lvl;
+                        for &(cid, ref g) in cone.iter().skip(1) {
+                            kill_lut_cell(nl, &mut dead, cid, g.output);
+                            round_removed += 1;
+                        }
+                        break;
+                    }
+                }
+
+                // Case 2: collapses into 2 LUT4s (5..=7 essential vars).
+                if (5..=7).contains(&n_ess) {
+                    let decomp2 = if n_ess == 7 {
+                        let tt7 = (ess_tt[0] as u128) | ((ess_tt[1] as u128) << 64);
+                        ashenhurst_decompose_2lut_7var(tt7, &ess_vars, &ess_lvls, par_req)
+                    } else {
+                        let mut tt6 = ess_tt[0];
+                        if n_ess == 5 {
+                            tt6 = (tt6 & 0xFFFF_FFFF) | ((tt6 & 0xFFFF_FFFF) << 32);
+                        }
+                        ashenhurst_decompose_2lut(tt6, &ess_vars, &ess_lvls, par_req)
+                    };
+                    if let Some((g_in, g_tt, free_sigs, h_tt, g_lvl, h_lvl)) = decomp2 {
+                        let (c1_id, ref c1_gate) = cone[1];
+                        let c1_out = c1_gate.output;
+                        let h_raw_in = [
+                            Signal::Net(c1_out),
+                            free_sigs[0],
+                            free_sigs[1],
+                            free_sigs[2],
+                        ];
+                        let (h_in, h_red_tt) = reduce_lut4_inputs(&h_raw_in, h_tt);
+                        if rewrite_lut_cell(nl, lib, c1_id, par_fam, c1_out, &g_in, g_tt)
+                            && rewrite_lut_cell(nl, lib, par_id, par_fam, par_out, &h_in, h_red_tt)
+                        {
+                            levels[c1_out.0 as usize] = g_lvl;
+                            levels[par_out.0 as usize] = h_lvl;
+                            for &(cid, ref g) in cone.iter().skip(2) {
+                                kill_lut_cell(nl, &mut dead, cid, g.output);
+                                round_removed += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // Case 3: collapses into 3 LUT4s (5..=9 essential vars) via
+                // Ashenhurst-Curtis or Shannon (`MUX2_LUT5`-friendly) decomposition.
+                if (5..=9).contains(&n_ess) {
+                    let (c1_id, ref c1_gate) = cone[1];
+                    let (c2_id, ref c2_gate) = cone[2];
+                    let c1_out = c1_gate.output;
+                    let c2_out = c2_gate.output;
+                    if let Some((g_in, g_tt, g_lvl, h1_in, h1_tt, h1_lvl, h2_free, h2_tt, h2_lvl)) =
+                        ashenhurst_decompose_3lut_9var(
+                            &ess_tt,
+                            &ess_vars,
+                            &ess_lvls,
+                            Signal::Net(c1_out),
+                            par_req,
+                        )
+                    {
+                        let h2_raw_in = [Signal::Net(c2_out), h2_free[0], h2_free[1], h2_free[2]];
+                        let (h2_in, h2_red_tt) = reduce_lut4_inputs(&h2_raw_in, h2_tt);
+                        if rewrite_lut_cell(nl, lib, c1_id, par_fam, c1_out, &g_in, g_tt)
+                            && rewrite_lut_cell(nl, lib, c2_id, par_fam, c2_out, &h1_in, h1_tt)
+                            && rewrite_lut_cell(
+                                nl, lib, par_id, par_fam, par_out, &h2_in, h2_red_tt,
+                            )
+                        {
+                            levels[c1_out.0 as usize] = g_lvl;
+                            levels[c2_out.0 as usize] = h1_lvl;
+                            levels[par_out.0 as usize] = h2_lvl;
+                            for &(cid, ref g) in cone.iter().skip(3) {
+                                kill_lut_cell(nl, &mut dead, cid, g.output);
+                                round_removed += 1;
+                            }
+                            break;
+                        }
+                    } else if let Some((s0, t0, l0_lvl, s1, t1, l1_lvl, sel_sig, top_lvl)) =
+                        shannon_decompose_3lut_9var(&ess_tt, &ess_vars, &ess_lvls, par_req)
+                    {
+                        let top_in = [Signal::Net(c1_out), Signal::Net(c2_out), sel_sig];
+                        if rewrite_lut_cell(nl, lib, c1_id, par_fam, c1_out, &s0, t0)
+                            && rewrite_lut_cell(nl, lib, c2_id, par_fam, c2_out, &s1, t1)
+                            && rewrite_lut_cell(
+                                nl,
+                                lib,
+                                par_id,
+                                par_fam,
+                                par_out,
+                                &top_in,
+                                0b1100_1010,
+                            )
+                        {
+                            levels[c1_out.0 as usize] = l0_lvl;
+                            levels[c2_out.0 as usize] = l1_lvl;
+                            levels[par_out.0 as usize] = top_lvl;
+                            for &(cid, ref g) in cone.iter().skip(3) {
+                                kill_lut_cell(nl, &mut dead, cid, g.output);
+                                round_removed += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         // Step 5: Windowed ODC/SDC LUT resubstitution (`mfs2`-lite).
         // For each live LUT whose fanouts are all LUTs (`1..=4` users), build a
         // `<= 10`-leaf local window (with 1-level TFI expansion for SDCs), compute
@@ -1504,6 +2237,9 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         // collapse, ODC pin removal, or 5->4 child-LUT absorption.
         let mut odc_changed = 0usize;
         for cid_idx in 0..nl.cells.len() {
+            if round > 0 && !dirty_odc.get(cid_idx).copied().unwrap_or(true) {
+                continue;
+            }
             let u_id = CellId(cid_idx as u32);
             if dead.contains(&u_id) || is_keep_attr(&nl.cells[u_id]) {
                 continue;
@@ -1517,6 +2253,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             }
             let u_fam = lib.luts[u_spec].family;
             let u_lvl = levels[u_out.0 as usize];
+            let u_req = req_levels[u_out.0 as usize].min(u_lvl.saturating_add(1));
 
             // Collect live TFO users; require 1..=4 users and all must be LUTs.
             let mut tfo_cells: Vec<(CellId, crate::cone::Gate)> = Vec::new();
@@ -1572,6 +2309,101 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 continue;
             }
 
+            // Optional 2nd-level TFO expansion when `u` has a single LUT user `w`
+            // whose `1..=2` users are all LUTs and fit within `MAX_ODC_LEAVES`.
+            let mut tfo2_cells: Vec<(CellId, crate::cone::Gate)> = Vec::new();
+            if tfo_cells.len() == 1 {
+                let (w_id, ref w_gate) = tfo_cells[0];
+                let w_out = w_gate.output;
+                if !top_nets.contains(&w_out) && !has_inout_user(nl, &dead, w_out) {
+                    let mut cand2: Vec<(CellId, crate::cone::Gate)> = Vec::new();
+                    let mut ok2 = true;
+                    for usr in &nl.nets[w_out].users {
+                        if dead.contains(&usr.cell) {
+                            continue;
+                        }
+                        if usr.cell == u_id || usr.cell == w_id || cand2.len() >= 2 {
+                            ok2 = false;
+                            break;
+                        }
+                        if cand2.iter().any(|(c, _)| *c == usr.cell) {
+                            continue;
+                        }
+                        if let Ok(Some((_, z_gate))) = parse_lut(nl, &nl.cells[usr.cell], lib) {
+                            cand2.push((usr.cell, z_gate));
+                        } else {
+                            ok2 = false;
+                            break;
+                        }
+                    }
+                    if ok2 && !cand2.is_empty() {
+                        let mut extra_leaves: Vec<Signal> = Vec::new();
+                        for &sig in cand2.iter().flat_map(|(_, zg)| zg.inputs.iter()) {
+                            if sig == Signal::Net(w_out)
+                                || sig == Signal::Net(u_out)
+                                || matches!(sig, Signal::Const(ConstBit::Zero | ConstBit::One))
+                            {
+                                continue;
+                            }
+                            if matches!(sig, Signal::Const(_)) {
+                                ok2 = false;
+                                break;
+                            }
+                            if !w_leaves.contains(&sig) && !extra_leaves.contains(&sig) {
+                                if w_leaves.len() + extra_leaves.len() >= MAX_ODC_LEAVES {
+                                    ok2 = false;
+                                    break;
+                                }
+                                extra_leaves.push(sig);
+                            }
+                        }
+                        if ok2 {
+                            // Ensure neither `u_out` nor `w_out` is in the TFI of any side input of `cand2`.
+                            let w_lvl = levels[w_out.0 as usize];
+                            'chk2: for &sig in cand2.iter().flat_map(|(_, zg)| zg.inputs.iter()) {
+                                let Signal::Net(sn) = sig else { continue };
+                                if sn == w_out || levels[sn.0 as usize] <= u_lvl {
+                                    continue;
+                                }
+                                let mut seen: FxHashSet<NetId> = FxHashSet::default();
+                                let mut stack = vec![sn];
+                                let mut steps = 0usize;
+                                while let Some(cur) = stack.pop() {
+                                    if cur == u_out || cur == w_out {
+                                        ok2 = false;
+                                        break 'chk2;
+                                    }
+                                    if levels[cur.0 as usize] <= u_lvl.min(w_lvl)
+                                        || !seen.insert(cur)
+                                    {
+                                        continue;
+                                    }
+                                    steps += 1;
+                                    if steps > 64 {
+                                        ok2 = false;
+                                        break 'chk2;
+                                    }
+                                    if let Some(drv) = nl.nets[cur].driver.as_ref()
+                                        && let Ok(Some((_, g))) =
+                                            parse_lut(nl, &nl.cells[drv.cell], lib)
+                                    {
+                                        for &inp in &g.inputs {
+                                            if let Signal::Net(in_n) = inp {
+                                                stack.push(in_n);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if ok2 {
+                            w_leaves.extend(extra_leaves);
+                            tfo2_cells = cand2;
+                        }
+                    }
+                }
+            }
+
             // Guard against reconvergent TFO: ensure `u_out` is NOT in the TFI of
             // any side input `s` of `tfo_cells` (any node with `level <= u_lvl` cannot
             // depend on `u_out`).
@@ -1615,11 +2447,11 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 continue;
             }
 
-            // Expand up to 4 TFI LUTs into the window to capture SDCs (keeping `<= 10` leaves).
+            // Expand up to 6 TFI LUTs into the window to capture SDCs (keeping `<= 10` leaves).
             let mut tfi_luts: Vec<(CellId, crate::cone::Gate)> = Vec::new();
             let mut expanded_nets: FxHashSet<NetId> = FxHashSet::default();
             expanded_nets.insert(u_out);
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let mut best_cand: Option<(usize, CellId, crate::cone::Gate, isize)> = None;
                 for (pos, &sig) in w_leaves.iter().enumerate() {
                     let Signal::Net(nid) = sig else { continue };
@@ -1692,6 +2524,68 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 let tt = eval_lut_on_10vars(t_gate.table, t_gate.inputs.len(), &in_tts);
                 sig_tts.insert(Signal::Net(t_gate.output), tt);
             }
+            // Collect existing "side divisor" LUTs whose inputs are already in
+            // `sig_tts` and whose depth is strictly `< u_lvl` (100% cycle-free),
+            // enabling `mfs2`-style cross-cone sharing during bypass and resubstitution.
+            let mut side_added = 0usize;
+            let mut side_frontier: Vec<Signal> = sig_tts
+                .keys()
+                .copied()
+                .filter(|s| matches!(s, Signal::Net(_)))
+                .collect();
+            let mut side_seen_cells: FxHashSet<CellId> = FxHashSet::default();
+            side_seen_cells.insert(u_id);
+            for &(tc, _) in &tfo_cells {
+                side_seen_cells.insert(tc);
+            }
+            for _hop in 0..2 {
+                if side_added >= 24 || side_frontier.is_empty() {
+                    break;
+                }
+                let mut next_frontier: Vec<Signal> = Vec::new();
+                for sig in side_frontier {
+                    let Signal::Net(nid) = sig else { continue };
+                    let users = &nl.nets[nid].users;
+                    if users.len() > 32 {
+                        continue;
+                    }
+                    for usr in users {
+                        if side_added >= 24 {
+                            break;
+                        }
+                        let d_id = usr.cell;
+                        if dead.contains(&d_id) || !side_seen_cells.insert(d_id) {
+                            continue;
+                        }
+                        let Ok(Some((_, d_gate))) = parse_lut(nl, &nl.cells[d_id], lib) else {
+                            continue;
+                        };
+                        let d_out = d_gate.output;
+                        if d_out == u_out
+                            || levels[d_out.0 as usize] >= u_lvl
+                            || sig_tts.contains_key(&Signal::Net(d_out))
+                        {
+                            continue;
+                        }
+                        if d_gate.inputs.iter().all(|s| sig_tts.contains_key(s)) {
+                            let mut d_in_tts = [[0u64; 16]; 4];
+                            for (k, s) in d_gate.inputs.iter().enumerate() {
+                                d_in_tts[k] = sig_tts[s];
+                            }
+                            let d_tt = eval_lut_on_10vars(
+                                d_gate.table,
+                                d_gate.inputs.len(),
+                                &d_in_tts[..d_gate.inputs.len()],
+                            );
+                            let d_sig = Signal::Net(d_out);
+                            sig_tts.insert(d_sig, d_tt);
+                            next_frontier.push(d_sig);
+                            side_added += 1;
+                        }
+                    }
+                }
+                side_frontier = next_frontier;
+            }
             let u_in_tts: Vec<Tt10> = u_gate
                 .inputs
                 .iter()
@@ -1703,25 +2597,66 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 u_tt_inv[w] = !u_tt[w];
             }
 
-            // Compute exact observability care set `care_u` across all TFO users.
+            // Compute exact observability care set `care_u` across 1-level or 2-level TFO users.
             let mut care_u = [0u64; 16];
-            for (_, w_gate) in &tfo_cells {
-                let mut in_pos: Vec<Tt10> = Vec::with_capacity(w_gate.inputs.len());
-                let mut in_neg: Vec<Tt10> = Vec::with_capacity(w_gate.inputs.len());
+            if !tfo2_cells.is_empty() {
+                let (_, ref w_gate) = tfo_cells[0];
+                let w_out = w_gate.output;
+                let mut w_in_pos: Vec<Tt10> = Vec::with_capacity(w_gate.inputs.len());
+                let mut w_in_neg: Vec<Tt10> = Vec::with_capacity(w_gate.inputs.len());
                 for &s in &w_gate.inputs {
                     if s == Signal::Net(u_out) {
-                        in_pos.push(u_tt);
-                        in_neg.push(u_tt_inv);
+                        w_in_pos.push(u_tt);
+                        w_in_neg.push(u_tt_inv);
                     } else {
                         let t = sig_tts.get(&s).copied().unwrap_or([0u64; 16]);
-                        in_pos.push(t);
-                        in_neg.push(t);
+                        w_in_pos.push(t);
+                        w_in_neg.push(t);
                     }
                 }
-                let out_pos = eval_lut_on_10vars(w_gate.table, w_gate.inputs.len(), &in_pos);
-                let out_neg = eval_lut_on_10vars(w_gate.table, w_gate.inputs.len(), &in_neg);
-                for w in 0..16 {
-                    care_u[w] |= out_pos[w] ^ out_neg[w];
+                let w_pos = eval_lut_on_10vars(w_gate.table, w_gate.inputs.len(), &w_in_pos);
+                let w_neg = eval_lut_on_10vars(w_gate.table, w_gate.inputs.len(), &w_in_neg);
+                for (_, z_gate) in &tfo2_cells {
+                    let mut z_in_pos: Vec<Tt10> = Vec::with_capacity(z_gate.inputs.len());
+                    let mut z_in_neg: Vec<Tt10> = Vec::with_capacity(z_gate.inputs.len());
+                    for &s in &z_gate.inputs {
+                        if s == Signal::Net(w_out) {
+                            z_in_pos.push(w_pos);
+                            z_in_neg.push(w_neg);
+                        } else if s == Signal::Net(u_out) {
+                            z_in_pos.push(u_tt);
+                            z_in_neg.push(u_tt_inv);
+                        } else {
+                            let t = sig_tts.get(&s).copied().unwrap_or([0u64; 16]);
+                            z_in_pos.push(t);
+                            z_in_neg.push(t);
+                        }
+                    }
+                    let z_pos = eval_lut_on_10vars(z_gate.table, z_gate.inputs.len(), &z_in_pos);
+                    let z_neg = eval_lut_on_10vars(z_gate.table, z_gate.inputs.len(), &z_in_neg);
+                    for w in 0..16 {
+                        care_u[w] |= z_pos[w] ^ z_neg[w];
+                    }
+                }
+            } else {
+                for (_, w_gate) in &tfo_cells {
+                    let mut in_pos: Vec<Tt10> = Vec::with_capacity(w_gate.inputs.len());
+                    let mut in_neg: Vec<Tt10> = Vec::with_capacity(w_gate.inputs.len());
+                    for &s in &w_gate.inputs {
+                        if s == Signal::Net(u_out) {
+                            in_pos.push(u_tt);
+                            in_neg.push(u_tt_inv);
+                        } else {
+                            let t = sig_tts.get(&s).copied().unwrap_or([0u64; 16]);
+                            in_pos.push(t);
+                            in_neg.push(t);
+                        }
+                    }
+                    let out_pos = eval_lut_on_10vars(w_gate.table, w_gate.inputs.len(), &in_pos);
+                    let out_neg = eval_lut_on_10vars(w_gate.table, w_gate.inputs.len(), &in_neg);
+                    for w in 0..16 {
+                        care_u[w] |= out_pos[w] ^ out_neg[w];
+                    }
                 }
             }
 
@@ -1756,7 +2691,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 let Signal::Net(cand_net) = cand_sig else {
                     continue;
                 };
-                if cand_net == u_out || levels[cand_net.0 as usize] > u_lvl {
+                if cand_net == u_out || levels[cand_net.0 as usize] > u_req {
                     continue;
                 }
                 if (0..16).all(|w| ((cand_tt[w] ^ u_tt[w]) & care_u[w]) == 0) {
@@ -1827,17 +2762,14 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                         combined.push(s);
                     }
                 }
-                if !ok_comb || combined.len() != 5 {
+                if !ok_comb || combined.len() > 6 {
                     continue;
                 }
-                // Try dropping each of the 5 inputs to see if 4 inputs suffice under `care_u`.
-                for drop_idx in 0..5 {
-                    let sub_sigs: Vec<Signal> = combined
-                        .iter()
-                        .enumerate()
-                        .filter(|&(j, _)| j != drop_idx)
-                        .map(|(_, &s)| s)
-                        .collect();
+                // Try fitting in <=4 inputs under `care_u`:
+                // - len <= 4: direct collapse
+                // - len == 5: drop 1 of 5 inputs (5 candidates)
+                // - len == 6: drop 2 of 6 inputs (15 candidates)
+                let mut try_sub = |sub_sigs: &[Signal]| -> bool {
                     let new_lvl = sub_sigs
                         .iter()
                         .filter_map(|s| match *s {
@@ -1847,12 +2779,17 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                         .max()
                         .unwrap_or(0)
                         .saturating_add(1);
-                    if new_lvl > u_lvl {
-                        continue;
+                    if new_lvl > u_req {
+                        return false;
                     }
-                    let sub_tts: Vec<Tt10> = sub_sigs.iter().map(|s| sig_tts[s]).collect();
-                    if let Some(new_tt) = fit_lut_under_care(&u_tt, &care_u, &sub_tts) {
-                        let (red_in, red_tt) = reduce_lut4_inputs(&sub_sigs, new_tt);
+                    let mut sub_tts = [[0u64; 16]; 4];
+                    for (k, s) in sub_sigs.iter().enumerate() {
+                        sub_tts[k] = sig_tts[s];
+                    }
+                    if let Some(new_tt) =
+                        fit_lut_under_care(&u_tt, &care_u, &sub_tts[..sub_sigs.len()])
+                    {
+                        let (red_in, red_tt) = reduce_lut4_inputs(sub_sigs, new_tt);
                         if rewrite_lut_cell(nl, lib, u_id, u_fam, u_out, &red_in, red_tt)
                             && nl.nets[c_out]
                                 .users
@@ -1863,10 +2800,50 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                             kill_lut_cell(nl, &mut dead, c_id, c_out);
                             round_removed += 1;
                             odc_changed += 1;
-                            absorbed = true;
-                            break;
+                            return true;
                         }
                     }
+                    false
+                };
+                match combined.len() {
+                    0..=4 => {
+                        absorbed = try_sub(&combined);
+                    }
+                    5 => {
+                        let mut buf = [Signal::Const(ConstBit::Zero); 4];
+                        for drop_idx in 0..5 {
+                            let mut bi = 0;
+                            for (j, &s) in combined.iter().enumerate() {
+                                if j != drop_idx {
+                                    buf[bi] = s;
+                                    bi += 1;
+                                }
+                            }
+                            if try_sub(&buf) {
+                                absorbed = true;
+                                break;
+                            }
+                        }
+                    }
+                    6 => {
+                        let mut buf = [Signal::Const(ConstBit::Zero); 4];
+                        'drop2: for d0 in 0..6 {
+                            for d1 in (d0 + 1)..6 {
+                                let mut bi = 0;
+                                for (j, &s) in combined.iter().enumerate() {
+                                    if j != d0 && j != d1 {
+                                        buf[bi] = s;
+                                        bi += 1;
+                                    }
+                                }
+                                if try_sub(&buf) {
+                                    absorbed = true;
+                                    break 'drop2;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 if absorbed {
                     break;
@@ -1876,9 +2853,12 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 continue;
             }
 
-            // (d) ODC pin removal on `u` itself (frees a pin for next round's collapse).
+            // (d) ODC pin removal on `u` itself (frees a pin for next round's collapse,
+            //     and kills a fanout-1 child LUT immediately if its last user disappears).
+            let mut pin_dropped = false;
             if u_gate.inputs.len() >= 2 {
                 for drop_idx in 0..u_gate.inputs.len() {
+                    let dropped_sig = u_gate.inputs[drop_idx];
                     let sub_sigs: Vec<Signal> = u_gate
                         .inputs
                         .iter()
@@ -1898,13 +2878,275 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                             && rewrite_lut_cell(nl, lib, u_id, u_fam, u_out, &red_in, red_tt)
                         {
                             odc_changed += 1;
+                            pin_dropped = true;
+                            if let Signal::Net(dn) = dropped_sig
+                                && !top_nets.contains(&dn)
+                                && !has_inout_user(nl, &dead, dn)
+                                && nl.nets[dn].users.iter().all(|ur| dead.contains(&ur.cell))
+                                && let Some(drv) = nl.nets[dn].driver.as_ref()
+                                && !dead.contains(&drv.cell)
+                                && !is_keep_attr(&nl.cells[drv.cell])
+                                && lib.is_lut_kind(nl.interner.resolve(nl.cells[drv.cell].kind))
+                            {
+                                kill_lut_cell(nl, &mut dead, drv.cell, dn);
+                                round_removed += 1;
+                            }
                             break;
+                        }
+                    }
+                }
+            }
+            if pin_dropped {
+                continue;
+            }
+
+            // (e) ODC 1-divisor resubstitution: replace a fanout-1 child LUT `c` of `u`
+            //     with an existing signal `d` in the ODC window (`sig_tts`) of depth `< u_lvl`.
+            let mut resub_done = false;
+            for (rep_idx, &sig) in u_gate.inputs.iter().enumerate() {
+                let Signal::Net(c_out) = sig else { continue };
+                if top_nets.contains(&c_out) || has_inout_user(nl, &dead, c_out) {
+                    continue;
+                }
+                let Some(drv) = nl.nets[c_out].driver.as_ref() else {
+                    continue;
+                };
+                let c_id = drv.cell;
+                if dead.contains(&c_id) || c_id == u_id || is_keep_attr(&nl.cells[c_id]) {
+                    continue;
+                }
+                if !lib.is_lut_kind(nl.interner.resolve(nl.cells[c_id].kind)) {
+                    continue;
+                }
+                if nl.nets[c_out]
+                    .users
+                    .iter()
+                    .filter(|ur| !dead.contains(&ur.cell))
+                    .any(|ur| ur.cell != u_id)
+                {
+                    continue;
+                }
+                let arity = u_gate.inputs.len();
+                let mut sub_sigs = [Signal::Const(ConstBit::Zero); 4];
+                let mut sub_tts = [[0u64; 16]; 4];
+                sub_sigs[..arity].copy_from_slice(&u_gate.inputs);
+                sub_tts[..arity].copy_from_slice(&u_in_tts);
+                let mut cands: Vec<(Signal, Tt10)> = Vec::new();
+                for (&cand_sig, &cand_tt) in &sig_tts {
+                    let Signal::Net(cand_net) = cand_sig else {
+                        continue;
+                    };
+                    if cand_net == u_out
+                        || cand_net == c_out
+                        || u_gate.inputs.contains(&cand_sig)
+                        || levels[cand_net.0 as usize] >= u_req
+                    {
+                        continue;
+                    }
+                    cands.push((cand_sig, cand_tt));
+                    sub_sigs[rep_idx] = cand_sig;
+                    sub_tts[rep_idx] = cand_tt;
+                    if let Some(new_tt) = fit_lut_under_care(&u_tt, &care_u, &sub_tts[..arity]) {
+                        let (red_in, red_tt) = reduce_lut4_inputs(&sub_sigs[..arity], new_tt);
+                        if rewrite_lut_cell(nl, lib, u_id, u_fam, u_out, &red_in, red_tt)
+                            && nl.nets[c_out]
+                                .users
+                                .iter()
+                                .all(|ur| dead.contains(&ur.cell))
+                        {
+                            let new_lvl = red_in
+                                .iter()
+                                .filter_map(|s| match *s {
+                                    Signal::Net(n) => Some(levels[n.0 as usize]),
+                                    _ => None,
+                                })
+                                .max()
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            levels[u_out.0 as usize] = new_lvl;
+                            kill_lut_cell(nl, &mut dead, c_id, c_out);
+                            round_removed += 1;
+                            odc_changed += 1;
+                            resub_done = true;
+                            break;
+                        }
+                    }
+                }
+                // (e2) ODC 2-divisor resubstitution when `u` has a free pin (`arity <= 3`):
+                //      replace fanout-1 child `c` with two existing window signals `(d1, d2)`.
+                if !resub_done && arity <= 3 && cands.len() >= 2 {
+                    cands.sort_unstable_by_key(|&(sig, _)| match sig {
+                        Signal::Net(n) => (levels[n.0 as usize], n.0),
+                        _ => (0, u32::MAX),
+                    });
+                    let new_arity = arity + 1;
+                    'resub2: for i0 in 0..cands.len().min(16) {
+                        sub_sigs[rep_idx] = cands[i0].0;
+                        sub_tts[rep_idx] = cands[i0].1;
+                        for &(sig1, tt1) in cands[..cands.len().min(16)].iter().skip(i0 + 1) {
+                            sub_sigs[arity] = sig1;
+                            sub_tts[arity] = tt1;
+                            if let Some(new_tt) =
+                                fit_lut_under_care(&u_tt, &care_u, &sub_tts[..new_arity])
+                            {
+                                let (red_in, red_tt) =
+                                    reduce_lut4_inputs(&sub_sigs[..new_arity], new_tt);
+                                if rewrite_lut_cell(nl, lib, u_id, u_fam, u_out, &red_in, red_tt)
+                                    && nl.nets[c_out]
+                                        .users
+                                        .iter()
+                                        .all(|ur| dead.contains(&ur.cell))
+                                {
+                                    let new_lvl = red_in
+                                        .iter()
+                                        .filter_map(|s| match *s {
+                                            Signal::Net(n) => Some(levels[n.0 as usize]),
+                                            _ => None,
+                                        })
+                                        .max()
+                                        .unwrap_or(0)
+                                        .saturating_add(1);
+                                    levels[u_out.0 as usize] = new_lvl;
+                                    kill_lut_cell(nl, &mut dead, c_id, c_out);
+                                    round_removed += 1;
+                                    odc_changed += 1;
+                                    resub_done = true;
+                                    break 'resub2;
+                                }
+                            }
+                        }
+                    }
+                }
+                if resub_done {
+                    mark_neighborhood(nl, &dead, &mut next_dirty, u_id, u_out);
+                    break;
+                }
+            }
+            if resub_done {
+                continue;
+            }
+
+            // (f) ODC 2-child resubstitution: when `u` has >= 2 distinct fanout-1
+            //     child LUTs `(c1, c2)`, try replacing BOTH with two existing window
+            //     signals `(d1, d2)` of depth `< u_req`, killing both children (-2 LUTs).
+            if u_gate.inputs.len() >= 2 {
+                let mut fo1_children: Vec<(usize, CellId, NetId)> = Vec::new();
+                for (idx, &sig) in u_gate.inputs.iter().enumerate() {
+                    let Signal::Net(c_out) = sig else { continue };
+                    if top_nets.contains(&c_out) || has_inout_user(nl, &dead, c_out) {
+                        continue;
+                    }
+                    let Some(drv) = nl.nets[c_out].driver.as_ref() else {
+                        continue;
+                    };
+                    let c_id = drv.cell;
+                    if dead.contains(&c_id)
+                        || c_id == u_id
+                        || is_keep_attr(&nl.cells[c_id])
+                        || !lib.is_lut_kind(nl.interner.resolve(nl.cells[c_id].kind))
+                    {
+                        continue;
+                    }
+                    if nl.nets[c_out]
+                        .users
+                        .iter()
+                        .filter(|ur| !dead.contains(&ur.cell))
+                        .all(|ur| ur.cell == u_id)
+                    {
+                        fo1_children.push((idx, c_id, c_out));
+                    }
+                }
+                if fo1_children.len() >= 2 {
+                    let mut cands: Vec<(Signal, Tt10)> = sig_tts
+                        .iter()
+                        .filter_map(|(&sig, &tt)| {
+                            let Signal::Net(cn) = sig else { return None };
+                            if cn == u_out
+                                || u_gate.inputs.contains(&sig)
+                                || levels[cn.0 as usize] >= u_req
+                            {
+                                return None;
+                            }
+                            Some((sig, tt))
+                        })
+                        .collect();
+                    cands.sort_unstable_by_key(|&(sig, _)| match sig {
+                        Signal::Net(n) => (levels[n.0 as usize], n.0),
+                        _ => (0, u32::MAX),
+                    });
+                    let cap = cands.len().min(16);
+                    let arity = u_gate.inputs.len();
+                    let mut sub_sigs = [Signal::Const(ConstBit::Zero); 4];
+                    let mut sub_tts = [[0u64; 16]; 4];
+                    'pair2: for p0 in 0..fo1_children.len() {
+                        let (i0, c0_id, c0_out) = fo1_children[p0];
+                        for &(i1, c1_id, c1_out) in fo1_children.iter().skip(p0 + 1) {
+                            if c0_id == c1_id {
+                                continue;
+                            }
+                            sub_sigs[..arity].copy_from_slice(&u_gate.inputs);
+                            sub_tts[..arity].copy_from_slice(&u_in_tts);
+                            for d0 in 0..cap {
+                                sub_sigs[i0] = cands[d0].0;
+                                sub_tts[i0] = cands[d0].1;
+                                for &(sig1, tt1) in cands[..cap].iter().skip(d0 + 1) {
+                                    sub_sigs[i1] = sig1;
+                                    sub_tts[i1] = tt1;
+                                    if let Some(new_tt) =
+                                        fit_lut_under_care(&u_tt, &care_u, &sub_tts[..arity])
+                                    {
+                                        let (red_in, red_tt) =
+                                            reduce_lut4_inputs(&sub_sigs[..arity], new_tt);
+                                        if rewrite_lut_cell(
+                                            nl, lib, u_id, u_fam, u_out, &red_in, red_tt,
+                                        ) && nl.nets[c0_out]
+                                            .users
+                                            .iter()
+                                            .all(|ur| dead.contains(&ur.cell))
+                                            && nl.nets[c1_out]
+                                                .users
+                                                .iter()
+                                                .all(|ur| dead.contains(&ur.cell))
+                                        {
+                                            let new_lvl = red_in
+                                                .iter()
+                                                .filter_map(|s| match *s {
+                                                    Signal::Net(n) => Some(levels[n.0 as usize]),
+                                                    _ => None,
+                                                })
+                                                .max()
+                                                .unwrap_or(0)
+                                                .saturating_add(1);
+                                            levels[u_out.0 as usize] = new_lvl;
+                                            kill_lut_cell(nl, &mut dead, c0_id, c0_out);
+                                            kill_lut_cell(nl, &mut dead, c1_id, c1_out);
+                                            round_removed += 2;
+                                            odc_changed += 1;
+                                            mark_neighborhood(
+                                                nl,
+                                                &dead,
+                                                &mut next_dirty,
+                                                u_id,
+                                                u_out,
+                                            );
+                                            break 'pair2;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
+        // If Passes 1..4 removed cells, mark all live cells dirty for next round's ODC;
+        // otherwise only rescan neighborhoods modified by ODC itself.
+        if round_removed > 0 {
+            dirty_odc.fill(true);
+        } else {
+            dirty_odc = next_dirty;
+        }
         total_removed += round_removed;
         if round_removed == 0 && odc_changed == 0 {
             break;

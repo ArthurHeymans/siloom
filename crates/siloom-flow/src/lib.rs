@@ -16,8 +16,8 @@ use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceResult, TechLibrary, factor_dff_controls,
-    optimize_dffs_with_protected, pack_luts, scorr_dffs_with_protected, simplify_dff_d_dont_cares,
-    verify_dff_factoring,
+    optimize_dffs_with_protected, optimize_mfs2, pack_luts, scorr_dffs_with_protected,
+    simplify_dff_d_dont_cares, verify_dff_factoring,
 };
 
 /// Failure of a flow stage.
@@ -312,7 +312,6 @@ impl OptFlags {
         };
         if !verify {
             let _ = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
-            let _ = scorr_dffs_with_protected(&mut netlist, lib, protected_instances);
             let _ = simplify_dff_d_dont_cares(&mut netlist, lib);
         }
         // Keep Pass 1 in pure K=4 LUTs so DFF control factoring, care-set
@@ -328,8 +327,9 @@ impl OptFlags {
         let factored = factor_dff_controls(&mut netlist, lib);
         let seq_after = if !verify {
             let (c, d) = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
+            let (sc, sd) = scorr_dffs_with_protected(&mut netlist, lib, protected_instances);
             let dc = simplify_dff_d_dont_cares(&mut netlist, lib);
-            c + d + dc
+            c + d + sc + sd + dc
         } else {
             0
         };
@@ -353,12 +353,17 @@ impl OptFlags {
                     });
                 }
             }
-            // Final map: merge simplified D-LUTs and emit native K=5 wide muxes (if supported).
+            // Final map: merge simplified D-LUTs and emit native K=5/K=6 wide muxes (if supported).
             let post_factor = verify.then(|| netlist.clone());
             run_map(&mut netlist, lib)?;
+            if optimize_mfs2(&mut netlist, lib) > 0 {
+                let _ = pack_luts(&mut netlist, lib);
+            }
             if let Some(post_factor) = post_factor {
                 verify_comb(&post_factor, &netlist)?;
             }
+        } else if optimize_mfs2(&mut netlist, lib) > 0 {
+            let _ = pack_luts(&mut netlist, lib);
         }
         let after_luts = lut_count(&netlist);
         Ok(OptOutcome {

@@ -295,6 +295,112 @@ pub(crate) fn solve(num_vars: usize, clauses: &[&[i32]], budget: &mut u64) -> Sa
     }
 }
 
+/// Reusable CDCL SAT solver supporting incremental unit-assumption queries
+/// while retaining learned clauses across calls.
+pub(crate) struct IncrementalSolver {
+    inner: Solver,
+    unsat_base: bool,
+}
+
+impl IncrementalSolver {
+    pub(crate) fn new(num_vars: usize, clauses: &[Vec<i32>]) -> Self {
+        let mut inner = Solver::new(num_vars);
+        let mut unsat_base = false;
+        for c in clauses {
+            if !inner.add_clause(c) {
+                unsat_base = true;
+                break;
+            }
+        }
+        Self { inner, unsat_base }
+    }
+
+    /// Check satisfiability of base clauses conjoined with unit `assumptions`.
+    /// Returns `Ok(true)` if SAT, `Ok(false)` if UNSAT, or `Err(())` if `budget` ran out.
+    pub(crate) fn solve_assumptions(
+        &mut self,
+        assumptions: &[i32],
+        budget: &mut u64,
+    ) -> Result<bool, ()> {
+        if self.unsat_base {
+            return Ok(false);
+        }
+        self.inner.backtrack(0);
+        let mut restarts = 0u64;
+        let mut conflicts_left = 100 * luby(0);
+        loop {
+            match self.inner.propagate(budget) {
+                Err(()) => {
+                    self.inner.backtrack(0);
+                    return Err(());
+                }
+                Ok(Some(conflict)) => {
+                    if self.inner.trail_lim.is_empty() {
+                        self.unsat_base = true;
+                        return Ok(false);
+                    }
+                    let (learnt, back) = self.inner.analyze(conflict);
+                    self.inner.backtrack(back);
+                    let asserting = learnt[0];
+                    if learnt.len() == 1 {
+                        self.inner.assign(asserting, NO_REASON);
+                    } else {
+                        let idx = self.inner.clauses.len();
+                        self.inner.watches[learnt[0] as usize].push(idx);
+                        self.inner.watches[learnt[1] as usize].push(idx);
+                        self.inner.clauses.push(learnt);
+                        self.inner.assign(asserting, idx);
+                    }
+                    conflicts_left = conflicts_left.saturating_sub(1);
+                    continue;
+                }
+                Ok(None) => {}
+            }
+            if conflicts_left == 0 {
+                restarts += 1;
+                conflicts_left = 100 * luby(restarts);
+                self.inner.backtrack(0);
+                continue;
+            }
+            // Enforce assumptions at decision levels `1..=assumptions.len()`.
+            let mut decided_assumption = false;
+            while self.inner.trail_lim.len() < assumptions.len() {
+                let a = code(assumptions[self.inner.trail_lim.len()]);
+                match self.inner.lit_value(a) {
+                    1 => {
+                        self.inner.trail_lim.push(self.inner.trail.len());
+                    }
+                    -1 => {
+                        self.inner.backtrack(0);
+                        return Ok(false);
+                    }
+                    _ => {
+                        self.inner.trail_lim.push(self.inner.trail.len());
+                        self.inner.assign(a, NO_REASON);
+                        decided_assumption = true;
+                        break;
+                    }
+                }
+            }
+            if decided_assumption {
+                continue;
+            }
+            let Some(next_b) = budget.checked_sub(1) else {
+                self.inner.backtrack(0);
+                return Err(());
+            };
+            *budget = next_b;
+            let Some(v) = self.inner.pick() else {
+                self.inner.backtrack(0);
+                return Ok(true);
+            };
+            self.inner.trail_lim.push(self.inner.trail.len());
+            let c = ((v as u32) << 1) | u32::from(!self.inner.phase[v]);
+            self.inner.assign(c, NO_REASON);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +616,48 @@ mod tests {
             sat_count > 20 && unsat_count > 20,
             "weak mix: {sat_count}/{unsat_count}"
         );
+    }
+
+    #[test]
+    fn incremental_solver_matches_bruteforce_under_assumptions() {
+        let mut rng = Lcg(0x51a7_1234_abcd_0001);
+        let mut sat_q = 0usize;
+        let mut unsat_q = 0usize;
+        for case in 0..60 {
+            let num_vars = 6 + rng.range(6); // 6..=11
+            let num_clauses = 4 + rng.range(num_vars * 4);
+            let clauses = gen_random_cnf(&mut rng, num_vars, num_clauses, 3);
+            let mut inc = IncrementalSolver::new(num_vars, &clauses);
+            for q in 0..16 {
+                let k = 1 + rng.range(4);
+                let mut assumps = Vec::with_capacity(k);
+                for _ in 0..k {
+                    let v = 1 + rng.range(num_vars) as i32;
+                    let lit = if rng.range(2) == 0 { v } else { -v };
+                    if !assumps.iter().any(|&a: &i32| a.abs() == v) {
+                        assumps.push(lit);
+                    }
+                }
+                let mut budget = 1_000_000;
+                let got = inc
+                    .solve_assumptions(&assumps, &mut budget)
+                    .expect("within budget");
+                let mut full = clauses.clone();
+                for &a in &assumps {
+                    full.push(vec![a]);
+                }
+                let expected = bruteforce_sat(num_vars, &full);
+                assert_eq!(
+                    got, expected,
+                    "case {case} q {q}: inc={got} expected={expected} assumps={assumps:?}"
+                );
+                if expected {
+                    sat_q += 1;
+                } else {
+                    unsat_q += 1;
+                }
+            }
+        }
+        assert!(sat_q > 100 && unsat_q > 100, "weak mix: {sat_q}/{unsat_q}");
     }
 }

@@ -9,9 +9,9 @@ use rustc_hash::FxHashMap;
 
 use crate::{Aig, AigLit, AigNode, sat};
 
-const SIM_WORDS: usize = 4;
-const MAX_COI_NODES: usize = 2048;
-const SAT_STEP_BUDGET: u64 = 4_000;
+const SIM_WORDS: usize = 16;
+const MAX_COI_NODES: usize = 1024;
+const SAT_STEP_BUDGET: u64 = 1_500;
 const MAX_CEX_SIMS: usize = 64;
 const MAX_BUCKET_CHECKS: usize = 16;
 
@@ -521,81 +521,232 @@ pub(crate) fn build_choice_graph(
     }
     classes.sort_unstable_by_key(|cls| (levels[cls[0].0], cls[0].0));
 
-    let mut cex_sigs: Vec<u64> = vec![0u64; n];
-    let mut cex_mask: u64 = 0;
-    let mut cex_count: usize = 0;
-
-    for cls in classes {
-        let mut reps: Vec<(usize, bool)> = Vec::new();
-        for &(cand, cand_inv) in &cls {
-            if subst[cand].is_some() {
-                // Already proven (e.g. via PO equivalence); still add its rep to `reps` if absent.
-                let r = resolve_subst(&subst, AigLit((cand as u32) << 1));
-                let r_entry = (r.node_index(), cand_inv ^ r.is_inverted());
-                if reps.len() < MAX_BUCKET_CHECKS && !reps.contains(&r_entry) {
-                    reps.push(r_entry);
-                }
-                continue;
-            }
-            let mut matched = false;
-            let mut checks = 0usize;
-            for &(rep, rep_inv) in &reps {
-                let expected_inv = rep_inv ^ cand_inv;
-                if cex_mask != 0 {
-                    let r_cex = cex_sigs[rep];
-                    let c_cex = if expected_inv {
-                        !cex_sigs[cand]
-                    } else {
-                        cex_sigs[cand]
-                    };
-                    if ((r_cex ^ c_cex) & cex_mask) != 0 {
+    // Prove equivalence classes in level-ordered parallel waves so deeper
+    // cones benefit from shallow `subst` merges while SAT proving scales across cores.
+    let n_threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .min(8);
+    let w1 = classes.partition_point(|cls| levels[cls[0].0] <= 3);
+    let w2 = classes.partition_point(|cls| levels[cls[0].0] <= 6);
+    let w3 = classes.partition_point(|cls| levels[cls[0].0] <= 10);
+    let waves: [&[Vec<(usize, bool)>]; 4] = [
+        &classes[..w1],
+        &classes[w1..w2],
+        &classes[w2..w3],
+        &classes[w3..],
+    ];
+    for wave in waves {
+        if wave.is_empty() {
+            continue;
+        }
+        let use_threads = if wave.len() >= 64 { n_threads } else { 1 };
+        let nodes_ref = &combined.nodes;
+        let subst_ref = &subst;
+        let wave_results: Vec<Vec<(usize, usize, AigLit)>> = if use_threads <= 1 {
+            let mut local_out = Vec::new();
+            let mut cex_sigs: Vec<u64> = vec![0u64; n];
+            let mut cex_mask: u64 = 0;
+            let mut cex_count: usize = 0;
+            for (ci, cls) in wave.iter().enumerate() {
+                let mut reps: Vec<(usize, bool)> = Vec::new();
+                for &(cand, cand_inv) in cls {
+                    if subst_ref[cand].is_some() {
+                        let r = resolve_subst(subst_ref, AigLit((cand as u32) << 1));
+                        let r_entry = (r.node_index(), cand_inv ^ r.is_inverted());
+                        if reps.len() < MAX_BUCKET_CHECKS && !reps.contains(&r_entry) {
+                            reps.push(r_entry);
+                        }
                         continue;
                     }
-                }
-                if checks >= MAX_BUCKET_CHECKS {
-                    break;
-                }
-                checks += 1;
-                match prove_equiv(&combined.nodes, &subst, rep, cand, expected_inv) {
-                    Ok(None) => {
-                        let rep_lit = resolve_subst(&subst, AigLit((rep as u32) << 1));
-                        let target = if expected_inv { rep_lit.inv() } else { rep_lit };
-                        if target.node_index() != cand
-                            && matches!(combined.nodes[cand], AigNode::And(..))
-                        {
-                            subst[cand] = Some(target);
-                        }
-                        matched = true;
-                        break;
-                    }
-                    Ok(Some(pi_vals)) => {
-                        if cex_count < MAX_CEX_SIMS && !pi_vals.is_empty() {
-                            let bit = 1u64 << cex_count;
-                            cex_mask |= bit;
-                            cex_count += 1;
-                            for &(p_idx, val) in &pi_vals {
-                                if val {
-                                    cex_sigs[p_idx] |= bit;
-                                }
+                    let mut matched = false;
+                    let mut checks = 0usize;
+                    for &(rep, rep_inv) in &reps {
+                        let expected_inv = rep_inv ^ cand_inv;
+                        if cex_mask != 0 {
+                            let r_cex = cex_sigs[rep];
+                            let c_cex = if expected_inv {
+                                !cex_sigs[cand]
+                            } else {
+                                cex_sigs[cand]
+                            };
+                            if ((r_cex ^ c_cex) & cex_mask) != 0 {
+                                continue;
                             }
-                            for idx in 1..n {
-                                if let AigNode::And(a, b) = combined.nodes[idx] {
-                                    let va = (cex_sigs[a.node_index()] & bit)
-                                        ^ if a.is_inverted() { bit } else { 0 };
-                                    let vb = (cex_sigs[b.node_index()] & bit)
-                                        ^ if b.is_inverted() { bit } else { 0 };
-                                    if (va & vb) != 0 {
-                                        cex_sigs[idx] |= bit;
+                        }
+                        if checks >= MAX_BUCKET_CHECKS {
+                            break;
+                        }
+                        checks += 1;
+                        match prove_equiv(nodes_ref, subst_ref, rep, cand, expected_inv) {
+                            Ok(None) => {
+                                let rep_lit = resolve_subst(subst_ref, AigLit((rep as u32) << 1));
+                                let target = if expected_inv { rep_lit.inv() } else { rep_lit };
+                                if target.node_index() != cand
+                                    && matches!(nodes_ref[cand], AigNode::And(..))
+                                {
+                                    local_out.push((ci, cand, target));
+                                }
+                                matched = true;
+                                break;
+                            }
+                            Ok(Some(pi_vals)) => {
+                                if cex_count < MAX_CEX_SIMS && !pi_vals.is_empty() {
+                                    let bit = 1u64 << cex_count;
+                                    cex_mask |= bit;
+                                    cex_count += 1;
+                                    for &(p_idx, val) in &pi_vals {
+                                        if val {
+                                            cex_sigs[p_idx] |= bit;
+                                        }
+                                    }
+                                    for idx in 1..n {
+                                        if let AigNode::And(a, b) = nodes_ref[idx] {
+                                            let va = (cex_sigs[a.node_index()] & bit)
+                                                ^ if a.is_inverted() { bit } else { 0 };
+                                            let vb = (cex_sigs[b.node_index()] & bit)
+                                                ^ if b.is_inverted() { bit } else { 0 };
+                                            if (va & vb) != 0 {
+                                                cex_sigs[idx] |= bit;
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            Err(()) => {}
                         }
                     }
-                    Err(()) => {}
+                    if !matched && reps.len() < MAX_BUCKET_CHECKS {
+                        reps.push((cand, cand_inv));
+                    }
                 }
             }
-            if !matched && reps.len() < MAX_BUCKET_CHECKS {
-                reps.push((cand, cand_inv));
+            vec![local_out]
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..use_threads)
+                    .map(|tid| {
+                        s.spawn(move || {
+                            let mut local_out = Vec::new();
+                            let mut cex_sigs: Vec<u64> = vec![0u64; n];
+                            let mut cex_mask: u64 = 0;
+                            let mut cex_count: usize = 0;
+                            for ci in (tid..wave.len()).step_by(use_threads) {
+                                let cls = &wave[ci];
+                                let mut reps: Vec<(usize, bool)> = Vec::new();
+                                for &(cand, cand_inv) in cls {
+                                    if subst_ref[cand].is_some() {
+                                        let r =
+                                            resolve_subst(subst_ref, AigLit((cand as u32) << 1));
+                                        let r_entry = (r.node_index(), cand_inv ^ r.is_inverted());
+                                        if reps.len() < MAX_BUCKET_CHECKS
+                                            && !reps.contains(&r_entry)
+                                        {
+                                            reps.push(r_entry);
+                                        }
+                                        continue;
+                                    }
+                                    let mut matched = false;
+                                    let mut checks = 0usize;
+                                    for &(rep, rep_inv) in &reps {
+                                        let expected_inv = rep_inv ^ cand_inv;
+                                        if cex_mask != 0 {
+                                            let r_cex = cex_sigs[rep];
+                                            let c_cex = if expected_inv {
+                                                !cex_sigs[cand]
+                                            } else {
+                                                cex_sigs[cand]
+                                            };
+                                            if ((r_cex ^ c_cex) & cex_mask) != 0 {
+                                                continue;
+                                            }
+                                        }
+                                        if checks >= MAX_BUCKET_CHECKS {
+                                            break;
+                                        }
+                                        checks += 1;
+                                        match prove_equiv(
+                                            nodes_ref,
+                                            subst_ref,
+                                            rep,
+                                            cand,
+                                            expected_inv,
+                                        ) {
+                                            Ok(None) => {
+                                                let rep_lit = resolve_subst(
+                                                    subst_ref,
+                                                    AigLit((rep as u32) << 1),
+                                                );
+                                                let target = if expected_inv {
+                                                    rep_lit.inv()
+                                                } else {
+                                                    rep_lit
+                                                };
+                                                if target.node_index() != cand
+                                                    && matches!(nodes_ref[cand], AigNode::And(..))
+                                                {
+                                                    local_out.push((ci, cand, target));
+                                                }
+                                                matched = true;
+                                                break;
+                                            }
+                                            Ok(Some(pi_vals)) => {
+                                                if cex_count < MAX_CEX_SIMS && !pi_vals.is_empty() {
+                                                    let bit = 1u64 << cex_count;
+                                                    cex_mask |= bit;
+                                                    cex_count += 1;
+                                                    for &(p_idx, val) in &pi_vals {
+                                                        if val {
+                                                            cex_sigs[p_idx] |= bit;
+                                                        }
+                                                    }
+                                                    for idx in 1..n {
+                                                        if let AigNode::And(a, b) = nodes_ref[idx] {
+                                                            let va = (cex_sigs[a.node_index()]
+                                                                & bit)
+                                                                ^ if a.is_inverted() {
+                                                                    bit
+                                                                } else {
+                                                                    0
+                                                                };
+                                                            let vb = (cex_sigs[b.node_index()]
+                                                                & bit)
+                                                                ^ if b.is_inverted() {
+                                                                    bit
+                                                                } else {
+                                                                    0
+                                                                };
+                                                            if (va & vb) != 0 {
+                                                                cex_sigs[idx] |= bit;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(()) => {}
+                                        }
+                                    }
+                                    if !matched && reps.len() < MAX_BUCKET_CHECKS {
+                                        reps.push((cand, cand_inv));
+                                    }
+                                }
+                            }
+                            local_out
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+        let mut all_proven: Vec<(usize, usize, AigLit)> =
+            wave_results.into_iter().flatten().collect();
+        all_proven.sort_unstable_by_key(|&(ci, cand, _)| (ci, cand));
+        for (_, cand, target) in all_proven {
+            if subst[cand].is_none() {
+                let resolved = resolve_subst(&subst, target);
+                if resolved.node_index() != cand {
+                    subst[cand] = Some(resolved);
+                }
             }
         }
     }
