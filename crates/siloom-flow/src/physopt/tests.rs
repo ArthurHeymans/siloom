@@ -35,7 +35,7 @@ fn custom_fixed4_library() -> TechLibrary {
 }
 
 use siloom_physdb::{BelId, ChipDb, DelayPair, PackedDesign, PipId, PlacedRouted};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::arch::TestArch;
 
 fn asymmetric_arch() -> TestArch {

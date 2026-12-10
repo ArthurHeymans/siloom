@@ -2,7 +2,6 @@ use super::*;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, PipId, PlacedRouted, archcheck};
-use siloom_sta::TimingEngine;
 
 fn minimal_logic_chipdb() -> &'static str {
     "\
@@ -753,7 +752,7 @@ CLKLF 0 2 glb_netwk_5
 
 #[test]
 fn pll40_variants_pack_emit_locked_and_generated_clocks() {
-    use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+    use siloom_sta::{SdcConstraints, StaEngine};
 
     let chipdb = "\
 .device 5k 3 3 8

@@ -7,7 +7,7 @@ use siloom_physdb::{
 };
 use siloom_place::{BaselinePlacer, PlaceError, Placer};
 use siloom_route::{Criticality, RouteError, RouteOptions, RouteTarget, RouterCtx};
-use siloom_sta::{SdcConstraints, SdcError, StaEngine, StaError, TimingEngine, TimingReport};
+use siloom_sta::{SdcConstraints, SdcError, StaEngine, StaError, TimingReport};
 use std::sync::Arc;
 use thiserror::Error;
 
