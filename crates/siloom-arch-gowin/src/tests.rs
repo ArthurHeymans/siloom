@@ -3925,12 +3925,29 @@ fn shannon_infers_mux2_lut5_from_and_or_cone() {
 
     // An `INS_LOC`-locked internal LUT (`u_lo`) must block Shannon rewriting of its cone.
     let mut nl_locked = nl.clone();
-    let mut locked_claimed = rustc_hash::FxHashSet::from_iter([c_lo]);
-    crate::shannon::infer_shannon_wide_muxes(&mut nl_locked, &mut locked_claimed, false).unwrap();
+    let locked_set = rustc_hash::FxHashSet::from_iter([c_lo]);
+    let mut locked_claimed = locked_set.clone();
+    let empty_top = rustc_hash::FxHashSet::default();
+    crate::shannon::infer_shannon_wide_muxes(
+        &mut nl_locked,
+        &mut locked_claimed,
+        &locked_set,
+        &empty_top,
+        false,
+    )
+    .unwrap();
     assert_eq!(nl_locked.cells_of_kind("MUX2_LUT5").count(), 0);
 
     let mut claimed = rustc_hash::FxHashSet::default();
-    crate::shannon::infer_shannon_wide_muxes(&mut nl, &mut claimed, false).unwrap();
+    let empty_locked = rustc_hash::FxHashSet::default();
+    crate::shannon::infer_shannon_wide_muxes(
+        &mut nl,
+        &mut claimed,
+        &empty_locked,
+        &empty_top,
+        false,
+    )
+    .unwrap();
 
     let mux5 = nl.cells_of_kind("MUX2_LUT5").count();
     let luts = nl.cells_of_kind("LUT4").count();
