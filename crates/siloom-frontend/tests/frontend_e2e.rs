@@ -1,4 +1,6 @@
-use siloom_frontend::{FrontendError, FrontendOptions, TargetCapabilities, elaborate_sv_source};
+use siloom_frontend::{
+    Budget, DspBudget, FrontendError, FrontendOptions, TargetCapabilities, elaborate_sv_source,
+};
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceResult, FlopSchema, LutSpec, TechLibrary,
 };
@@ -1389,8 +1391,7 @@ endmodule
     // Disabling DSP budgets falls back cleanly to fabric multipliers.
     let no_dsp_opts = FrontendOptions {
         target: TargetCapabilities {
-            max_dsp_mult9x9: 0,
-            max_dsp_mult18x18: 0,
+            dsp: DspBudget::default(),
             ..TargetCapabilities::all()
         },
         ..opts.clone()
@@ -1408,8 +1409,10 @@ endmodule
     // and leaves excess multiplies in fabric.
     let budgeted_opts = FrontendOptions {
         target: TargetCapabilities {
-            max_dsp_mult9x9: 0,
-            max_dsp_mult18x18: 1,
+            dsp: DspBudget::Separate {
+                mult9x9: Budget::Off,
+                mult18x18: Budget::at_most(1),
+            },
             ..TargetCapabilities::all()
         },
         ..opts
@@ -1422,7 +1425,7 @@ endmodule
             .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("9"))
             .count(),
         0,
-        "max_dsp_mult9x9=0 must emit no 9x9 $siloom_mul"
+        "an Off 9x9 budget must emit no 9x9 $siloom_mul"
     );
     assert_eq!(
         budgeted
@@ -1430,7 +1433,7 @@ endmodule
             .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("18"))
             .count(),
         1,
-        "max_dsp_mult18x18=1 must cap 18x18 $siloom_mul at 1"
+        "an 18x18 budget of 1 must cap 18x18 $siloom_mul at 1"
     );
 }
 
