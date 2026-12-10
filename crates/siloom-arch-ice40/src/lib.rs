@@ -23,9 +23,7 @@ pub use device::{
     TileKind,
 };
 pub use emit::Ice40Emitter;
-pub use pack::{Ice40Packer, fold_lut4_const};
+pub use pack::Ice40Packer;
 pub use pcf::Ice40Pcf;
-pub use stubs::{ice40_black_box_stubs, ice40_blackbox_module_names, ice40_primitive_stub_list};
-pub use timing::{
-    ICE40_TIMING_HX, ICE40_TIMING_LP, ICE40_TIMING_UP5K, Ice40SpeedGrade, Ice40Timing,
-};
+pub use stubs::ice40_primitive_stub_list;
+pub use timing::{Ice40SpeedGrade, Ice40Timing};

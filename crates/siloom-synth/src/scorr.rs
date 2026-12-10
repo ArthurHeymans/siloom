@@ -796,6 +796,7 @@ mod tests {
             name: "y".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(y1), Signal::Net(y2)],
+            range: Default::default(),
         });
 
         let mut lib = TechLibrary::generic();
@@ -896,6 +897,7 @@ mod tests {
                 Signal::Net(y2),
                 Signal::Net(io_pad),
             ],
+            range: Default::default(),
         });
 
         let mut lib = TechLibrary::generic();
@@ -928,6 +930,7 @@ mod tests {
             name: "y".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(y)],
+            range: Default::default(),
         });
 
         let mut lib_ice = TechLibrary::generic();

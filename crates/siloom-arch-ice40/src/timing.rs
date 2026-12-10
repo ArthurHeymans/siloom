@@ -127,7 +127,7 @@ impl Ice40Timing {
 }
 
 /// `iCE40HX` (`timings_hx1k.txt` / `timings_hx8k.txt`) timing table.
-pub const ICE40_TIMING_HX: Ice40Timing = Ice40Timing {
+pub(crate) const ICE40_TIMING_HX: Ice40Timing = Ice40Timing {
     lc_in_to_o: [(314, 449), (280, 400), (265, 379), (221, 316)],
     lc_in_to_lo: [(262, 374), (235, 336), (218, 311), (179, 256)],
     lc_i1_to_cout: (181, 259),
@@ -171,7 +171,7 @@ pub const ICE40_TIMING_HX: Ice40Timing = Ice40Timing {
 };
 
 /// `iCE40LP` (`timings_lp1k.txt` / `timings_lp8k.txt`) timing table.
-pub const ICE40_TIMING_LP: Ice40Timing = Ice40Timing {
+pub(crate) const ICE40_TIMING_LP: Ice40Timing = Ice40Timing {
     lc_in_to_o: [(463, 662), (412, 589), (391, 558), (326, 465)],
     lc_in_to_lo: [(386, 552), (346, 495), (321, 458), (264, 377)],
     lc_i1_to_cout: (267, 382),
@@ -215,7 +215,7 @@ pub const ICE40_TIMING_LP: Ice40Timing = Ice40Timing {
 };
 
 /// `iCE40UP5K` (`timings_up5k.txt`) timing table.
-pub const ICE40_TIMING_UP5K: Ice40Timing = Ice40Timing {
+pub(crate) const ICE40_TIMING_UP5K: Ice40Timing = Ice40Timing {
     lc_in_to_o: [(900, 1285), (862, 1232), (844, 1205), (612, 874)],
     lc_in_to_lo: [(750, 1072), (719, 1027), (703, 1004), (510, 728)],
     lc_i1_to_cout: (473, 675),

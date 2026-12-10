@@ -633,6 +633,7 @@ mod tests {
             name: "q".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(q)],
+            range: Default::default(),
         });
         // D = a & ce & !rst  -> under CE=1, RST=0 simplifies to `a`!
         let lut = nl.add_cell("d_lut", "LUT3");
@@ -672,6 +673,7 @@ mod tests {
             name: "out".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(out)],
+            range: Default::default(),
         });
 
         for (name, q) in [("ff1", q1), ("ff2", q2)] {
@@ -722,6 +724,7 @@ mod tests {
             name: "out".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(out)],
+            range: Default::default(),
         });
 
         // Edge-triggered FF vs LATCH-attributed FF must NOT merge.

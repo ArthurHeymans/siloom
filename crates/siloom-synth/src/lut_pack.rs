@@ -1937,6 +1937,7 @@ mod tests {
             name: "out".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(out)],
+            range: Default::default(),
         });
 
         // child = a & b & c
@@ -2045,6 +2046,7 @@ mod tests {
                 name: nl.nets[o].hier_name.clone(),
                 dir: PortDir::Output,
                 bits: vec![Signal::Net(o)],
+                range: Default::default(),
             });
         }
 
@@ -2115,6 +2117,7 @@ mod tests {
             name: "out".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(out)],
+            range: Default::default(),
         });
 
         // c1 = a & b
@@ -2194,6 +2197,7 @@ mod tests {
                         name: format!("i{i}"),
                         dir: PortDir::Input,
                         bits: vec![Signal::Net(n)],
+                        range: Default::default(),
                     });
                     n
                 })
@@ -2226,6 +2230,7 @@ mod tests {
                     name: format!("o{oi}"),
                     dir: PortDir::Output,
                     bits: vec![Signal::Net(on)],
+                    range: Default::default(),
                 });
             }
 

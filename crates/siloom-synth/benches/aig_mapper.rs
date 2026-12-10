@@ -14,6 +14,7 @@ fn build_lut_network(layers: usize, width: usize) -> Netlist {
             name: format!("in_{i}"),
             dir: PortDir::Input,
             bits: vec![Signal::Net(n)],
+            range: Default::default(),
         });
         prev.push(n);
     }
@@ -48,6 +49,7 @@ fn build_lut_network(layers: usize, width: usize) -> Netlist {
             name: format!("out_{i}"),
             dir: PortDir::Output,
             bits: vec![Signal::Net(n)],
+            range: Default::default(),
         });
     }
     nl

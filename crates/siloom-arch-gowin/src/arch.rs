@@ -1,6 +1,6 @@
 //! Gowin `Arch` timing/legality implementation, primitive predicates, and tech library.
 
-use crate::device::GowinDb;
+use crate::device::{GowinDb, GowinFamily};
 use crate::legality::{
     check_gowin_move_legality, check_gowin_placement_legality, is_registered_dsp,
 };
@@ -15,52 +15,52 @@ const UNMODELED_KIND_DELAY: DelayPair = DelayPair::uniform(350);
 
 /// Whether `kind` is one of Gowin's flip-flop primitives, which are exactly
 /// the generic flip-flops of [`siloom_synth::generic::GenericDff`].
-pub fn is_gowin_dff(kind: &str) -> bool {
+pub(crate) fn is_gowin_dff(kind: &str) -> bool {
     siloom_synth::generic::GenericDff::parse(kind).is_some()
 }
 
 /// `z` of `ALU0` (ALUs occupy `z = 30..=35`, one per slice `0..6`).
-pub const ALU0_Z: u16 = 30;
+pub(crate) const ALU0_Z: u16 = 30;
 /// Number of ALU-capable slices per CLU tile.
-pub const ALUS_PER_TILE: usize = 6;
+pub(crate) const ALUS_PER_TILE: usize = 6;
 /// `z` of `BUFG0` (matches nextpnr `gowin_arch_gen.py` `BUFG_Z = 76`).
-pub const BUFG_Z: u16 = 76;
+pub(crate) const BUFG_Z: u16 = 76;
 /// `z` of `RAM16SDP4` distributed SSRAM BELs (one per logic tile, occupying CLS 0..3).
-pub const RAM16_Z: u16 = 64;
+pub(crate) const RAM16_Z: u16 = 64;
 /// `z` of `BSRAM` BELs (matches nextpnr `gowin_arch_gen.py` `BSRAM_Z = 100`).
-pub const BSRAM_Z: u16 = 100;
+pub(crate) const BSRAM_Z: u16 = 100;
 /// `z` of `OSC*` BELs (matches nextpnr `gowin_arch_gen.py` `OSC_Z = 274`).
-pub const OSC_Z: u16 = 274;
+pub(crate) const OSC_Z: u16 = 274;
 /// `z` of `PLL` (`rPLL`/`PLLVR`/`PLLA`) BELs (matches nextpnr `gowin_arch_gen.py` `PLL_Z = 275`).
-pub const PLL_Z: u16 = 275;
+pub(crate) const PLL_Z: u16 = 275;
 /// `z` of `IOLOGICA`/`IOLOGICB` output (`O`) and input (`I`) BELs (`OSER8*`, `IDES8*`).
-pub const IOLOGICA_O_Z: u16 = 288;
-pub const IOLOGICA_I_Z: u16 = 289;
-pub const IOLOGICB_O_Z: u16 = 290;
-pub const IOLOGICB_I_Z: u16 = 291;
+pub(crate) const IOLOGICA_O_Z: u16 = 288;
+pub(crate) const IOLOGICA_I_Z: u16 = 289;
+pub(crate) const IOLOGICB_O_Z: u16 = 290;
+pub(crate) const IOLOGICB_I_Z: u16 = 291;
 /// `z` of `DQS` BELs.
-pub const DQS_Z: u16 = 292;
+pub(crate) const DQS_Z: u16 = 292;
 /// `z` of `DLL` BELs.
-pub const DLL_Z: u16 = 293;
+pub(crate) const DLL_Z: u16 = 293;
 /// `z` of `DHCEN0..5` HCLK dynamic enable BELs.
-pub const DHCEN_Z: u16 = 294;
+pub(crate) const DHCEN_Z: u16 = 294;
 /// `z` of GW5A `PINCFG` BEL.
-pub const PINCFG_Z: u16 = 903;
+pub(crate) const PINCFG_Z: u16 = 903;
 /// Base `z` of DSP multiplier BELs (`MULT18X18_0_0_Z = 520` in nextpnr `gowin_arch_gen.py`).
-pub const DSP_BASE_Z: u16 = 520;
+pub(crate) const DSP_BASE_Z: u16 = 520;
 
-pub fn is_gowin_osc(kind: &str) -> bool {
+pub(crate) fn is_gowin_osc(kind: &str) -> bool {
     matches!(
         kind,
         "OSC" | "OSCZ" | "OSCH" | "OSCF" | "OSCW" | "OSCO" | "OSCA"
     )
 }
 
-pub fn is_gowin_dsp(kind: &str) -> bool {
+pub(crate) fn is_gowin_dsp(kind: &str) -> bool {
     matches!(kind, "MULT9X9" | "MULT18X18" | "MULTALU18X18")
 }
 
-pub fn is_gowin_iologic(kind: &str) -> bool {
+pub(crate) fn is_gowin_iologic(kind: &str) -> bool {
     matches!(kind, "OSER8" | "IDES8" | "OSER8_MEM" | "IDES8_MEM")
 }
 
@@ -69,7 +69,7 @@ pub(crate) fn is_gowin_lut(kind: &str) -> bool {
 }
 
 /// Wide-LUT level of a `MUX2_LUT5..8` cell kind.
-pub fn gowin_mux_level(kind: &str) -> Option<u8> {
+pub(crate) fn gowin_mux_level(kind: &str) -> Option<u8> {
     match kind {
         "MUX2_LUT5" => Some(5),
         "MUX2_LUT6" => Some(6),
@@ -124,9 +124,14 @@ pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
     lib
 }
 
+/// Gowin placement, timing, and legality rules. [`Default`] is the reference
+/// `GW1N-9C` (timing table and GW1N legality); use [`GowinArch::from_device`]
+/// for a real device.
 #[derive(Debug, Clone, Default)]
 pub struct GowinArch {
     pub timing: GowinTiming,
+    /// Selects the family-specific legality rules.
+    family: GowinFamily,
 }
 
 impl GowinArch {
@@ -190,6 +195,7 @@ impl GowinArch {
     pub fn from_device(db: &dyn GowinDb) -> Self {
         Self {
             timing: db.timing().clone(),
+            family: db.family(),
         }
     }
 }
@@ -229,6 +235,13 @@ impl Arch for GowinArch {
         matches!(
             netlist.interner.resolve(cell.kind),
             "IBUF" | "OBUF" | "IOBUF" | "TBUF"
+        )
+    }
+    fn is_pad_pin(&self, cell_kind: &str, port: &str) -> bool {
+        // The pad ports `lock_io_buffer` leaves on their top-port nets.
+        matches!(
+            (cell_kind, port),
+            ("IBUF", "I") | ("IOBUF", "IO") | ("OBUF" | "TBUF", "O")
         )
     }
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
@@ -546,7 +559,7 @@ impl Arch for GowinArch {
         packed: &PackedDesign,
         cell_to_bel: &BTreeMap<CellId, BelId>,
     ) -> Result<(), String> {
-        check_gowin_placement_legality(db, &packed.netlist, cell_to_bel)
+        check_gowin_placement_legality(db, self.family, &packed.netlist, cell_to_bel)
     }
     fn check_move_legality(
         &self,
@@ -557,6 +570,14 @@ impl Arch for GowinArch {
         tile_bels: &TileBelIndex,
         moved: &[CellId],
     ) -> Result<(), String> {
-        check_gowin_move_legality(db, packed, cell_to_bel, bel_to_cell, tile_bels, moved)
+        check_gowin_move_legality(
+            db,
+            self.family,
+            packed,
+            cell_to_bel,
+            bel_to_cell,
+            tile_bels,
+            moved,
+        )
     }
 }
