@@ -418,6 +418,20 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     archcheck(&device, &arch, c12_sv_out.packed(), c12_sv_out.pr())
         .expect("archcheck SV counter12");
     assert!(
+        c12_sv_out
+            .report
+            .clock_domains
+            .values()
+            .any(|d| d.endpoints > 0),
+        "SV counter12 has no endpoints on the 12 MHz clock: {:?}",
+        c12_sv_out.report.clock_domains
+    );
+    assert!(
+        c12_sv_out.report.wns_ps >= 0,
+        "SV counter12 failed 12 MHz timing: wns={}ps",
+        c12_sv_out.report.wns_ps
+    );
+    assert!(
         c12_sv_out.internal_errors.is_empty(),
         "refinement caught internal errors: {:?}",
         c12_sv_out.internal_errors
@@ -490,6 +504,20 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         )
         .expect("PnR counter12");
         archcheck(&device, &arch, c12_out.packed(), c12_out.pr()).expect("archcheck counter12");
+        assert!(
+            c12_out
+                .report
+                .clock_domains
+                .values()
+                .any(|d| d.endpoints > 0),
+            "counter12 has no endpoints on the 12 MHz clock: {:?}",
+            c12_out.report.clock_domains
+        );
+        assert!(
+            c12_out.report.wns_ps >= 0,
+            "counter12 failed 12 MHz timing: wns={}ps",
+            c12_out.report.wns_ps
+        );
         assert!(
             c12_out.internal_errors.is_empty(),
             "refinement caught internal errors: {:?}",
