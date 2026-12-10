@@ -31,8 +31,11 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
 #[test]
 fn folds_lut4_constants_accurately() {
     let nand_i0_i1: u16 = 0b0111_0111_0111_0111;
-    assert_eq!(fold_lut4_const(nand_i0_i1, 0, true), 0b0011_0011_0011_0011);
-    assert_eq!(fold_lut4_const(nand_i0_i1, 0, false), 0xFFFF);
+    assert_eq!(
+        pack::fold_lut4_const(nand_i0_i1, 0, true),
+        0b0011_0011_0011_0011
+    );
+    assert_eq!(pack::fold_lut4_const(nand_i0_i1, 0, false), 0xFFFF);
 }
 
 #[test]
@@ -1049,12 +1052,9 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
     assert!(dev_hx.pip_is_clock(PipId(4)));
     assert!(!dev_hx.pip_is_clock(PipId(0)));
 
-    // Stubs and blackbox names must match 1:1, preserve vendor port order, and cover all primitives.
-    let stubs = ice40_black_box_stubs();
-    let names = ice40_blackbox_module_names();
-    assert_eq!(stubs.len(), names.len());
-    for ((sname, body), bname) in stubs.iter().zip(names.iter()) {
-        assert_eq!(sname, bname);
+    // Stubs must declare their own module, preserve vendor port order, and cover all primitives.
+    let stubs = ice40_primitive_stub_list();
+    for (sname, body) in stubs {
         assert!(body.contains(&format!("module {sname}")));
         assert!(body.contains("endmodule"));
     }
@@ -1108,7 +1108,10 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
         "SB_PLL40_CORE",
         "SB_PLL40_PAD",
     ] {
-        assert!(names.iter().any(|n| n == req), "missing stub for `{req}`");
+        assert!(
+            stubs.iter().any(|(n, _)| *n == req),
+            "missing stub for `{req}`"
+        );
     }
 }
 

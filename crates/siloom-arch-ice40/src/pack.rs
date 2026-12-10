@@ -9,7 +9,8 @@ mod hard_blocks;
 mod normalize;
 mod params;
 
-pub use params::fold_lut4_const;
+#[cfg(test)]
+pub(crate) use params::fold_lut4_const;
 pub(crate) use params::{normalize_ram_init_hex, parse_exact_bin_param, parse_packed_u32};
 
 use crate::device::Ice40Device;
