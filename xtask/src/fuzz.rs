@@ -238,7 +238,14 @@ fn benchmark_seeds(root: &Path, seeds: &mut Seeds) -> Res<()> {
     let tmp = std::env::temp_dir().join(format!("siloom_fuzz_seeds_{}", std::process::id()));
     fs::create_dir_all(&tmp)?;
     for design in &designs {
-        for synth in ["synth_ice40", "synth_gowin"] {
+        let synths: &[&str] = if design.starts_with(root.join("benchmarks/ice40_smoke")) {
+            &["synth_ice40"]
+        } else if design.starts_with(root.join("benchmarks/gowin_smoke")) {
+            &["synth_gowin"]
+        } else {
+            &["synth_ice40", "synth_gowin"]
+        };
+        for &synth in synths {
             let json = tmp.join("design.json");
             let out = Command::new("yosys")
                 .args(["-q", "-p"])
