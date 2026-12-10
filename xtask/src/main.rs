@@ -10,6 +10,8 @@
 //!   determinism (1T vs 4T), and incremental-STA oracle suite.
 //! - `cargo xtask bench --real [--compare-nextpnr]`: QoR and stage timing on real iCE40/Gowin
 //!   device databases (see `benchmarks/README.md`).
+//! - `cargo xtask bench [--real] --update-baseline`: record the measured QoR in
+//!   `benchmarks/qor_baseline.json` instead of comparing against it.
 //! - `cargo xtask fuzz [--smoke | --seeds-only] [TARGET...]`: build real-artifact seed corpora
 //!   and run the cargo-fuzz targets in `fuzz/` for 60 s each (10 s with `--smoke`).
 //! - `cargo xtask hw-selftest`: Tang Nano 9K self-test host verifier (`--dry-run` or `--port`).
@@ -18,6 +20,7 @@
 mod bench;
 mod fuzz;
 mod hw_selftest;
+mod qor;
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -610,7 +613,7 @@ fn run_miri() -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke | --seeds-only] [TARGET...] | bench [--fast | --real [--compare-nextpnr]] | hw-selftest <--dry-run | --port <dev>>>";
+    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke | --seeds-only] [TARGET...] | bench [--fast | --real [--compare-nextpnr]] [--update-baseline] | hw-selftest <--dry-run | --port <dev>>>";
     let Some(cmd) = args.next() else {
         eprintln!("{USAGE}");
         std::process::exit(2);

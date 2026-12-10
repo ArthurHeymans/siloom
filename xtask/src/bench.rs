@@ -5,7 +5,12 @@
 //!   1T vs 4T bit-exact determinism, and incremental-vs-full STA oracles.
 //! - `cargo xtask bench --real [--compare-nextpnr]` — real iCE40 UP5K and
 //!   Gowin GW1N-9C end-to-end QoR & stage-timing suite.
+//!
+//! Both compare the measured QoR with `benchmarks/qor_baseline.json` and fail
+//! on a difference; `--update-baseline` rewrites the measured rows instead
+//! (see [`crate::qor`]).
 
+use crate::qor::{self, QorRow};
 use serde::Serialize;
 use siloom_arch_gowin::{
     GowinArch, GowinCst, GowinDevice, GowinEmitter, GowinPacker, gowin_tech_library,
@@ -24,7 +29,9 @@ use siloom_physdb::{ChipDb, DeviceView, MockArch, PlacedRouted, archcheck};
 use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine};
-use siloom_testkit::devices::{find_apycula_db, find_attosoc_dir, find_ice40_chipdb, tool_in_path};
+use siloom_testkit::devices::{
+    find_apycula_db, find_attosoc_dir, find_ice40_chipdb, require_real_db, tool_in_path,
+};
 use siloom_testkit::netlist::count_cells;
 use siloom_verify::{Ice40BitDb, verify_ice40_asc};
 use std::fs;
@@ -36,13 +43,14 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BenchMode {
     /// Every synthetic stress case (no flags).
-    Synthetic,
+    Synthetic { update_baseline: bool },
     /// The two smallest synthetic cases, used by CI (`--fast`).
     SyntheticFast,
     /// Real iCE40 and Gowin designs (`--real`).
-    Real,
-    /// Real designs plus nextpnr runs and a scorecard (`--real --compare-nextpnr`).
-    RealVsNextpnr,
+    Real {
+        compare_nextpnr: bool,
+        update_baseline: bool,
+    },
 }
 
 impl BenchMode {
@@ -53,12 +61,31 @@ impl BenchMode {
         flags.dedup();
         let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
         match flags.as_slice() {
-            [] => Ok(Self::Synthetic),
+            [] => Ok(Self::Synthetic {
+                update_baseline: false,
+            }),
+            ["--update-baseline"] => Ok(Self::Synthetic {
+                update_baseline: true,
+            }),
             ["--fast"] => Ok(Self::SyntheticFast),
-            ["--real"] => Ok(Self::Real),
-            ["--compare-nextpnr", "--real"] => Ok(Self::RealVsNextpnr),
+            ["--real"] => Ok(Self::Real {
+                compare_nextpnr: false,
+                update_baseline: false,
+            }),
+            ["--real", "--update-baseline"] => Ok(Self::Real {
+                compare_nextpnr: false,
+                update_baseline: true,
+            }),
+            ["--compare-nextpnr", "--real"] => Ok(Self::Real {
+                compare_nextpnr: true,
+                update_baseline: false,
+            }),
+            ["--compare-nextpnr", "--real", "--update-baseline"] => Ok(Self::Real {
+                compare_nextpnr: true,
+                update_baseline: true,
+            }),
             _ => Err(format!(
-                "invalid bench flags {flags:?} (expected none, `--fast`, `--real`, or `--real --compare-nextpnr`)"
+                "invalid bench flags {flags:?} (expected none, `--fast`, `--real [--compare-nextpnr]`, optionally with `--update-baseline` unless `--fast`)"
             )),
         }
     }
@@ -66,10 +93,14 @@ impl BenchMode {
 
 pub fn run_bench(mode: BenchMode, root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     match mode {
-        BenchMode::Synthetic => run_synthetic_bench(false),
-        BenchMode::SyntheticFast => run_synthetic_bench(true),
-        BenchMode::Real => run_real_bench(root, false),
-        BenchMode::RealVsNextpnr => run_real_bench(root, true),
+        BenchMode::Synthetic { update_baseline } => {
+            run_synthetic_bench(root, false, update_baseline)
+        }
+        BenchMode::SyntheticFast => run_synthetic_bench(root, true, false),
+        BenchMode::Real {
+            compare_nextpnr,
+            update_baseline,
+        } => run_real_bench(root, compare_nextpnr, update_baseline),
     }
 }
 
@@ -372,7 +403,53 @@ fn run_synthetic_case(
     })
 }
 
-fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>> {
+impl BenchRow {
+    fn qor(&self) -> QorRow {
+        QorRow {
+            suite: "synthetic".into(),
+            target: "mock".into(),
+            design: self.design.clone(),
+            cells: self.cells as u64,
+            luts: None,
+            dffs: None,
+            nets: self.nets as u64,
+            hpwl: self.hpwl,
+            total_pips: self.total_pips as u64,
+            wns_ps: i64::from(self.wns_ps),
+            fmax_mhz: u64::from(self.fmax_mhz),
+            external_synthesis: false,
+        }
+    }
+}
+
+impl RealBenchRow {
+    /// `external_synthesis`: the netlist was synthesized by Yosys during the
+    /// run, so it depends on the installed Yosys version.
+    fn qor(&self, external_synthesis: bool) -> QorRow {
+        QorRow {
+            suite: "real".into(),
+            target: self.target.into(),
+            design: self.design.clone(),
+            cells: self.cells as u64,
+            luts: Some(self.luts as u64),
+            dffs: Some(self.dffs as u64),
+            nets: self.nets as u64,
+            hpwl: self.hpwl,
+            total_pips: self.total_pips as u64,
+            wns_ps: i64::from(self.wns_ps),
+            fmax_mhz: u64::from(self.fmax_mhz),
+            external_synthesis,
+        }
+    }
+}
+
+/// Run the synthetic mock-grid suite (`fast`: the CI subset) and compare its
+/// QoR with the baseline file, or rewrite those rows when `update_baseline`.
+fn run_synthetic_bench(
+    root: &Path,
+    fast: bool,
+    update_baseline: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let db8 = ChipDb::mock_grid(8, 8);
     let db12 = ChipDb::mock_grid(12, 12);
 
@@ -438,7 +515,18 @@ fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>> {
             r.design
         );
     }
-    Ok(())
+    let measured: Vec<QorRow> = rows.iter().map(BenchRow::qor).collect();
+    qor::gate(
+        root,
+        &measured,
+        &qor::Gate {
+            suite: "synthetic",
+            update: update_baseline,
+            // The fast subset leaves the larger designs unmeasured.
+            complete: !fast,
+            update_command: "cargo xtask bench --update-baseline",
+        },
+    )
 }
 
 fn parse_icetime_mhz(stdout: &str) -> Option<f64> {
@@ -655,7 +743,17 @@ fn ice40_dff_count(nl: &Netlist) -> usize {
         .count()
 }
 
-fn run_real_bench(root: &Path, compare_nextpnr: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// `(target, design)` of the real-device suite that Yosys synthesizes during
+/// the run.
+const EXTERNALLY_SYNTHESIZED: &[(&str, &str)] = &[("ice40", "picorv32_attosoc")];
+
+/// Run the real-device suite and compare its QoR with the baseline file, or
+/// rewrite those rows when `update_baseline`.
+fn run_real_bench(
+    root: &Path,
+    compare_nextpnr: bool,
+    update_baseline: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Require both families, so a missing DB fails the bench instead of
     // skipping that family.
     let ice40_chipdb = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB").ok_or(
@@ -663,7 +761,6 @@ fn run_real_bench(root: &Path, compare_nextpnr: bool) -> Result<(), Box<dyn std:
     )?;
     let gowin_db = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB")
         .ok_or("Gowin GW1N-9C.msgpack.xz not found (set SILOOM_GOWIN_DB or APYCULA_DIR)")?;
-
     let mut rows = Vec::new();
     let tmp_dir = std::env::temp_dir().join(format!("siloom_bench_real_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp_dir);
@@ -891,7 +988,10 @@ fn run_real_bench(root: &Path, compare_nextpnr: bool) -> Result<(), Box<dyn std:
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
-        if yosys_ok {
+        if !yosys_ok {
+            return Err("yosys failed to synthesize the PicoRV32 attosoc".into());
+        }
+        {
             let t_db = Instant::now();
             let chipdb_txt = fs::read_to_string(&chipdb_8k)?;
             let device = Ice40Device::from_icestorm_chipdb_with_speed(
@@ -1111,7 +1211,22 @@ fn run_real_bench(root: &Path, compare_nextpnr: bool) -> Result<(), Box<dyn std:
             assert!(ok, "verification failed on {} {}", r.target, r.design);
         }
     }
-    Ok(())
+    let measured: Vec<QorRow> = rows
+        .iter()
+        .map(|r| r.qor(EXTERNALLY_SYNTHESIZED.contains(&(r.target, r.design.as_str()))))
+        .collect();
+    qor::gate(
+        root,
+        &measured,
+        &qor::Gate {
+            suite: "real",
+            update: update_baseline,
+            // Designs are skipped when a database or tool is missing, unless
+            // the environment says they must all be there (as in CI).
+            complete: require_real_db(),
+            update_command: "cargo xtask bench --real --update-baseline",
+        },
+    )
 }
 
 /// Fail the real-device bench if refinement caught (and discarded) a router,

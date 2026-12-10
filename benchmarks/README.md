@@ -17,6 +17,16 @@ are git-ignored; the fixtures marked *checked in* below are the exceptions.
 | `gowin_smoke/rpll_blink.{sv,cst}` | rPLL with `CLKFB` tied low clocking a toggle flop on the Tang Nano 9K | real-device e2e |
 | `hw_selftest/` | Tang Nano 9K UART + BSRAM hardware self-test ([README](hw_selftest/README.md)) | `arch_conformance`, real-device e2e, `xtask hw-selftest` |
 
+## QoR baseline
+
+`qor_baseline.json` holds the expected quality of results of every design that
+`cargo xtask bench` and `cargo xtask bench --real` run, one row per line. Both
+commands fail when a measured row differs from it (rows marked
+`external_synthesis` only when they get worse than a tolerance);
+`--update-baseline` rewrites the measured rows instead. With
+`SILOOM_REQUIRE_REAL_DB=1`, `bench --real` also fails when a design in the
+baseline was not measured. See [`xtask/src/qor.rs`](../xtask/src/qor.rs).
+
 ## Device databases
 
 Real-device tests and `xtask bench --real` look for device databases as

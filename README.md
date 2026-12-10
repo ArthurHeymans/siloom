@@ -102,12 +102,17 @@ cargo xtask check-workspace          # Verify manifest inheritance, crate layeri
 cargo xtask bench                    # Synthetic stress QoR, archcheck, 1T vs 4T determinism, and incremental-STA oracle
 cargo xtask bench --fast             # Fast synthetic subset (used by CI)
 cargo xtask bench --real             # Real iCE40 UP5K + Gowin GW1N-9C QoR & stage-timing suite (add --compare-nextpnr)
+cargo xtask bench --real --update-baseline   # Record intended QoR changes in benchmarks/qor_baseline.json (without --real: the synthetic suite)
 cargo bench --workspace              # Hot-loop microbenchmarks (router A*, placer, incremental STA, AIG mapper)
 
 # Workspace tests with the real-device tests required (they skip without device databases; CI requires them).
 # The PicoRV32 test also needs nextpnr's ice40/smoketest/attosoc: set SILOOM_ATTOSOC_DIR or check out nextpnr next to this repo.
 nix-shell --run 'SILOOM_REQUIRE_REAL_DB=1 cargo test --workspace --release'
 ```
+
+### QoR Baseline
+
+`cargo xtask bench` (with and without `--real`) compares the size, wirelength, routing PIPs, slack and Fmax of every benchmark design with [benchmarks/qor_baseline.json](benchmarks/qor_baseline.json) and fails on a difference, in either direction. A change that moves QoR updates the file with `--update-baseline`, so the effect is visible in review. A design that Yosys synthesizes during the run (`external_synthesis`) depends on the Yosys version: it may improve freely, fails only when Fmax, size or routing get worse than a tolerance, and is not rewritten by `--update-baseline` while it passes.
 
 ### Workspace Invariants
 
