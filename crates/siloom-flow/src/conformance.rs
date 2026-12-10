@@ -14,7 +14,7 @@ use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{Arch, DeviceView, PlacedRouted, archcheck};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_synth::TechLibrary;
 
 /// Run Siloom's end-to-end architecture conformance contract on a smoke design.

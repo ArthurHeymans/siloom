@@ -14,7 +14,7 @@ use siloom_place::{
     placement_wns_and_period_with_delay,
 };
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
-use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingEngine, TimingReport};
+use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingReport};
 use siloom_synth::TechLibrary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;

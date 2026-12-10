@@ -1,7 +1,7 @@
 //! Fail-closed SDC subset parser and constraint data model.
 
 use serde::{Deserialize, Serialize};
-use siloom_physdb::{DelayPair, DelayPs};
+use siloom_physdb::DelayPs;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
@@ -44,15 +44,20 @@ pub struct GeneratedClockConstraint {
 /// One parsed `set_input_delay` or `set_output_delay` entry preserving its
 /// exact selector kind so same-name port/net aliases are resolved before
 /// merging or checking conflicts.
+///
+/// Unknown fields are rejected so the pre-`Option` layout (`delay`,
+/// `has_min`, `has_max`) fails to load instead of losing both corners.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IoDelayEntry {
     pub target: String,
     #[serde(default)]
     pub target_kind: TargetKind,
     pub clock: String,
-    pub delay: DelayPair,
-    pub has_min: bool,
-    pub has_max: bool,
+    /// Hold-corner delay, `None` when the entry is `-max` only.
+    pub min: Option<DelayPs>,
+    /// Setup-corner delay, `None` when the entry is `-min` only.
+    pub max: Option<DelayPs>,
 }
 
 /// Typed selector used in `set_false_path` and `set_multicycle_path`.
@@ -894,8 +899,8 @@ impl SdcConstraints {
         let clk = clock.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
         let val = delay_ps.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
         let (tgt_kind, tgts) = targets.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
-        let set_min = flag_min || !flag_max;
-        let set_max = flag_max || !flag_min;
+        let min = (flag_min || !flag_max).then_some(DelayPs(val));
+        let max = (flag_max || !flag_min).then_some(DelayPs(val));
 
         let entries_vec = if is_input {
             &mut self.input_delay_entries
@@ -904,20 +909,12 @@ impl SdcConstraints {
         };
 
         for tgt in tgts {
-            let mut pair = DelayPair::default();
-            if set_min {
-                pair.min = DelayPs(val);
-            }
-            if set_max {
-                pair.max = DelayPs(val);
-            }
             entries_vec.push(IoDelayEntry {
                 target: tgt,
                 target_kind: tgt_kind,
                 clock: clk.clone(),
-                delay: pair,
-                has_min: set_min,
-                has_max: set_max,
+                min,
+                max,
             });
         }
         Ok(())

@@ -4,8 +4,8 @@
 //! crate**. It independently decodes emitted configuration artifacts—Lattice
 //! iCE40 `.asc` bitstreams and Gowin `gowin_pack`-compatible PNR JSON—into a
 //! canonical [`siloom_ir::Netlist`] (`LUT1..4` + `CANON_DFF`, plus `CANON_BOX`
-//! for Gowin block RAM, whose configuration and pins are checked but whose
-//! memory array is not modeled), aligns primary
+//! for Gowin and iCE40 block RAM, whose configuration, initial contents, and
+//! pins are checked but whose memory array is not modeled), aligns primary
 //! I/O and sequential register boundaries under an explicit clock/reset/init
 //! contract, and proves functional equivalence using
 //! [`siloom_synth::ConeEquivOracle`].
@@ -18,9 +18,10 @@ pub mod align;
 pub mod canon;
 pub mod gowin;
 pub mod ice40;
+mod signature;
 pub mod verilog;
 
-pub use align::{BoundaryMap, TileSite, align_boundaries, site_flop_name};
+pub use align::{BoundaryMap, TileSite, align_boundaries, site_flop_name, site_ram_name};
 pub use canon::{CANON_BOX_KIND, CANON_DFF_KIND, VerifyError, canonical_library};
 pub use gowin::{
     DecodedGowin, GowinWireResolver, MapWireResolver, decode_gowin_pnr_json, lower_gowin_reference,
@@ -31,7 +32,7 @@ pub use verilog::{
 };
 
 use siloom_ir::Netlist;
-use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult};
+use siloom_synth::{ConeEquivOracle, EquivalenceResult};
 
 /// Default SAT branching/inspection step budget per verification call.
 pub const DEFAULT_SAT_BUDGET: u64 = 10_000_000;
@@ -148,7 +149,7 @@ fn collect_unmodeled_boxes(nl: &Netlist) -> Vec<UnmodeledBlock> {
             hier_name: c.hier_name.clone(),
             box_kind: c
                 .params
-                .get("BOX_KIND")
+                .get("PRIM")
                 .cloned()
                 .unwrap_or_else(|| CANON_BOX_KIND.to_owned()),
             reason: "opaque CANON_BOX: pins and configuration verified, internal state not modeled",
@@ -199,7 +200,7 @@ pub fn verify_ice40_asc(
         Ok(a) => a,
         Err(err) => return Verdict::inconclusive(format!("asc parse: {err}"), contract),
     };
-    let pcf = match Ice40Pcf::parse(pcf_text) {
+    let pcf = match Ice40Pcf::parse(pcf_text, &reference.top_ports) {
         Ok(p) => p,
         Err(err) => return Verdict::inconclusive(format!("pcf parse: {err}"), contract),
     };

@@ -15,9 +15,9 @@ use siloom_physdb::{LegalDesign, PackedDesign, PlacedRouted};
 use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, TechLibrary,
-    factor_dff_controls, optimize_dffs_with_protected, pack_luts, scorr_dffs_with_protected,
-    simplify_dff_d_dont_cares, verify_dff_factoring,
+    AigLutMapper, ConeEquivOracle, EquivalenceResult, TechLibrary, factor_dff_controls,
+    optimize_dffs_with_protected, pack_luts, scorr_dffs_with_protected, simplify_dff_d_dont_cares,
+    verify_dff_factoring,
 };
 
 /// Failure of a flow stage.
@@ -317,9 +317,9 @@ impl OptFlags {
         }
         // Keep Pass 1 in pure K=4 LUTs so DFF control factoring, care-set
         // simplification, and Pass 2 AIG optimization see an unfragmented graph,
-        // while keeping `mux5_kind` intact so `pack_luts` protects pre-existing mux leaves.
+        // while still recognizing hard muxes so `pack_luts` protects pre-existing mux leaves.
         let mut k4_lib = lib.clone();
-        k4_lib.mux5_enabled = false;
+        k4_lib.wide_mux = lib.wide_mux.protect_only();
         run_map(&mut netlist, &k4_lib)?;
         if let Some(original) = original {
             verify_comb(&original, &netlist)?;
@@ -333,7 +333,7 @@ impl OptFlags {
         } else {
             0
         };
-        if factored > 0 || seq_after > 0 || (lib.mux5_enabled && lib.mux5_kind.is_some()) {
+        if factored > 0 || seq_after > 0 || lib.wide_mux.emitted_mux5().is_some() {
             if factored > 0
                 && let Some(pre_factor) = pre_factor
             {

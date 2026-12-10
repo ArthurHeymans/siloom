@@ -10,7 +10,7 @@ use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, PlacedRouted};
 use siloom_synth::generic::GenericDff;
 use siloom_verify::{BoundaryMap, MapWireResolver};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 fn owned_stubs(stubs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -130,8 +130,10 @@ pub fn gowin_wire_resolver(device: &dyn GowinDb, pr: &PlacedRouted) -> MapWireRe
 /// Flip-flops are matched through their `Q` net, which the packer keeps:
 /// a registered `ICESTORM_LC` drives the absorbed flip-flop's `Q` net on
 /// `O`. (Its name cannot be used: an LC that also holds a carry is named
-/// after the carry cell.) The map is only a hint; a wrong entry makes
-/// verification fail, never pass.
+/// after the carry cell.) Block RAMs are matched by name: the packer names
+/// each `ICESTORM_RAM` after its `SB_RAM40_4K*` cell, and the BEL sits on the
+/// RAMB tile. The map is only a hint; a wrong entry makes verification fail,
+/// never pass.
 pub fn ice40_boundary_map(
     reference: &Netlist,
     packed: &PackedDesign,
@@ -177,6 +179,25 @@ pub fn ice40_boundary_map(
             && let Ok(z) = u8::try_from(z)
         {
             map.insert(flop, (coord.x, coord.y, z));
+        }
+    }
+    let ref_rams: BTreeSet<&str> = reference
+        .cells
+        .iter()
+        .filter(|c| {
+            reference
+                .interner
+                .resolve(c.kind)
+                .starts_with("SB_RAM40_4K")
+        })
+        .map(|c| c.hier_name.as_str())
+        .collect();
+    for ram in nl.cells_of_kind("ICESTORM_RAM") {
+        if ref_rams.contains(ram.hier_name.as_str())
+            && let Some(&bel) = pr.cell_to_bel.get(&ram.id)
+            && let Some(coord) = view.bel_coord(bel)
+        {
+            map.insert_ram(ram.hier_name.clone(), (coord.x, coord.y));
         }
     }
     map

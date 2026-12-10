@@ -1,5 +1,7 @@
 use siloom_ir::{ConstBit, Netlist, PortDir, Signal, TopPort};
-use siloom_testkit::devices::repo_root;
+use siloom_testkit::devices::{
+    find_ice40_chipdb, repo_root, require_real_db, skip_or_fail, tool_in_path,
+};
 use siloom_verify::ice40::decode::decode_lc_bits;
 use siloom_verify::{
     AscFile, BoundaryMap, Ice40BitDb, Ice40Pcf, RoutingCoverage, VerdictOutcome, verify_ice40_asc,
@@ -392,30 +394,139 @@ fn checked_in_ice40_smoke_asc_fixtures_parse_and_decode_lc_bits() {
     assert_eq!(golden_asc.device_code, "5k");
     assert_eq!(siloom_asc.tiles.len(), golden_asc.tiles.len());
 
-    let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse mch2022.pcf");
-    assert_eq!(pcf.port_to_pin.len(), 3);
     let ref_nl = Netlist::from_yosys_json(&ref_json_txt, None).expect("parse inv_and.json");
     assert_eq!(ref_nl.top_module, "top");
+    let pcf = Ice40Pcf::parse(&pcf_txt, &ref_nl.top_ports).expect("parse mch2022.pcf");
+    assert_eq!(pcf.port_to_pin.len(), 3);
 
     let t11 = siloom_asc.tiles.get(&(1, 1)).expect("logic_tile 1 1");
     assert_eq!((t11.rows(), t11.cols()), (16, 54));
 
-    if let Ok(chipdb_path) = std::env::var("SILOOM_ICE40_CHIPDB") {
-        let chipdb_txt = std::fs::read_to_string(&chipdb_path).expect("read SILOOM_ICE40_CHIPDB");
-        let db = Ice40BitDb::parse(&chipdb_txt).expect("parse chipdb-5k.txt");
-        let v_siloom = verify_ice40_asc(&ref_nl, &siloom_asc_txt, &db, &pcf_txt, "sg48", None);
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let chipdb_txt = std::fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let db = Ice40BitDb::parse(&chipdb_txt).expect("parse chipdb-5k.txt");
+    let v_siloom = verify_ice40_asc(&ref_nl, &siloom_asc_txt, &db, &pcf_txt, "sg48", None);
+    assert!(
+        v_siloom.is_fully_verified(),
+        "inv_and_siloom.asc failed: {:?}",
+        v_siloom.outcome
+    );
+    let v_golden = verify_ice40_asc(&ref_nl, &golden_asc_txt, &db, &pcf_txt, "sg48", None);
+    assert!(
+        v_golden.is_fully_verified(),
+        "inv_and_golden.asc failed: {:?}",
+        v_golden.outcome
+    );
+}
+
+/// icepack reads tile rows raw: an indented row programs every bit one column
+/// right, and an indented tile header after `.comment` is comment text, so
+/// the tile is not programmed. The parser must not read either as written.
+#[test]
+fn asc_tile_rows_are_read_raw_like_icepack() {
+    let asc =
+        std::fs::read_to_string(repo_root().join("benchmarks/ice40_smoke/inv_and_siloom.asc"))
+            .expect("inv_and_siloom.asc");
+    AscFile::parse(&asc).expect("parse inv_and_siloom.asc");
+    let header = ".logic_tile 1 1\n";
+    let indented = asc.replacen(header, &format!("{header} "), 1);
+    assert_ne!(indented, asc);
+    assert!(AscFile::parse(&indented).is_err(), "indented row accepted");
+    let commented = asc.replacen(header, &format!(".comment\n {header}"), 1);
+    let parsed = AscFile::parse(&commented).expect("parse commented tile");
+    assert!(!parsed.tiles.contains_key(&(1, 1)), "commented tile read");
+}
+
+/// PnR accepts `set_io "a" 6`, so `--verify` must accept the same PCF.
+#[test]
+fn checked_in_inv_and_verifies_with_quoted_pcf_ports() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let dir = repo_root().join("benchmarks/ice40_smoke");
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect(name);
+    let quoted_pcf: String = read("mch2022.pcf")
+        .lines()
+        .map(
+            |line| match line.strip_prefix("set_io ").map(str::split_whitespace) {
+                Some(mut args) => {
+                    let (port, pin) = (args.next().unwrap(), args.next().unwrap());
+                    format!("set_io \"{port}\" {pin}\n")
+                }
+                None => format!("{line}\n"),
+            },
+        )
+        .collect();
+    assert!(quoted_pcf.contains("set_io \"a\" 6"), "{quoted_pcf}");
+
+    let chipdb_txt = std::fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let db = Ice40BitDb::parse(&chipdb_txt).expect("parse chipdb-5k.txt");
+    let ref_nl = Netlist::from_yosys_json(&read("inv_and.json"), None).expect("inv_and.json");
+    let asc = read("inv_and_siloom.asc");
+    let verdict = verify_ice40_asc(&ref_nl, &asc, &db, &quoted_pcf, "sg48", None);
+    assert!(verdict.is_fully_verified(), "{:?}", verdict.outcome);
+}
+
+/// `icepack | iceunpack` writes an all-zero `.ram_data` block for every RAMB
+/// tile, used or not. That output verifies, and one set bit in an unused
+/// RAM's block fails closed.
+#[test]
+fn checked_in_inv_and_verifies_after_icepack_iceunpack() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    if !(tool_in_path("icepack") && tool_in_path("iceunpack")) {
+        skip_or_fail(require_real_db(), "icepack/iceunpack not in PATH");
+        return;
+    }
+    let dir = repo_root().join("benchmarks/ice40_smoke");
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect(name);
+    let tmp = std::env::temp_dir().join(format!("siloom_iceunpack_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (bin, unpacked) = (tmp.join("inv_and.bin"), tmp.join("inv_and.asc"));
+    for (tool, from, to) in [
+        ("icepack", dir.join("inv_and_siloom.asc"), bin.clone()),
+        ("iceunpack", bin, unpacked.clone()),
+    ] {
+        let out = std::process::Command::new(tool)
+            .arg(&from)
+            .arg(&to)
+            .output()
+            .expect(tool);
         assert!(
-            v_siloom.is_fully_verified(),
-            "inv_and_siloom.asc failed: {:?}",
-            v_siloom.outcome
-        );
-        let v_golden = verify_ice40_asc(&ref_nl, &golden_asc_txt, &db, &pcf_txt, "sg48", None);
-        assert!(
-            v_golden.is_fully_verified(),
-            "inv_and_golden.asc failed: {:?}",
-            v_golden.outcome
+            out.status.success(),
+            "{tool}: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
+    let asc = std::fs::read_to_string(&unpacked).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let db = Ice40BitDb::parse(&std::fs::read_to_string(&chipdb_path).unwrap()).unwrap();
+    let ref_nl = Netlist::from_yosys_json(&read("inv_and.json"), None).expect("inv_and.json");
+    let pcf = read("mch2022.pcf");
+    let verify = |asc: &str| verify_ice40_asc(&ref_nl, asc, &db, &pcf, "sg48", None);
+    let verdict = verify(&asc);
+    assert!(verdict.is_fully_verified(), "{:?}", verdict.outcome);
+
+    // Set bit 0 of INIT_0 in the unused RAM at (6, 1).
+    let header = ".ram_data 6 1\n";
+    let row = asc.find(header).expect(header) + header.len();
+    let last = row + asc[row..].find('\n').unwrap() - 1;
+    assert_eq!(&asc[last..=last], "0");
+    let flipped = format!("{}1{}", &asc[..last], &asc[last + 1..]);
+    let verdict = verify(&flipped);
+    assert!(
+        matches!(&verdict.outcome, VerdictOutcome::Inconclusive(m)
+            if m.contains(".ram_data 6 1 is non-zero but its block RAM is not powered up")),
+        "{:?}",
+        verdict.outcome
+    );
 }
 
 #[test]
@@ -430,16 +541,19 @@ fn ice40_inv_and_verifies_including_pintype_011001_and_symmetric_pin_swap() {
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(a)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "b".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(b)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(y)],
+        range: Default::default(),
     });
     let lut = ref_nl.add_cell("u_nand", "SB_LUT4");
     ref_nl.cells[lut]
@@ -491,16 +605,19 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(a)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "b".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(b)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(y)],
+        range: Default::default(),
     });
     let lut = ref_nl.add_cell("u_andnot", "SB_LUT4");
     ref_nl.cells[lut]
@@ -651,6 +768,7 @@ fn ice40_cross_tile_carry_in_mux_switch_disabling_is_caught() {
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let c0 = ref_nl.add_net("c0");
@@ -728,6 +846,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let dff = ref_nl.add_cell("u_ff", "SB_DFFSR");
@@ -866,11 +985,13 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
         name: "clk".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(clk)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "cnt".into(),
         dir: PortDir::Output,
         bits: cnt.iter().map(|&n| Signal::Net(n)).collect(),
+        range: Default::default(),
     });
 
     let mut cin = Signal::Const(ConstBit::One);

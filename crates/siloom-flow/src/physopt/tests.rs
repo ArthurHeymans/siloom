@@ -1,8 +1,7 @@
 use super::*;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_synth::{
-    CombCellSpec, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, FlopSchema, LutSpec,
-    TechLibrary,
+    CombCellSpec, ConeEquivOracle, EquivalenceResult, FlopSchema, LutSpec, TechLibrary,
 };
 use siloom_testkit::netlist::{add_lut, add_top_port, input_design};
 
@@ -35,7 +34,7 @@ fn custom_fixed4_library() -> TechLibrary {
 }
 
 use siloom_physdb::{BelId, ChipDb, DelayPair, PackedDesign, PipId, PlacedRouted};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::arch::TestArch;
 
 fn asymmetric_arch() -> TestArch {
