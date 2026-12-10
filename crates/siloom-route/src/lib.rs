@@ -58,9 +58,6 @@ fn bb_margin_for_iter(iter: usize, max_iters: usize) -> Option<i32> {
         _ => Some(12),
     }
 }
-/// Maximum Manhattan span (tiles) considered a fabric PIP when computing the
-/// admissible fabric A* heuristic (excludes chip-spanning clock spines).
-const FABRIC_PIP_MAX_SPAN: i64 = 8;
 /// Maximum tree wires seeded per sink when a net's Steiner tree grows large,
 /// avoiding quadratic per-sink reseeding on high-fanout nets.
 const MAX_ZERO_CRIT_SEEDS: usize = 128;
@@ -224,6 +221,36 @@ pub struct RouteStats {
     pub heap_pops: u64,
     pub edges_relaxed: u64,
     pub nets_routed: usize,
+}
+
+/// Delta returned by incremental routing ([`RouterCtx::reroute_nets`] and
+/// [`RouterCtx::reroute_sink_branch`]).
+///
+/// Captures every net whose route changed (both the requested dirty nets and
+/// any neighboring nets displaced by congestion) along with the prior PIP map
+/// for O(1) exact rollback.
+#[derive(Debug, Default, Clone)]
+pub struct RouteDiff {
+    touched: Vec<NetId>,
+    prev_pips: Option<BTreeMap<NetId, Vec<PipId>>>,
+}
+
+impl RouteDiff {
+    /// Every net touched by the incremental reroute (suitable for incremental STA).
+    pub fn touched(&self) -> &[NetId] {
+        &self.touched
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.touched.is_empty()
+    }
+
+    /// Restore `pr.net_pips` to the exact pre-reroute state in O(1) pointer swap.
+    pub fn rollback(&mut self, pr: &mut PlacedRouted) {
+        if let Some(prev) = self.prev_pips.take() {
+            pr.net_pips = prev;
+        }
+    }
 }
 
 mod graph;
@@ -601,6 +628,47 @@ impl CostModel<'_> {
             .saturating_mul(COST_SCALE)
     }
 
+    /// Unweighted A* cost per tile: the fabric lower bound, floored at one
+    /// eighth of the device's one-tile lookahead delay.
+    #[inline]
+    fn base_h_per_tile(&self) -> i64 {
+        self.fabric_h_per_tile.max(self.min_h_per_tile())
+    }
+
+    /// Weighted-A* `(h_per_tile, h_scale_q8)` for a non-clock sink.
+    ///
+    /// `fabric_h_per_tile` is a conservative lower bound set by span-8 wires
+    /// (~40 ps/tile vs ~250 ps/tile actual), so mild inflation keeps paths
+    /// near-optimal while cutting search pops dramatically. Only genuinely
+    /// critical sinks need the tighter heuristic; slack-rich and high-fanout
+    /// sinks route at full speed. Non-critical sinks get a further 2x boost on
+    /// middle iterations (pres_fac 4x..24x) only, so final convergence can
+    /// always take longer detours around stubborn switchbox conflicts.
+    fn sink_heuristic(&self, eff_sink_crit: i64) -> (i64, i64) {
+        let base_h = self.base_h_per_tile();
+        let late_boost = if eff_sink_crit < 500
+            && self.pres_fac_fp > COST_SCALE * 4
+            && self.pres_fac_fp <= COST_SCALE * 24
+        {
+            2
+        } else {
+            1
+        };
+        if eff_sink_crit >= 800 {
+            (base_h.saturating_mul(3) / 2, 256)
+        } else if eff_sink_crit >= 500 {
+            (
+                base_h.saturating_mul(2).saturating_mul(late_boost),
+                294 * late_boost,
+            )
+        } else {
+            (
+                base_h.saturating_mul(3).saturating_mul(late_boost),
+                346 * late_boost,
+            )
+        }
+    }
+
     #[inline(always)]
     fn step_wire(&self, ws: WireState, base: i64, crit: i64) -> i64 {
         let delay = base.saturating_mul(COST_SCALE);
@@ -724,7 +792,7 @@ fn resolve_la_targets<'a>(
 /// Run a single-sink A* search from `tree` to `target`.
 ///
 /// When `bbox` is `Some`, only wires inside `bbox` and edges with Manhattan span
-/// `<= FABRIC_PIP_MAX_SPAN` are traversed, keeping `fabric_h_per_tile` strictly
+/// `<= cost.max_fabric_span` are traversed, keeping `fabric_h_per_tile` strictly
 /// admissible on the searched subgraph. When `seed_all_tree` is `true`, every
 /// wire in `tree` is seeded so no tap can be missed on fallback.
 #[allow(clippy::too_many_arguments)]
@@ -1131,30 +1199,9 @@ fn route_net<P: RoutePolicy>(
             if target == spec.drv {
                 return Some(Vec::new());
             }
-            let eff_sink_crit = spec.sink_crit[0].min(cost.crit_cap);
             let edge_crit = spec.edge_crit[0];
-            let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
-            let late_boost = if eff_sink_crit < 500
-                && cost.pres_fac_fp > COST_SCALE * 4
-                && cost.pres_fac_fp <= COST_SCALE * 24
-            {
-                2
-            } else {
-                1
-            };
-            let (h_per_tile, h_scale_q8) = if eff_sink_crit >= 800 {
-                (base_h.saturating_mul(3) / 2, 256)
-            } else if eff_sink_crit >= 500 {
-                (
-                    base_h.saturating_mul(2).saturating_mul(late_boost),
-                    294 * late_boost,
-                )
-            } else {
-                (
-                    base_h.saturating_mul(3).saturating_mul(late_boost),
-                    346 * late_boost,
-                )
-            };
+            let (h_per_tile, h_scale_q8) =
+                cost.sink_heuristic(spec.sink_crit[0].min(cost.crit_cap));
             let bbox = bb_margin.map(|m| {
                 (
                     spec.bbox.0 - m,
@@ -1175,7 +1222,7 @@ fn route_net<P: RoutePolicy>(
                         cost,
                         s,
                         edge_crit,
-                        base_h.saturating_mul(2),
+                        cost.base_h_per_tile().saturating_mul(2),
                         256,
                         None,
                     )
@@ -1286,37 +1333,11 @@ fn route_net<P: RoutePolicy>(
                 }
             }
         }
-        // Weighted A*: `fabric_h_per_tile` is a conservative lower bound set by
-        // span-8 wires (~40 ps/tile vs ~250 ps/tile actual), so mild inflation
-        // keeps paths near-optimal while cutting search pops dramatically.
-        // Only genuinely critical sinks need the tighter heuristic; slack-rich
-        // and high-fanout sinks route at full speed.
-        let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
-        // Mild heuristic boost only on middle iterations (pres_fac 4x..16x) for
-        // non-critical sinks; reverts to 1x on late iterations so final convergence
-        // can always take longer detours around stubborn switchbox conflicts.
-        let late_boost = if eff_sink_crit < 500
-            && cost.pres_fac_fp > COST_SCALE * 4
-            && cost.pres_fac_fp <= COST_SCALE * 24
-        {
-            2
-        } else {
-            1
-        };
+        let base_h = cost.base_h_per_tile();
         let (h_per_tile, h_scale_q8) = if spec.is_clock {
             (base_h.saturating_mul(2), 0)
-        } else if eff_sink_crit >= 800 {
-            (base_h.saturating_mul(3) / 2, 256)
-        } else if eff_sink_crit >= 500 {
-            (
-                base_h.saturating_mul(2).saturating_mul(late_boost),
-                294 * late_boost,
-            )
         } else {
-            (
-                base_h.saturating_mul(3).saturating_mul(late_boost),
-                346 * late_boost,
-            )
+            cost.sink_heuristic(eff_sink_crit)
         };
         let fallback_h = base_h.saturating_mul(2);
         let fallback_h_scale_q8 = 256;
@@ -1907,11 +1928,8 @@ pub struct RouterCtx {
     batch_wire_stamp: Vec<u32>,
     cur_batch_stamp: u32,
     pool: Option<rayon::ThreadPool>,
-    num_threads: usize,
     last_stats: RouteStats,
     last_pin_moves: BTreeMap<SinkCritKey, String>,
-    last_changed_nets: Vec<NetId>,
-    last_prev_pips: Option<BTreeMap<NetId, Vec<PipId>>>,
 }
 
 impl RouterCtx {
@@ -1933,11 +1951,6 @@ impl RouterCtx {
     ) -> Self {
         let max_span = i64::from(arch.max_fabric_pip_span().max(1));
         Self::new_with_parts(db, delay_table, max_span, num_threads)
-    }
-
-    /// Return the prebuilt `(dx, dy)` delay table held by this routing context.
-    pub fn delay_table(&self) -> &DelayTable {
-        &self.delay_table
     }
 
     fn new_with_parts(
@@ -1978,11 +1991,8 @@ impl RouterCtx {
             batch_wire_stamp: vec![0u32; num_wires],
             cur_batch_stamp: 0,
             pool,
-            num_threads: threads,
             last_stats: RouteStats::default(),
             last_pin_moves: BTreeMap::new(),
-            last_changed_nets: Vec::new(),
-            last_prev_pips: None,
         }
     }
 
@@ -2014,17 +2024,6 @@ impl RouterCtx {
         std::mem::take(&mut self.last_pin_moves)
     }
 
-    /// Take the `(changed_nets, previous_net_pips)` delta captured by the most
-    /// recent `reroute_nets` or `reroute_sink_branch` call. `changed_nets`
-    /// includes both the requested dirty nets and any neighboring nets displaced
-    /// by congestion, and `previous_net_pips` allows O(1) exact rollback.
-    pub fn take_last_reroute_delta(&mut self) -> (Vec<NetId>, Option<BTreeMap<NetId, Vec<PipId>>>) {
-        (
-            std::mem::take(&mut self.last_changed_nets),
-            self.last_prev_pips.take(),
-        )
-    }
-
     /// Full timing-driven PathFinder route of every net (serial, or
     /// deterministic 4-quadrant batches with `opts.parallel`). With
     /// `opts.free_pins`, call [`Self::take_pin_moves`] after a successful route
@@ -2053,7 +2052,7 @@ impl RouterCtx {
         } else if let Some(ref og) = owned {
             og.as_fast()
         } else {
-            fallback = PreparedGraph::new(db);
+            fallback = PreparedGraph::new_with_max_span(db, self.max_fabric_span);
             fallback.as_fast()
         };
         self.last_pin_moves.clear();
@@ -2545,19 +2544,15 @@ impl RouterCtx {
         dirty_nets: &[NetId],
         crit: Criticality<'_>,
         max_iters: usize,
-    ) -> Result<(), RouteError> {
+    ) -> Result<RouteDiff, RouteError> {
         let RouteTarget { db, arch, packed } = target;
         let Criticality {
             nets: net_criticality,
             sinks: sink_criticality,
         } = crit;
         if dirty_nets.is_empty() {
-            self.last_changed_nets.clear();
-            self.last_prev_pips = None;
-            return Ok(());
+            return Ok(RouteDiff::default());
         }
-        self.last_changed_nets.clear();
-        self.last_prev_pips = None;
         let owned = self.owned_graph.take();
         let fallback;
         let graph = if let Some(fg) = db.fast_router_graph() {
@@ -2565,7 +2560,7 @@ impl RouterCtx {
         } else if let Some(ref og) = owned {
             og.as_fast()
         } else {
-            fallback = PreparedGraph::new(db);
+            fallback = PreparedGraph::new_with_max_span(db, self.max_fabric_span);
             fallback.as_fast()
         };
         let res = (|| {
@@ -2664,15 +2659,16 @@ impl RouterCtx {
                         }
                     }
                     let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
-                    self.last_changed_nets = changed_nets.into_iter().collect();
-                    self.last_prev_pips = Some(prev_pips);
                     self.last_stats = RouteStats {
                         iterations: iter + 1,
                         heap_pops: self.scratch.heap_pops,
                         edges_relaxed: self.scratch.edges_relaxed,
                         nets_routed: routed_count,
                     };
-                    return Ok(());
+                    return Ok(RouteDiff {
+                        touched: changed_nets.into_iter().collect(),
+                        prev_pips: Some(prev_pips),
+                    });
                 }
                 pres_fac_fp = pres_fac_fp.saturating_mul(2);
             }
@@ -2702,16 +2698,14 @@ impl RouterCtx {
         target_sink: WireId,
         crit: Criticality<'_>,
         max_iters: usize,
-    ) -> Result<(), RouteError> {
+    ) -> Result<RouteDiff, RouteError> {
         let RouteTarget { db, arch, packed } = target;
         let Criticality {
             nets: net_criticality,
             sinks: sink_criticality,
         } = crit;
-        self.last_changed_nets.clear();
-        self.last_prev_pips = None;
         let Some(existing_pips) = pr.net_pips.get(&net_id).cloned() else {
-            return Ok(());
+            return Ok(RouteDiff::default());
         };
         let owned = self.owned_graph.take();
         let fallback;
@@ -2720,7 +2714,7 @@ impl RouterCtx {
         } else if let Some(ref og) = owned {
             og.as_fast()
         } else {
-            fallback = PreparedGraph::new(db);
+            fallback = PreparedGraph::new_with_max_span(db, self.max_fabric_span);
             fallback.as_fast()
         };
         let res = (|| {
@@ -2736,11 +2730,11 @@ impl RouterCtx {
             )?;
             nets.sort_by_key(route_order);
             let Some(target_idx) = nets.iter().position(|s| s.id == net_id) else {
-                return Ok(());
+                return Ok(RouteDiff::default());
             };
             let target_spec = &nets[target_idx];
             if target_spec.is_clock || !target_spec.sinks.contains(&target_sink) {
-                return Ok(());
+                return Ok(RouteDiff::default());
             }
 
             // Build parent map & out-degree for `net_id`'s existing Steiner tree,
@@ -2775,7 +2769,7 @@ impl RouterCtx {
                 cur = u;
             }
             if removed.is_empty() {
-                return Ok(());
+                return Ok(RouteDiff::default());
             }
 
             let mut kept_pips: Vec<PipId> = existing_pips
@@ -2847,7 +2841,7 @@ impl RouterCtx {
                 pres_fac_fp,
                 crit_cap,
             );
-            let base_h = cost.fabric_h_per_tile.max(cost.min_h_per_tile());
+            let base_h = cost.base_h_per_tile();
             let found = astar_to_target::<ClassAwarePolicy>(
                 &graph,
                 target_spec,
@@ -2891,9 +2885,10 @@ impl RouterCtx {
                     }
                 }
                 let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
-                self.last_changed_nets = changed_nets.into_iter().collect();
-                self.last_prev_pips = Some(prev_pips);
-                return Ok(());
+                return Ok(RouteDiff {
+                    touched: changed_nets.into_iter().collect(),
+                    prev_pips: Some(prev_pips),
+                });
             }
 
             // Resolve only bumped non-target nets so `net_id`'s new fast branch stays intact.
@@ -2930,9 +2925,10 @@ impl RouterCtx {
                         }
                     }
                     let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
-                    self.last_changed_nets = changed_nets.into_iter().collect();
-                    self.last_prev_pips = Some(prev_pips);
-                    return Ok(());
+                    return Ok(RouteDiff {
+                        touched: changed_nets.into_iter().collect(),
+                        prev_pips: Some(prev_pips),
+                    });
                 }
                 pf = pf.saturating_mul(2);
             }
@@ -2940,10 +2936,6 @@ impl RouterCtx {
         })();
         self.owned_graph = owned;
         res
-    }
-
-    pub fn num_threads(&self) -> usize {
-        self.num_threads
     }
 }
 
@@ -2999,14 +2991,17 @@ impl PathFinderRouter {
 
     /// Selectively rip up and reroute only `dirty_nets` (plus any nets that become
     /// congested with them during PathFinder negotiation).
+    ///
+    /// `num_threads` only parallelizes the lookahead table builds; the net
+    /// repair loop itself is serial.
     pub fn reroute_nets(
         &self,
         target: RouteTarget<'_>,
         pr: &mut PlacedRouted,
         dirty_nets: &[NetId],
         crit: Criticality<'_>,
-    ) -> Result<(), RouteError> {
-        let mut ctx = RouterCtx::new(target.db, target.arch, 1);
+    ) -> Result<RouteDiff, RouteError> {
+        let mut ctx = RouterCtx::new(target.db, target.arch, self.num_threads);
         ctx.reroute_nets(target, pr, dirty_nets, crit, self.max_iters)
     }
 }

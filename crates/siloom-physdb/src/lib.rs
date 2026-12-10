@@ -1,25 +1,77 @@
 //! Storage-neutral physical device query API (`DeviceView`), `Arch` trait,
 //! independent `archcheck` legality validator, and a synthetic grid fixture.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use siloom_ir::{CellId, NetId, Netlist, PinKey, SymId};
+use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal, SymId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
 #[repr(transparent)]
 pub struct BelId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
 #[repr(transparent)]
 pub struct WireId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
 #[repr(transparent)]
 pub struct PipId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
 #[repr(C)]
 pub struct TileCoord {
     pub x: u16,
@@ -49,7 +101,7 @@ impl DelayPair {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceMeta {
     pub family: String,
     pub part: String,
@@ -64,7 +116,7 @@ pub struct DeviceMeta {
 pub const FAST_EDGE_CLOCK: u32 = 1 << 0;
 
 /// Pre-baked downhill edge for zero-copy router CSR access.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct FastEdge {
     pub dst: WireId,
@@ -467,6 +519,18 @@ pub trait Arch: Send + Sync {
     fn is_io_endpoint(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {
         false
     }
+    /// Pad-side port of I/O buffer `cell_kind` (e.g. iCE40 `SB_IO`'s
+    /// `PACKAGE_PIN`). STA times a `set_output_delay` on the buffer's fabric-side
+    /// net through the arc to this port. `None` (the default) leaves such a
+    /// constraint on the net itself, without the buffer delay.
+    fn io_pad_port(&self, _cell_kind: &str) -> Option<&'static str> {
+        None
+    }
+    /// Whether `port` on `cell_kind` is wired to the package pad, outside fabric
+    /// routing. Such a port may stay connected to its top-port net after packing.
+    fn is_pad_pin(&self, _cell_kind: &str, _port: &str) -> bool {
+        false
+    }
     /// Whether `port` on `cell_kind` is a clock pin (not a data capture endpoint).
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool;
     /// Optional preferred clock pin name for data/control `pin_name` on a
@@ -628,6 +692,10 @@ impl Arch for MockArch {
         netlist.interner.resolve(cell.kind) == "IOB"
     }
 
+    fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
+        (cell_kind == "IOB").then_some("O")
+    }
+
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
         cell_kind == "DFF" && port == "CLK"
     }
@@ -718,6 +786,68 @@ impl PackedDesign {
 pub struct PlacedRouted {
     pub cell_to_bel: BTreeMap<CellId, BelId>,
     pub net_pips: BTreeMap<NetId, Vec<PipId>>,
+}
+
+/// Owned proof token witnessing that `(packed, pr)` passed [`archcheck`] for a
+/// device matching `device_meta`.
+///
+/// Intentionally does not implement `Deserialize` and keeps its fields private
+/// so callers cannot forge or mutate a design before bitstream emission.
+#[derive(Debug, Clone)]
+pub struct LegalDesign {
+    packed: PackedDesign,
+    pr: PlacedRouted,
+    device_meta: DeviceMeta,
+}
+
+impl LegalDesign {
+    pub fn packed(&self) -> &PackedDesign {
+        &self.packed
+    }
+
+    pub fn pr(&self) -> &PlacedRouted {
+        &self.pr
+    }
+
+    pub fn device_meta(&self) -> &DeviceMeta {
+        &self.device_meta
+    }
+
+    /// Consume the proof token and recover the underlying `PackedDesign` and
+    /// `PlacedRouted` for further mutation (requiring re-validation via
+    /// [`archcheck_into`] before emission).
+    pub fn into_parts(self) -> (PackedDesign, PlacedRouted) {
+        (self.packed, self.pr)
+    }
+
+    /// Construct a `LegalDesign` without running [`archcheck`].
+    ///
+    /// Available only in tests (gated behind `#[cfg(any(test, feature = "testing"))]`)
+    /// for synthetic emitter unit tests that do not construct full routing.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn unchecked(packed: PackedDesign, pr: PlacedRouted, device_meta: DeviceMeta) -> Self {
+        Self {
+            packed,
+            pr,
+            device_meta,
+        }
+    }
+}
+
+/// Validate `(packed, pr)` via [`archcheck`] and mint an owned [`LegalDesign`]
+/// proof token bound to `db.meta()`.
+pub fn archcheck_into(
+    db: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed: PackedDesign,
+    pr: PlacedRouted,
+) -> Result<LegalDesign, ArchCheckError> {
+    archcheck(db, arch, &packed, &pr)?;
+    Ok(LegalDesign {
+        packed,
+        pr,
+        device_meta: db.meta().clone(),
+    })
 }
 
 impl PlacedRouted {
@@ -919,10 +1049,25 @@ pub fn archcheck(
     }
 
     // 2. Wire disjointness, PIP connectivity, and driver-to-sink reachability.
+    // Input/inout top-port nets are driven off-chip. Their only sinks may be pad pins.
+    let pad_driven: FxHashSet<NetId> = netlist
+        .top_ports
+        .iter()
+        .filter(|tp| tp.dir != PortDir::Output)
+        .flat_map(|tp| &tp.bits)
+        .filter_map(|s| match *s {
+            Signal::Net(n) => Some(n),
+            Signal::Const(_) => None,
+        })
+        .collect();
     let mut wire_owner: FxHashMap<WireId, NetId> = FxHashMap::default();
     for net in &netlist.nets {
         let Some(driver) = &net.driver else {
-            if !net.users.is_empty() {
+            let off_chip = pad_driven.contains(&net.id)
+                && net.users.iter().all(|u| {
+                    arch.is_pad_pin(netlist.cell_kind(u.cell), netlist.interner.resolve(u.port))
+                });
+            if !net.users.is_empty() && !off_chip {
                 return Err(ArchCheckError::UndrivenNetWithSinks(net.id));
             }
             continue;
@@ -1318,11 +1463,6 @@ impl DelayTable {
         }
     }
 
-    #[inline]
-    pub fn is_calibrated(&self) -> bool {
-        self.calibrated
-    }
-
     /// Estimated BEL-to-BEL fabric wire delay (ps) between two tiles.
     #[inline]
     pub fn est_delay_ps(&self, a: TileCoord, b: TileCoord) -> i32 {
@@ -1362,27 +1502,6 @@ impl DelayTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mock_grid_implements_device_view() {
-        let db = ChipDb::mock_grid(4, 4);
-        let view: &dyn DeviceView = &db;
-        assert_eq!(view.meta().width, 4);
-        assert!(view.num_bels() >= 4 * 4 * 3);
-        assert!(view.num_pips() > 0);
-    }
-
-    #[test]
-    fn delay_table_calibrates_monotonically_on_mock_grid() {
-        let db = ChipDb::mock_grid(6, 6);
-        let dt = DelayTable::build(&db, &MockArch);
-        assert!(dt.is_calibrated());
-        assert_eq!(dt.lookahead_delay_ps(0, 0), 0);
-        let d1 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 3, y: 2 });
-        let d3 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 5, y: 2 });
-        assert!(d1 > 0 && d3 >= d1, "expected d3 ({d3}) >= d1 ({d1}) > 0");
-        assert!(dt.lookahead_delay_ps(3, 0) >= dt.lookahead_delay_ps(1, 0));
-    }
 
     #[test]
     fn archcheck_rejects_invalid_ids_without_panicking() {

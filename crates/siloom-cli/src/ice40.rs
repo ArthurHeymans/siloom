@@ -90,7 +90,8 @@ fn open_archive(
         Ok(a) => Ok((a, ArchiveUse::Hit)),
         Err(reason) => {
             eprintln!("siloom ice40: rebuilding archive `{path}` ({reason})");
-            let a = LoadedArchive::write_cache(device, digest, path)?;
+            let a =
+                LoadedArchive::write_cache(device, &Ice40Arch::for_device(device), digest, path)?;
             Ok((a, ArchiveUse::Rebuilt))
         }
     }
@@ -98,9 +99,6 @@ fn open_archive(
 
 pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     args.source.validate()?;
-    if let Some(board) = &args.run.board {
-        check_board(board, &args.pcf, Constraints::Pcf, false)?;
-    }
 
     let t0 = Instant::now();
     let chipdb_raw = fs::read(&args.chipdb)?;
@@ -112,6 +110,15 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         None => Ice40Device::from_icestorm_chipdb(chipdb_txt, &args.package)?,
     };
     let t_text = t0.elapsed();
+
+    let frontend = ice40_frontend_options();
+    let lib = frontend.lib.clone();
+    let netlist = run::load_design(&args.source, &args.opt, frontend)?;
+    // Before the archive, which a failed check should not build.
+    if let Some(board) = &args.run.board {
+        let top_ports = Some(netlist.top_ports.as_slice());
+        check_board(board, &args.pcf, Constraints::Pcf, top_ports, false)?;
+    }
 
     let t_arch = Instant::now();
     let (archive, archive_use) = match &args.run.archive {
@@ -127,9 +134,6 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         None => &device,
     };
 
-    let frontend = ice40_frontend_options();
-    let lib = frontend.lib.clone();
-    let netlist = run::load_design(&args.source, &args.opt, frontend)?;
     let pcf_txt = fs::read_to_string(&args.pcf)?;
     let pcf = Ice40Pcf::parse(&pcf_txt)?;
     let sdc = run::load_sdc(args.run.sdc.as_deref())?;
@@ -146,6 +150,23 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         emitter: &Ice40Emitter { device: &device },
     };
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.asc)?;
+    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
+    // Verify before printing OK. The `.asc` is already written, so a failed
+    // verdict leaves it on disk for debugging.
+    if args.run.verify {
+        let bit_db = Ice40BitDb::parse(chipdb_txt)?;
+        let bmap = ice40_boundary_map(&netlist, packed, pr, view);
+        let bmap = (!bmap.is_empty()).then_some(&bmap);
+        let verdict = verify_ice40_asc(
+            &netlist,
+            &done.config,
+            &bit_db,
+            &pcf_txt,
+            &args.package,
+            bmap,
+        );
+        crate::verify::report_verdict("ice40", &verdict)?;
+    }
     run::print_summary(
         "ice40",
         &format!("part={} pkg={}", view.meta().part, view.meta().package),
@@ -158,7 +179,6 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         archive_use,
         t0,
     );
-    let (packed, pr) = (&done.outcome.packed, &done.outcome.pr);
     if args.run.report_timing > 0 {
         crate::report::print_timing_paths(
             "ice40",
@@ -169,20 +189,6 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
             &sdc,
             args.run.report_timing,
         )?;
-    }
-    if args.run.verify {
-        let bit_db = Ice40BitDb::parse(chipdb_txt)?;
-        let bmap = ice40_boundary_map(&netlist, packed, pr, view);
-        let bmap = (!bmap.ref_flop_to_site.is_empty()).then_some(&bmap);
-        let verdict = verify_ice40_asc(
-            &netlist,
-            &done.config,
-            &bit_db,
-            &pcf_txt,
-            &args.package,
-            bmap,
-        );
-        crate::verify::report_verdict("ice40", &verdict)?;
     }
     if let Some(html_path) = &args.run.html_report {
         let db: Arc<dyn DeviceView> = match archive {

@@ -2,7 +2,7 @@
 
 use crate::CliResult;
 use clap::{Args, ValueEnum};
-use siloom_flow::{Effort, OptFlags};
+use siloom_flow::{Effort, LutOpt, OptFlags};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum EffortArg {
@@ -88,9 +88,15 @@ pub(crate) struct OptArgs {
 
 impl OptArgs {
     pub(crate) fn opt_flags(&self) -> OptFlags {
+        let lut_opt = if self.verify_opt {
+            LutOpt::OnVerified
+        } else if self.opt {
+            LutOpt::On
+        } else {
+            LutOpt::Off
+        };
         OptFlags {
-            enabled: self.opt || self.verify_opt,
-            verify: self.verify_opt,
+            lut_opt,
             phys_remap: self.phys_remap,
         }
     }

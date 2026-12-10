@@ -116,25 +116,24 @@ pub struct ExtraCellMeta {
 #[derive(Debug, Clone)]
 pub struct Ice40Device {
     pub meta: DeviceMeta,
-    pub device_code: String,
-    pub tiles: Vec<TileKind>, // [y * width + x]
-    pub tile_bits: FxHashMap<TileKind, TileBitsDesc>,
-    pub bels: Vec<Ice40Bel>,
-    pub io_bel_at: FxHashMap<(u16, u16, u8), BelId>,
-    pub gb_bel_by_net: [Option<BelId>; 8],
-    pub gb_net_by_bel: FxHashMap<BelId, u8>,
-    pub glb_wire_to_net: FxHashMap<WireId, u8>,
-    pub ram_write_in_ramb: FxHashMap<BelId, bool>,
-    pub extra_cell_meta: FxHashMap<BelId, ExtraCellMeta>,
-    pub packages: FxHashMap<String, FxHashMap<String, (u16, u16, u8)>>,
-    pub ieren: FxHashMap<(u16, u16, u8), (u16, u16, u8)>,
-    pub gbufin: FxHashMap<(u16, u16), u8>,
-    pub gbufpin: FxHashMap<(u16, u16, u8), u8>,
-    pub colbuf: FxHashMap<(u16, u16), (u16, u16)>,
-    pub extra_bits: Vec<ExtraBit>,
-    pub wire_coords: Vec<TileCoord>,
-    pub wire_downhill: Vec<Vec<PipId>>,
-    pub pips: Vec<Ice40Pip>,
+    pub(crate) device_code: String,
+    pub(crate) tiles: Vec<TileKind>, // [y * width + x]
+    pub(crate) tile_bits: FxHashMap<TileKind, TileBitsDesc>,
+    pub(crate) bels: Vec<Ice40Bel>,
+    pub(crate) io_bel_at: FxHashMap<(u16, u16, u8), BelId>,
+    pub(crate) gb_bel_by_net: [Option<BelId>; 8],
+    pub(crate) gb_net_by_bel: FxHashMap<BelId, u8>,
+    pub(crate) glb_wire_to_net: FxHashMap<WireId, u8>,
+    pub(crate) ram_write_in_ramb: FxHashMap<BelId, bool>,
+    pub(crate) extra_cell_meta: FxHashMap<BelId, ExtraCellMeta>,
+    pub(crate) packages: FxHashMap<String, FxHashMap<String, (u16, u16, u8)>>,
+    pub(crate) ieren: FxHashMap<(u16, u16, u8), (u16, u16, u8)>,
+    pub(crate) gbufpin: FxHashMap<(u16, u16, u8), u8>,
+    pub(crate) colbuf: FxHashMap<(u16, u16), (u16, u16)>,
+    pub(crate) extra_bits: Vec<ExtraBit>,
+    pub(crate) wire_coords: Vec<TileCoord>,
+    pub(crate) wire_downhill: Vec<Vec<PipId>>,
+    pub(crate) pips: Vec<Ice40Pip>,
 }
 
 impl Ice40Device {

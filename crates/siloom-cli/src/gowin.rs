@@ -130,9 +130,6 @@ impl GowinArgs {
 
 pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     args.source.validate()?;
-    if let Some(board) = &args.run.board {
-        check_board(board, &args.cst, Constraints::Cst, false)?;
-    }
 
     let t0 = Instant::now();
     let (loaded, archive_use) = args.load_device()?;
@@ -151,6 +148,10 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     let lib = frontend.lib.clone();
     let mut netlist =
         run::load_design_with_protected(&args.source, &args.opt, frontend, &protected_insts)?;
+    if let Some(board) = &args.run.board {
+        let top_ports = Some(netlist.top_ports.as_slice());
+        check_board(board, &args.cst, Constraints::Cst, top_ports, false)?;
+    }
     if args.auto_bufg {
         promote_global_clocks(device, &mut netlist)?;
     }
@@ -165,6 +166,14 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         emitter: &GowinEmitter { device },
     };
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.pnr_json)?;
+    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
+    // Verify before printing OK. The PNR JSON is already written, so a failed
+    // verdict leaves it on disk for debugging.
+    if args.run.verify {
+        let resolver = gowin_wire_resolver(device, pr);
+        let verdict = verify_gowin_pnr_json(&netlist, &done.config, None, Some(&resolver));
+        crate::verify::report_verdict("gowin", &verdict)?;
+    }
     let meta = view.meta();
     run::print_summary(
         "gowin",
@@ -177,7 +186,6 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         archive_use,
         t0,
     );
-    let (packed, pr) = (&done.outcome.packed, &done.outcome.pr);
     if args.run.report_timing > 0 {
         crate::report::print_timing_paths(
             "gowin",
@@ -188,11 +196,6 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
             &sdc,
             args.run.report_timing,
         )?;
-    }
-    if args.run.verify {
-        let resolver = gowin_wire_resolver(device, pr);
-        let verdict = verify_gowin_pnr_json(&netlist, &done.config, None, Some(&resolver));
-        crate::verify::report_verdict("gowin", &verdict)?;
     }
     if let Some(html_path) = &args.run.html_report {
         crate::report::write_html_report(

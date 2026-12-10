@@ -16,7 +16,9 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
 use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
 use crate::generic::{DffReset, GenericDff};
-use crate::mapper::is_keep_attr;
+use crate::netlist_query::{
+    cell_port_signal, dff_init_value, has_inout_user, is_protected_dff, top_port_nets,
+};
 use crate::sat;
 use crate::{Aig, AigLit, AigNode, TechLibrary};
 
@@ -31,82 +33,6 @@ fn aig_mux(aig: &mut Aig, s: AigLit, t: AigLit, f: AigLit) -> AigLit {
     let a = aig.add_and(s, t);
     let b = aig.add_and(s.inv(), f);
     aig.add_and(a.inv(), b.inv()).inv()
-}
-
-fn top_port_nets(nl: &Netlist) -> FxHashSet<NetId> {
-    let mut set = FxHashSet::default();
-    for tp in &nl.top_ports {
-        for sig in &tp.bits {
-            if let Signal::Net(nid) = *sig {
-                set.insert(nid);
-            }
-        }
-    }
-    set
-}
-
-fn cell_port_signal(nl: &Netlist, cid: CellId, port: &str) -> Option<Signal> {
-    nl.cells[cid]
-        .ports
-        .iter()
-        .find(|p| nl.interner.resolve(p.port) == port)
-        .map(|p| p.signal)
-}
-
-fn matches_protected_name(hier_name: &str, protected: &[String]) -> bool {
-    protected.iter().any(|inst| {
-        let dot_inst = inst.replace('/', ".");
-        hier_name == inst
-            || hier_name == dot_inst
-            || hier_name.ends_with(&format!("/{inst}"))
-            || hier_name.ends_with(&format!(".{dot_inst}"))
-    })
-}
-
-fn is_protected_dff(nl: &Netlist, cid: CellId, protected: &[String]) -> bool {
-    let cell = &nl.cells[cid];
-    is_keep_attr(cell)
-        || cell.attrs.contains_key("LOC")
-        || cell.attrs.contains_key("BEL")
-        || cell.attrs.contains_key("NEXTPNR_BEL")
-        || cell.attrs.contains_key("LATCH")
-        || cell.params.contains_key("LATCH")
-        || matches_protected_name(&cell.hier_name, protected)
-}
-
-fn has_inout_user(nl: &Netlist, net: NetId) -> bool {
-    nl.nets[net].users.iter().any(|u| {
-        nl.cells[u.cell]
-            .ports
-            .iter()
-            .any(|p| p.port == u.port && p.dir == PortDir::Inout && p.signal == Signal::Net(net))
-    })
-}
-
-fn dff_init_value(nl: &Netlist, cid: CellId, dff: GenericDff, lib: &TechLibrary) -> Option<bool> {
-    let hw_default = if lib.supports_dff_control_factoring {
-        dff.reset.value().unwrap_or(false)
-    } else {
-        false
-    };
-    match nl.cells[cid].params.get("INIT").map(String::as_str) {
-        Some("0" | "1'b0") => {
-            if lib.supports_dff_control_factoring && hw_default {
-                None
-            } else {
-                Some(false)
-            }
-        }
-        Some("1" | "1'b1") => {
-            if lib.supports_dff_control_factoring && hw_default {
-                Some(true)
-            } else {
-                None
-            }
-        }
-        Some(_) => None,
-        None => Some(hw_default),
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -336,7 +262,7 @@ pub fn scorr_dffs_with_protected(
         let Some(Signal::Net(q_net)) = cell_port_signal(nl, cell.id, "Q") else {
             continue;
         };
-        if has_inout_user(nl, q_net)
+        if has_inout_user(nl, &FxHashSet::default(), q_net)
             || nl.nets[q_net].is_clock
             || nl.nets[q_net]
                 .users
@@ -870,6 +796,7 @@ mod tests {
             name: "y".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(y1), Signal::Net(y2)],
+            range: Default::default(),
         });
 
         let mut lib = TechLibrary::generic();
@@ -970,6 +897,7 @@ mod tests {
                 Signal::Net(y2),
                 Signal::Net(io_pad),
             ],
+            range: Default::default(),
         });
 
         let mut lib = TechLibrary::generic();
@@ -1002,6 +930,7 @@ mod tests {
             name: "y".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(y)],
+            range: Default::default(),
         });
 
         let mut lib_ice = TechLibrary::generic();

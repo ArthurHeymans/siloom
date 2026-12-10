@@ -20,6 +20,7 @@ lzma-rs.workspace = true
 rmpv.workspace = true
 
 [dev-dependencies]
+siloom-physdb = { workspace = true, features = ["testing"] }
 siloom-flow = { workspace = true, features = ["conformance"] }
 siloom-testkit.workspace = true
 siloom-frontend.workspace = true

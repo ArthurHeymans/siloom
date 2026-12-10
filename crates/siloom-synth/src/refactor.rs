@@ -687,29 +687,7 @@ impl Aig {
             return (0..orig_n).map(|i| Some(AigLit((i as u32) << 1))).collect();
         }
 
-        let mut reachable = vec![false; orig_n];
-        let mut rstack: Vec<usize> = self.pos.iter().map(|po| po.node_index()).collect();
-        while let Some(u) = rstack.pop() {
-            if !std::mem::replace(&mut reachable[u], true)
-                && let AigNode::And(a, b) = self.nodes[u]
-            {
-                rstack.push(a.node_index());
-                rstack.push(b.node_index());
-            }
-        }
-
-        let mut fanout = vec![0u32; orig_n];
-        for (idx, node) in self.nodes.iter().enumerate().skip(1) {
-            if reachable[idx]
-                && let AigNode::And(a, b) = *node
-            {
-                fanout[a.node_index()] += 1;
-                fanout[b.node_index()] += 1;
-            }
-        }
-        for &po in &self.pos {
-            fanout[po.node_index()] += 1;
-        }
+        let (reachable, mut fanout) = self.reachable_fanout();
 
         let mut remap: Vec<AigLit> = (0..orig_n).map(|i| AigLit((i as u32) << 1)).collect();
         let req_levels = compute_req_levels(&self.nodes, &self.pos, &reachable);

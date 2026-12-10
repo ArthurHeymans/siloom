@@ -21,14 +21,14 @@ use siloom_arch_ice40::{
     ice40_tech_library,
 };
 use siloom_cli::targets::{gowin_frontend_options, ice40_frontend_options};
-use siloom_flow::{Effort, OptFlags, place_route_and_refine};
+use siloom_flow::{Effort, LutOpt, OptFlags, place_route_and_refine};
 use siloom_frontend::elaborate_sv_args;
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
 use siloom_physdb::{ChipDb, DeviceView, MockArch, PlacedRouted, archcheck};
 use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::devices::{
     find_apycula_db, find_attosoc_dir, find_ice40_chipdb, require_real_db, tool_in_path,
 };
@@ -38,6 +38,71 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+
+/// Which `cargo xtask bench` suite to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchMode {
+    /// Every synthetic stress case (no flags).
+    Synthetic { update_baseline: bool },
+    /// The two smallest synthetic cases, used by CI (`--fast`).
+    SyntheticFast,
+    /// Real iCE40 and Gowin designs (`--real`).
+    Real {
+        compare_nextpnr: bool,
+        update_baseline: bool,
+    },
+}
+
+impl BenchMode {
+    /// Parse the `bench` flags, rejecting unknown flags and mixed modes.
+    pub fn from_args(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut flags: Vec<String> = args.collect();
+        flags.sort();
+        flags.dedup();
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        match flags.as_slice() {
+            [] => Ok(Self::Synthetic {
+                update_baseline: false,
+            }),
+            ["--update-baseline"] => Ok(Self::Synthetic {
+                update_baseline: true,
+            }),
+            ["--fast"] => Ok(Self::SyntheticFast),
+            ["--real"] => Ok(Self::Real {
+                compare_nextpnr: false,
+                update_baseline: false,
+            }),
+            ["--real", "--update-baseline"] => Ok(Self::Real {
+                compare_nextpnr: false,
+                update_baseline: true,
+            }),
+            ["--compare-nextpnr", "--real"] => Ok(Self::Real {
+                compare_nextpnr: true,
+                update_baseline: false,
+            }),
+            ["--compare-nextpnr", "--real", "--update-baseline"] => Ok(Self::Real {
+                compare_nextpnr: true,
+                update_baseline: true,
+            }),
+            _ => Err(format!(
+                "invalid bench flags {flags:?} (expected none, `--fast`, `--real [--compare-nextpnr]`, optionally with `--update-baseline` unless `--fast`)"
+            )),
+        }
+    }
+}
+
+pub fn run_bench(mode: BenchMode, root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    match mode {
+        BenchMode::Synthetic { update_baseline } => {
+            run_synthetic_bench(root, false, update_baseline)
+        }
+        BenchMode::SyntheticFast => run_synthetic_bench(root, true, false),
+        BenchMode::Real {
+            compare_nextpnr,
+            update_baseline,
+        } => run_real_bench(root, compare_nextpnr, update_baseline),
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct BenchRow {
@@ -380,7 +445,7 @@ impl RealBenchRow {
 
 /// Run the synthetic mock-grid suite (`fast`: the CI subset) and compare its
 /// QoR with the baseline file, or rewrite those rows when `update_baseline`.
-pub fn run_synthetic_bench(
+fn run_synthetic_bench(
     root: &Path,
     fast: bool,
     update_baseline: bool,
@@ -685,19 +750,26 @@ const EXTERNALLY_SYNTHESIZED: &[(&str, &str)] =
 
 /// Run the real-device suite and compare its QoR with the baseline file, or
 /// rewrite those rows when `update_baseline`.
-pub fn run_real_bench(
+fn run_real_bench(
     root: &Path,
     compare_nextpnr: bool,
     update_baseline: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Require both families, so a missing DB fails the bench instead of
+    // skipping that family.
+    let ice40_chipdb = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB").ok_or(
+        "iCE40 chipdb-5k.txt not found (set SILOOM_ICE40_CHIPDB or ICESTORM_INSTALL_PREFIX)",
+    )?;
+    let gowin_db = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB")
+        .ok_or("Gowin GW1N-9C.msgpack.xz not found (set SILOOM_GOWIN_DB or APYCULA_DIR)")?;
     let mut rows = Vec::new();
     let tmp_dir = std::env::temp_dir().join(format!("siloom_bench_real_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp_dir);
 
     // 1. iCE40 UP5K real-DB benchmarks (`inv_and`, `counter12_sv`, and optional `counter12_yosys`).
-    if let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") {
+    {
         let t_db = Instant::now();
-        let chipdb_txt = fs::read_to_string(&chipdb_path)?;
+        let chipdb_txt = fs::read_to_string(&ice40_chipdb)?;
         let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48")?;
         let db_ms = t_db.elapsed().as_millis();
         let bit_db = Ice40BitDb::parse(&chipdb_txt)?;
@@ -733,14 +805,10 @@ pub fn run_real_bench(
                 Effort::Default,
                 4,
             )?;
-            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let archcheck_ok = archcheck(&device, &arch, outcome.packed(), outcome.pr()).is_ok();
             ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
-            let asc = Ice40Emitter { device: &device }.emit_config(
-                &device,
-                &outcome.packed,
-                &outcome.pr,
-            )?;
+            let asc = Ice40Emitter { device: &device }.emit_config(&device, &outcome.legal)?;
             let emit_ms = t_emit.elapsed().as_millis();
             let pnr_ms = pack_ms
                 + outcome.timings.place_ms
@@ -764,12 +832,12 @@ pub fn run_real_bench(
                 target: "ice40",
                 design: "inv_and".into(),
                 part: device.meta.part.clone(),
-                cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: ice40_dff_count(&outcome.packed.netlist),
-                nets: outcome.packed.netlist.nets.len(),
+                cells: outcome.packed().netlist.cells.len(),
+                luts: count_cells(&outcome.packed().netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed().netlist),
+                nets: outcome.packed().netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: outcome.pr.total_pips(),
+                total_pips: outcome.pr().total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -801,8 +869,7 @@ pub fn run_real_bench(
             let fe_opts = ice40_frontend_options();
             let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
             let nl = OptFlags {
-                enabled: true,
-                verify: false,
+                lut_opt: LutOpt::On,
                 phys_remap: false,
             }
             .optimize(raw_nl, &lib)?
@@ -829,14 +896,10 @@ pub fn run_real_bench(
                 Effort::Default,
                 4,
             )?;
-            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let archcheck_ok = archcheck(&device, &arch, outcome.packed(), outcome.pr()).is_ok();
             ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
-            let asc = Ice40Emitter { device: &device }.emit_config(
-                &device,
-                &outcome.packed,
-                &outcome.pr,
-            )?;
+            let asc = Ice40Emitter { device: &device }.emit_config(&device, &outcome.legal)?;
             let emit_ms = t_emit.elapsed().as_millis();
             let pnr_ms = pack_ms
                 + outcome.timings.place_ms
@@ -877,12 +940,12 @@ pub fn run_real_bench(
                 target: "ice40",
                 design: "counter12_sv".into(),
                 part: device.meta.part.clone(),
-                cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: ice40_dff_count(&outcome.packed.netlist),
-                nets: outcome.packed.netlist.nets.len(),
+                cells: outcome.packed().netlist.cells.len(),
+                luts: count_cells(&outcome.packed().netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed().netlist),
+                nets: outcome.packed().netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: outcome.pr.total_pips(),
+                total_pips: outcome.pr().total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -903,8 +966,6 @@ pub fn run_real_bench(
                 nextpnr_icetime_mhz: npnr.as_ref().and_then(|c| c.icetime_mhz),
             });
         }
-    } else {
-        eprintln!("xtask bench --real: skipping iCE40 UP5K (chipdb-5k.txt not found)");
     }
 
     // 1c. iCE40 HX8K PicoRV32 attosoc (~1726 cells, 4 BRAMs) when chipdb-8k + attosoc + yosys exist.
@@ -968,14 +1029,10 @@ pub fn run_real_bench(
                 Effort::Default,
                 4,
             )?;
-            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let archcheck_ok = archcheck(&device, &arch, outcome.packed(), outcome.pr()).is_ok();
             ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
-            let asc = Ice40Emitter { device: &device }.emit_config(
-                &device,
-                &outcome.packed,
-                &outcome.pr,
-            )?;
+            let asc = Ice40Emitter { device: &device }.emit_config(&device, &outcome.legal)?;
             let emit_ms = t_emit.elapsed().as_millis();
             let pnr_ms = pack_ms
                 + outcome.timings.place_ms
@@ -997,12 +1054,12 @@ pub fn run_real_bench(
                 target: "ice40",
                 design: "picorv32_attosoc".into(),
                 part: device.meta.part.clone(),
-                cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells(&outcome.packed.netlist, |k| k == "ICESTORM_LC"),
-                dffs: ice40_dff_count(&outcome.packed.netlist),
-                nets: outcome.packed.netlist.nets.len(),
+                cells: outcome.packed().netlist.cells.len(),
+                luts: count_cells(&outcome.packed().netlist, |k| k == "ICESTORM_LC"),
+                dffs: ice40_dff_count(&outcome.packed().netlist),
+                nets: outcome.packed().netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: outcome.pr.total_pips(),
+                total_pips: outcome.pr().total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -1026,9 +1083,9 @@ pub fn run_real_bench(
     }
 
     // 2. Gowin GW1N-9C real-DB benchmarks
-    if let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") {
+    {
         let t_db = Instant::now();
-        let raw = fs::read(&db_path)?;
+        let raw = fs::read(&gowin_db)?;
         let device =
             GowinDevice::from_apycula_msgpack_xz(&raw, "GW1N-9C", "GW1NR-LV9QN88PC6/I5", None)?;
         let db_ms = t_db.elapsed().as_millis();
@@ -1072,8 +1129,7 @@ pub fn run_real_bench(
                     let raw_nl =
                         elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
                     let nl = OptFlags {
-                        enabled: true,
-                        verify: false,
+                        lut_opt: LutOpt::On,
                         phys_remap: false,
                     }
                     .optimize(raw_nl, &lib)?
@@ -1108,14 +1164,11 @@ pub fn run_real_bench(
                 Effort::Default,
                 4,
             )?;
-            let archcheck_ok = archcheck(&device, &arch, &outcome.packed, &outcome.pr).is_ok();
+            let archcheck_ok = archcheck(&device, &arch, outcome.packed(), outcome.pr()).is_ok();
             ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
-            let _pnr_json = GowinEmitter { device: &device }.emit_config(
-                &device,
-                &outcome.packed,
-                &outcome.pr,
-            )?;
+            let _pnr_json =
+                GowinEmitter { device: &device }.emit_config(&device, &outcome.legal)?;
             let emit_ms = t_emit.elapsed().as_millis();
             let pnr_ms = pack_ms
                 + outcome.timings.place_ms
@@ -1135,12 +1188,12 @@ pub fn run_real_bench(
                 target: "gowin",
                 design: name.into(),
                 part: device.meta().part.clone(),
-                cells: outcome.packed.netlist.cells.len(),
-                luts: count_cells(&outcome.packed.netlist, |k| k.starts_with("LUT")),
-                dffs: count_cells(&outcome.packed.netlist, |k| k.starts_with("DFF")),
-                nets: outcome.packed.netlist.nets.len(),
+                cells: outcome.packed().netlist.cells.len(),
+                luts: count_cells(&outcome.packed().netlist, |k| k.starts_with("LUT")),
+                dffs: count_cells(&outcome.packed().netlist, |k| k.starts_with("DFF")),
+                nets: outcome.packed().netlist.nets.len(),
                 hpwl: outcome.hpwl,
-                total_pips: outcome.pr.total_pips(),
+                total_pips: outcome.pr().total_pips(),
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
@@ -1161,15 +1214,10 @@ pub fn run_real_bench(
                 nextpnr_icetime_mhz: None,
             });
         }
-    } else {
-        eprintln!("xtask bench --real: skipping Gowin (GW1N-9C.msgpack.xz not found)");
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
 
-    if rows.is_empty() {
-        return Err("no real device databases found for `cargo xtask bench --real`".into());
-    }
     println!("{}", serde_json::to_string_pretty(&rows)?);
     if compare_nextpnr {
         print_scorecard(&rows);

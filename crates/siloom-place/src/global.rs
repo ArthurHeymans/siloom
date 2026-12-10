@@ -196,7 +196,7 @@ pub(crate) fn relax(
         }
     }
     if let Some(st) = extra_fixed {
-        for (ci, bel_opt) in st.cell_to_bel.iter().enumerate() {
+        for (ci, bel_opt) in st.cell_to_bel().iter().enumerate() {
             if let Some(bel) = bel_opt {
                 fixed_cell[ci] = true;
                 if let Some(c) = ctx.coords.get(bel.0 as usize).copied().flatten() {
@@ -645,7 +645,7 @@ fn density_pools(
         }
     }
     if let Some(st) = extra_fixed {
-        for (bi, occ) in st.bel_to_cell.iter().enumerate() {
+        for (bi, occ) in st.bel_to_cell().iter().enumerate() {
             if occ.is_some()
                 && let Some(slot) = locked.get_mut(bi)
             {

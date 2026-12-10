@@ -160,34 +160,8 @@ impl AnalyticalPlacer {
 
     /// Low-temperature incremental timing-driven placement refinement starting
     /// from an existing legal placement `state`, guided by real routed STA
-    /// per-net and per-sink criticalities (`0..=1000`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn refine_timing(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &PackedDesign,
-        state: &PhysState,
-        seed: u64,
-        net_crits: &BTreeMap<NetId, u32>,
-        sink_crits: &BTreeMap<siloom_ir::PinKey, u32>,
-        clock_periods: &BTreeMap<NetId, i32>,
-    ) -> Result<PhysState, PlaceError> {
-        let delay_table = DelayTable::build(db, arch);
-        self.refine_timing_with_delay(
-            db,
-            arch,
-            packed,
-            state,
-            seed,
-            net_crits,
-            sink_crits,
-            clock_periods,
-            &delay_table,
-        )
-    }
-
-    /// Like [`Self::refine_timing`], reusing a prebuilt [`DelayTable`].
+    /// per-net and per-sink criticalities (`0..=1000`), reusing a prebuilt
+    /// [`DelayTable`].
     #[allow(clippy::too_many_arguments)]
     pub fn refine_timing_with_delay(
         &self,
@@ -240,20 +214,8 @@ impl AnalyticalPlacer {
 }
 
 /// Estimate per-net timing criticalities (`0..=1000`) directly from a placed
-/// design using `(dx, dy)` Manhattan wire delays (O(V + E), sub-millisecond).
-///
-/// Used to seed the initial routing pass with timing priorities even when no
-/// SDC file is provided.
-pub fn placement_net_criticality(
-    db: &dyn DeviceView,
-    arch: &dyn Arch,
-    packed: &PackedDesign,
-    state: &PhysState,
-) -> BTreeMap<NetId, u32> {
-    placement_net_criticality_with_clocks(db, arch, packed, state, &BTreeMap::new())
-}
-
-/// Multi-clock-aware variant of [`placement_net_criticality`].
+/// design using `(dx, dy)` Manhattan wire delays (O(V + E), sub-millisecond)
+/// and per-clock-net periods (ps).
 pub fn placement_net_criticality_with_clocks(
     db: &dyn DeviceView,
     arch: &dyn Arch,
@@ -276,27 +238,7 @@ pub fn placement_net_criticality_with_clocks(
 
 /// Multi-clock-aware per-net and per-sink criticalities (`0..=1000`) directly
 /// from a placed design, used to seed initial routing with sink-specific
-/// Steiner tree branching.
-#[allow(clippy::type_complexity)]
-pub fn placement_sink_criticality_with_clocks(
-    db: &dyn DeviceView,
-    arch: &dyn Arch,
-    packed: &PackedDesign,
-    state: &PhysState,
-    clock_periods: &BTreeMap<NetId, i32>,
-) -> (BTreeMap<NetId, u32>, BTreeMap<siloom_ir::PinKey, u32>) {
-    let delay_table = DelayTable::build(db, arch);
-    placement_sink_criticality_with_clocks_and_delay(
-        db,
-        arch,
-        packed,
-        state,
-        clock_periods,
-        &delay_table,
-    )
-}
-
-/// Like [`placement_sink_criticality_with_clocks`], reusing a prebuilt [`DelayTable`].
+/// Steiner tree branching. Reuses a prebuilt [`DelayTable`].
 #[allow(clippy::type_complexity)]
 pub fn placement_sink_criticality_with_clocks_and_delay(
     db: &dyn DeviceView,
@@ -340,29 +282,6 @@ pub fn placement_wns_and_period_with_delay(
     );
     let (_, _, snap) = pt.placement_critical_edges_with_snapshot(state, &coords, 1000);
     (snap.min_constrained_slack, snap.worst_reg)
-}
-
-/// Fast O(V + E) placement-estimated worst register-to-register path delay (ps)
-/// for ranking multi-seed placements before routing.
-pub fn placement_worst_reg_period_with_delay(
-    db: &dyn DeviceView,
-    arch: &dyn Arch,
-    packed: &PackedDesign,
-    state: &PhysState,
-    clock_periods: &BTreeMap<NetId, i32>,
-    delay_table: &DelayTable,
-) -> i32 {
-    let coords: Vec<Option<siloom_physdb::TileCoord>> = (0..db.num_bels())
-        .map(|i| db.bel_coord(siloom_physdb::BelId(i as u32)))
-        .collect();
-    let pt = timing::PlacementTiming::with_clock_periods_and_delay(
-        arch,
-        &packed.netlist,
-        clock_periods,
-        delay_table.clone(),
-    );
-    let (_, _, snap) = pt.placement_critical_edges_with_snapshot(state, &coords, 1000);
-    snap.worst_reg
 }
 
 impl Placer for AnalyticalPlacer {

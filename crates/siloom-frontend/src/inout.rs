@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::trivia::{self, Trivia};
+
 pub const IN_SUFFIX: &str = "__siloom_in";
 pub const OUT_SUFFIX: &str = "__siloom_out";
 pub const OE_SUFFIX: &str = "__siloom_oe";
@@ -66,39 +68,15 @@ fn tokenize(src: &str) -> Vec<Tok> {
             i += 1;
             continue;
         }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
+        if let Some((kind, end)) = trivia::skip(bytes, i) {
+            if kind == Trivia::String {
+                toks.push(Tok {
+                    kind: TokKind::Other,
+                    start: i,
+                    end,
+                });
             }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            continue;
-        }
-        if b == b'"' {
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            toks.push(Tok {
-                kind: TokKind::Other,
-                start,
-                end: i,
-            });
+            i = end;
             continue;
         }
         if is_ident_start(b) {

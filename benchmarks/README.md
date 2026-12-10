@@ -14,6 +14,7 @@ are git-ignored; the fixtures marked *checked in* below are the exceptions.
 | `ice40_smoke/mch2022.pcf` | MCH2022 badge pins for `inv_and` | preflight tests, real-device e2e |
 | `ice40_smoke/counter12.{v,pcf,sdc}` | 12-bit counter on the MCH2022 badge | real-device e2e, `xtask bench --real` |
 | `gowin_smoke/inv_and.v`, `tangnano9k.cst` | `inv_and` on the Tang Nano 9K | preflight tests, real-device e2e, `xtask bench --real` |
+| `gowin_smoke/rpll_blink.{sv,cst}` | rPLL with `CLKFB` tied low clocking a toggle flop on the Tang Nano 9K | real-device e2e |
 | `gowin_attosoc/tangnano9k.cst`, `attosoc.sdc` | pins and clock for the PicoRV32 attosoc (fetched from nextpnr, synthesized by Yosys) on the Tang Nano 9K | `xtask bench --real` |
 | `hw_selftest/` | Tang Nano 9K UART + BSRAM hardware self-test ([README](hw_selftest/README.md)) | `arch_conformance`, real-device e2e, `xtask hw-selftest` |
 
@@ -32,5 +33,6 @@ baseline was not measured. See [`xtask/src/qor.rs`](../xtask/src/qor.rs).
 Real-device tests and `xtask bench --real` look for device databases as
 documented in [`siloom_testkit::devices`](../crates/siloom-testkit/src/devices.rs).
 `nix-shell` (see `shell.nix`) provides IceStorm, Apycula, Yosys, nextpnr and
-Icarus Verilog with the right environment. Without the databases those tests
-skip, unless `SILOOM_REQUIRE_REAL_DB=1` is set (as in CI).
+Icarus Verilog with the right environment. Without the databases the tests
+skip, unless `SILOOM_REQUIRE_REAL_DB=1` is set (as in CI). `xtask bench --real`
+fails if the iCE40 chipdb-5k or the Gowin GW1N-9C database is missing.

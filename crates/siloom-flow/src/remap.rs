@@ -10,12 +10,11 @@ use siloom_ir::Netlist;
 use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView, archcheck};
 use siloom_sta::SdcConstraints;
-use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult, TechLibrary};
+use siloom_synth::{ConeEquivOracle, EquivalenceResult, LUT_INPUTS, TechLibrary};
 
 /// Estimate a device-calibrated LUT + local interconnect stage delay (ps) for
 /// `--phys-remap` cut mapping from `arch` cell arcs and `DelayTable`.
 fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &TechLibrary) -> i32 {
-    const LUT_INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
     let Some(spec) = lib.luts.iter().max_by_key(|s| s.arity) else {
         return 800;
     };
@@ -76,7 +75,7 @@ pub fn maybe_phys_remap(
     if !changed {
         return Ok(false);
     }
-    if opt.verify {
+    if opt.lut_opt.is_verified() {
         match ConeEquivOracle::default()
             .with_library(lib.clone())
             .check_combinational(orig_nl, &remapped_nl)
@@ -142,7 +141,7 @@ pub fn maybe_phys_remap(
     outcome
         .internal_errors
         .extend(std::mem::take(&mut cand_outcome.internal_errors));
-    if let Err(err) = archcheck(view, arch, &cand_outcome.packed, &cand_outcome.pr) {
+    if let Err(err) = archcheck(view, arch, cand_outcome.packed(), cand_outcome.pr()) {
         outcome.internal_errors.push(format!(
             "phys-remap PnR reported success but failed archcheck ({err}); keeping baseline"
         ));
@@ -150,10 +149,10 @@ pub fn maybe_phys_remap(
     }
     if td_candidate_better(
         &cand_outcome.report,
-        cand_outcome.pr.total_pips(),
+        cand_outcome.pr().total_pips(),
         cand_outcome.hpwl,
         &outcome.report,
-        outcome.pr.total_pips(),
+        outcome.pr().total_pips(),
         outcome.hpwl,
     ) {
         let mut prior_diag = std::mem::take(&mut outcome.diagnostics);
@@ -345,8 +344,129 @@ mod tests {
             4,
         )
         .unwrap();
-        assert_eq!(a.pr.cell_to_bel, b.pr.cell_to_bel);
-        assert_eq!(a.pr.net_pips, b.pr.net_pips);
-        archcheck(&db, &arch, &a.packed, &a.pr).unwrap();
+        assert_eq!(a.pr().cell_to_bel, b.pr().cell_to_bel);
+        assert_eq!(a.pr().net_pips, b.pr().net_pips);
+        archcheck(&db, &arch, a.packed(), a.pr()).unwrap();
+    }
+
+    #[test]
+    fn incremental_sta_rejects_unprimed_engine() {
+        use siloom_ir::PortDir;
+        use siloom_pack::{MockPacker, Packer};
+        use siloom_physdb::{ChipDb, MockArch};
+        use siloom_sta::{StaEngine, StaError};
+
+        let db = ChipDb::mock_grid(4, 4);
+        let arch = MockArch;
+        let sdc = SdcConstraints::default();
+        let mut nl = Netlist::new("unprimed");
+        let a = nl.add_cell("a", "DFF");
+        let b = nl.add_cell("b", "DFF");
+        let n = nl.add_net("n");
+        nl.connect(a, "Q", PortDir::Output, n).unwrap();
+        nl.connect(b, "D", PortDir::Input, n).unwrap();
+        let packed = MockPacker.pack(&nl, &db).unwrap();
+        let pr = siloom_physdb::PlacedRouted::default();
+        let mut sta = StaEngine::default();
+        let err = sta
+            .incremental_update(&db, &arch, &packed, &pr, &sdc, &[n])
+            .unwrap_err();
+        assert!(matches!(err, StaError::NotInitialized));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+        #[test]
+        fn route_diff_keeps_incremental_sta_identical_to_full_sta(
+            batches in proptest::collection::vec(
+                proptest::collection::vec(0usize..12, 1..=4),
+                1..=4,
+            )
+        ) {
+            use siloom_ir::{NetId, PortDir};
+            use siloom_pack::{MockPacker, Packer};
+            use siloom_physdb::{ChipDb, MockArch};
+            use siloom_route::{Criticality, RouteTarget, RouterCtx};
+            use siloom_sta::StaEngine;
+
+            let db = ChipDb::mock_grid(8, 8);
+            let arch = MockArch;
+            let sdc = SdcConstraints::parse_subset("create_clock -period 20.0 clk").unwrap();
+            let mut nl = Netlist::new("prop_inc_sta");
+            let clk = nl.add_net("clk");
+            let clk_iob = nl.add_cell("u_clk", "IOB");
+            nl.connect(clk_iob, "O", PortDir::Output, clk).unwrap();
+            let mut prev_nets = Vec::new();
+            for i in 0..4 {
+                let ff = nl.add_cell(format!("s{i}"), "DFF");
+                let n = nl.add_net(format!("n_s{i}"));
+                nl.connect(ff, "CLK", PortDir::Input, clk).unwrap();
+                nl.connect(ff, "Q", PortDir::Output, n).unwrap();
+                prev_nets.push(n);
+            }
+            for layer in 0..2 {
+                let mut next_nets = Vec::new();
+                for i in 0..4 {
+                    let lut = nl.add_cell(format!("l_{layer}_{i}"), "LUT4");
+                    let n = nl.add_net(format!("n_{layer}_{i}"));
+                    nl.connect(lut, "I0", PortDir::Input, prev_nets[i]).unwrap();
+                    nl.connect(lut, "I1", PortDir::Input, prev_nets[(i + 1) % 4]).unwrap();
+                    nl.connect(lut, "F", PortDir::Output, n).unwrap();
+                    next_nets.push(n);
+                }
+                prev_nets = next_nets;
+            }
+            for (i, &n) in prev_nets.iter().enumerate() {
+                let ff = nl.add_cell(format!("d{i}"), "DFF");
+                nl.connect(ff, "CLK", PortDir::Input, clk).unwrap();
+                nl.connect(ff, "D", PortDir::Input, n).unwrap();
+            }
+
+            let packed = MockPacker.pack(&nl, &db).unwrap();
+            let outcome = place_route_and_refine(
+                &db,
+                &arch,
+                packed,
+                TechLibrary::default(),
+                &sdc,
+                Effort::Fast,
+                1,
+            )
+            .unwrap();
+            let (packed, mut pr) = outcome.legal.into_parts();
+            let mut router = RouterCtx::new(&db, &arch, 1);
+            let mut inc_sta = StaEngine::default();
+            let mut report = inc_sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+
+            let routable: Vec<NetId> = packed
+                .netlist
+                .nets
+                .iter()
+                .filter(|n| n.driver.is_some() && !n.users.is_empty())
+                .map(|n| n.id)
+                .collect();
+
+            for batch in batches {
+                let dirty: Vec<NetId> = batch
+                    .into_iter()
+                    .map(|idx| routable[idx % routable.len()])
+                    .collect();
+                let Ok(diff) = router.reroute_nets(
+                    RouteTarget::new(&db, &arch, &packed),
+                    &mut pr,
+                    &dirty,
+                    Criticality::new(&report.net_criticality, &report.sink_criticality),
+                    12,
+                ) else {
+                    continue;
+                };
+                report = inc_sta
+                    .incremental_update(&db, &arch, &packed, &pr, &sdc, diff.touched())
+                    .unwrap();
+                let mut full_sta = StaEngine::default();
+                let full_report = full_sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+                proptest::prop_assert_eq!(&report, &full_report);
+            }
+        }
     }
 }

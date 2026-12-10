@@ -1,4 +1,4 @@
-//! Deterministic fail-closed parser & archive fuzzing suite.
+//! Deterministic fail-closed robustness checks for parsers and archives.
 //!
 //! Feeds mutated, truncated, and adversarial inputs to every external format
 //! parser (`Netlist::from_yosys_json`, `SdcConstraints::parse_subset`,
@@ -10,7 +10,7 @@ use siloom_arch_gowin::GowinCst;
 use siloom_arch_ice40::Ice40Pcf;
 use siloom_archive::{ChipArchive, LoadedArchive};
 use siloom_ir::Netlist;
-use siloom_physdb::ChipDb;
+use siloom_physdb::{ChipDb, MockArch};
 use siloom_sta::SdcConstraints;
 use siloom_verify::AscFile;
 
@@ -29,9 +29,9 @@ impl Rng {
 }
 
 #[test]
-fn fuzz_archive_from_bytes_never_panics_on_corrupted_or_truncated_inputs() {
+fn archive_from_bytes_never_panics_on_corrupted_or_truncated_inputs() {
     let db = ChipDb::mock_grid(2, 2);
-    let valid = ChipArchive::from_device_view(&db, 0x1234_5678)
+    let valid = ChipArchive::from_device_view(&db, &MockArch, 0x1234_5678)
         .to_bytes()
         .expect("serialize mock archive");
     assert!(LoadedArchive::from_bytes(&valid).is_ok());
@@ -61,7 +61,7 @@ fn fuzz_archive_from_bytes_never_panics_on_corrupted_or_truncated_inputs() {
 }
 
 #[test]
-fn fuzz_text_parsers_never_panic_on_adversarial_inputs() {
+fn text_parsers_never_panic_on_adversarial_inputs() {
     let corpus: &[&str] = &[
         "",
         " ",

@@ -1,9 +1,10 @@
 use siloom_ir::{ConstBit, Netlist, PortDir, Signal, TopPort};
-use siloom_synth::EquivalenceResult;
-use siloom_testkit::devices::repo_root;
+use siloom_testkit::devices::{
+    find_ice40_chipdb, repo_root, require_real_db, skip_or_fail, tool_in_path,
+};
 use siloom_verify::ice40::decode::decode_lc_bits;
 use siloom_verify::{
-    AscFile, BoundaryMap, Ice40BitDb, Ice40Pcf, RoutingCoverage, verify_ice40_asc,
+    AscFile, BoundaryMap, Ice40BitDb, Ice40Pcf, RoutingCoverage, VerdictOutcome, verify_ice40_asc,
 };
 use std::fmt::Write as _;
 
@@ -393,30 +394,139 @@ fn checked_in_ice40_smoke_asc_fixtures_parse_and_decode_lc_bits() {
     assert_eq!(golden_asc.device_code, "5k");
     assert_eq!(siloom_asc.tiles.len(), golden_asc.tiles.len());
 
-    let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse mch2022.pcf");
-    assert_eq!(pcf.port_to_pin.len(), 3);
     let ref_nl = Netlist::from_yosys_json(&ref_json_txt, None).expect("parse inv_and.json");
     assert_eq!(ref_nl.top_module, "top");
+    let pcf = Ice40Pcf::parse(&pcf_txt, &ref_nl.top_ports).expect("parse mch2022.pcf");
+    assert_eq!(pcf.port_to_pin.len(), 3);
 
     let t11 = siloom_asc.tiles.get(&(1, 1)).expect("logic_tile 1 1");
     assert_eq!((t11.rows(), t11.cols()), (16, 54));
 
-    if let Ok(chipdb_path) = std::env::var("SILOOM_ICE40_CHIPDB") {
-        let chipdb_txt = std::fs::read_to_string(&chipdb_path).expect("read SILOOM_ICE40_CHIPDB");
-        let db = Ice40BitDb::parse(&chipdb_txt).expect("parse chipdb-5k.txt");
-        let v_siloom = verify_ice40_asc(&ref_nl, &siloom_asc_txt, &db, &pcf_txt, "sg48", None);
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let chipdb_txt = std::fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let db = Ice40BitDb::parse(&chipdb_txt).expect("parse chipdb-5k.txt");
+    let v_siloom = verify_ice40_asc(&ref_nl, &siloom_asc_txt, &db, &pcf_txt, "sg48", None);
+    assert!(
+        v_siloom.is_fully_verified(),
+        "inv_and_siloom.asc failed: {:?}",
+        v_siloom.outcome
+    );
+    let v_golden = verify_ice40_asc(&ref_nl, &golden_asc_txt, &db, &pcf_txt, "sg48", None);
+    assert!(
+        v_golden.is_fully_verified(),
+        "inv_and_golden.asc failed: {:?}",
+        v_golden.outcome
+    );
+}
+
+/// icepack reads tile rows raw: an indented row programs every bit one column
+/// right, and an indented tile header after `.comment` is comment text, so
+/// the tile is not programmed. The parser must not read either as written.
+#[test]
+fn asc_tile_rows_are_read_raw_like_icepack() {
+    let asc =
+        std::fs::read_to_string(repo_root().join("benchmarks/ice40_smoke/inv_and_siloom.asc"))
+            .expect("inv_and_siloom.asc");
+    AscFile::parse(&asc).expect("parse inv_and_siloom.asc");
+    let header = ".logic_tile 1 1\n";
+    let indented = asc.replacen(header, &format!("{header} "), 1);
+    assert_ne!(indented, asc);
+    assert!(AscFile::parse(&indented).is_err(), "indented row accepted");
+    let commented = asc.replacen(header, &format!(".comment\n {header}"), 1);
+    let parsed = AscFile::parse(&commented).expect("parse commented tile");
+    assert!(!parsed.tiles.contains_key(&(1, 1)), "commented tile read");
+}
+
+/// PnR accepts `set_io "a" 6`, so `--verify` must accept the same PCF.
+#[test]
+fn checked_in_inv_and_verifies_with_quoted_pcf_ports() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let dir = repo_root().join("benchmarks/ice40_smoke");
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect(name);
+    let quoted_pcf: String = read("mch2022.pcf")
+        .lines()
+        .map(
+            |line| match line.strip_prefix("set_io ").map(str::split_whitespace) {
+                Some(mut args) => {
+                    let (port, pin) = (args.next().unwrap(), args.next().unwrap());
+                    format!("set_io \"{port}\" {pin}\n")
+                }
+                None => format!("{line}\n"),
+            },
+        )
+        .collect();
+    assert!(quoted_pcf.contains("set_io \"a\" 6"), "{quoted_pcf}");
+
+    let chipdb_txt = std::fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let db = Ice40BitDb::parse(&chipdb_txt).expect("parse chipdb-5k.txt");
+    let ref_nl = Netlist::from_yosys_json(&read("inv_and.json"), None).expect("inv_and.json");
+    let asc = read("inv_and_siloom.asc");
+    let verdict = verify_ice40_asc(&ref_nl, &asc, &db, &quoted_pcf, "sg48", None);
+    assert!(verdict.is_fully_verified(), "{:?}", verdict.outcome);
+}
+
+/// `icepack | iceunpack` writes an all-zero `.ram_data` block for every RAMB
+/// tile, used or not. That output verifies, and one set bit in an unused
+/// RAM's block fails closed.
+#[test]
+fn checked_in_inv_and_verifies_after_icepack_iceunpack() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    if !(tool_in_path("icepack") && tool_in_path("iceunpack")) {
+        skip_or_fail(require_real_db(), "icepack/iceunpack not in PATH");
+        return;
+    }
+    let dir = repo_root().join("benchmarks/ice40_smoke");
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect(name);
+    let tmp = std::env::temp_dir().join(format!("siloom_iceunpack_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (bin, unpacked) = (tmp.join("inv_and.bin"), tmp.join("inv_and.asc"));
+    for (tool, from, to) in [
+        ("icepack", dir.join("inv_and_siloom.asc"), bin.clone()),
+        ("iceunpack", bin, unpacked.clone()),
+    ] {
+        let out = std::process::Command::new(tool)
+            .arg(&from)
+            .arg(&to)
+            .output()
+            .expect(tool);
         assert!(
-            v_siloom.is_fully_verified(),
-            "inv_and_siloom.asc failed: {:?}",
-            v_siloom.result
-        );
-        let v_golden = verify_ice40_asc(&ref_nl, &golden_asc_txt, &db, &pcf_txt, "sg48", None);
-        assert!(
-            v_golden.is_fully_verified(),
-            "inv_and_golden.asc failed: {:?}",
-            v_golden.result
+            out.status.success(),
+            "{tool}: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
+    let asc = std::fs::read_to_string(&unpacked).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let db = Ice40BitDb::parse(&std::fs::read_to_string(&chipdb_path).unwrap()).unwrap();
+    let ref_nl = Netlist::from_yosys_json(&read("inv_and.json"), None).expect("inv_and.json");
+    let pcf = read("mch2022.pcf");
+    let verify = |asc: &str| verify_ice40_asc(&ref_nl, asc, &db, &pcf, "sg48", None);
+    let verdict = verify(&asc);
+    assert!(verdict.is_fully_verified(), "{:?}", verdict.outcome);
+
+    // Set bit 0 of INIT_0 in the unused RAM at (6, 1).
+    let header = ".ram_data 6 1\n";
+    let row = asc.find(header).expect(header) + header.len();
+    let last = row + asc[row..].find('\n').unwrap() - 1;
+    assert_eq!(&asc[last..=last], "0");
+    let flipped = format!("{}1{}", &asc[..last], &asc[last + 1..]);
+    let verdict = verify(&flipped);
+    assert!(
+        matches!(&verdict.outcome, VerdictOutcome::Inconclusive(m)
+            if m.contains(".ram_data 6 1 is non-zero but its block RAM is not powered up")),
+        "{:?}",
+        verdict.outcome
+    );
 }
 
 #[test]
@@ -431,16 +541,19 @@ fn ice40_inv_and_verifies_including_pintype_011001_and_symmetric_pin_swap() {
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(a)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "b".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(b)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(y)],
+        range: Default::default(),
     });
     let lut = ref_nl.add_cell("u_nand", "SB_LUT4");
     ref_nl.cells[lut]
@@ -492,16 +605,19 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(a)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "b".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(b)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(y)],
+        range: Default::default(),
     });
     let lut = ref_nl.add_cell("u_andnot", "SB_LUT4");
     ref_nl.cells[lut]
@@ -539,7 +655,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_lut.logic1[0][ICESTORM_LC_LUT_BITS[1]] = !m_lut.logic1[0][ICESTORM_LC_LUT_BITS[1]];
     let v_lut = verify_ice40_asc(&ref_nl, &m_lut.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_lut.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_lut.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("y[0]") && msg.contains("a[0]=1") && msg.contains("b[0]=0")),
         "expected concrete witness (a=1, b=0) on LUT INIT bit 1 flip, got: {v_lut:?}"
     );
@@ -554,7 +670,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_swap.set_lut_in_mux(0, 1, 0b0001);
     let v_swap = verify_ice40_asc(&ref_nl, &m_swap.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_swap.result, EquivalenceResult::Counterexample(ref msg) if msg.contains("y[0]")),
+        matches!(v_swap.outcome, VerdictOutcome::Refuted(ref msg) if msg.contains("y[0]")),
         "expected Counterexample on pin swap, got: {v_swap:?}"
     );
 
@@ -567,7 +683,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_open.set_lut_in_mux(0, 0, 0b0000);
     let v_open = verify_ice40_asc(&ref_nl, &m_open.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_open.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_open.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("a[0]=1") && msg.contains("b[0]=0")),
         "expected Counterexample (a=1,b=0) on disconnected input, got: {v_open:?}"
     );
@@ -581,7 +697,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_illegal.set_lut_in_mux(0, 0, 0b1111);
     let v_illegal = verify_ice40_asc(&ref_nl, &m_illegal.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_illegal.result, EquivalenceResult::NotVerified(_)),
+        matches!(v_illegal.outcome, VerdictOutcome::Inconclusive(_)),
         "expected NotVerified on illegal switch pattern, got: {v_illegal:?}"
     );
 
@@ -595,7 +711,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     let v_unexplained =
         verify_ice40_asc(&ref_nl, &m_unexplained.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_unexplained.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("unexplained")),
+        matches!(v_unexplained.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("unexplained")),
         "expected NotVerified on unexplained bit, got: {v_unexplained:?}"
     );
 
@@ -608,7 +724,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
     m_detached.set_lut_in_mux(4, 0, 0b0011); // din[2] (P3) is an unconfigured/undriven IO pad
     let v_detached = verify_ice40_asc(&ref_nl, &m_detached.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_detached.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("no electrical driver")),
+        matches!(v_detached.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("no electrical driver")),
         "expected NotVerified on detached enabled-but-undriven switch, got: {v_detached:?}"
     );
 
@@ -624,7 +740,7 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
         .insert((0, 0, "io_0/D_IN_0".to_owned()), corrupted_db.num_nets);
     let v_corrupt = verify_ice40_asc(&ref_nl, &base.to_asc(), &corrupted_db, pcf, "PKG", None);
     assert!(
-        matches!(v_corrupt.result, EquivalenceResult::NotVerified(ref msg) if msg.contains("out of bounds")),
+        matches!(v_corrupt.outcome, VerdictOutcome::Inconclusive(ref msg) if msg.contains("out of bounds")),
         "expected NotVerified on out-of-range wire_to_net, got: {v_corrupt:?}"
     );
 }
@@ -652,6 +768,7 @@ fn ice40_cross_tile_carry_in_mux_switch_disabling_is_caught() {
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let c0 = ref_nl.add_net("c0");
@@ -703,7 +820,7 @@ fn ice40_cross_tile_carry_in_mux_switch_disabling_is_caught() {
     m_disabled.logic2[8][3] = false;
     let v_dis = verify_ice40_asc(&ref_nl, &m_disabled.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_dis.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_dis.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("a[0]=1") && msg.contains("b[0]=1") && msg.contains("c[0]=1")),
         "expected concrete witness (a=1,b=1,c=1) when carry_in_mux disabled, got: {v_dis:?}"
     );
@@ -729,6 +846,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let dff = ref_nl.add_cell("u_ff", "SB_DFFSR");
@@ -763,7 +881,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
 
     let v_ok = verify_ice40_asc(&ref_nl, &asc.to_asc(), &chip.db, pcf, "PKG", Some(&bmap));
     assert!(v_ok.is_fully_verified(), "{v_ok:?}");
-    assert_eq!(v_ok.coverage, RoutingCoverage::Full);
+    assert_eq!(v_ok.coverage(), Some(RoutingCoverage::Full));
 
     // Regression (Sol #5): Clearing ColBufCtrl.glb_netwk_0 MUST NOT return Verified!
     let mut m_colbuf = MiniAsc {
@@ -781,7 +899,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
         Some(&bmap),
     );
     assert!(
-        matches!(v_colbuf.result, EquivalenceResult::NotVerified(_)),
+        matches!(v_colbuf.outcome, VerdictOutcome::Inconclusive(_)),
         "expected NotVerified when ColBufCtrl.glb_netwk_0 is cleared, got: {v_colbuf:?}"
     );
 
@@ -794,7 +912,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
     m_set.logic1[0][18] = true;
     let v_set = verify_ice40_asc(&ref_nl, &m_set.to_asc(), &chip.db, pcf, "PKG", Some(&bmap));
     assert!(
-        matches!(v_set.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_set.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("u_ff.D") && msg.contains("rst[0]=1")),
         "expected Counterexample on u_ff.D with rst[0]=1 for SET_NORESET flip, got: {v_set:?}"
     );
@@ -815,7 +933,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
         Some(&bmap),
     );
     assert!(
-        matches!(v_async.result, EquivalenceResult::Counterexample(ref msg)
+        matches!(v_async.outcome, VerdictOutcome::Refuted(ref msg)
             if msg.contains("u_ff.ARST") || msg.contains("u_ff.D")),
         "expected Counterexample for ASYNC_SR flip, got: {v_async:?}"
     );
@@ -829,7 +947,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
     m_nclk.logic1[8][0] = true;
     let v_nclk = verify_ice40_asc(&ref_nl, &m_nclk.to_asc(), &chip.db, pcf, "PKG", Some(&bmap));
     assert!(
-        matches!(v_nclk.result, EquivalenceResult::Counterexample(ref msg) if msg.contains("u_ff.CLK")),
+        matches!(v_nclk.outcome, VerdictOutcome::Refuted(ref msg) if msg.contains("u_ff.CLK")),
         "expected Counterexample on u_ff.CLK for NegClk flip, got: {v_nclk:?}"
     );
 
@@ -849,7 +967,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
         Some(&bmap),
     );
     assert!(
-        matches!(v_rst_pol.result, EquivalenceResult::Counterexample(ref msg) if msg.contains("u_ff.D")),
+        matches!(v_rst_pol.outcome, VerdictOutcome::Refuted(ref msg) if msg.contains("u_ff.D")),
         "expected Counterexample on u_ff.D for reset polarity inversion, got: {v_rst_pol:?}"
     );
 }
@@ -867,11 +985,13 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
         name: "clk".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(clk)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "cnt".into(),
         dir: PortDir::Output,
         bits: cnt.iter().map(|&n| Signal::Net(n)).collect(),
+        range: Default::default(),
     });
 
     let mut cin = Signal::Const(ConstBit::One);
@@ -966,7 +1086,7 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
     m_cin.logic1[8][1] = false;
     let v_cin = verify_ice40_asc(&ref_nl, &m_cin.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_cin.result, EquivalenceResult::Counterexample(_)),
+        matches!(v_cin.outcome, VerdictOutcome::Refuted(_)),
         "expected Counterexample on CarryInSet flip, got: {v_cin:?}"
     );
 
@@ -979,7 +1099,7 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
     m_carry.logic1[1][8] = false;
     let v_carry = verify_ice40_asc(&ref_nl, &m_carry.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_carry.result, EquivalenceResult::Counterexample(_)),
+        matches!(v_carry.outcome, VerdictOutcome::Refuted(_)),
         "expected Counterexample on CARRY_ENABLE flip, got: {v_carry:?}"
     );
 
@@ -992,7 +1112,7 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
     m_dff.logic1[2][9] = false;
     let v_dff = verify_ice40_asc(&ref_nl, &m_dff.to_asc(), &chip.db, pcf, "PKG", None);
     assert!(
-        matches!(v_dff.result, EquivalenceResult::NotVerified(_)),
+        matches!(v_dff.outcome, VerdictOutcome::Inconclusive(_)),
         "expected NotVerified on DFF_ENABLE flip, got: {v_dff:?}"
     );
 }

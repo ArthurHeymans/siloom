@@ -14,6 +14,7 @@ workspace = true
 
 [dev-dependencies]
 siloom-testkit.workspace = true
+varisat.workspace = true
 
 [[bench]]
 name = "aig_mapper"

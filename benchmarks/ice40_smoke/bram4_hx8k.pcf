@@ -1,0 +1,11 @@
+# iCE40HX8K-CT256 pins for bram4.sv
+set_io clk     J3
+set_io we      B2
+set_io din[0]  F5
+set_io din[1]  B1
+set_io din[2]  C1
+set_io din[3]  C2
+set_io dout[0] F4
+set_io dout[1] D2
+set_io dout[2] G5
+set_io dout[3] H5
