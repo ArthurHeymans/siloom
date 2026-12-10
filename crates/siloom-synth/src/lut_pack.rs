@@ -14,6 +14,7 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
 use crate::cone::{INPUTS, parse_lut};
 use crate::mapper::is_keep_attr;
+use crate::netlist_query::{has_inout_user, top_port_nets};
 use crate::{TechLibrary, truth_mask};
 
 const MAX_COMPOSE_VARS: usize = 6;
@@ -30,18 +31,6 @@ const VAR_TT_6: [u64; 6] = [
     0xFFFF_0000_FFFF_0000,
     0xFFFF_FFFF_0000_0000,
 ];
-
-fn top_port_nets(nl: &Netlist) -> FxHashSet<NetId> {
-    let mut set = FxHashSet::default();
-    for tp in &nl.top_ports {
-        for sig in &tp.bits {
-            if let Signal::Net(nid) = *sig {
-                set.insert(nid);
-            }
-        }
-    }
-    set
-}
 
 /// Evaluate an `arity`-input truth table (`arity <= 4`) over 6-variable `u64`
 /// input truth tables.
@@ -174,16 +163,6 @@ fn rewrite_lut_cell(
         signal: Signal::Net(out_net),
     });
     true
-}
-
-/// Whether `net` has any live `PortDir::Inout` user.
-fn has_inout_user(nl: &Netlist, dead: &FxHashSet<CellId>, net: NetId) -> bool {
-    nl.nets[net].users.iter().any(|u| {
-        !dead.contains(&u.cell)
-            && nl.cells[u.cell].ports.iter().any(|p| {
-                p.port == u.port && p.dir == PortDir::Inout && p.signal == Signal::Net(net)
-            })
-    })
 }
 
 /// Canonicalize a LUT's `(inputs, table)` by sorting its essential inputs so
