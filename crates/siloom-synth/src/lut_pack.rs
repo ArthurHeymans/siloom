@@ -10,12 +10,13 @@
 use std::collections::VecDeque;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use siloom_ir::param::widen_lut_table;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
-use crate::cone::{INPUTS, parse_lut};
+use crate::TechLibrary;
+use crate::cone::{INPUTS, parse_lut, parse_lut4};
 use crate::mapper::is_keep_attr;
 use crate::netlist_query::{has_inout_user, top_port_nets};
-use crate::{TechLibrary, truth_mask};
 
 const MAX_COMPOSE_VARS: usize = 6;
 const MAX_COLLAPSE_FANOUT: usize = 2;
@@ -107,12 +108,7 @@ fn rewrite_lut_cell(
         return false;
     };
 
-    let mut expanded_tt = table & truth_mask(inputs.len());
-    let mut k = inputs.len();
-    while k < spec.arity {
-        expanded_tt |= expanded_tt << (1 << k);
-        k += 1;
-    }
+    let expanded_tt = widen_lut_table(u64::from(table), inputs.len(), spec.arity);
     let width = 1usize << spec.arity;
 
     // Detach old inputs.
@@ -763,7 +759,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             if dead.contains(&cid) || is_keep_attr(&nl.cells[cid]) {
                 continue;
             }
-            let Ok(Some((spec_idx, gate))) = parse_lut(nl, &nl.cells[cid], lib) else {
+            let Ok(Some((spec_idx, gate))) = parse_lut4(nl, &nl.cells[cid], lib) else {
                 continue;
             };
             if top_nets.contains(&gate.output)
@@ -817,7 +813,8 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             if dead.contains(&child_id) || is_keep_attr(&nl.cells[child_id]) {
                 continue;
             }
-            let Ok(Some((child_spec, child_gate))) = parse_lut(nl, &nl.cells[child_id], lib) else {
+            let Ok(Some((child_spec, child_gate))) = parse_lut4(nl, &nl.cells[child_id], lib)
+            else {
                 continue;
             };
             let child_out = child_gate.output;
@@ -851,7 +848,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                     all_fit = false;
                     break;
                 }
-                let Ok(Some((par_spec, par_gate))) = parse_lut(nl, &nl.cells[par_id], lib) else {
+                let Ok(Some((par_spec, par_gate))) = parse_lut4(nl, &nl.cells[par_id], lib) else {
                     all_fit = false;
                     break;
                 };
@@ -959,7 +956,8 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             if dead.contains(&child_id) || is_keep_attr(&nl.cells[child_id]) {
                 continue;
             }
-            let Ok(Some((child_spec, child_gate))) = parse_lut(nl, &nl.cells[child_id], lib) else {
+            let Ok(Some((child_spec, child_gate))) = parse_lut4(nl, &nl.cells[child_id], lib)
+            else {
                 continue;
             };
             let child_out = child_gate.output;
@@ -981,7 +979,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             if par_id == child_id || is_keep_attr(&nl.cells[par_id]) {
                 continue;
             }
-            let Ok(Some((par_spec, par_gate))) = parse_lut(nl, &nl.cells[par_id], lib) else {
+            let Ok(Some((par_spec, par_gate))) = parse_lut4(nl, &nl.cells[par_id], lib) else {
                 continue;
             };
             if lib.luts[par_spec].family != lib.luts[child_spec].family {
@@ -1066,7 +1064,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                     {
                         continue;
                     }
-                    let Ok(Some((_, dgate))) = parse_lut(nl, &nl.cells[did], lib) else {
+                    let Ok(Some((_, dgate))) = parse_lut4(nl, &nl.cells[did], lib) else {
                         continue;
                     };
                     if dgate.output == par_out || dgate.output == child_out {
@@ -1190,7 +1188,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             if dead.contains(&par_id) || is_keep_attr(&nl.cells[par_id]) {
                 continue;
             }
-            let Ok(Some((par_spec, par_gate))) = parse_lut(nl, &nl.cells[par_id], lib) else {
+            let Ok(Some((par_spec, par_gate))) = parse_lut4(nl, &nl.cells[par_id], lib) else {
                 continue;
             };
             let par_fam = lib.luts[par_spec].family;
@@ -1203,7 +1201,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                               dead: &FxHashSet<CellId>,
                               net: NetId,
                               allowed_users: &[CellId]|
-             -> Option<(CellId, crate::cone::Gate)> {
+             -> Option<(CellId, crate::cone::Gate4)> {
                 if top_nets.contains(&net) {
                     return None;
                 }
@@ -1215,7 +1213,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 {
                     return None;
                 }
-                let Ok(Some((cspec, cgate))) = parse_lut(nl, &nl.cells[cid], lib) else {
+                let Ok(Some((cspec, cgate))) = parse_lut4(nl, &nl.cells[cid], lib) else {
                     return None;
                 };
                 if lib.luts[cspec].family != par_fam {
@@ -1233,7 +1231,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             };
 
             // Collect direct MFFC children of `par_id`.
-            let mut direct_children: Vec<(CellId, crate::cone::Gate)> = Vec::new();
+            let mut direct_children: Vec<(CellId, crate::cone::Gate4)> = Vec::new();
             for &sig in &par_gate.inputs {
                 if let Signal::Net(nid) = sig
                     && let Some((cid, cgate)) = mffc_child(nl, &dead, nid, &[par_id])
@@ -1244,8 +1242,13 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             }
 
             // Build candidate 3-LUT MFFCs: `(c1_id, c1_gate, c2_id, c2_gate, is_chain)`.
-            let mut candidates: Vec<(CellId, crate::cone::Gate, CellId, crate::cone::Gate, bool)> =
-                Vec::new();
+            let mut candidates: Vec<(
+                CellId,
+                crate::cone::Gate4,
+                CellId,
+                crate::cone::Gate4,
+                bool,
+            )> = Vec::new();
             // Shape A: tree `par(c1, c2)`.
             for a in 0..direct_children.len() {
                 for b in (a + 1)..direct_children.len() {
@@ -1508,7 +1511,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             if dead.contains(&u_id) || is_keep_attr(&nl.cells[u_id]) {
                 continue;
             }
-            let Ok(Some((u_spec, u_gate))) = parse_lut(nl, &nl.cells[u_id], lib) else {
+            let Ok(Some((u_spec, u_gate))) = parse_lut4(nl, &nl.cells[u_id], lib) else {
                 continue;
             };
             let u_out = u_gate.output;
@@ -1519,7 +1522,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             let u_lvl = levels[u_out.0 as usize];
 
             // Collect live TFO users; require 1..=4 users and all must be LUTs.
-            let mut tfo_cells: Vec<(CellId, crate::cone::Gate)> = Vec::new();
+            let mut tfo_cells: Vec<(CellId, crate::cone::Gate4)> = Vec::new();
             let mut tfo_ok = true;
             for usr in &nl.nets[u_out].users {
                 if dead.contains(&usr.cell) {
@@ -1532,7 +1535,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 if tfo_cells.iter().any(|(c, _)| *c == usr.cell) {
                     continue;
                 }
-                if let Ok(Some((_, w_gate))) = parse_lut(nl, &nl.cells[usr.cell], lib) {
+                if let Ok(Some((_, w_gate))) = parse_lut4(nl, &nl.cells[usr.cell], lib) {
                     tfo_cells.push((usr.cell, w_gate));
                 } else {
                     tfo_ok = false;
@@ -1600,6 +1603,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                     if let Some(drv) = nl.nets[cur].driver.as_ref()
                         && let Ok(Some((_, g))) = parse_lut(nl, &nl.cells[drv.cell], lib)
                     {
+                        // Only the connectivity matters here, so follow wider LUTs too.
                         for &inp in &g.inputs {
                             if let Signal::Net(in_n) = inp {
                                 stack.push(in_n);
@@ -1616,11 +1620,11 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             }
 
             // Expand up to 4 TFI LUTs into the window to capture SDCs (keeping `<= 10` leaves).
-            let mut tfi_luts: Vec<(CellId, crate::cone::Gate)> = Vec::new();
+            let mut tfi_luts: Vec<(CellId, crate::cone::Gate4)> = Vec::new();
             let mut expanded_nets: FxHashSet<NetId> = FxHashSet::default();
             expanded_nets.insert(u_out);
             for _ in 0..4 {
-                let mut best_cand: Option<(usize, CellId, crate::cone::Gate, isize)> = None;
+                let mut best_cand: Option<(usize, CellId, crate::cone::Gate4, isize)> = None;
                 for (pos, &sig) in w_leaves.iter().enumerate() {
                     let Signal::Net(nid) = sig else { continue };
                     if expanded_nets.contains(&nid) {
@@ -1635,7 +1639,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                     {
                         continue;
                     }
-                    let Ok(Some((_, t_gate))) = parse_lut(nl, &nl.cells[drv.cell], lib) else {
+                    let Ok(Some((_, t_gate))) = parse_lut4(nl, &nl.cells[drv.cell], lib) else {
                         continue;
                     };
                     let mut added = 0usize;
@@ -1804,7 +1808,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 {
                     continue;
                 }
-                let Ok(Some((c_spec, c_gate))) = parse_lut(nl, &nl.cells[c_id], lib) else {
+                let Ok(Some((c_spec, c_gate))) = parse_lut4(nl, &nl.cells[c_id], lib) else {
                     continue;
                 };
                 if lib.luts[c_spec].family != u_fam {
@@ -1921,6 +1925,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cone::truth_mask16;
     use siloom_ir::TopPort;
 
     #[test]
@@ -1992,7 +1997,7 @@ mod tests {
                 return v;
             }
             for cell in &nl.cells {
-                if let Ok(Some((_, gate))) = parse_lut(nl, cell, lib) {
+                if let Ok(Some((_, gate))) = parse_lut4(nl, cell, lib) {
                     if vals.contains_key(&gate.output) {
                         continue;
                     }
@@ -2211,7 +2216,7 @@ mod tests {
                     _ => "LUT4",
                 };
                 let width = 1usize << arity;
-                let init = (next() as u16) & truth_mask(arity);
+                let init = (next() as u16) & truth_mask16(arity);
                 let out = nl.add_net(format!("n{g}"));
                 let cid = nl.add_cell(format!("g{g}"), kind);
                 nl.cells[cid]

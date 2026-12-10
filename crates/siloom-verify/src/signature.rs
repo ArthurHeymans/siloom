@@ -61,7 +61,7 @@ fn value(values: &[Words], sig: Signal) -> Words {
 
 struct Lut {
     inputs: Vec<Signal>,
-    table: u16,
+    table: u64,
     out: Option<NetId>,
 }
 
@@ -91,6 +91,8 @@ impl<'a> Model<'a> {
                 "LUT2" => 2,
                 "LUT3" => 3,
                 "LUT4" => 4,
+                "LUT5" => 5,
+                "LUT6" => 6,
                 _ => return Err(unsupported(format!("cell kind `{kind}`"))),
             };
             let table = cell
@@ -104,7 +106,7 @@ impl<'a> Model<'a> {
                     .find(|p| nl.interner.resolve(p.port) == name)
                     .map(|p| p.signal)
             };
-            let inputs = ["I0", "I1", "I2", "I3"][..arity]
+            let inputs = ["I0", "I1", "I2", "I3", "I4", "I5"][..arity]
                 .iter()
                 .map(|name| pin(name).unwrap_or(Signal::Const(ConstBit::Zero)))
                 .collect();

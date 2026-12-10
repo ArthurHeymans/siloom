@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 pub struct Gate {
     pub inputs: Vec<Signal>,
     pub output: NetId,
-    pub table: u16,
+    pub table: u64,
 }
 
 /// LUT input port names in truth-table order (`I0` is the LSB address bit).
-pub const INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
+pub const INPUTS: [&str; 6] = ["I0", "I1", "I2", "I3", "I4", "I5"];
 
 /// Parse `cell` as a LUT of `lib`; returns the matching `lib.luts` index and
 /// its gate, `Ok(None)` if `cell` is not a LUT, or an error for a malformed LUT.
@@ -43,6 +43,49 @@ pub fn parse_lut(
         parse_lut_init(init, n).ok_or_else(|| err(&format!("invalid {}", spec.init_param)))?;
     let gate = parse_gate(nl, cell, &INPUTS[..n], spec.output_port, table)?;
     Ok(Some((spec_idx, gate)))
+}
+
+/// A LUT of at most four inputs with its 16-bit truth table, as used by the
+/// passes that are written for four-input LUTs.
+#[derive(Clone)]
+pub(crate) struct Gate4 {
+    pub inputs: Vec<Signal>,
+    pub output: NetId,
+    pub table: u16,
+}
+
+/// Mask of the truth-table rows of an `arity`-input [`Gate4`] (`arity <= 4`).
+pub(crate) fn truth_mask16(arity: usize) -> u16 {
+    if arity >= 4 {
+        u16::MAX
+    } else {
+        (1u16 << (1usize << arity)) - 1
+    }
+}
+
+/// [`parse_lut`] for passes that only handle LUTs of up to four inputs.
+///
+/// A wider LUT is reported as `Ok(None)`, so these passes leave it alone like
+/// any other cell they do not understand.
+pub(crate) fn parse_lut4(
+    nl: &Netlist,
+    cell: &Cell,
+    lib: &TechLibrary,
+) -> Result<Option<(usize, Gate4)>, String> {
+    Ok(parse_lut(nl, cell, lib)?.and_then(|(spec_idx, gate)| {
+        if gate.inputs.len() > 4 {
+            return None;
+        }
+        let table = u16::try_from(gate.table).ok()?;
+        Some((
+            spec_idx,
+            Gate4 {
+                inputs: gate.inputs,
+                output: gate.output,
+                table,
+            },
+        ))
+    }))
 }
 
 /// Like [`parse_lut`], but allows unused/disconnected `I0..I{n-1}` inputs
@@ -114,7 +157,7 @@ pub(crate) fn parse_gate(
     cell: &Cell,
     input_names: &[&str],
     output_name: &str,
-    table: u16,
+    table: u64,
 ) -> Result<Gate, String> {
     let err = |detail: &str| format!("cell `{}`: {detail}", cell.hier_name);
     let mut inputs = vec![None; input_names.len()];

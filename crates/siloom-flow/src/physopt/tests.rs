@@ -436,3 +436,17 @@ fn pin_move_that_breaks_an_sdc_pin_selector_is_a_candidate_rejection() {
         "candidate-specific SDC failure classified as a bug: {err}"
     );
 }
+
+#[test]
+fn swap_table_permutes_six_input_tables() {
+    const I0: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+    const I5: u64 = 0xffff_ffff_0000_0000;
+    assert_eq!(swap_table(I5, 64, 0, 5), I0);
+    assert_eq!(swap_table(I0, 64, 0, 5), I5);
+    let table = 0xdead_beef_cafe_babe_u64;
+    let swapped = swap_table(table, 64, 1, 4);
+    assert_ne!(swapped, table);
+    assert_eq!(swap_table(swapped, 64, 1, 4), table);
+    // Four-input tables only use the low 16 rows.
+    assert_eq!(swap_table(0xaaaa, 16, 0, 3), 0xff00);
+}

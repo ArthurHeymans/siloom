@@ -10,9 +10,10 @@
 use std::collections::BTreeMap;
 
 use rustc_hash::FxHashSet;
+use siloom_ir::param::widen_lut_table;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
-use crate::cone::{INPUTS, parse_lut};
+use crate::cone::{INPUTS, parse_lut4};
 use crate::generic::{DffReset, GenericDff};
 use crate::mapper::is_keep_attr;
 use crate::netlist_query::{cell_port_signal, top_port_nets};
@@ -167,11 +168,7 @@ fn emit_ctrl_lut(
     let spec = lib.select_lut(spec_idx, inputs.len());
     let pin_count = spec.arity;
     let width = 1usize << pin_count;
-    let mut init = 0u16;
-    for i in 0..width {
-        let row = i & ((1 << inputs.len()) - 1);
-        init |= ((table >> row) & 1) << i;
-    }
+    let init = widen_lut_table(u64::from(table), inputs.len(), pin_count);
     let cname = fresh_cell_name(nl, counter, tag);
     let nname = fresh_net_name(nl, counter, tag);
     let out_net = nl.add_net(nname);
@@ -218,11 +215,7 @@ fn rewrite_or_bypass_d_lut(
     let spec = lib.select_lut(spec_idx, rem_inputs.len());
     let pin_count = spec.arity;
     let width = 1usize << pin_count;
-    let mut init = 0u16;
-    for i in 0..width {
-        let row = i & ((1 << rem_inputs.len()) - 1);
-        init |= ((rem_table >> row) & 1) << i;
-    }
+    let init = widen_lut_table(u64::from(rem_table), rem_inputs.len(), pin_count);
     let out_net = port_net(nl, lut_cid, spec.output_port).expect("LUT output net");
     for pin in INPUTS {
         nl.disconnect_port(lut_cid, pin);
@@ -362,7 +355,7 @@ fn factor_nested_ce(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) ->
         if is_keep_attr(&nl.cells[lut_cid]) {
             continue;
         }
-        let Ok(Some((spec_idx, gate))) = parse_lut(nl, &nl.cells[lut_cid], lib) else {
+        let Ok(Some((spec_idx, gate))) = parse_lut4(nl, &nl.cells[lut_cid], lib) else {
             continue;
         };
         let arity = gate.inputs.len();
@@ -560,7 +553,7 @@ fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usiz
         if is_keep_attr(&nl.cells[lut_cid]) {
             continue;
         }
-        let Ok(Some((spec_idx, gate))) = parse_lut(nl, &nl.cells[lut_cid], lib) else {
+        let Ok(Some((spec_idx, gate))) = parse_lut4(nl, &nl.cells[lut_cid], lib) else {
             continue;
         };
         let arity = gate.inputs.len();
@@ -856,7 +849,7 @@ fn check_dff_factoring(
             }
             return Ok(());
         };
-        let Ok(Some((_, gate))) = parse_lut(nl, &nl.cells[drv.cell], lib) else {
+        let Ok(Some((_, gate))) = parse_lut4(nl, &nl.cells[drv.cell], lib) else {
             if seen.insert(name) {
                 support.push(name);
             }
@@ -904,7 +897,7 @@ fn check_dff_factoring(
                         "undriven internal net `{name}` in DFF factoring check"
                     ));
                 };
-                let Ok(Some((_, gate))) = parse_lut(nl, &nl.cells[drv.cell], lib) else {
+                let Ok(Some((_, gate))) = parse_lut4(nl, &nl.cells[drv.cell], lib) else {
                     return Err(format!(
                         "non-LUT internal net `{name}` in DFF factoring check"
                     ));
@@ -1183,7 +1176,7 @@ mod tests {
             return v;
         }
         let drv = nl.nets[net].driver.as_ref().expect("driven net");
-        let (_, gate) = parse_lut(nl, &nl.cells[drv.cell], lib)
+        let (_, gate) = parse_lut4(nl, &nl.cells[drv.cell], lib)
             .unwrap()
             .expect("LUT driver");
         let mut idx = 0usize;

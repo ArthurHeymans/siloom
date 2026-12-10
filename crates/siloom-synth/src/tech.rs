@@ -5,12 +5,12 @@
 //! their own [`TechLibrary`] describing LUT, flip-flop, and combinational
 //! primitive schemas so `siloom-synth` stays completely free of device names.
 
-/// Schema for a K-input LUT primitive (`1 <= arity <= 4`, pins `I0..I{arity-1}`).
+/// Schema for a K-input LUT primitive (`1 <= arity <= 6`, pins `I0..I{arity-1}`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LutSpec {
-    /// Cell kind name (e.g. `"LUT4"`).
+    /// Cell kind name (e.g. `"LUT4"` or `"LUT6"`).
     pub kind: &'static str,
-    /// Number of inputs (`1..=4`).
+    /// Number of inputs (`1..=6`).
     pub arity: usize,
     /// Output port name (e.g. `"F"` or `"O"`).
     pub output_port: &'static str,
@@ -42,7 +42,7 @@ pub struct CombCellSpec {
     pub kind: &'static str,
     pub inputs: &'static [&'static str],
     pub output: &'static str,
-    pub table: u16,
+    pub table: u64,
 }
 
 /// Architecture-supplied carry-chain timing model for pre-PnR structural arrival

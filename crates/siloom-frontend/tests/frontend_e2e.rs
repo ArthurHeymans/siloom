@@ -1788,6 +1788,47 @@ fn per_slice_ce_extracts_dffre_for_mixed_partial_and_full_word_writes() {
     );
 }
 
+#[test]
+fn sv_lowers_to_a_library_whose_only_lut_has_six_inputs() {
+    let lib = TechLibrary {
+        luts: vec![LutSpec {
+            kind: "LUT6",
+            arity: 6,
+            output_port: "F",
+            init_param: "INIT",
+            family: "six",
+        }],
+        ..TechLibrary::generic()
+    };
+    let sv = r#"
+        module top(input wire [3:0] a, input wire [3:0] b, output wire [3:0] y, output wire z);
+            assign y = a ^ b;
+            assign z = &a | ^b;
+        endmodule
+    "#;
+    let opts = FrontendOptions {
+        lib: lib.clone(),
+        ..FrontendOptions::default()
+    };
+    let raw = elaborate_sv_source("top.sv", sv, &opts).expect("elaborate with a LUT6 library");
+    for cell in &raw.cells {
+        assert_eq!(raw.interner.resolve(cell.kind), "LUT6");
+        assert_eq!(cell.params["INIT"].len(), 64);
+        // All six inputs and the output are connected.
+        assert_eq!(cell.ports.len(), 7, "{}", cell.hier_name);
+    }
+    let mut mapped = raw.clone();
+    AigLutMapper::with_library(lib.clone())
+        .run(&mut mapped)
+        .expect("map LUT6 cells");
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(lib)
+            .check_combinational(&raw, &mapped),
+        EquivalenceResult::Verified
+    );
+}
+
 /// A register stage `stage {header}; {body} ... endmodule` with ports `clk`,
 /// `din` and `dout`, and a 16-bit `top` whose body is `top_body`.
 fn sized_stage_design(header: &str, body: &str, top_body: &str) -> String {

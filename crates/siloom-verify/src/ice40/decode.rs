@@ -1071,7 +1071,12 @@ pub fn decode_asc(
         }
 
         let lut_net = lc_lut_nets[&(x, y, z)];
-        builder.add_lut_to(format!("LUT_X{x}_Y{y}_Z{z}"), &inputs, lc.lut_init, lut_net)?;
+        builder.add_lut_to(
+            format!("LUT_X{x}_Y{y}_Z{z}"),
+            &inputs,
+            u64::from(lc.lut_init),
+            lut_net,
+        )?;
 
         if let Some(&cout_net) = lc_cout_nets.get(&(x, y, z)) {
             if lc.carry_enable {

@@ -1,5 +1,6 @@
 use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
 use crate::{Aig, AigLit, AigNode, SynthError, TechLibrary};
+use siloom_ir::param::widen_lut_table;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, ProvenanceTable, Signal, SpanId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1355,11 +1356,8 @@ impl<'a> Emitter<'a> {
                 let spec = self.lib.select_lut(spec_idx, 2);
                 let pin_count = spec.arity;
                 let id = self.add_cell(source, spec.kind);
-                let width = 1 << pin_count;
-                let mut init = 0u32;
-                for i in 0..width {
-                    init |= ((comb_tt >> (i & 3)) & 1) << i;
-                }
+                let width = 1usize << pin_count;
+                let init = widen_lut_table(u64::from(comb_tt), 2, pin_count);
                 self.nl.cells[id]
                     .params
                     .insert(spec.init_param.into(), format!("{init:0width$b}"));
@@ -1413,12 +1411,8 @@ impl<'a> Emitter<'a> {
             ));
         }
         let id = self.add_cell(source, spec.kind);
-        let width = 1 << pin_count;
-        let mut init = 0u32;
-        for i in 0..width {
-            let row = i & ((1 << leaves.len()) - 1);
-            init |= ((table >> row) & 1) << i;
-        }
+        let width = 1usize << pin_count;
+        let init = widen_lut_table(u64::from(table), leaves.len(), pin_count);
         self.nl.cells[id]
             .params
             .insert(spec.init_param.into(), format!("{init:0width$b}"));

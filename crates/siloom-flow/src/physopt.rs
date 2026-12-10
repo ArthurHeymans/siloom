@@ -358,15 +358,16 @@ impl PhysicalPinSwapper {
                 let n = gate.inputs.len();
                 let spec = &self.library.luts[spec_idx];
                 let kind = packed.netlist.interner.resolve(cell.kind);
-                let mut delays = [0; 4];
+                let mut delays = [0; INPUTS.len()];
                 for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
                     *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
                 }
                 if !delays[..n].iter().all(|&d| d == delays[0]) {
-                    let wires = INPUTS
-                        .map(|pin| db.bel_pin_wire(bel, packed.physical_pin_by_name(cid, pin)));
-                    let mut arrivals = [None; 4];
-                    let mut net_ids = [None; 4];
+                    let wires = per_pin(n, |pin| {
+                        db.bel_pin_wire(bel, packed.physical_pin_by_name(cid, pin))
+                    });
+                    let mut arrivals = [None; INPUTS.len()];
+                    let mut net_ids = [None; INPUTS.len()];
                     for (slot, pin) in INPUTS[..n].iter().enumerate() {
                         if let Some(ip) = InputPin::find(&packed.netlist, cid, pin)
                             && !packed.netlist.nets[ip.net].is_clock
@@ -383,7 +384,7 @@ impl PhysicalPinSwapper {
                             net_ids[slot] = Some(ip.net);
                         }
                     }
-                    let has_port = INPUTS.map(|pin| {
+                    let has_port = per_pin(n, |pin| {
                         packed.netlist.cells[cid].ports.iter().any(|p| {
                             p.dir == PortDir::Input
                                 && packed.netlist.interner.resolve(p.port) == pin
@@ -567,7 +568,7 @@ impl PhysicalPinSwapper {
                     };
                 let spec = &self.library.luts[spec_idx];
                 let kind = packed.netlist.interner.resolve(cell.kind);
-                let mut delays = [0; 4];
+                let mut delays = [0; INPUTS.len()];
                 for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
                     *delay = if is_ep {
                         arch.setup_time(kind, pin).0
@@ -578,16 +579,17 @@ impl PhysicalPinSwapper {
                 if delays[..n].iter().all(|&delay| delay == delays[0]) {
                     continue;
                 }
-                let wires =
-                    INPUTS.map(|pin| db.bel_pin_wire(bel, packed.physical_pin_by_name(id, pin)));
-                let arrivals = INPUTS.map(|pin| {
+                let wires = per_pin(n, |pin| {
+                    db.bel_pin_wire(bel, packed.physical_pin_by_name(id, pin))
+                });
+                let arrivals = per_pin(n, |pin| {
                     packed
                         .netlist
                         .pin_key(id, pin)
                         .and_then(|key| report.sink_arrival_max.get(&key))
                         .map(|d| i64::from(d.0))
                 });
-                let net_ids = INPUTS.map(|pin| {
+                let net_ids = per_pin(n, |pin| {
                     InputPin::find(&packed.netlist, id, pin)
                         .map(|p| p.net)
                         .filter(|&net| {
@@ -595,7 +597,7 @@ impl PhysicalPinSwapper {
                             !info.is_clock && info.users.len() <= MAX_SWAP_NET_FANOUT
                         })
                 });
-                let has_port = INPUTS.map(|pin| {
+                let has_port = per_pin(n, |pin| {
                     packed.netlist.cells[idx].ports.iter().any(|p| {
                         p.dir == PortDir::Input && packed.netlist.interner.resolve(p.port) == pin
                     })
@@ -817,12 +819,12 @@ impl PhysicalPinSwapper {
             let width = 1usize << n;
 
             // Snapshot original connected pins before mutating any port names.
-            let mut orig_pins: [Option<InputPin>; 4] = [None; 4];
+            let mut orig_pins: [Option<InputPin>; INPUTS.len()] = [None; INPUTS.len()];
             for i in 0..n {
                 orig_pins[i] = InputPin::find(&packed.netlist, cid, INPUTS[i]);
             }
 
-            let mut old_to_new: [Option<usize>; 4] = [None; 4];
+            let mut old_to_new: [Option<usize>; INPUTS.len()] = [None; INPUTS.len()];
             let mut valid = true;
             for (old_p, new_p) in &cell_moves {
                 let (old_p, new_p) = (old_p.as_str(), *new_p);
@@ -849,9 +851,9 @@ impl PhysicalPinSwapper {
                     old_to_new[i] = Some(i);
                 }
             }
-            let mut used_old = [false; 4];
-            let mut used_new = [false; 4];
-            let mut new_to_old = [0usize; 4];
+            let mut used_old = [false; INPUTS.len()];
+            let mut used_new = [false; INPUTS.len()];
+            let mut new_to_old = [0usize; INPUTS.len()];
             for a in 0..n {
                 if let Some(b) = old_to_new[a] {
                     if used_new[b] {
@@ -877,7 +879,7 @@ impl PhysicalPinSwapper {
                 }
             }
 
-            let mut new_table = 0u16;
+            let mut new_table = 0u64;
             for new_row in 0..width {
                 let mut old_row = 0usize;
                 for (new_b, &old_b) in new_to_old.iter().enumerate().take(n) {
@@ -920,12 +922,25 @@ struct LutSwapCandidate {
     gain_ps: i64,
     init_key: &'static str,
     width: usize,
-    table: u16,
+    table: u64,
     swaps: Vec<(usize, usize)>,
 }
 
-fn sorted_pin_sums(arrivals: [Option<i64>; 4], delays: [i32; 4], n: usize) -> [i64; 4] {
-    let mut sums = [i64::MIN; 4];
+/// `f` of each of the first `n` LUT input pins; the unused slots keep the default.
+fn per_pin<T: Copy + Default>(n: usize, mut f: impl FnMut(&'static str) -> T) -> [T; INPUTS.len()] {
+    let mut out = [T::default(); INPUTS.len()];
+    for (slot, pin) in out.iter_mut().zip(INPUTS).take(n) {
+        *slot = f(pin);
+    }
+    out
+}
+
+fn sorted_pin_sums(
+    arrivals: [Option<i64>; INPUTS.len()],
+    delays: [i32; INPUTS.len()],
+    n: usize,
+) -> [i64; INPUTS.len()] {
+    let mut sums = [i64::MIN; INPUTS.len()];
     for i in 0..n {
         if let Some(arr) = arrivals[i] {
             sums[i] = arr + i64::from(delays[i]);
@@ -937,17 +952,17 @@ fn sorted_pin_sums(arrivals: [Option<i64>; 4], delays: [i32; 4], n: usize) -> [i
 
 fn plan_local_swaps(
     n: usize,
-    mut arrivals: [Option<i64>; 4],
-    delays: [i32; 4],
-    wires: [Option<WireId>; 4],
-    mut net_ids: [Option<NetId>; 4],
-    mut has_port: [bool; 4],
+    mut arrivals: [Option<i64>; INPUTS.len()],
+    delays: [i32; INPUTS.len()],
+    wires: [Option<WireId>; INPUTS.len()],
+    mut net_ids: [Option<NetId>; INPUTS.len()],
+    mut has_port: [bool; INPUTS.len()],
 ) -> (Vec<(usize, usize)>, i64) {
     let initial_sums = sorted_pin_sums(arrivals, delays, n);
     let mut current_sums = initial_sums;
     let mut swaps = Vec::new();
     for _ in 0..n {
-        let mut best: Option<([i64; 4], usize, usize)> = None;
+        let mut best: Option<([i64; INPUTS.len()], usize, usize)> = None;
         for a in 0..n {
             for b in a + 1..n {
                 if delays[a] == delays[b]
@@ -1215,7 +1230,7 @@ fn swap_inputs(nl: &mut Netlist, id: CellId, a: InputPin, b: InputPin) {
     nl.nets[a.net].users[a.user].port = std::mem::replace(&mut b_user.port, port);
 }
 
-fn swap_table(table: u16, width: usize, a: usize, b: usize) -> u16 {
+fn swap_table(table: u64, width: usize, a: usize, b: usize) -> u64 {
     let mut result = 0;
     for row in 0..width {
         let flip = ((row >> a) ^ (row >> b)) & 1;

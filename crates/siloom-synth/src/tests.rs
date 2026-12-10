@@ -111,7 +111,10 @@ fn shannon_decomposes_every_three_input_table_and_selected_four_input_tables() {
     let pis = [aig.add_pi(0), aig.add_pi(1), aig.add_pi(2), aig.add_pi(3)];
     for (inputs, tables) in [
         (&pis[..3], (0..=255).collect::<Vec<_>>()),
-        (&pis[..], vec![0, 1, 0x8000, 0xb319, 0x6996, u16::MAX]),
+        (
+            &pis[..],
+            vec![0, 1, 0x8000, 0xb319, 0x6996, u64::from(u16::MAX)],
+        ),
     ] {
         for table in tables {
             let lit = aig.add_lut(inputs, table);
@@ -446,7 +449,7 @@ fn deterministic_lut_network_fuzz() {
             for i in 0..18 {
                 let k = 1 + (random() % 4);
                 let inputs: Vec<_> = (0..k).map(|_| nets[random() % nets.len()]).collect();
-                let pattern = (random() as u16) & truth_mask(k);
+                let pattern = (random() as u64) & truth_mask(k);
                 let (_, out) = add_lut(
                     &mut nl,
                     &format!("lut_{i}"),
@@ -681,6 +684,240 @@ fn k5_mapper_protects_existing_mux5_data_pins_and_pack_luts_preserves_distinct_l
         ConeEquivOracle::default()
             .with_library(lib)
             .check_combinational(&before, &nl),
+        EquivalenceResult::Verified
+    );
+}
+
+/// The generic library extended with `LUT5` and `LUT6` in the same family.
+fn lut6_library() -> TechLibrary {
+    let mut lib = TechLibrary::generic();
+    for (kind, arity) in [("LUT5", 5), ("LUT6", 6)] {
+        lib.luts.push(LutSpec {
+            kind,
+            arity,
+            output_port: "F",
+            init_param: "INIT",
+            family: "generic_f",
+        });
+    }
+    lib
+}
+
+/// Six-input parity: row `i` is set when `i` has an odd number of ones.
+const PARITY6: u64 = 0x6996_9669_9669_6996;
+
+#[test]
+fn shannon_decomposes_five_and_six_input_tables() {
+    let mut aig = Aig::default();
+    let pis: Vec<AigLit> = (0..7).map(|i| aig.add_pi(i)).collect();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for n in [5, 6] {
+        let mut tables = vec![0, 1, truth_mask(n), PARITY6 & truth_mask(n)];
+        for _ in 0..64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            tables.push(state & truth_mask(n));
+        }
+        for table in tables {
+            let lit = aig.add_lut(&pis[..n], table);
+            assert_eq!(
+                aig.truth_table(lit, &pis[..n]),
+                Some(table),
+                "{n} inputs, table {table:#x}"
+            );
+        }
+    }
+    // Inputs four and five select the upper rows, in that order.
+    assert_eq!(aig.add_lut(&pis[..6], 0xffff_0000_ffff_0000), pis[4]);
+    assert_eq!(aig.add_lut(&pis[..6], 0xffff_ffff_0000_0000), pis[5]);
+    assert_eq!(
+        aig.truth_table(pis[5], &pis[..6]),
+        Some(0xffff_ffff_0000_0000)
+    );
+    // A table of more than six leaves does not fit in 64 bits.
+    let wide = aig.add_lut(&pis[..6], PARITY6);
+    let seven = aig.add_and(wide, pis[6]);
+    assert_eq!(aig.truth_table(seven, &pis), None);
+}
+
+#[test]
+fn six_input_luts_parse_map_and_verify() {
+    let lib = lut6_library();
+    let (mut nl, x) = input_design(6);
+    let init = format!("{:064b}", 0xdead_beef_cafe_babe_u64);
+    let (wide, wide_out) = add_lut(&mut nl, "wide", &x, &init);
+    let (_, parity) = add_lut(&mut nl, "parity", &x, &format!("{PARITY6:064b}"));
+    let (_, y) = add_lut(&mut nl, "y", &[wide_out, parity], "0110");
+    add_top_port(&mut nl, "y", PortDir::Output, &[y]);
+
+    let (_, gate) = parse_lut(&nl, &nl.cells[wide], &lib).unwrap().unwrap();
+    assert_eq!(gate.inputs.len(), 6);
+    assert_eq!(gate.table, 0xdead_beef_cafe_babe);
+
+    let oracle = ConeEquivOracle::default().with_library(lib.clone());
+    let mut mapped = nl.clone();
+    AigLutMapper::with_library(lib).run(&mut mapped).unwrap();
+    assert_eq!(
+        oracle.check_combinational(&nl, &mapped),
+        EquivalenceResult::Verified
+    );
+    // The oracle really compares the wide tables: one flipped row is caught.
+    let mut flipped = nl.clone();
+    let init = format!("{:064b}", 0xdead_beef_cafe_babe_u64 ^ (1 << 40));
+    flipped.cells[wide].params.insert("INIT".into(), init);
+    assert!(matches!(
+        oracle.check_combinational(&nl, &flipped),
+        EquivalenceResult::Counterexample(_)
+    ));
+}
+
+#[test]
+fn four_input_passes_leave_wider_luts_alone() {
+    let lib = TechLibrary {
+        supports_dff_control_factoring: true,
+        ..lut6_library()
+    };
+    let (mut nl, x) = input_design(8);
+    let (wide, wide_out) = add_lut(&mut nl, "wide", &x[..6], &format!("{PARITY6:064b}"));
+    // A chain of small LUTs around it that `pack_luts` can merge.
+    let (_, a) = add_lut(&mut nl, "a", &[wide_out, x[0]], "1000");
+    let (_, b) = add_lut(&mut nl, "b", &[a, x[1]], "0110");
+    let (_, y) = add_lut(&mut nl, "y", &[b, x[2]], "1110");
+    add_top_port(&mut nl, "y", PortDir::Output, &[y]);
+    // A flip-flop fed straight from a wide LUT, and one fed through a small
+    // LUT that takes it as an input.
+    let (wide_d, wide_d_out) = add_lut(&mut nl, "wide_d", &x[..6], &format!("{PARITY6:064b}"));
+    let (_, small_d) = add_lut(&mut nl, "small_d", &[wide_d_out, x[7]], "1000");
+    let mut q = Vec::new();
+    for (name, d) in [("ff_wide", wide_d_out), ("ff_small", small_d)] {
+        let ff = nl.add_cell(name, "DFF");
+        nl.connect(ff, "CLK", PortDir::Input, x[6]).unwrap();
+        nl.connect(ff, "D", PortDir::Input, d).unwrap();
+        let out = nl.add_net(format!("{name}.q"));
+        nl.connect(ff, "Q", PortDir::Output, out).unwrap();
+        q.push(out);
+    }
+    add_top_port(&mut nl, "q", PortDir::Output, &q);
+    nl.nets[x[6]].is_clock = true;
+
+    for cell in [wide, wide_d] {
+        assert!(
+            crate::cone::parse_lut4(&nl, &nl.cells[cell], &lib)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let reference = nl.clone();
+    let before = [nl.cells[wide].clone(), nl.cells[wide_d].clone()];
+    assert!(pack_luts(&mut nl, &lib) > 0, "the small LUTs still merge");
+    factor_dff_controls(&mut nl, &lib);
+    optimize_dffs_with_protected(&mut nl, &lib, &[]);
+    simplify_dff_d_dont_cares(&mut nl, &lib);
+    // The passes may renumber cells, so find the wide LUTs by name.
+    for before in &before {
+        let after = nl
+            .cells
+            .iter()
+            .find(|c| c.hier_name == before.hier_name)
+            .expect("wide LUT survives");
+        assert_eq!(
+            nl.interner.resolve(after.kind),
+            reference.interner.resolve(before.kind)
+        );
+        assert_eq!(after.params, before.params);
+        let signals = |cell: &siloom_ir::Cell| -> Vec<Signal> {
+            cell.ports
+                .iter()
+                .filter(|p| p.dir == PortDir::Input)
+                .map(|p| p.signal)
+                .collect()
+        };
+        assert_eq!(signals(after).len(), 6);
+        assert_eq!(signals(after), signals(before));
+    }
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(lib)
+            .check_combinational(&reference, &nl),
+        EquivalenceResult::Verified
+    );
+}
+
+#[test]
+fn four_input_passes_widen_small_tables_to_the_available_lut() {
+    // A family without a four-input LUT: a merged four-input function lands
+    // in the LUT6 and must fill all 64 rows.
+    let mut lib = lut6_library();
+    lib.luts.retain(|spec| !matches!(spec.arity, 4 | 5));
+    let (mut nl, x) = input_design(4);
+    let (_, m) = add_lut(&mut nl, "m", &[x[0], x[1]], "1000");
+    let (_, y) = add_lut(&mut nl, "y", &[m, x[2], x[3]], "10000000");
+    add_top_port(&mut nl, "y", PortDir::Output, &[y]);
+    let reference = nl.clone();
+    assert_eq!(pack_luts(&mut nl, &lib), 1);
+    let merged = nl
+        .cells
+        .iter()
+        .find(|c| nl.interner.resolve(c.kind) == "LUT6")
+        .expect("merged into the LUT6");
+    assert_eq!(
+        merged.params["INIT"],
+        format!("{:064b}", 0x8000_8000_8000_8000_u64)
+    );
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(lib)
+            .check_combinational(&reference, &nl),
+        EquivalenceResult::Verified
+    );
+}
+
+#[test]
+fn mapper_fills_a_fixed_six_input_lut_with_a_small_cut() {
+    // A family whose only LUT has six pins: a two-input function is repeated
+    // over all 64 rows and the unused pins are tied off.
+    let lib = TechLibrary {
+        luts: vec![LutSpec {
+            kind: "FIXED6",
+            arity: 6,
+            output_port: "O",
+            init_param: "INIT",
+            family: "fixed6",
+        }],
+        ..TechLibrary::generic()
+    };
+    let (mut nl, x) = input_design(2);
+    let cell = nl.add_cell("xor", "FIXED6");
+    nl.cells[cell]
+        .params
+        .insert("INIT".into(), "0110".repeat(16));
+    for (i, sig) in [x[0], x[1]].into_iter().enumerate() {
+        nl.connect(cell, &format!("I{i}"), PortDir::Input, sig)
+            .unwrap();
+    }
+    for i in 2..6 {
+        nl.connect_signal(
+            cell,
+            &format!("I{i}"),
+            PortDir::Input,
+            Signal::Const(ConstBit::Zero),
+        )
+        .unwrap();
+    }
+    let y = nl.add_net("y");
+    nl.connect(cell, "O", PortDir::Output, y).unwrap();
+    add_top_port(&mut nl, "y", PortDir::Output, &[y]);
+    let original = nl.clone();
+    AigLutMapper::with_library(lib.clone())
+        .run(&mut nl)
+        .unwrap();
+    assert_eq!(nl.cells.len(), 1);
+    assert_eq!(nl.cells[CellId(0)].params["INIT"], "0110".repeat(16));
+    assert_eq!(
+        ConeEquivOracle::default()
+            .with_library(lib)
+            .check_combinational(&original, &nl),
         EquivalenceResult::Verified
     );
 }

@@ -10,12 +10,11 @@ use siloom_ir::Netlist;
 use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView, archcheck};
 use siloom_sta::SdcConstraints;
-use siloom_synth::{ConeEquivOracle, EquivalenceResult, TechLibrary};
+use siloom_synth::{ConeEquivOracle, EquivalenceResult, LUT_INPUTS, TechLibrary};
 
 /// Estimate a device-calibrated LUT + local interconnect stage delay (ps) for
 /// `--phys-remap` cut mapping from `arch` cell arcs and `DelayTable`.
 fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &TechLibrary) -> i32 {
-    const LUT_INPUTS: [&str; 4] = ["I0", "I1", "I2", "I3"];
     let Some(spec) = lib.luts.iter().max_by_key(|s| s.arity) else {
         return 800;
     };

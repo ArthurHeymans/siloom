@@ -643,7 +643,10 @@ impl Aig {
                         }
                         let leaf_lits: Vec<AigLit> =
                             cut.iter().map(|&l| AigLit((l as u32) << 1)).collect();
-                        let Some(raw_tt) = self.truth_table(AigLit((i as u32) << 1), &leaf_lits)
+                        // At most four leaves, so the table fits in 16 bits.
+                        let Some(raw_tt) = self
+                            .truth_table(AigLit((i as u32) << 1), &leaf_lits)
+                            .and_then(|tt| u16::try_from(tt).ok())
                         else {
                             continue;
                         };
@@ -692,7 +695,10 @@ impl Aig {
                         // When no gate strashed onto an overlapping cut leaf, `new_lit`
                         // must match `orig_tt` even treating cut leaves as independent.
                         if !hit_cut_leaf {
-                            debug_assert_eq!(self.truth_table(new_lit, &leaf_lits), Some(orig_tt));
+                            debug_assert_eq!(
+                                self.truth_table(new_lit, &leaf_lits),
+                                Some(u64::from(orig_tt))
+                            );
                         }
                         let f = fanout[i];
                         fanout[i] = 0;
