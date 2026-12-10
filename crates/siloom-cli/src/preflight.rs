@@ -5,6 +5,7 @@ use clap::Args;
 use siloom_board::{
     BoardProfile, PreflightOptions, PreflightReport, preflight_gowin_cst, preflight_ice40_pcf,
 };
+use siloom_ir::TopPort;
 use std::fs;
 
 #[derive(Debug, Args)]
@@ -25,17 +26,17 @@ pub(crate) struct PreflightArgs {
 
 /// Pin-constraint file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Constraints {
+pub(crate) enum Constraints<'a> {
     /// Gowin `.cst`.
     Cst,
-    /// Lattice iCE40 `.pcf`.
-    Pcf,
+    /// Lattice iCE40 `.pcf`, bound to the design's top ports when given.
+    Pcf(Option<&'a [TopPort]>),
 }
 
 pub(crate) fn run(args: PreflightArgs) -> CliResult<()> {
     match (&args.cst, &args.pcf) {
         (Some(cst), None) => check_board(&args.board, cst, Constraints::Cst, args.strict),
-        (None, Some(pcf)) => check_board(&args.board, pcf, Constraints::Pcf, args.strict),
+        (None, Some(pcf)) => check_board(&args.board, pcf, Constraints::Pcf(None), args.strict),
         (Some(_), Some(_)) => Err("cannot combine --cst and --pcf".into()),
         (None, None) => Err("missing --cst <path> or --pcf <path>".into()),
     }
@@ -54,7 +55,11 @@ pub(crate) fn check_board(
     let opts = PreflightOptions::default();
     let report = match format {
         Constraints::Cst => preflight_gowin_cst(&profile, &raw, &opts),
-        Constraints::Pcf => preflight_ice40_pcf(&profile, &raw, &opts),
+        Constraints::Pcf(top_ports) => {
+            let top_port_bits =
+                top_ports.map(|tps| tps.iter().flat_map(TopPort::bit_names).collect());
+            preflight_ice40_pcf(&profile, &raw, top_port_bits, &opts)
+        }
     };
     print_report(&profile, &report);
     if !report.is_ok() {

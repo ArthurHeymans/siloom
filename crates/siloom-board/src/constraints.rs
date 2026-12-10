@@ -1,7 +1,9 @@
-//! Lightweight, lossless constraint readers for Gowin `.cst` and iCE40 `.pcf`.
+//! Constraint readers for Gowin `.cst` and iCE40 `.pcf`.
 //!
-//! Unlike fail-fast PnR parsers, these readers preserve duplicate bindings and recover
-//! from malformed statements so that [`crate::preflight`] can report every issue in one pass.
+//! The Gowin `.cst` reader is lossless: unlike the fail-fast PnR parser, it preserves
+//! duplicate bindings and recovers from malformed statements so that [`crate::preflight`]
+//! can report every issue in one pass. iCE40 PnR, the verifier and preflight all read a
+//! `.pcf` with [`parse_ice40_set_io`] and [`bind_ice40_set_io`].
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -60,7 +62,7 @@ pub enum ReaderDiagnosticKind {
     /// Non-fatal constraint anomaly (e.g. `IO_PORT` for unplaced port, conflicting duplicate key).
     Warning,
     /// Recognized constraint directive outside board-electrical preflight scope
-    /// (e.g. `CLOCK_LOC`, `INS_LOC`, `set_frequency`).
+    /// (e.g. `CLOCK_LOC`, `INS_LOC`).
     IgnoredDirective,
 }
 
@@ -193,33 +195,6 @@ pub enum CstDirectiveKind {
     },
     SyntaxError {
         port: Option<String>,
-        message: String,
-    },
-}
-
-/// One parsed iCE40 `.pcf` directive (or syntax error / unrecognized statement).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PcfDirective {
-    pub line: usize,
-    pub kind: PcfDirectiveKind,
-}
-
-/// Payload of a [`PcfDirective`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PcfDirectiveKind {
-    SetIo {
-        port: String,
-        pin: String,
-        attrs: BTreeMap<String, String>,
-    },
-    SetFrequency {
-        net: Option<String>,
-    },
-    Unknown {
-        cmd: String,
-        raw: String,
-    },
-    SyntaxError {
         message: String,
     },
 }
@@ -533,125 +508,6 @@ pub fn parse_gowin_cst(src: &str) -> ParsedConstraints {
     out
 }
 
-/// Parse an iCE40 `.pcf` source into structured [`PcfDirective`]s.
-///
-/// Shared by the lossless board-preflight reader ([`parse_ice40_pcf`]) and
-/// the strict reader [`parse_ice40_set_io`] that PnR and the verifier use.
-pub fn parse_ice40_pcf_directives(src: &str) -> Vec<PcfDirective> {
-    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let mut out = Vec::new();
-
-    for (idx, raw_line) in src.lines().enumerate() {
-        let line_no = idx + 1;
-        let clean = strip_comment_outside_quotes(raw_line.trim_end_matches('\r'), "#").trim();
-        if clean.is_empty() {
-            continue;
-        }
-        let toks = match tokenize_quoted(clean) {
-            Ok(t) => t,
-            Err(err) => {
-                out.push(PcfDirective {
-                    line: line_no,
-                    kind: PcfDirectiveKind::SyntaxError {
-                        message: format!("PCF syntax error ({err}): `{clean}`"),
-                    },
-                });
-                continue;
-            }
-        };
-        if toks.is_empty() {
-            continue;
-        }
-        let kind = match toks[0].as_str() {
-            "set_io" => {
-                let mut positional = Vec::new();
-                let mut attrs = BTreeMap::new();
-                let mut i = 1;
-                let mut flag_err: Option<String> = None;
-                while i < toks.len() {
-                    let t = &toks[i];
-                    if t.starts_with('-') {
-                        match t.as_str() {
-                            "--warn-no-port" | "-nowarn" => {
-                                attrs.insert("WARN_NO_PORT".into(), "TRUE".into());
-                                i += 1;
-                            }
-                            "-pullup" | "-pullup_resistor" => {
-                                let Some(val) = toks.get(i + 1) else {
-                                    flag_err = Some(format!("missing value for PCF flag `{t}`"));
-                                    break;
-                                };
-                                let val_trimmed = val.trim();
-                                if val_trimmed.starts_with('-') || val_trimmed.is_empty() {
-                                    flag_err = Some(format!(
-                                        "missing or invalid value `{val}` for PCF flag `{t}`"
-                                    ));
-                                    break;
-                                }
-                                let val_upper = val_trimmed.to_ascii_uppercase();
-                                if t == "-pullup" && !matches!(val_upper.as_str(), "YES" | "NO") {
-                                    flag_err = Some(format!(
-                                        "invalid value `{val}` for PCF flag `-pullup` (expected `yes` or `no`)"
-                                    ));
-                                    break;
-                                }
-                                if t == "-pullup_resistor"
-                                    && !matches!(
-                                        val_upper.as_str(),
-                                        "3P3K" | "6P8K" | "10K" | "100K"
-                                    )
-                                {
-                                    flag_err = Some(format!(
-                                        "invalid value `{val}` for PCF flag `-pullup_resistor` (expected `3P3K`, `6P8K`, `10K`, or `100K`)"
-                                    ));
-                                    break;
-                                }
-                                let key = t.trim_start_matches('-').to_ascii_uppercase();
-                                attrs.insert(key, val_upper);
-                                i += 2;
-                            }
-                            other => {
-                                flag_err =
-                                    Some(format!("unsupported PCF flag `{other}` in `{clean}`"));
-                                break;
-                            }
-                        }
-                    } else {
-                        positional.push(t.clone());
-                        i += 1;
-                    }
-                }
-                if let Some(message) = flag_err {
-                    PcfDirectiveKind::SyntaxError { message }
-                } else if positional.len() != 2 {
-                    PcfDirectiveKind::SyntaxError {
-                        message: format!("expected `set_io [flags] <signal> <pin>`, got `{clean}`"),
-                    }
-                } else {
-                    PcfDirectiveKind::SetIo {
-                        port: positional[0].clone(),
-                        pin: positional[1].clone(),
-                        attrs,
-                    }
-                }
-            }
-            "set_frequency" => PcfDirectiveKind::SetFrequency {
-                net: toks.get(1).cloned(),
-            },
-            other => PcfDirectiveKind::Unknown {
-                cmd: other.to_owned(),
-                raw: clean.to_owned(),
-            },
-        };
-        out.push(PcfDirective {
-            line: line_no,
-            kind,
-        });
-    }
-
-    out
-}
-
 /// One iCE40 `set_io`, before it is matched against the design.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ice40SetIo {
@@ -665,6 +521,7 @@ pub struct Ice40SetIo {
 /// A `set_io` bound to one top-level port bit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ice40IoBinding {
+    pub line: usize,
     pub port: String,
     pub bit: usize,
     pub pin: String,
@@ -678,35 +535,46 @@ pub struct Ice40PcfError {
     pub message: String,
 }
 
-/// Parse a PnR-strict iCE40 `.pcf`: only `set_io [--warn-no-port | -nowarn]
-/// <port> <pin>` lines. Any other flag, `set_frequency`, an unknown command or
-/// a syntax error is rejected.
+/// Parse an iCE40 `.pcf` as PnR reads it: only `set_io [--warn-no-port |
+/// -nowarn] <port> <pin>` lines and `#` comments. Any other flag or command,
+/// such as `-pullup` or `set_frequency`, is an error.
 pub fn parse_ice40_set_io(src: &str) -> Result<Vec<Ice40SetIo>, Ice40PcfError> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut out = Vec::new();
-    for dir in parse_ice40_pcf_directives(src) {
-        let line = dir.line;
-        let message = match dir.kind {
-            PcfDirectiveKind::SetIo { port, pin, attrs } => {
-                match attrs.keys().find(|k| *k != "WARN_NO_PORT") {
-                    Some(key) => format!("unsupported PCF flag `{key}`"),
-                    None => {
-                        out.push(Ice40SetIo {
-                            line,
-                            warn_no_port: attrs.contains_key("WARN_NO_PORT"),
-                            port,
-                            pin,
-                        });
-                        continue;
-                    }
-                }
-            }
-            PcfDirectiveKind::SetFrequency { .. } => {
-                "unsupported PCF command `set_frequency`".into()
-            }
-            PcfDirectiveKind::Unknown { cmd, .. } => format!("unsupported PCF command `{cmd}`"),
-            PcfDirectiveKind::SyntaxError { message } => message,
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line = idx + 1;
+        let err = |message: String| Ice40PcfError { line, message };
+        let clean = strip_comment_outside_quotes(raw_line.trim_end_matches('\r'), "#").trim();
+        let toks = tokenize_quoted(clean)
+            .map_err(|e| err(format!("PCF syntax error ({e}): `{clean}`")))?;
+        let Some((cmd, args)) = toks.split_first() else {
+            continue;
         };
-        return Err(Ice40PcfError { line, message });
+        if cmd != "set_io" {
+            return Err(err(format!("unsupported PCF command `{cmd}`")));
+        }
+        let mut warn_no_port = false;
+        let mut positional = Vec::new();
+        for arg in args {
+            match arg.as_str() {
+                "--warn-no-port" | "-nowarn" => warn_no_port = true,
+                flag if flag.starts_with('-') => {
+                    return Err(err(format!("unsupported PCF flag `{flag}`")));
+                }
+                _ => positional.push(arg),
+            }
+        }
+        let [port, pin] = positional[..] else {
+            return Err(err(format!(
+                "expected `set_io [flags] <signal> <pin>`, got `{clean}`"
+            )));
+        };
+        out.push(Ice40SetIo {
+            line,
+            port: port.clone(),
+            pin: pin.clone(),
+            warn_no_port,
+        });
     }
     Ok(out)
 }
@@ -772,6 +640,7 @@ pub fn bind_ice40_set_io<'a>(
         out.insert(
             name.clone(),
             Ice40IoBinding {
+                line: io.line,
                 port: port.to_owned(),
                 bit,
                 pin: io.pin.clone(),
@@ -779,56 +648,4 @@ pub fn bind_ice40_set_io<'a>(
         );
     }
     Ok(out)
-}
-
-/// Parse an iCE40 `.pcf` constraint file into [`ParsedConstraints`].
-///
-/// Supports `set_io` with `--warn-no-port`, `-nowarn`, `-pullup <yes|no>`, and
-/// `-pullup_resistor <val>`, and recognizes `set_frequency` as an unchecked directive.
-pub fn parse_ice40_pcf(src: &str) -> ParsedConstraints {
-    let mut out = ParsedConstraints::default();
-
-    for dir in parse_ice40_pcf_directives(src) {
-        let line_no = dir.line;
-        match dir.kind {
-            PcfDirectiveKind::SetIo { port, pin, attrs } => {
-                out.requests.push(PinRequest {
-                    port,
-                    pins: vec![pin],
-                    io_standard: None,
-                    direction: None,
-                    line: Some(line_no),
-                    attrs,
-                });
-            }
-            PcfDirectiveKind::SetFrequency { net } => {
-                out.diagnostics.push(ReaderDiagnostic {
-                    kind: ReaderDiagnosticKind::IgnoredDirective,
-                    line: line_no,
-                    port: net,
-                    message:
-                        "directive `set_frequency` is not validated by board electrical preflight"
-                            .into(),
-                });
-            }
-            PcfDirectiveKind::Unknown { cmd, raw } => {
-                out.diagnostics.push(ReaderDiagnostic {
-                    kind: ReaderDiagnosticKind::SyntaxError,
-                    line: line_no,
-                    port: None,
-                    message: format!("unsupported PCF command `{cmd}` in `{raw}`"),
-                });
-            }
-            PcfDirectiveKind::SyntaxError { message } => {
-                out.diagnostics.push(ReaderDiagnostic {
-                    kind: ReaderDiagnosticKind::SyntaxError,
-                    line: line_no,
-                    port: None,
-                    message,
-                });
-            }
-        }
-    }
-
-    out
 }

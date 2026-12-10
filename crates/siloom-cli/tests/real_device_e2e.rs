@@ -22,7 +22,7 @@ use siloom_cli::targets::{
 };
 use siloom_flow::{Effort, LutOpt, OptFlags, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
-use siloom_ir::Netlist;
+use siloom_ir::{Netlist, TopPort};
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
@@ -368,7 +368,13 @@ fn ice40_real_pnr_verify_and_preflight_agree_on_pcf_port_binding() {
     let board = BoardProfile::mch2022();
     for (what, nl, baseline, pcf, reject) in cases {
         let got = pnr(nl, &pcf).and_then(|implemented| verify(nl, &implemented, &pcf));
-        let preflight = preflight_ice40_pcf(&board, &pcf, &PreflightOptions::default());
+        let top_port_bits = nl.top_ports.iter().flat_map(TopPort::bit_names).collect();
+        let preflight = preflight_ice40_pcf(
+            &board,
+            &pcf,
+            Some(top_port_bits),
+            &PreflightOptions::default(),
+        );
         assert_eq!(
             preflight.is_ok(),
             reject.is_none(),

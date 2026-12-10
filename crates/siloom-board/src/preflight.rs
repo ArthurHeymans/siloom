@@ -1,8 +1,8 @@
 //! Board-aware electrical & PCB preflight checker with explicit unknown-fact reporting.
 
 use crate::constraints::{
-    ParsedConstraints, PinDirection, PinRequest, ReaderDiagnostic, ReaderDiagnosticKind,
-    parse_gowin_cst, parse_ice40_pcf,
+    Ice40PcfError, ParsedConstraints, PinDirection, PinRequest, ReaderDiagnostic,
+    ReaderDiagnosticKind, bind_ice40_set_io, parse_gowin_cst, parse_ice40_set_io,
 };
 use crate::profile::{
     BoardProfile, PackageCoverage, PinClassification, ReservedSeverity, canonical_pin,
@@ -58,6 +58,9 @@ pub enum DiagnosticCode {
     DifferentialBankMismatch,
     EmulatedDiffRailAdvisory,
     UnusedOverride,
+    /// A constraint the design's ports reject: an unknown port, or a port bit
+    /// or pin bound twice.
+    PortBinding,
 }
 
 /// A structured preflight error, warning, or overridden diagnostic.
@@ -93,6 +96,9 @@ pub enum UncheckedReason {
     DifferentialPairingUnverified,
     /// Pin is actively driven by an external onboard device, but port direction was not provided.
     BoardDrivenDirectionUnknown,
+    /// Checked without the design, so whether a `--warn-no-port` line binds a
+    /// port, and so reserves its pin, is unknown.
+    PortUnknown,
 }
 
 /// An explicit record of something the preflight checker could NOT verify.
@@ -169,14 +175,70 @@ pub fn preflight_gowin_cst(
     preflight_parsed(board, &parsed, options)
 }
 
-/// Run board electrical preflight directly on an iCE40 `.pcf` constraint string.
+/// Run board electrical preflight on an iCE40 `.pcf`, read as PnR reads it
+/// ([`parse_ice40_set_io`]).
+///
+/// With the design's `top_port_bits`, as [`bind_ice40_set_io`] takes them, check
+/// the pins the design binds: a `--warn-no-port` line that names no port
+/// reserves no pin, and a line PnR rejects is an error. Without them, a
+/// `--warn-no-port` line may or may not bind, so it is reported unchecked.
 pub fn preflight_ice40_pcf(
     board: &BoardProfile,
     pcf_src: &str,
+    top_port_bits: Option<Vec<(String, &str, usize)>>,
     options: &PreflightOptions,
 ) -> PreflightReport {
-    let parsed = parse_ice40_pcf(pcf_src);
-    preflight_parsed(board, &parsed, options)
+    let request = |line, port: &str, pin: &str| PinRequest {
+        line: Some(line),
+        ..PinRequest::single(port, pin, None, None)
+    };
+    let reject = |code, e: Ice40PcfError| {
+        let mut report = preflight_requests(board, &[], options);
+        report.errors.push(PreflightDiagnostic {
+            code,
+            port: None,
+            pin: None,
+            bank_id: None,
+            line: Some(e.line),
+            message: e.to_string(),
+        });
+        report
+    };
+    let set_io = match parse_ice40_set_io(pcf_src) {
+        Ok(set_io) => set_io,
+        Err(e) => return reject(DiagnosticCode::SyntaxError, e),
+    };
+    let Some(top_port_bits) = top_port_bits else {
+        let (unknown, bound): (Vec<_>, Vec<_>) = set_io.iter().partition(|io| io.warn_no_port);
+        let requests: Vec<_> = bound
+            .iter()
+            .map(|io| request(io.line, &io.port, &io.pin))
+            .collect();
+        let mut report = preflight_requests(board, &requests, options);
+        report.unchecked.extend(unknown.iter().map(|io| UncheckedItem {
+            reason: UncheckedReason::PortUnknown,
+            port: Some(io.port.clone()),
+            pin: Some(io.pin.clone()),
+            bank_id: board.bank_for_pin(&io.pin).map(|b| b.bank_id.clone()),
+            line: Some(io.line),
+            message: format!(
+                "`--warn-no-port` pin `{}` is used only if the design has port `{}`; not checked without the design",
+                io.pin, io.port
+            ),
+        }));
+        return report;
+    };
+    match bind_ice40_set_io(&set_io, top_port_bits) {
+        Ok(bound) => {
+            let mut requests: Vec<_> = bound
+                .iter()
+                .map(|(name, b)| request(b.line, name, &b.pin))
+                .collect();
+            requests.sort_by_key(|r| r.line);
+            preflight_requests(board, &requests, options)
+        }
+        Err(e) => reject(DiagnosticCode::PortBinding, e),
+    }
 }
 
 /// Run board electrical preflight on pre-parsed [`ParsedConstraints`].

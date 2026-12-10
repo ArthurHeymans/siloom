@@ -70,7 +70,7 @@ fn smoke_benchmark_tangnano9k_cst() {
 fn smoke_benchmark_mch2022_pcf() {
     let pcf = include_str!("../../../benchmarks/ice40_smoke/mch2022.pcf");
     let board = BoardProfile::mch2022();
-    let report = preflight_ice40_pcf(&board, pcf, &PreflightOptions::default());
+    let report = preflight_ice40_pcf(&board, pcf, None, &PreflightOptions::default());
 
     assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
     assert!(
@@ -97,6 +97,19 @@ fn smoke_benchmark_mch2022_pcf() {
         .count();
     assert_eq!(missing_std_count, 3);
     assert_eq!(board_driven_count, 1);
+
+    // Without the design, a `--warn-no-port` line may name no port and leave
+    // its pin free, so it neither collides with `a` on pin 6 nor counts as checked.
+    let pcf = format!("{pcf}set_io --warn-no-port unused 6\n");
+    let report = preflight_ice40_pcf(&board, &pcf, None, &PreflightOptions::default());
+    assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
+    assert_eq!(report.checked_requests, 3);
+    assert!(
+        report
+            .unchecked
+            .iter()
+            .any(|u| u.reason == UncheckedReason::PortUnknown && u.line == Some(5))
+    );
 }
 
 #[test]
@@ -467,45 +480,7 @@ fn true_diff_and_unknown_io_standard_are_explicitly_unchecked() {
 }
 
 #[test]
-fn pcf_and_cst_edge_cases_and_malformed_constraints_rejected() {
-    let badge = BoardProfile::mch2022();
-    let pcf = "\u{feff}# MCH2022 extended PCF\r\n\
-        set_frequency clk 12\r\n\
-        set_io -nowarn -pullup yes -pullup_resistor 10K pmod[0] 47 # trailing comment\r\n\
-        set_io --warn-no-port -pullup_resistor 3P3K pmod[1] 48\r\n";
-    let pcf_report = preflight_ice40_pcf(&badge, pcf, &PreflightOptions::default());
-    assert!(
-        pcf_report.is_ok(),
-        "unexpected errors: {:?}",
-        pcf_report.errors
-    );
-    assert_eq!(pcf_report.checked_requests, 2);
-    assert!(
-        pcf_report
-            .unchecked
-            .iter()
-            .any(|u| u.reason == UncheckedReason::IgnoredDirective)
-    );
-
-    // Malformed PCF flag values:
-    // - `-pullup -nowarn` must not consume `-nowarn` as value
-    // - `-pullup_resistor bogus` must fail
-    // - `-pullup_resistor " -nowarn"` (quoted whitespace/flag) must fail
-    let bad_pcf = "\
-        set_io -pullup -nowarn p0 47\n\
-        set_io -pullup yes -pullup_resistor bogus p1 48\n\
-        set_io -pullup yes -pullup_resistor \" -nowarn\" p2 4\n";
-    let bad_pcf_report = preflight_ice40_pcf(&badge, bad_pcf, &PreflightOptions::default());
-    assert!(!bad_pcf_report.is_ok());
-    assert_eq!(
-        bad_pcf_report
-            .errors
-            .iter()
-            .filter(|e| e.code == DiagnosticCode::SyntaxError)
-            .count(),
-        3
-    );
-
+fn cst_edge_cases_and_malformed_constraints_rejected() {
     let tang = BoardProfile::tang_nano_9k();
     let cst = "\u{feff}// Gowin CST edge cases\n\
         CLOCK_LOC \"clk\" BUFG;\n\
