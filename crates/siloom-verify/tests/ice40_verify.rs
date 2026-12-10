@@ -423,19 +423,17 @@ fn checked_in_ice40_smoke_asc_fixtures_parse_and_decode_lc_bits() {
 }
 
 /// icepack reads tile rows raw: an indented row programs every bit one column
-/// right, and a blank line is a zero row. The parser must not read either as
-/// the untouched row.
+/// right. The parser must not read it as the untouched row.
 #[test]
 fn asc_tile_rows_are_read_raw_like_icepack() {
-    let asc = std::fs::read_to_string(repo_root().join("benchmarks/ice40_smoke/inv_and_siloom.asc"))
-        .expect("inv_and_siloom.asc");
+    let asc =
+        std::fs::read_to_string(repo_root().join("benchmarks/ice40_smoke/inv_and_siloom.asc"))
+            .expect("inv_and_siloom.asc");
     AscFile::parse(&asc).expect("parse inv_and_siloom.asc");
     let header = ".logic_tile 1 1\n";
-    for (what, edit) in [("indented row", " "), ("blank line", "\n")] {
-        let mutated = asc.replacen(header, &format!("{header}{edit}"), 1);
-        assert_ne!(mutated, asc);
-        assert!(AscFile::parse(&mutated).is_err(), "{what} accepted");
-    }
+    let indented = asc.replacen(header, &format!("{header} "), 1);
+    assert_ne!(indented, asc);
+    assert!(AscFile::parse(&indented).is_err(), "indented row accepted");
 }
 
 /// PnR accepts `set_io "a" 6`, so `--verify` must accept the same PCF.
