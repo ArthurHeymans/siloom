@@ -164,6 +164,7 @@ pub fn format_lut_init(table: u64, arity: usize) -> String {
 ///
 /// # Panics
 /// If `arity > MAX_LUT_ARITY`.
+#[inline]
 pub fn lut_mask(arity: usize) -> u64 {
     assert!(
         arity <= MAX_LUT_ARITY,
