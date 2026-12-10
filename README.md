@@ -101,7 +101,7 @@ cargo xtask ci                       # Full gate: fmt, clippy (-D warnings), tes
 cargo xtask check-workspace          # Verify manifest inheritance, crate layering, and unsafe_code quarantine
 cargo xtask bench                    # Synthetic stress QoR, archcheck, 1T vs 4T determinism, and incremental-STA oracle
 cargo xtask bench --fast             # Fast synthetic subset (used by CI)
-cargo xtask bench --real             # Real iCE40 UP5K + Gowin GW1N-9C QoR & stage-timing suite (add --compare-nextpnr)
+cargo xtask bench --real             # Real iCE40 UP5K/HX8K + Gowin GW1N-9C QoR & stage-timing suite, incl. PicoRV32 on both (add --compare-nextpnr)
 cargo xtask bench --real --update-baseline   # Record intended QoR changes in benchmarks/qor_baseline.json (without --real: the synthetic suite)
 cargo bench --workspace              # Hot-loop microbenchmarks (router A*, placer, incremental STA, AIG mapper)
 

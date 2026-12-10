@@ -6,6 +6,7 @@
   {"suite":"synthetic","target":"mock","design":"mesh_4x4","cells":24,"nets":20,"hpwl":25,"total_pips":82,"wns_ps":0,"fmax_mhz":238},
   {"suite":"synthetic","target":"mock","design":"mesh_8x8","cells":80,"nets":72,"hpwl":121,"total_pips":425,"wns_ps":0,"fmax_mhz":65},
   {"suite":"real","target":"gowin","design":"inv_and","cells":6,"luts":1,"dffs":0,"nets":8,"hpwl":16,"total_pips":15,"wns_ps":0,"fmax_mhz":223},
+  {"suite":"real","target":"gowin","design":"picorv32_attosoc","cells":2488,"luts":1301,"dffs":470,"nets":2929,"hpwl":9349,"total_pips":16642,"wns_ps":24139,"fmax_mhz":77,"external_synthesis":true},
   {"suite":"real","target":"gowin","design":"tangnano9k_selftest","cells":621,"luts":309,"dffs":215,"nets":1424,"hpwl":1431,"total_pips":3487,"wns_ps":29496,"fmax_mhz":132},
   {"suite":"real","target":"ice40","design":"counter12_sv","cells":28,"luts":14,"dffs":12,"nets":40,"hpwl":98,"total_pips":109,"wns_ps":75442,"fmax_mhz":126},
   {"suite":"real","target":"ice40","design":"inv_and","cells":4,"luts":1,"dffs":0,"nets":3,"hpwl":6,"total_pips":8,"wns_ps":0,"fmax_mhz":151},
