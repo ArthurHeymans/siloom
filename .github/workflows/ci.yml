@@ -48,10 +48,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # `yosys-config` (used to locate `cells_sim.v`) ships in `yosys-dev`.
-      - name: Install IceStorm, Yosys, Icarus Verilog & Apycula
+      - name: Install IceStorm, Yosys, nextpnr-ice40, Icarus Verilog & Apycula
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fpga-icestorm fpga-icestorm-chipdb yosys yosys-dev iverilog python3-pip
+          sudo apt-get install -y --no-install-recommends fpga-icestorm fpga-icestorm-chipdb yosys yosys-dev iverilog nextpnr-ice40 python3-pip
           pip install --break-system-packages apycula
       - name: Fetch nextpnr PicoRV32 attosoc smoketest (pinned)
         env:
@@ -63,8 +63,8 @@ jobs:
           git -C "$RUNNER_TEMP/nextpnr" fetch -q --depth 1 --filter=blob:none origin "$NEXTPNR_REV"
           git -C "$RUNNER_TEMP/nextpnr" checkout -q FETCH_HEAD
           echo "SILOOM_ATTOSOC_DIR=$RUNNER_TEMP/nextpnr/ice40/smoketest/attosoc" >> "$GITHUB_ENV"
-      - name: Run real-device DB integrity & E2E verification
-        run: cargo test --locked --release -p siloom-cli --test real_device_e2e
+      - name: Run the workspace tests against the real device DBs
+        run: cargo test --locked --release --workspace
       - name: Run real-device QoR benchmark suite
         run: cargo run --locked --release --package xtask -- bench --real
 

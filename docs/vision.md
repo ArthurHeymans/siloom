@@ -1,7 +1,7 @@
-# Siloom — Architecture & Execution Plan (v2)
+# Siloom architecture (v2)
 
 > **Project Name:** `siloom` (*silicon + loom*)  
-> **Goal:** A modern, open-source, library-first FPGA synthesis, static timing analysis (STA), and place-and-route (PnR) toolchain written in Rust—engineered for fast iteration, hardware-as-software CI, AI-native workflows, and high-velocity parallel agent development.
+> **Goal:** A modern, open-source, library-first FPGA synthesis, static timing analysis (STA), and place-and-route (PnR) toolchain written in Rust—engineered for fast iteration, hardware-as-software CI, and AI-native workflows.
 
 > **Status note (December 2026).** This is the original design document and
 > roadmap; it describes intent, not the current code. See the
@@ -102,64 +102,3 @@ Each claim has its own explicit oracle (timeouts/unsupported report **`not verif
 * **Packing & Routing:** Independent `archcheck` + 0-congestion check + determinism hash across thread counts.
 * **Incremental STA:** Randomized edit tests asserting `incremental_sta == full_sta` to 0 ps.
 * **Bitstream & Hardware:** Vendor/Apicula pack + physical FPGA board self-test.
-
----
-
-## 5. Dependency-Gated Execution Plan (High-Velocity AI Workflow)
-
-Instead of slow calendar quarters, progress is gated on **falsifiable engineering milestones** so parallel agent tracks can move as fast as the oracles turn green:
-
-### Gate 0: Workspace, Storage-Neutral Traits & Oracle Harness
-* Scaffold Cargo workspace with storage-neutral trait interfaces (`DeviceView`, `Arch`, `TimingEngine`, `Packer`, `Placer`, `Router`, `LogicPass`, `DensitySolver`) and commit `Cargo.lock`.
-* Curate a **two-family Gate-1 smoke & benchmark corpus** covering both **iCE40 (e.g. `iCE40UP5K-SG48`, CCCamp badge)** and **Gowin (e.g. `GW2A-LV18PG256C8/I7` or `GW1N-LV9QN88C6/I5`)**, starting with one verified end-to-end smoke design per family before expanding to 10–15 designs.
-* Build `cargo xtask bench` with canonical FNV-1a/BLAKE3 artifact hashes, real incremental-STA mutation checks (both delay increases and decreases), explicit `"not_verified"` reporting for unavailable external/hardware oracles, and baseline capture against Yosys + `nextpnr-ice40` / `nextpnr-himbaechel`.
-* Run two fast **pre-Gate-1 spikes**:
-  1. `rkyv` chipdb size + validated load time + neighbor-iteration throughput for iCE40 & Gowin (native + `wasm32`).
-  2. Deterministic parallel router prototype on `nextpnr`-placed designs.
-
-### Gate 1: End-to-End Vertical Slice on iCE40 & Gowin Hardware
-* `siloom-physdb` (IceStorm → `rkyv` for iCE40, Himbaechel BBA → `rkyv` for Gowin behind `DeviceView`) + lossless `siloom-ir` (Yosys JSON with ports, constants, and `src` spans).
-* `siloom-pack` (`PackedDesign` with clusters, fixed I/O, pin bindings) + `arch-ice40` (`.asc` → `icepack`) + `arch-gowin` (Apicula config → `gowin_pack`).
-* `siloom-sta` (sink-specific routed-tree delays, explicit SDC subset, fail-closed loop detection, validated against `icetime` / `nextpnr-himbaechel`).
-* `siloom-place` (atomic `PhysState` + CPU analytical placer + legalizer) + `siloom-route` (fixed-point deterministic PathFinder/Dijkstra → parallel fixed-bin router).
-* **Exit Gate:** Valid bitstreams booting on both physical **iCE40 CCCamp badge** and **Gowin** hardware, 100% independent `archcheck`, bit-exact across thread counts, and **geomean Fmax ≥ 95% of `nextpnr`**.
-
-### Gate 2: Core Differentiators (Parallel Fan-Out)
-Once Gate 1's traits and `xtask bench` scoreboard are green, fan out **four parallel tracks**:
-* **Track A — Physical Synthesis & Native Mapper (`siloom-synth`):** Native AIG/MIG optimizer + K-LUT mapper (verified by `CaDiCaL` FEC, benchmarked vs. ABC) + live transactional physical synthesis (pin swap, high-fanout cloning, critical-path LUT remapping, retiming).
-* **Track B — GPU Analytical Placement (`siloom-place`):** Implement `wgpu`/`cubecl` + CUDA backends behind `DensitySolver`/`WirelengthGrad`; benchmark full-iteration wall-clock (including transfers + legalization) against tuned SIMD CPU on large designs (GW5A / XC7 / UltraScale+ IF).
-* **Track C — Multi-Arch & Commercial Scale:** Add `arch-ecp5`/`arch-ice40` + Xilinx 7-Series + Rust FPGA Interchange Format reader/writer with a Vivado timing-correlation calibration harness.
-* **Track D — AI-Native & Product Layer:** `slang` → `siloom-ir` lowering, `siloom-mcp` (structured timing/congestion queries + CoW branching), `siloom-lsp` (source-mapped diagnostics), `PyO3` bindings, `wasmtime` DRC plugins, and `wgpu`+`egui` viewer (native + static WASM PR reports).
-
----
-
-## 6. Multi-Agent Parallelization Architecture
-
-With frozen trait boundaries and `cargo xtask bench` as an objective oracle, Siloom is designed to be built by **parallel autonomous agents** without merge chaos:
-
-### Topology: 1 Coordinator + Isolated Worktree Workers + Shared Oracle
-* **Coordinator (Main Thread):** Owns `plan.md`, trait definitions in `siloom-core`/`siloom-ir`, integration merges, and gate sign-off. Never writes deep algorithm code while workers are active—focuses on unblocking interfaces and resolving cross-crate contract changes.
-* **Parallel Workers (Each in its own Git Worktree):** Every crate has a strict ownership boundary so agents never edit the same files:
-
-```text
-                    ┌──────────────────────────┐
-                    │   Coordinator + xtask    │
-                    │  (Traits, Oracle, Merge) │
-                    └────────────┬─────────────┘
-       ┌─────────────┬───────────┼───────────┬─────────────┐
-       ▼             ▼           ▼           ▼             ▼
-  [Worker 1]    [Worker 2]  [Worker 3]  [Worker 4]    [Worker 5]
-  siloom-physdb siloom-sta  siloom-pack siloom-place  siloom-route
-  (BBA→rkyv +   (SDC + inc  (arch-gowin (CPU→GPU      (parallel A*
-   archcheck)    timing)     + bitgen)   analytical)   + hold fix)
-```
-
-### Rules That Keep Parallel Agents Fast and Clean
-1. **Freeze traits before fanning out:** Workers code against `siloom-ir` and `siloom-physdb` traits + mock/fixture chipdbs. Any trait change goes through a quick coordinator PR first.
-2. **Every worker ships with its own local oracle:**
-   * `siloom-sta` worker runs `incremental_sta == full_sta` fuzz tests + `nextpnr` diff tests.
-   * `siloom-pack` worker runs `archcheck` + `gowin_pack` round-trip tests.
-   * `siloom-place` / `siloom-route` workers run `xtask bench --fast` (checking legality, determinism across `1` vs `8` threads, and Fmax/wirelength deltas).
-   * `siloom-synth` worker runs `CaDiCaL` FEC on every pass + `proptest` random circuits.
-3. **Cross-model review on merge gates:** Use a separate model (e.g., Claude Fable / GPT Astra) strictly as a read-only reviewer on trait/architecture PRs and before promoting a gate—not on every tiny commit.
-4. **Hill-climbing loop for QoR:** Once Gate 1 passes, dedicate autonomous optimization agents to `siloom-place`, `siloom-route`, and `siloom-synth` where each agent proposes a change, runs `cargo xtask bench`, and only keeps commits that strictly improve the Pareto frontier (Fmax, LUTs, runtime) with 100% oracle pass.

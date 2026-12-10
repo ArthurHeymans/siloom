@@ -403,6 +403,7 @@ mod tests {
             name: "a".into(),
             dir: PortDir::Input,
             bits: vec![Signal::Net(n)],
+            range: Default::default(),
         });
         let bad_xdc = InterchangeXdc::parse("set_property PACKAGE_PIN Z99 [get_ports a]").unwrap();
         let bad_packer = InterchangePacker::new(&dev, bad_xdc);
@@ -454,21 +455,25 @@ mod tests {
             name: "clk".into(),
             dir: PortDir::Input,
             bits: vec![Signal::Net(n_clk_pad)],
+            range: Default::default(),
         });
         nl.top_ports.push(siloom_ir::TopPort {
             name: "in0".into(),
             dir: PortDir::Input,
             bits: vec![Signal::Net(n_in0)],
+            range: Default::default(),
         });
         nl.top_ports.push(siloom_ir::TopPort {
             name: "in1".into(),
             dir: PortDir::Input,
             bits: vec![Signal::Net(n_in1)],
+            range: Default::default(),
         });
         nl.top_ports.push(siloom_ir::TopPort {
             name: "out0".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(n_q)],
+            range: Default::default(),
         });
 
         let c_ib_clk = nl.add_cell("ibuf_clk", "IBUF");

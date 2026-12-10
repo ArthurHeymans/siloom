@@ -80,6 +80,7 @@ fn top_port_clock_resolves_even_when_net_has_internal_alias() {
         name: "clk".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(clk_net)],
+        range: Default::default(),
     });
     let f0 = nl.add_cell("f0", "DFF");
     let f1 = nl.add_cell("f1", "DFF");
@@ -272,6 +273,7 @@ fn clock_propagates_through_ibuf_to_dff_endpoints() {
         name: "clk".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_pad)],
+        range: Default::default(),
     });
     let ibuf = nl.add_cell("u_ibuf", "IBUF");
     nl.connect(ibuf, "I", PortDir::Input, n_pad).unwrap();
@@ -335,6 +337,7 @@ fn generated_clock_propagates_through_buffers_to_dff_endpoints() {
         name: "clk_in".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_pad)],
+        range: Default::default(),
     });
 
     let ibuf = nl.add_cell("u_ibuf", "IBUF");
@@ -615,16 +618,19 @@ fn input_and_output_delays_include_iob_delay_for_setup_and_hold() {
         name: "clk".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(clk)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "din".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(din)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "dout".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(dout)],
+        range: Default::default(),
     });
 
     let iob_in = nl.add_cell("u_in", "IOB");
@@ -661,8 +667,8 @@ fn input_and_output_delays_include_iob_delay_for_setup_and_hold() {
     let delay = |entries: &[IoDelayEntry], max: bool| {
         entries
             .iter()
-            .find(|e| if max { e.has_max } else { e.has_min })
-            .map(|e| if max { e.delay.max.0 } else { e.delay.min.0 })
+            .find_map(|e| if max { e.max } else { e.min })
+            .map(|d| d.0)
     };
     assert_eq!(delay(&sdc.input_delay_entries, true), Some(1700));
     assert_eq!(delay(&sdc.input_delay_entries, false), Some(-600));
@@ -704,6 +710,7 @@ fn packed_sb_io_output_includes_output_buffer_delay() {
             matches!(netlist.interner.resolve(cell.kind), "DFF" | "SB_IO")
         })
         .with_io_endpoint(|netlist, cell| netlist.interner.resolve(cell.kind) == "SB_IO")
+        .with_io_pad_port(|cell_kind| (cell_kind == "SB_IO").then_some("PACKAGE_PIN"))
         .with_clock_port(|cell_kind, port| cell_kind == "DFF" && port == "CLK")
         .with_cell_delay(|cell_kind, in_port, out_port| match cell_kind {
             "SB_IO" => DelayPair {
@@ -720,6 +727,7 @@ fn packed_sb_io_output_includes_output_buffer_delay() {
         name: "led".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(out_net)],
+        range: Default::default(),
     });
     let d0 = nl.add_cell("u_d0", "DFF");
     nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
@@ -872,6 +880,7 @@ fn typed_selectors_and_io_directions_fail_closed() {
         name: "dout".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(dout)],
+        range: Default::default(),
     });
     let d0 = nl.add_cell("d0", "DFF");
     nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
@@ -1067,6 +1076,7 @@ fn extreme_io_delay_and_zero_deserialized_ratios_do_not_panic() {
         name: "din".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(din)],
+        range: Default::default(),
     });
     let iob = nl.add_cell("u_in", "IOB");
     nl.connect(iob, "I", PortDir::Input, din).unwrap();
@@ -1121,6 +1131,7 @@ fn bare_output_endpoint_receives_net_criticality() {
         name: "dout".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(out_net)],
+        range: Default::default(),
     });
     let d0 = nl.add_cell("d0", "DFF");
     nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
@@ -1153,6 +1164,7 @@ fn critical_and_hold_paths_attach_hdl_provenance_including_pad_fallback() {
         name: "din".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(din)],
+        range: Default::default(),
     });
 
     let iob = nl.add_cell("u_in", "IOB");
@@ -1210,6 +1222,7 @@ fn single_corner_io_delay_does_not_fabricate_missing_corner() {
         name: "din".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(din)],
+        range: Default::default(),
     });
     let d0 = nl.add_cell("u_d0", "DFF");
     nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
@@ -1320,6 +1333,7 @@ fn hold_only_input_does_not_suppress_fallback_setup_path_or_criticality() {
         name: "din".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(din)],
+        range: Default::default(),
     });
     let d_unclk = nl.add_cell("d_unclk", "DFF");
     let lut = nl.add_cell("lut", "LUT4");
@@ -1368,6 +1382,7 @@ fn ambiguous_bare_exception_selector_between_distinct_port_and_net_fails_closed(
         name: "foo".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(alias_net)],
+        range: Default::default(),
     });
     let d0 = nl.add_cell("d0", "DFF");
     nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
@@ -1398,6 +1413,7 @@ fn aliased_output_delay_corners_merge_without_dropping() {
         name: "led".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(core_led)],
+        range: Default::default(),
     });
     let d0 = nl.add_cell("d0", "DFF");
     nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
@@ -1501,6 +1517,7 @@ fn same_name_get_ports_and_get_nets_io_delay_corners_merge_cleanly() {
         name: "led".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(led)],
+        range: Default::default(),
     });
     let d0 = nl.add_cell("d0", "DFF");
     nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
@@ -1536,6 +1553,7 @@ fn same_name_port_and_net_on_distinct_nets_keep_independent_io_delays() {
         name: "led".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(port_alias_net)],
+        range: Default::default(),
     });
     let d_a = nl.add_cell("d_a", "DFF");
     let d_b = nl.add_cell("d_b", "DFF");
@@ -1587,6 +1605,7 @@ fn i64_max_required_time_propagates_backward_criticality() {
         name: "dout".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(dout)],
+        range: Default::default(),
     });
     let d0 = nl.add_cell("d0", "DFF");
     let lut = nl.add_cell("lut", "LUT4");

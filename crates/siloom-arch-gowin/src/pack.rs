@@ -20,7 +20,7 @@ use crate::arch::{
     is_gowin_iologic, is_gowin_lut, is_gowin_osc,
 };
 use crate::cst::GowinCst;
-use crate::device::GowinDb;
+use crate::device::{GowinDb, GowinFamily};
 use crate::legality::{DffSig, dff_sig};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
@@ -436,7 +436,7 @@ impl GowinPacker<'_> {
     /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` (`--ff-d-from-sel`;
     /// GW5A only).
     fn use_ff_d_from_sel(&self) -> bool {
-        self.cst.ff_d_from_sel && self.device.is_gw5a()
+        self.cst.ff_d_from_sel && self.device.family() == GowinFamily::Gw5a
     }
 
     /// Cells named by `INS_LOC`, using the same hierarchical suffix / slash-to-dot
@@ -471,12 +471,7 @@ impl GowinPacker<'_> {
         for tp in &st.nl.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
                 if let Signal::Net(nid) = *sig {
-                    let pname = if tp.bits.len() == 1 {
-                        tp.name.clone()
-                    } else {
-                        format!("{}[{bit_idx}]", tp.name)
-                    };
-                    port_net_to_info.insert(nid, (pname, tp.dir));
+                    port_net_to_info.insert(nid, (tp.bit_name(bit_idx), tp.dir));
                 }
             }
         }
@@ -765,8 +760,8 @@ impl GowinPacker<'_> {
             let n_sym = st.nl.interner.intern(n_port);
             st.nl.cells[ci].ports.retain(|p| p.port != n_sym);
         }
-        st.nl.nets[pad_net].driver = None;
-        st.nl.nets[pad_net].users.clear();
+        // The P pad port stays on its top-port net (`Arch::is_pad_pin`), so the net
+        // keeps the matching terminal. The router skips nets without a driver or users.
         Ok(())
     }
 
@@ -939,7 +934,7 @@ impl GowinPacker<'_> {
     ) -> Result<(), PackError> {
         // Pack BSRAM (`SP`/`SDP`), `rPLL`, `OSC*`, and DSP cells (may create `$PACKER_VCC`/`$PACKER_GND`).
         for bsram in std::mem::take(&mut cells.bsram) {
-            pack_bsram_cell(&mut st.nl, &mut st.consts, bsram, self.device.family_code())?;
+            pack_bsram_cell(&mut st.nl, &mut st.consts, bsram, self.device)?;
         }
         for pll in std::mem::take(&mut cells.pll) {
             pack_pll_cell(&mut st.nl, &st.consts, pll)?;
