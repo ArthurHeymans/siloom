@@ -523,6 +523,87 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
+/// `siloom ice40 --verify` exits 0 and prints the verifier's OK before the
+/// summary OK, so a failed verdict returns before the summary. `siloom verify
+/// ice40` exits 1 when the PCF does not match the bitstream.
+#[test]
+fn ice40_cli_verify_runs_before_ok_and_fails_with_exit_1() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_cli_verify_{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let asc = tmp_dir.join("inv_and.asc");
+    let siloom = |args: &[&Path]| {
+        Command::new(env!("CARGO_BIN_EXE_siloom"))
+            .args(args)
+            .output()
+            .expect("run siloom")
+    };
+
+    let pass = siloom(&[
+        Path::new("ice40"),
+        Path::new("--chipdb"),
+        &chipdb_path,
+        Path::new("--json"),
+        &smoke_dir.join("inv_and.json"),
+        Path::new("--pcf"),
+        &smoke_dir.join("mch2022.pcf"),
+        Path::new("--asc"),
+        &asc,
+        Path::new("--verify"),
+    ]);
+    let stdout = String::from_utf8_lossy(&pass.stdout);
+    assert_eq!(
+        pass.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    let verified = stdout.find("siloom verify ice40 OK").expect(&stdout);
+    let summary = stdout.find("siloom ice40 OK").expect(&stdout);
+    assert!(
+        verified < summary,
+        "OK printed before verification: {stdout}"
+    );
+
+    // The same bitstream checked against a pinout with `a` and `y` swapped.
+    let pcf = fs::read_to_string(smoke_dir.join("mch2022.pcf")).unwrap();
+    let swapped = pcf
+        .replace("set_io a 6", "set_io a 10")
+        .replace("set_io y 10", "set_io y 6");
+    assert_ne!(swapped, pcf, "mch2022.pcf no longer pins a=6 y=10");
+    let swapped_pcf = tmp_dir.join("swapped.pcf");
+    fs::write(&swapped_pcf, swapped).unwrap();
+    let fail = siloom(&[
+        Path::new("verify"),
+        Path::new("ice40"),
+        Path::new("--chipdb"),
+        &chipdb_path,
+        Path::new("--json"),
+        &smoke_dir.join("inv_and.json"),
+        Path::new("--pcf"),
+        &swapped_pcf,
+        Path::new("--asc"),
+        &asc,
+    ]);
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert_eq!(fail.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("siloom verify ice40 NOT VERIFIED"),
+        "{stderr}"
+    );
+    assert!(
+        fail.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&fail.stdout)
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
 fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
     let view: &dyn DeviceView = device;
     let opts = gowin_frontend_options(Some(view));
