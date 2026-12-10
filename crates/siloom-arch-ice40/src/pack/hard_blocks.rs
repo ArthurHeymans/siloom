@@ -294,27 +294,8 @@ impl PackCtx<'_> {
             }
 
             if is_pad {
-                let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, "PACKAGEPIN") else {
-                    return Err(PackError::Failed(format!(
-                        "{kind} `{}` missing PACKAGEPIN top-port connection",
-                        cell.hier_name
-                    )));
-                };
-                let port_key = self
-                    .top_port_net_to_key
-                    .get(&pad_net)
-                    .ok_or_else(|| {
-                        PackError::Failed(format!(
-                            "{kind} `{}` PACKAGEPIN is not connected to a top-level port",
-                            cell.hier_name
-                        ))
-                    })?
-                    .clone();
-                let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
-                    PackError::Failed(format!(
-                        "missing PCF `set_io` for {kind} PACKAGEPIN `{port_key}`"
-                    ))
-                })?;
+                let (pad_net, port_key, pin_name) =
+                    self.resolve_pad(netlist, cell, kind, "PACKAGEPIN")?;
                 let loc = self.device.pin_loc(pin_name)?;
                 let io_bel = self.device.pin_bel(pin_name)?;
                 let pll_bel = self.device.find_pll_bel_for_pad(loc).ok_or_else(|| {

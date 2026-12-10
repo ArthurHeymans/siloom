@@ -7,17 +7,18 @@ use siloom_pack::PackError;
 use std::collections::BTreeMap;
 
 impl<'a> PackCtx<'a> {
-    /// Pad net, top-level port bit and PCF pin behind the `PACKAGE_PIN` of an
-    /// `SB_IO` or `SB_GB_IO` cell.
-    fn resolve_pad(
+    /// Pad net, top-level port bit and PCF pin behind the `pin_port` pad pin
+    /// (`PACKAGE_PIN`, `PACKAGEPIN`) of an `SB_IO`, `SB_GB_IO` or PLL PAD cell.
+    pub(super) fn resolve_pad(
         &self,
         netlist: &Netlist,
         cell: &Cell,
         kind: &str,
+        pin_port: &str,
     ) -> Result<(NetId, String, &'a str), PackError> {
-        let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, "PACKAGE_PIN") else {
+        let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, pin_port) else {
             return Err(PackError::Failed(format!(
-                "{kind} `{}` missing PACKAGE_PIN top-port connection",
+                "{kind} `{}` missing {pin_port} top-port connection",
                 cell.hier_name
             )));
         };
@@ -26,14 +27,16 @@ impl<'a> PackCtx<'a> {
             .get(&pad_net)
             .ok_or_else(|| {
                 PackError::Failed(format!(
-                    "{kind} `{}` PACKAGE_PIN is not connected to a top-level port",
+                    "{kind} `{}` {pin_port} is not connected to a top-level port",
                     cell.hier_name
                 ))
             })?
             .clone();
         let pcf: &'a _ = self.pcf;
         let pin_name = pcf.port_to_pin.get(&port_key).ok_or_else(|| {
-            PackError::Failed(format!("missing PCF `set_io` for {kind} port `{port_key}`"))
+            PackError::Failed(format!(
+                "missing PCF `set_io` for {kind} {pin_port} `{port_key}`"
+            ))
         })?;
         Ok((pad_net, port_key, pin_name))
     }
@@ -262,7 +265,8 @@ impl PackCtx<'_> {
                     self.out.connect(cid, mapped.0, mapped.1, nid)?;
                 }
             } else if kind == "SB_IO" {
-                let (_, port_key, pin_name) = self.resolve_pad(netlist, cell, kind)?;
+                let (_, port_key, pin_name) =
+                    self.resolve_pad(netlist, cell, kind, "PACKAGE_PIN")?;
                 let bel_id = self.device.pin_bel(pin_name)?;
                 if !self.used_pad_bels.insert(bel_id) {
                     return Err(PackError::Failed(format!(
@@ -329,7 +333,8 @@ impl PackCtx<'_> {
                     }
                 }
             } else if kind == "SB_GB_IO" {
-                let (pad_net, port_key, pin_name) = self.resolve_pad(netlist, cell, kind)?;
+                let (pad_net, port_key, pin_name) =
+                    self.resolve_pad(netlist, cell, kind, "PACKAGE_PIN")?;
                 let loc = self.device.pin_loc(pin_name)?;
                 let io_bel = self.device.pin_bel(pin_name)?;
                 let &glb = self.device.gbufpin.get(&loc).ok_or_else(|| {
