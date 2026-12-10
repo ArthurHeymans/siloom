@@ -535,8 +535,9 @@ pub fn parse_gowin_cst(src: &str) -> ParsedConstraints {
 
 /// Parse an iCE40 `.pcf` source into structured [`PcfDirective`]s.
 ///
-/// Shared by both the lossless board-preflight reader ([`parse_ice40_pcf`]) and
-/// the strict PnR constraint parser (`siloom_arch_ice40::Ice40Pcf::parse`).
+/// Shared by the lossless board-preflight reader ([`parse_ice40_pcf`]), the
+/// strict PnR constraint parser (`siloom_arch_ice40::Ice40Pcf::parse`) and the
+/// independent verifier (`siloom_verify::Ice40Pcf::parse`).
 pub fn parse_ice40_pcf_directives(src: &str) -> Vec<PcfDirective> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut out = Vec::new();
