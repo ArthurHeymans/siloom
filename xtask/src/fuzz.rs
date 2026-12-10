@@ -14,7 +14,7 @@
 //! under `SILOOM_REQUIRE_REAL_DB=1`.
 
 use rmpv::Value;
-use siloom_arch_gowin::{GowinDevice, GowinNamesArchive};
+use siloom_arch_gowin::{GowinArch, GowinDevice, GowinNamesArchive};
 use siloom_archive::ChipArchive;
 use siloom_testkit::devices::{
     find_apycula_db, find_attosoc_dir, find_ice40_chipdb, require_real_db, tool_in_path,
@@ -356,7 +356,8 @@ fn gowin_seeds(seeds: &mut Seeds) -> Res<()> {
         lzma_rs::xz_compress(&mut payload.as_slice(), &mut xz)?;
         let dev = GowinDevice::from_apycula_msgpack_xz(&xz, family, &part, None)
             .map_err(|e| format!("{family} excerpt is not a loadable device: {e}"))?;
-        let archive = ChipArchive::from_device_view(&dev, 0).to_bytes()?;
+        let arch = GowinArch::from_device(&dev);
+        let archive = ChipArchive::from_device_view(&dev, &arch, 0).to_bytes()?;
         seeds.add("fuzz_archive", &format!("{family}.slmar"), &archive)?;
         let names = GowinNamesArchive::from_device(&dev, 0)?.to_bytes()?;
         seeds.add("fuzz_gowin_names", &format!("{family}.gwnames"), &names)?;
