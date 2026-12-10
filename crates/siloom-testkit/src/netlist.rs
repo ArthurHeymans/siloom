@@ -118,17 +118,3 @@ pub fn max_lut_depth(nl: &Netlist, is_lut: impl Fn(&str) -> bool) -> usize {
         .max()
         .unwrap_or(0)
 }
-
-/// Net bound to bit `bit` of top-level port `name`.
-pub fn top_port_net(nl: &Netlist, name: &str, bit: usize) -> Option<NetId> {
-    match nl
-        .top_ports
-        .iter()
-        .find(|p| p.name == name)?
-        .bits
-        .get(bit)?
-    {
-        Signal::Net(n) => Some(*n),
-        Signal::Const(_) => None,
-    }
-}
