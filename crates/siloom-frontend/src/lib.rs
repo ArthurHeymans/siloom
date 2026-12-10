@@ -22,6 +22,7 @@ mod escape;
 mod forward_ports;
 mod inout;
 mod lower;
+mod trivia;
 
 pub(crate) use affine::{effective_shift_affine, try_fold_affine_cmp};
 use lower::lower_sv_netlist_with_elab;
