@@ -160,10 +160,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 }
             }
         }
-        for inst in &design.instances {
-            if !bb_set.contains(inst.definition.as_str()) {
-                continue;
-            }
+        for inst in crate::black_box_instances(design, &bb_set) {
             bb_insts.push(inst);
             for &sym_id in &inst.ports {
                 let sym = design.symbol(sym_id);
@@ -604,6 +601,13 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 ValueKind::Undriven(idx) => {
                     if let Some(bb_nets) = bb_output_bits.get(&vid) {
                         bb_nets.clone()
+                    } else if opts.undriven_as_zero
+                        && sv.undriven[*idx].free == svlang::netlist::FreeKind::Undriven
+                    {
+                        // Only what nothing drives: an output a black box
+                        // failed to provide or a formal free variable is
+                        // still an error.
+                        vec![Signal::Const(ConstBit::Zero); v.width as usize]
                     } else {
                         let u = &sv.undriven[*idx];
                         return Err(FrontendError::Unsupported(format!(
