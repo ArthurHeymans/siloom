@@ -1,12 +1,11 @@
-//! Versioned zero-copy `rkyv` (0.8) + `memmap2` chipdb archive implementing [`DeviceView`].
+//! Versioned zero-copy `rkyv` (0.8) chipdb archive implementing [`DeviceView`].
 //!
 //! Stores compact SoA + pre-baked CSR routing graphs with pinned schema version
 //! and upstream database digest. [`LoadedArchive::from_file`] reads and deeply
-//! validates an owned 16-byte-aligned snapshot, while `unsafe` [`LoadedArchive::from_file_mmap`]
-//! memory-maps immutable archives directly; both expose zero-copy [`FastRouterGraph`] slices.
+//! validates an owned 16-byte-aligned snapshot and exposes zero-copy
+//! [`FastRouterGraph`] slices into it.
 #![allow(unsafe_code)]
 
-use memmap2::Mmap;
 use rkyv::rancor::Error as RancorError;
 use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -15,7 +14,6 @@ use siloom_physdb::{
     Arch, BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, FAST_EDGE_CLOCK, FastRouterGraph,
     PipId, TileCoord, WireId,
 };
-use std::ops::Deref;
 use thiserror::Error;
 
 pub const SCHEMA_VERSION: u32 = 4;
@@ -272,29 +270,12 @@ impl ChipArchive {
     }
 }
 
-enum ArchiveBacking {
-    Mmap(Mmap),
-    Owned(AlignedVec<16>),
-}
-
-impl Deref for ArchiveBacking {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Mmap(m) => m,
-            Self::Owned(v) => v,
-        }
-    }
-}
-
-/// Zero-copy `rkyv` archive view backed by either an owned 16-byte-aligned buffer
-/// or a read-only memory-mapped cache file.
+/// Zero-copy `rkyv` archive view backed by an owned 16-byte-aligned buffer.
 ///
-/// Centralizes all `memmap2` and `rkyv::access_unchecked` `unsafe` operations in
+/// Centralizes all `rkyv::access_unchecked` `unsafe` operations in
 /// `siloom-archive` so architecture crates stay 100% safe Rust.
 pub struct MappedRkyv<A> {
-    backing: ArchiveBacking,
+    backing: AlignedVec<16>,
     _marker: std::marker::PhantomData<fn() -> A>,
 }
 
@@ -310,7 +291,7 @@ where
         let _ = rkyv::access::<A, RancorError>(&bytes)
             .map_err(|e| ArchiveError::Validate(e.to_string()))?;
         Ok(Self {
-            backing: ArchiveBacking::Owned(bytes),
+            backing: bytes,
             _marker: std::marker::PhantomData,
         })
     }
@@ -325,29 +306,6 @@ where
         Self::from_bytes(&raw)
     }
 
-    /// Memory-map and `bytecheck`-validate an immutable archive file with zero copies.
-    ///
-    /// # Safety
-    /// The backing file must not be modified or truncated by any process during
-    /// construction or while the returned [`MappedRkyv`] is alive.
-    pub unsafe fn from_file_mmap(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
-        let file = std::fs::File::open(path.as_ref())
-            .map_err(|e| ArchiveError::Corrupt(format!("cannot open archive: {e}")))?;
-        // SAFETY: Caller guarantees the backing file is immutable while mapped.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|e| ArchiveError::Corrupt(format!("cannot mmap archive: {e}")))?;
-        let bytes = mmap.as_ref();
-        if !(bytes.as_ptr() as usize).is_multiple_of(core::mem::align_of::<A>()) {
-            return Self::from_bytes(bytes);
-        }
-        let _ = rkyv::access::<A, RancorError>(bytes)
-            .map_err(|e| ArchiveError::Validate(e.to_string()))?;
-        Ok(Self {
-            backing: ArchiveBacking::Mmap(mmap),
-            _marker: std::marker::PhantomData,
-        })
-    }
-
     /// Borrow the archived root struct with zero copies.
     #[inline]
     pub fn root(&self) -> &A {
@@ -359,7 +317,7 @@ where
 
 /// Validated zero-copy `rkyv` archive implementing [`DeviceView`].
 pub struct LoadedArchive {
-    backing: ArchiveBacking,
+    backing: AlignedVec<16>,
     meta: DeviceMeta,
     #[cfg(not(target_endian = "little"))]
     downhill_pips: Vec<PipId>,
@@ -407,28 +365,14 @@ impl LoadedArchive {
         Self::from_bytes(&bytes)
     }
 
-    /// Memory-map and deeply validate an immutable [`ChipArchive`] directly from disk.
-    ///
-    /// # Safety
-    /// The backing file must not be modified or truncated by any process during
-    /// construction or while the returned [`LoadedArchive`] is alive.
-    pub unsafe fn from_file_mmap(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| ArchiveError::Corrupt(format!("cannot open archive: {e}")))?;
-        // SAFETY: Caller guarantees the backing file is immutable while mapped.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|e| ArchiveError::Corrupt(format!("cannot mmap archive: {e}")))?;
-        Self::from_backing(ArchiveBacking::Mmap(mmap), true)
-    }
-
     /// Deep-validate and load a serialized [`ChipArchive`] byte buffer.
     pub fn from_bytes(raw: &[u8]) -> Result<Self, ArchiveError> {
         let mut bytes = AlignedVec::<16>::with_capacity(raw.len());
         bytes.extend_from_slice(raw);
-        Self::from_backing(ArchiveBacking::Owned(bytes), true)
+        Self::from_backing(bytes, true)
     }
 
-    fn from_backing(backing: ArchiveBacking, deep_validate: bool) -> Result<Self, ArchiveError> {
+    fn from_backing(backing: AlignedVec<16>, deep_validate: bool) -> Result<Self, ArchiveError> {
         let arch = rkyv::access::<ArchivedChipArchive, RancorError>(&backing)
             .map_err(|e| ArchiveError::Validate(e.to_string()))?;
 
