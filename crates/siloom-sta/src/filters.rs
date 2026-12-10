@@ -73,7 +73,7 @@ pub(crate) struct CaptureEndpoint {
     /// `Some((max_offset, min_offset))` for constrained outputs, where a `None`
     /// offset skips that corner's check; `None` for registers or unconstrained I/O.
     pub(crate) output_delay: Option<(Option<i64>, Option<i64>)>,
-    /// Output buffer cell delay (`D_OUT_0 -> PACKAGE_PIN` or `I -> O`) for constrained I/O.
+    /// Output buffer cell delay (to `Arch::io_pad_port` or the pad-side port) for constrained I/O.
     pub(crate) io_cell_delay: DelayPair,
     pub(crate) setup_time_ps: i64,
 }

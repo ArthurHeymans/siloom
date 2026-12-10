@@ -219,6 +219,10 @@ impl Arch for Ice40Arch {
         netlist.interner.resolve(cell.kind) == "SB_IO"
     }
 
+    fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
+        (cell_kind == "SB_IO").then_some("PACKAGE_PIN")
+    }
+
     fn is_comb_output_on_endpoint(&self, cell_kind: &str, out_port: &str) -> bool {
         cell_kind == "ICESTORM_LC" && matches!(out_port, "COUT" | "LO")
     }

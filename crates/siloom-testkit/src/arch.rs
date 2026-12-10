@@ -17,12 +17,14 @@ type GeneratedClocksFn = Box<
 type SetupTimeFn = Box<dyn Fn(&str, &str) -> DelayPs + Send + Sync>;
 type CellDelayFn = Box<dyn Fn(&str, &str, &str) -> DelayPair + Send + Sync>;
 type BelAcceptsFn = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
+type IoPadPortFn = Box<dyn Fn(&str) -> Option<&'static str> + Send + Sync>;
 
 /// Test-only [`Arch`] delegating to [`MockArch`] with selective per-method overrides.
 pub struct TestArch {
     name: String,
     is_timing_endpoint: Option<EndpointFn>,
     is_io_endpoint: Option<EndpointFn>,
+    io_pad_port: Option<IoPadPortFn>,
     is_clock_port: Option<PortPredFn>,
     is_comb_input_on_endpoint: Option<PortPredFn>,
     generated_clocks: Option<GeneratedClocksFn>,
@@ -38,6 +40,7 @@ impl TestArch {
             name: name.into(),
             is_timing_endpoint: None,
             is_io_endpoint: None,
+            io_pad_port: None,
             is_clock_port: None,
             is_comb_input_on_endpoint: None,
             generated_clocks: None,
@@ -60,6 +63,14 @@ impl TestArch {
         f: impl Fn(&Netlist, &Cell) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.is_io_endpoint = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_io_pad_port(
+        mut self,
+        f: impl Fn(&str) -> Option<&'static str> + Send + Sync + 'static,
+    ) -> Self {
+        self.io_pad_port = Some(Box::new(f));
         self
     }
 
@@ -132,6 +143,12 @@ impl Arch for TestArch {
             || MockArch.is_io_endpoint(netlist, cell),
             |f| f(netlist, cell),
         )
+    }
+
+    fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
+        self.io_pad_port
+            .as_ref()
+            .map_or_else(|| MockArch.io_pad_port(cell_kind), |f| f(cell_kind))
     }
 
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
@@ -215,6 +232,9 @@ impl Arch for StrictTimingArch<'_> {
     }
     fn is_io_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
         self.inner.is_io_endpoint(netlist, cell)
+    }
+    fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
+        self.inner.io_pad_port(cell_kind)
     }
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
         self.inner.is_clock_port(cell_kind, port)

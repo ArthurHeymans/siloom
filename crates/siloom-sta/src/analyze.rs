@@ -138,11 +138,14 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
                             );
                         }
                     }
-                    let pkg_cd = arch.cell_delay(kind, pname, "PACKAGE_PIN");
-                    mix_u64(
-                        &mut h,
-                        (u64::from(pkg_cd.min.0 as u32) << 32) | u64::from(pkg_cd.max.0 as u32),
-                    );
+                    if let Some(pad) = arch.io_pad_port(kind) {
+                        mix_bytes(&mut h, pad.as_bytes());
+                        let pkg_cd = arch.cell_delay(kind, pname, pad);
+                        mix_u64(
+                            &mut h,
+                            (u64::from(pkg_cd.min.0 as u32) << 32) | u64::from(pkg_cd.max.0 as u32),
+                        );
+                    }
                 }
             }
         }
@@ -1694,10 +1697,11 @@ fn collect_capture_endpoints(
                     let key = (cell.id, pname.to_owned());
                     let io_od = if is_io {
                         pad_output_delay.clone().or_else(|| {
+                            let pad = arch.io_pad_port(kind)?;
                             output_delay_by_net
                                 .get(&nid)
                                 .copied()
-                                .map(|od| (od, "PACKAGE_PIN".to_owned()))
+                                .map(|od| (od, pad.to_owned()))
                         })
                     } else {
                         None

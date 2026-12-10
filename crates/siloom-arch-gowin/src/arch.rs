@@ -229,6 +229,14 @@ impl Arch for GowinArch {
             "IBUF" | "OBUF" | "IOBUF" | "TBUF"
         )
     }
+    fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
+        match cell_kind {
+            "IBUF" => Some("I"),
+            "OBUF" | "TBUF" => Some("O"),
+            "IOBUF" => Some("IO"),
+            _ => None,
+        }
+    }
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
         matches!(
             port,

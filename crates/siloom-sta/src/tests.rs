@@ -704,6 +704,7 @@ fn packed_sb_io_output_includes_output_buffer_delay() {
             matches!(netlist.interner.resolve(cell.kind), "DFF" | "SB_IO")
         })
         .with_io_endpoint(|netlist, cell| netlist.interner.resolve(cell.kind) == "SB_IO")
+        .with_io_pad_port(|cell_kind| (cell_kind == "SB_IO").then_some("PACKAGE_PIN"))
         .with_clock_port(|cell_kind, port| cell_kind == "DFF" && port == "CLK")
         .with_cell_delay(|cell_kind, in_port, out_port| match cell_kind {
             "SB_IO" => DelayPair {

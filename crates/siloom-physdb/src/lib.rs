@@ -519,6 +519,13 @@ pub trait Arch: Send + Sync {
     fn is_io_endpoint(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {
         false
     }
+    /// Pad-side port of I/O buffer `cell_kind` (e.g. iCE40 `SB_IO`'s
+    /// `PACKAGE_PIN`). STA times a `set_output_delay` on the buffer's fabric-side
+    /// net through the arc to this port. `None` (the default) leaves such a
+    /// constraint on the net itself, without the buffer delay.
+    fn io_pad_port(&self, _cell_kind: &str) -> Option<&'static str> {
+        None
+    }
     /// Whether `port` on `cell_kind` is a clock pin (not a data capture endpoint).
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool;
     /// Optional preferred clock pin name for data/control `pin_name` on a
@@ -678,6 +685,10 @@ impl Arch for MockArch {
 
     fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         netlist.interner.resolve(cell.kind) == "IOB"
+    }
+
+    fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
+        (cell_kind == "IOB").then_some("O")
     }
 
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
