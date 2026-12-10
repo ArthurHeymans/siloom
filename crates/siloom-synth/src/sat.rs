@@ -345,13 +345,11 @@ pub(crate) fn solve(num_vars: usize, clauses: &[&[i32]], budget: &mut u64) -> Sa
 /// Reusable CDCL SAT solver supporting incremental unit-assumption queries
 /// while retaining learned clauses across calls (no clause deletion; intended
 /// for short-lived window queries).
-#[allow(dead_code)]
 pub(crate) struct IncrementalSolver {
     inner: Solver,
     unsat_base: bool,
 }
 
-#[allow(dead_code)]
 impl IncrementalSolver {
     pub(crate) fn new(num_vars: usize, clauses: &[Vec<i32>]) -> Self {
         let mut inner = Solver::new(num_vars);
