@@ -13,7 +13,7 @@ pub(crate) struct NameIndex<'a> {
     pub(crate) raw_net_name_to_id: FxHashMap<&'a str, NetId>,
     /// Union of net names and top-level port names (top ports take precedence).
     pub(crate) net_name_to_id: FxHashMap<Cow<'a, str>, NetId>,
-    /// Exact top-level port name -> `(NetId, PortDir)`.
+    /// Top-level port bit name ([`siloom_ir::TopPort::bit_name`]) -> `(NetId, PortDir)`.
     pub(crate) top_port_to_net: FxHashMap<Cow<'a, str>, (NetId, PortDir)>,
     pub(crate) cell_name_to_id: FxHashMap<&'a str, CellId>,
 }
@@ -36,11 +36,7 @@ impl<'a> NameIndex<'a> {
         for tp in &netlist.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
                 if let Signal::Net(nid) = *sig {
-                    let pname: Cow<'a, str> = if tp.bits.len() == 1 {
-                        Cow::Borrowed(tp.name.as_str())
-                    } else {
-                        Cow::Owned(format!("{}[{bit_idx}]", tp.name))
-                    };
+                    let pname: Cow<'a, str> = Cow::Owned(tp.bit_name(bit_idx));
                     net_name_to_id.insert(pname.clone(), nid);
                     top_port_to_net.insert(pname, (nid, tp.dir));
                 }
