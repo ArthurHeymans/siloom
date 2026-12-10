@@ -176,11 +176,6 @@ pub fn lut_mask(arity: usize) -> u64 {
     }
 }
 
-/// Look up `key` in a parameter map and parse it with [`parse_int`].
-pub fn get_int(params: &BTreeMap<String, String>, key: &str) -> Option<u64> {
-    params.get(key).and_then(|v| parse_int(v))
-}
-
 /// Look up `key` in a parameter map and parse it with [`parse_packed_int`].
 pub fn get_packed_int(params: &BTreeMap<String, String>, key: &str) -> Option<u64> {
     params.get(key).and_then(|v| parse_packed_int(v))

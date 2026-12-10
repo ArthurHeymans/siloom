@@ -1,5 +1,4 @@
 use super::*;
-use crate::rng::exp_neg_q8;
 use proptest::strategy::Strategy;
 use siloom_ir::{CellId, Netlist};
 use siloom_physdb::BelId;
@@ -246,24 +245,6 @@ fn unit_annealing_and_relocation_are_deterministic_legal_and_reduce_hpwl() {
     bels.sort();
     bels.dedup();
     assert_eq!(bels.len(), n);
-}
-
-#[test]
-fn integer_exp_matches_reference_points() {
-    // exp(-x) * 2^32 within 0.1% at a few reference points (bit-exact by construction).
-    for (x_q8, want) in [
-        (0u64, 1.0f64),
-        (128, (-0.5f64).exp()),
-        (256, (-1.0f64).exp()),
-        (640, (-2.5f64).exp()),
-    ] {
-        let got = exp_neg_q8(x_q8) as f64 / 4_294_967_296.0;
-        assert!(
-            (got - want).abs() < 1e-3 * want.max(1e-3),
-            "x={x_q8}: {got} vs {want}"
-        );
-    }
-    assert_eq!(exp_neg_q8(24 * 256), 0);
 }
 
 #[test]

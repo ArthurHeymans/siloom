@@ -55,7 +55,8 @@ pub trait BitstreamEmitter: Send + Sync {
     fn emit_config(&self, db: &dyn DeviceView, design: &LegalDesign) -> Result<String, EmitError>;
 }
 
-/// Mock packer that validates every cell kind exists in the mock `DeviceView`.
+/// Mock packer that accepts only `LUT4`, `DFF` and `IOB` cells and returns the
+/// netlist unclustered. It does not consult the `DeviceView`.
 #[derive(Debug, Default)]
 pub struct MockPacker;
 

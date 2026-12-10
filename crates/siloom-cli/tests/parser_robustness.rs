@@ -1,4 +1,4 @@
-//! Deterministic fail-closed parser & archive fuzzing suite.
+//! Deterministic fail-closed robustness checks for parsers and archives.
 //!
 //! Feeds mutated, truncated, and adversarial inputs to every external format
 //! parser (`Netlist::from_yosys_json`, `SdcConstraints::parse_subset`,
@@ -29,7 +29,7 @@ impl Rng {
 }
 
 #[test]
-fn fuzz_archive_from_bytes_never_panics_on_corrupted_or_truncated_inputs() {
+fn archive_from_bytes_never_panics_on_corrupted_or_truncated_inputs() {
     let db = ChipDb::mock_grid(2, 2);
     let valid = ChipArchive::from_device_view(&db, &MockArch, 0x1234_5678)
         .to_bytes()
@@ -61,7 +61,7 @@ fn fuzz_archive_from_bytes_never_panics_on_corrupted_or_truncated_inputs() {
 }
 
 #[test]
-fn fuzz_text_parsers_never_panic_on_adversarial_inputs() {
+fn text_parsers_never_panic_on_adversarial_inputs() {
     let corpus: &[&str] = &[
         "",
         " ",

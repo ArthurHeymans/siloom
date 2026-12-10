@@ -5,14 +5,12 @@
 use crate::{FlowError, FlowResult, sta_rejects_candidate};
 use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal};
 use siloom_physdb::{
-    Arch, BelId, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, TileCoord,
-    WireId, archcheck,
+    Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileCoord, WireId, archcheck,
 };
 use siloom_route::{Criticality, FreePinAlts, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingReport};
 use siloom_synth::{
-    AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut,
-    parse_lut_partial,
+    AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut_partial,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -237,13 +235,9 @@ impl PhysicalPinSwapper {
         Self { library }
     }
 
-    /// Fast O(V + E) topological pre-route LUT pin assignment using calibrated
-    /// `(dx, dy)` interconnect delay estimates.
-    ///
-    /// Visits all combinational LUTs in topological order before routing and
-    /// permutes connected `I0..I{k-1}` inputs (updating `INIT`) so latest-arriving
-    /// inputs land on the fastest physical LUT pins (e.g. `I3` on Gowin).
-    pub fn assign_pins_preroute(
+    /// [`Self::assign_pins_preroute_with_delay`] with a freshly built [`DelayTable`].
+    #[cfg(test)]
+    pub(crate) fn assign_pins_preroute(
         &self,
         db: &dyn DeviceView,
         arch: &dyn Arch,
@@ -254,7 +248,12 @@ impl PhysicalPinSwapper {
         self.assign_pins_preroute_with_delay(db, arch, packed, pr, &delay_table)
     }
 
-    /// Like [`Self::assign_pins_preroute`], reusing a prebuilt [`DelayTable`].
+    /// Fast O(V + E) topological pre-route LUT pin assignment using calibrated
+    /// `(dx, dy)` interconnect delay estimates from `delay_table`.
+    ///
+    /// Visits all combinational LUTs in topological order before routing and
+    /// permutes connected `I0..I{k-1}` inputs (updating `INIT`) so latest-arriving
+    /// inputs land on the fastest physical LUT pins (e.g. `I3` on Gowin).
     pub fn assign_pins_preroute_with_delay(
         &self,
         db: &dyn DeviceView,
@@ -469,174 +468,19 @@ impl PhysicalPinSwapper {
         total_swaps
     }
 
-    /// Return the number of accepted swaps. Call after placement and before
-    /// routing; any nonempty PIP list is rejected. STA then models cell arcs
-    /// with zero interconnect delay, so routed timing can differ.
-    ///
-    /// Only connected net inputs on distinct BEL wires are considered. The
-    /// logical-to-physical pin map stays fixed: moving the signals between
-    /// logical input slots also moves them between their assigned BEL pins.
-    /// A swap must lower the worst driver/sink arrival across the design
-    /// without worsening setup WNS. The caller's STA cache describes the
-    /// resulting design on success.
-    pub fn run(
+    /// [`Self::run_routed_aware_with_ctx`] with a fresh single-thread [`RouterCtx`].
+    #[cfg(test)]
+    pub(crate) fn run_routed_aware(
         &self,
         db: &dyn DeviceView,
         arch: &dyn Arch,
         packed: &mut PackedDesign,
-        pr: &PlacedRouted,
+        pr: &mut PlacedRouted,
         sdc: &SdcConstraints,
         sta: &mut StaEngine,
     ) -> FlowResult<usize> {
-        if pr.net_pips.values().any(|pips| !pips.is_empty()) {
-            return Err(
-                SynthError::Failed("pin swapping requires an unrouted design".into()).into(),
-            );
-        }
-        let mut report = sta.full_analyze(db, arch, packed, pr, sdc)?;
-        let tile_bels = TileBelIndex::build(db);
-        let mut cell_to_bel: Vec<Option<BelId>> = vec![None; packed.netlist.cells.len()];
-        let mut bel_to_cell: Vec<Option<CellId>> = vec![None; db.num_bels()];
-        for (&cid, &bid) in &pr.cell_to_bel {
-            if let Some(slot) = cell_to_bel.get_mut(cid.0 as usize) {
-                *slot = Some(bid);
-            }
-            if let Some(slot) = bel_to_cell.get_mut(bid.0 as usize) {
-                *slot = Some(cid);
-            }
-        }
-        let mut accepted = 0;
-        for idx in 0..packed.netlist.cells.len() {
-            let cell = &packed.netlist.cells[idx];
-            let id = cell.id;
-            let Some(&bel) = pr.cell_to_bel.get(&id) else {
-                continue;
-            };
-            let kind = packed.netlist.interner.resolve(cell.kind);
-            if arch.is_timing_endpoint(&packed.netlist, cell) {
-                continue;
-            }
-            // Skip primitives outside this library or single-input LUTs.
-            let Ok(Some((spec_idx, gate))) = parse_lut(&packed.netlist, cell, &self.library) else {
-                continue;
-            };
-            let n = gate.inputs.len();
-            if n < 2 {
-                continue;
-            }
-            let spec = &self.library.luts[spec_idx];
-            let mut delays = [0; INPUTS.len()];
-            for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
-                *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
-            }
-            if delays[..n].iter().all(|&delay| delay == delays[0]) {
-                continue;
-            }
-            let init_key = spec.init_param;
-            let width = 1 << n;
-            let mut table = gate.table;
-            let wires = per_pin(n, |pin| {
-                db.bel_pin_wire(bel, packed.physical_pin_by_name(id, pin))
-            });
-            for a in 0..n {
-                for b in a + 1..n {
-                    if delays[a] == delays[b]
-                        || wires[a].is_none()
-                        || wires[a] == wires[b]
-                        || wires[b].is_none()
-                    {
-                        continue;
-                    }
-                    let arrivals = per_pin(n, |pin| {
-                        packed
-                            .netlist
-                            .pin_key(id, pin)
-                            .and_then(|key| report.sink_arrival_max.get(&key))
-                            .map(|d| i64::from(d.0))
-                    });
-                    let local_max = |arrivals: [Option<i64>; INPUTS.len()]| {
-                        arrivals
-                            .into_iter()
-                            .zip(delays)
-                            .take(n)
-                            .filter_map(|(arr, delay)| arr.map(|arr| arr + i64::from(delay)))
-                            .fold(0, i64::max)
-                    };
-                    if arrivals[a].is_none() || arrivals[b].is_none() {
-                        continue;
-                    }
-                    let mut swapped = arrivals;
-                    swapped.swap(a, b);
-                    if local_max(swapped) >= local_max(arrivals) {
-                        continue;
-                    }
-                    let nl = &packed.netlist;
-                    let (Some(pin_a), Some(pin_b)) = (
-                        InputPin::find(nl, id, INPUTS[a]),
-                        InputPin::find(nl, id, INPUTS[b]),
-                    ) else {
-                        continue;
-                    };
-                    if pin_a.net == pin_b.net {
-                        continue;
-                    }
-                    let new_table = swap_table(table, width, a, b);
-                    let Some(guard) = PinSwapGuard::try_new(
-                        packed,
-                        id,
-                        pin_a,
-                        pin_b,
-                        init_key,
-                        format!("{new_table:0width$b}"),
-                    ) else {
-                        continue;
-                    };
-
-                    let dirty = [pin_a.net, pin_b.net];
-                    let legal = arch
-                        .check_move_legality(
-                            db,
-                            guard.packed(),
-                            &cell_to_bel,
-                            &bel_to_cell,
-                            &tile_bels,
-                            &[id],
-                        )
-                        .is_ok();
-                    let trial = legal
-                        .then(|| sta.incremental_update(db, arch, guard.packed(), pr, sdc, &dirty));
-                    let failure = match trial {
-                        Some(Ok(next))
-                            if worst_arrival(&next) < worst_arrival(&report)
-                                && next.wns_ps >= report.wns_ps =>
-                        {
-                            guard.commit();
-                            accepted += 1;
-                            table = new_table;
-                            report = next;
-                            continue;
-                        }
-                        // A swap that breaks an SDC pin selector is a rejected trial.
-                        Some(Err(err)) if !sta_rejects_candidate(&err) => Some(err),
-                        _ => None,
-                    };
-                    drop(guard);
-                    if let Some(err) = failure {
-                        sta.full_analyze(db, arch, packed, pr, sdc)?;
-                        return Err(err.into());
-                    }
-                    if legal {
-                        report = sta.incremental_update(db, arch, packed, pr, sdc, &dirty)?;
-                    }
-                }
-            }
-        }
-        debug_assert!(
-            packed.netlist.check_consistency().is_ok(),
-            "netlist inconsistent after pin swaps: {:?}",
-            packed.netlist.check_consistency()
-        );
-        Ok(accepted)
+        let mut router_ctx = RouterCtx::new(db, arch, 1);
+        self.run_routed_aware_with_ctx(db, arch, packed, pr, sdc, sta, &mut router_ctx)
     }
 
     /// Post-route, arrival-aware LUT equivalent-pin swapping with selective net
@@ -652,19 +496,6 @@ impl PhysicalPinSwapper {
     /// legality/routing or does not improve global timing, falls back to
     /// trying the most critical LUTs individually. Never regresses timing or
     /// legality: on zero improvement `packed`, `pr`, and `sta` are untouched.
-    pub fn run_routed_aware(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &mut PackedDesign,
-        pr: &mut PlacedRouted,
-        sdc: &SdcConstraints,
-        sta: &mut StaEngine,
-    ) -> FlowResult<usize> {
-        let mut router_ctx = RouterCtx::new(db, arch, 1);
-        self.run_routed_aware_with_ctx(db, arch, packed, pr, sdc, sta, &mut router_ctx)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn run_routed_aware_with_ctx(
         &self,
@@ -1397,66 +1228,6 @@ fn swap_inputs(nl: &mut Netlist, id: CellId, a: InputPin, b: InputPin) {
     let port = a_user.port;
     let b_user = &mut nl.nets[b.net].users[b.user];
     nl.nets[a.net].users[a.user].port = std::mem::replace(&mut b_user.port, port);
-}
-
-/// RAII guard for a speculative LUT pin swap + `INIT` rewrite.
-///
-/// Automatically restores both the cell/net port links and the original `INIT`
-/// string on drop unless [`Self::commit`] is called.
-struct PinSwapGuard<'a> {
-    packed: &'a mut PackedDesign,
-    cell: CellId,
-    pin_a: InputPin,
-    pin_b: InputPin,
-    init_key: &'static str,
-    old_init: Option<String>,
-}
-
-impl<'a> PinSwapGuard<'a> {
-    fn try_new(
-        packed: &'a mut PackedDesign,
-        cell: CellId,
-        pin_a: InputPin,
-        pin_b: InputPin,
-        init_key: &'static str,
-        new_init: String,
-    ) -> Option<Self> {
-        let old_init = packed.netlist.cells[cell]
-            .params
-            .get_mut(init_key)
-            .map(|v| std::mem::replace(v, new_init))?;
-        swap_inputs(&mut packed.netlist, cell, pin_a, pin_b);
-        Some(Self {
-            packed,
-            cell,
-            pin_a,
-            pin_b,
-            init_key,
-            old_init: Some(old_init),
-        })
-    }
-
-    fn packed(&self) -> &PackedDesign {
-        self.packed
-    }
-
-    fn commit(mut self) {
-        self.old_init = None;
-    }
-}
-
-impl Drop for PinSwapGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(old_init) = self.old_init.take() {
-            swap_inputs(&mut self.packed.netlist, self.cell, self.pin_a, self.pin_b);
-            if let Some(slot) = self.packed.netlist.cells[self.cell]
-                .params
-                .get_mut(self.init_key)
-            {
-                *slot = old_init;
-            }
-        }
-    }
 }
 
 fn swap_table(table: u64, width: usize, a: usize, b: usize) -> u64 {

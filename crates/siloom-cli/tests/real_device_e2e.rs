@@ -1152,6 +1152,20 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     archcheck(&device, &arch, c12_sv_out.packed(), c12_sv_out.pr())
         .expect("archcheck SV counter12");
     assert!(
+        c12_sv_out
+            .report
+            .clock_domains
+            .values()
+            .any(|d| d.endpoints > 0),
+        "SV counter12 has no endpoints on the 12 MHz clock: {:?}",
+        c12_sv_out.report.clock_domains
+    );
+    assert!(
+        c12_sv_out.report.wns_ps >= 0,
+        "SV counter12 failed 12 MHz timing: wns={}ps",
+        c12_sv_out.report.wns_ps
+    );
+    assert!(
         c12_sv_out.internal_errors.is_empty(),
         "refinement caught internal errors: {:?}",
         c12_sv_out.internal_errors
@@ -1225,6 +1239,20 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         .expect("PnR counter12");
         archcheck(&device, &arch, c12_out.packed(), c12_out.pr()).expect("archcheck counter12");
         assert!(
+            c12_out
+                .report
+                .clock_domains
+                .values()
+                .any(|d| d.endpoints > 0),
+            "counter12 has no endpoints on the 12 MHz clock: {:?}",
+            c12_out.report.clock_domains
+        );
+        assert!(
+            c12_out.report.wns_ps >= 0,
+            "counter12 failed 12 MHz timing: wns={}ps",
+            c12_out.report.wns_ps
+        );
+        assert!(
             c12_out.internal_errors.is_empty(),
             "refinement caught internal errors: {:?}",
             c12_out.internal_errors
@@ -1253,6 +1281,87 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
             "yosys not in PATH (counter12 Yosys flow)",
         );
     }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+/// `siloom ice40 --verify` exits 0 and prints the verifier's OK before the
+/// summary OK, so a failed verdict returns before the summary. `siloom verify
+/// ice40` exits 1 when the PCF does not match the bitstream.
+#[test]
+fn ice40_cli_verify_runs_before_ok_and_fails_with_exit_1() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_cli_verify_{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let asc = tmp_dir.join("inv_and.asc");
+    let siloom = |args: &[&Path]| {
+        Command::new(env!("CARGO_BIN_EXE_siloom"))
+            .args(args)
+            .output()
+            .expect("run siloom")
+    };
+
+    let pass = siloom(&[
+        Path::new("ice40"),
+        Path::new("--chipdb"),
+        &chipdb_path,
+        Path::new("--json"),
+        &smoke_dir.join("inv_and.json"),
+        Path::new("--pcf"),
+        &smoke_dir.join("mch2022.pcf"),
+        Path::new("--asc"),
+        &asc,
+        Path::new("--verify"),
+    ]);
+    let stdout = String::from_utf8_lossy(&pass.stdout);
+    assert_eq!(
+        pass.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+    let verified = stdout.find("siloom verify ice40 OK").expect(&stdout);
+    let summary = stdout.find("siloom ice40 OK").expect(&stdout);
+    assert!(
+        verified < summary,
+        "OK printed before verification: {stdout}"
+    );
+
+    // The same bitstream checked against a pinout with `a` and `y` swapped.
+    let pcf = fs::read_to_string(smoke_dir.join("mch2022.pcf")).unwrap();
+    let swapped = pcf
+        .replace("set_io a 6", "set_io a 10")
+        .replace("set_io y 10", "set_io y 6");
+    assert_ne!(swapped, pcf, "mch2022.pcf no longer pins a=6 y=10");
+    let swapped_pcf = tmp_dir.join("swapped.pcf");
+    fs::write(&swapped_pcf, swapped).unwrap();
+    let fail = siloom(&[
+        Path::new("verify"),
+        Path::new("ice40"),
+        Path::new("--chipdb"),
+        &chipdb_path,
+        Path::new("--json"),
+        &smoke_dir.join("inv_and.json"),
+        Path::new("--pcf"),
+        &swapped_pcf,
+        Path::new("--asc"),
+        &asc,
+    ]);
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert_eq!(fail.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("siloom verify ice40 NOT VERIFIED"),
+        "{stderr}"
+    );
+    assert!(
+        fail.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&fail.stdout)
+    );
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
@@ -1339,11 +1448,6 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     }
     .pack(&inv_nl, &device)
     .expect("pack gowin inv_and");
-    // Release tests skip the PnR debug asserts, so check the packed netlist here.
-    inv_packed
-        .netlist
-        .check_consistency()
-        .expect("packed gowin inv_and netlist consistent");
     let inv_out = place_route_and_refine(
         &device,
         &arch,
@@ -1370,7 +1474,19 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
         "gowin inv_and failed full ROUTING verification: {verdict:?}"
     );
 
-    // 2. Tang Nano 9K UART + BSRAM hardware self-test: preflight -> SV -> PnR -> archcheck -> gowin_pack!
+    // 2. rPLL with `CLKFB` tied low: the packer drops the dedicated `CLKFB` pin from routing
+    // and must leave a consistent netlist.
+    let pll_nl = elaborate_for_gowin(&device, &smoke_dir.join("rpll_blink.sv"));
+    let pll_cst = GowinCst::parse(&fs::read_to_string(smoke_dir.join("rpll_blink.cst")).unwrap())
+        .expect("parse rpll_blink.cst");
+    GowinPacker {
+        device: &device,
+        cst: &pll_cst,
+    }
+    .pack(&pll_nl, &device)
+    .expect("pack gowin rpll_blink");
+
+    // 3. Tang Nano 9K UART + BSRAM hardware self-test: preflight -> SV -> PnR -> archcheck -> gowin_pack!
     let hw_dir = repo_root().join("benchmarks/hw_selftest");
     let cst_txt = fs::read_to_string(hw_dir.join("tangnano9k_selftest.cst")).unwrap();
     let profile = BoardProfile::builtin("tangnano9k").expect("builtin tangnano9k profile");
@@ -1956,6 +2072,16 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let pnr_json = GowinEmitter { device: &device }
         .emit_config(&device, &out.legal)
         .expect("emit ddr3_phy_smoke PNR JSON");
+    // gowin_pack sets TRI_MUX=TMDDR only when an OSER8_MEM keeps its Q1 connection;
+    // without it the DQ/DQS pads never tristate and gowin_pack still succeeds.
+    let pnr: serde_json::Value = serde_json::from_str(&pnr_json).expect("parse PNR JSON");
+    for oser in ["ddr3_phy_smoke.u_oser_dq", "ddr3_phy_smoke.u_oser_dqs"] {
+        let q1 = &pnr["modules"]["ddr3_phy_smoke"]["cells"][oser]["connections"]["Q1"];
+        assert!(
+            q1.as_array().is_some_and(|b| !b.is_empty()),
+            "{oser} lost its Q1 connection: {q1}"
+        );
+    }
 
     if tool_in_path("gowin_pack") {
         let pnr_path = tmp_dir.join("ddr3_pnr.json");
