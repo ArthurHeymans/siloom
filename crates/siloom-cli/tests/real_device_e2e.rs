@@ -16,13 +16,15 @@ use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
 };
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
-use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst, preflight_ice40_pcf};
+use siloom_board::{
+    BoardProfile, DiagnosticCode, PreflightOptions, preflight_gowin_cst, preflight_ice40_pcf,
+};
 use siloom_cli::targets::{
     gowin_frontend_options, gowin_wire_resolver, ice40_boundary_map, ice40_frontend_options,
 };
 use siloom_flow::{Effort, LutOpt, OptFlags, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
-use siloom_ir::{Netlist, TopPort};
+use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
@@ -368,18 +370,23 @@ fn ice40_real_pnr_verify_and_preflight_agree_on_pcf_port_binding() {
     let board = BoardProfile::mch2022();
     for (what, nl, baseline, pcf, reject) in cases {
         let got = pnr(nl, &pcf).and_then(|implemented| verify(nl, &implemented, &pcf));
-        let top_port_bits = nl.top_ports.iter().flat_map(TopPort::bit_names).collect();
         let preflight = preflight_ice40_pcf(
             &board,
             &pcf,
-            Some(top_port_bits),
+            Some(&nl.top_ports),
             &PreflightOptions::default(),
         );
+        // counter12.pcf puts outputs cnt[0] and cnt[11] on pins 6 and 25,
+        // which the board drives; only binding errors matter here.
+        let binding_errors: Vec<_> = preflight
+            .errors
+            .iter()
+            .filter(|e| e.code != DiagnosticCode::BoardDrivenContention)
+            .collect();
         assert_eq!(
-            preflight.is_ok(),
+            binding_errors.is_empty(),
             reject.is_none(),
-            "{what}: preflight {:?}\n{pcf}",
-            preflight.errors
+            "{what}: preflight {binding_errors:?}\n{pcf}"
         );
         match reject {
             None => assert!(got.is_ok(), "{what}: {got:?}\n{pcf}"),
@@ -433,9 +440,9 @@ fn ice40_real_board_preflight_rejects_output_on_board_driven_pin() {
     let (ok, stderr) = run_with_board(&args, &tmp_dir, &pcf);
     assert!(ok, "checked-in mch2022.pcf:\n{stderr}");
 
-    let swapped = pcf
-        .replacen("set_io a 6", "set_io a 10", 1)
-        .replacen("set_io y 10", "set_io y 6", 1);
+    let swapped =
+        pcf.replacen("set_io a 6", "set_io a 10", 1)
+            .replacen("set_io y 10", "set_io y 6", 1);
     assert_ne!(swapped, pcf);
     let (ok, stderr) = run_with_board(&args, &tmp_dir, &swapped);
     assert!(
@@ -977,14 +984,19 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let hw_dir = repo_root().join("benchmarks/hw_selftest");
     let cst_txt = fs::read_to_string(hw_dir.join("tangnano9k_selftest.cst")).unwrap();
     let profile = BoardProfile::builtin("tangnano9k").expect("builtin tangnano9k profile");
-    let preflight = preflight_gowin_cst(&profile, &cst_txt, &PreflightOptions::default());
+    let mut st_nl = elaborate_for_gowin(&device, &hw_dir.join("tangnano9k_selftest.sv"));
+    let preflight = preflight_gowin_cst(
+        &profile,
+        &cst_txt,
+        Some(&st_nl.top_ports),
+        &PreflightOptions::default(),
+    );
     assert!(
         preflight.is_ok(),
         "tangnano9k_selftest.cst preflight failed: {:?}",
         preflight.errors
     );
 
-    let mut st_nl = elaborate_for_gowin(&device, &hw_dir.join("tangnano9k_selftest.sv"));
     promote_global_clocks(&device, &mut st_nl).expect("promote global clocks");
     let st_cst = GowinCst::parse(&cst_txt).expect("parse tangnano9k_selftest.cst");
     let st_sdc = SdcConstraints::parse_subset(

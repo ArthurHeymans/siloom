@@ -42,7 +42,7 @@ fn builtin_profiles_load_and_match_package_counts() {
 fn smoke_benchmark_tangnano9k_cst() {
     let cst = include_str!("../../../benchmarks/gowin_smoke/tangnano9k.cst");
     let board = BoardProfile::tang_nano_9k();
-    let report = preflight_gowin_cst(&board, cst, &PreflightOptions::default());
+    let report = preflight_gowin_cst(&board, cst, None, &PreflightOptions::default());
 
     assert!(report.is_ok(), "unexpected errors: {:?}", report.errors);
     assert!(
@@ -123,7 +123,7 @@ fn tangnano9k_vcco_mismatch_and_valid_18v_and_hdmi_lvds25e() {
         IO_LOC "gpio" 25;
         IO_PORT "gpio" IO_TYPE=LVCMOS18;
     "#;
-    let bad = preflight_gowin_cst(&board, bad_cst, &PreflightOptions::default());
+    let bad = preflight_gowin_cst(&board, bad_cst, None, &PreflightOptions::default());
     assert!(!bad.is_ok());
     let mismatches: Vec<_> = bad
         .errors
@@ -142,6 +142,7 @@ fn tangnano9k_vcco_mismatch_and_valid_18v_and_hdmi_lvds25e() {
     let good = preflight_gowin_cst(
         &board,
         good_cst,
+        None,
         &PreflightOptions::default().allow_pin("10"),
     );
     assert!(good.is_strictly_ok(), "unexpected report: {good:?}");
@@ -156,6 +157,7 @@ fn tangnano9k_vcco_mismatch_and_valid_18v_and_hdmi_lvds25e() {
     let hdmi = preflight_gowin_cst(
         &board,
         hdmi_cst,
+        None,
         &PreflightOptions::default().allow_shared(),
     );
     assert!(hdmi.is_ok(), "LVDS25E on 3.3V bank must not be an error");
@@ -183,7 +185,7 @@ fn duplicate_pin_including_diff_pair_negative_leg_and_duplicate_port() {
         IO_LOC "dup_port" 25;
         IO_LOC "dup_port" 26;
     "#;
-    let report = preflight_gowin_cst(&board, cst, &PreflightOptions::default());
+    let report = preflight_gowin_cst(&board, cst, None, &PreflightOptions::default());
     assert!(!report.is_ok());
     assert!(
         report
@@ -487,7 +489,7 @@ fn cst_edge_cases_and_malformed_constraints_rejected() {
         IO_PORT \"unplaced\" IO_TYPE=LVCMOS33;\n\
         IO_LOC \"p\" 25;\n\
         IO_PORT \"p\" IO_TYPE=LVCMOS33 IO_TYPE=LVCMOS33;\n";
-    let cst_report = preflight_gowin_cst(&tang, cst, &PreflightOptions::default());
+    let cst_report = preflight_gowin_cst(&tang, cst, None, &PreflightOptions::default());
     assert!(
         cst_report.is_ok(),
         "unexpected errors: {:?}",
@@ -515,7 +517,7 @@ fn cst_edge_cases_and_malformed_constraints_rejected() {
         IO_PORT "conflict_port" IO_TYPE=LVCMOS18;
         IO_PORT "conflict_port" IO_TYPE=LVCMOS33;
     "#;
-    let bad_cst_report = preflight_gowin_cst(&tang, bad_cst, &PreflightOptions::default());
+    let bad_cst_report = preflight_gowin_cst(&tang, bad_cst, None, &PreflightOptions::default());
     assert!(!bad_cst_report.is_ok());
     assert_eq!(
         bad_cst_report

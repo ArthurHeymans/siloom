@@ -17,6 +17,16 @@ pub enum PinDirection {
     Inout,
 }
 
+impl From<siloom_ir::PortDir> for PinDirection {
+    fn from(dir: siloom_ir::PortDir) -> Self {
+        match dir {
+            siloom_ir::PortDir::Input => Self::Input,
+            siloom_ir::PortDir::Output => Self::Output,
+            siloom_ir::PortDir::Inout => Self::Inout,
+        }
+    }
+}
+
 /// A single pin-binding request fed into the preflight checker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinRequest {

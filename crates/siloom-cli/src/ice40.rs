@@ -116,7 +116,7 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     // Before the archive, which a failed check should not build.
     if let Some(board) = &args.run.board {
         let top_ports = Some(netlist.top_ports.as_slice());
-        check_board(board, &args.pcf, Constraints::Pcf(top_ports), false)?;
+        check_board(board, &args.pcf, Constraints::Pcf, top_ports, false)?;
     }
 
     let t_arch = Instant::now();

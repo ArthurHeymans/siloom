@@ -9,6 +9,7 @@ use crate::profile::{
 };
 use crate::standards::{IoStandardClass, lookup_io_standard};
 use serde::{Deserialize, Serialize};
+use siloom_ir::TopPort;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Options controlling preflight overrides.
@@ -96,6 +97,9 @@ pub enum UncheckedReason {
     DifferentialPairingUnverified,
     /// Pin is actively driven by an external onboard device, but port direction was not provided.
     BoardDrivenDirectionUnknown,
+    /// Pin is actively driven by an external onboard device and its port is an
+    /// inout, which contends only while the design drives it.
+    BoardDrivenInout,
     /// Checked without the design, so whether a `--warn-no-port` line binds a
     /// port, and so reserves its pin, is unknown.
     PortUnknown,
@@ -166,31 +170,44 @@ pub fn preflight_requests(
 }
 
 /// Run board electrical preflight directly on a Gowin `.cst` constraint string.
+///
+/// With the design's `top_ports`, each `IO_LOC` naming a port bit, as
+/// [`TopPort::bit_name`] names it, takes that port's direction.
 pub fn preflight_gowin_cst(
     board: &BoardProfile,
     cst_src: &str,
+    top_ports: Option<&[TopPort]>,
     options: &PreflightOptions,
 ) -> PreflightReport {
-    let parsed = parse_gowin_cst(cst_src);
+    let mut parsed = parse_gowin_cst(cst_src);
+    if let Some(top_ports) = top_ports {
+        let dirs: BTreeMap<String, PinDirection> = top_ports
+            .iter()
+            .flat_map(|tp| tp.bit_names().map(|(name, _, _)| (name, tp.dir.into())))
+            .collect();
+        for req in &mut parsed.requests {
+            req.direction = dirs.get(&req.port).copied();
+        }
+    }
     preflight_parsed(board, &parsed, options)
 }
 
 /// Run board electrical preflight on an iCE40 `.pcf`, read as PnR reads it
 /// ([`parse_ice40_set_io`]).
 ///
-/// With the design's `top_port_bits`, as [`bind_ice40_set_io`] takes them, check
-/// the pins the design binds: a `--warn-no-port` line that names no port
+/// With the design's `top_ports`, check the pins [`bind_ice40_set_io`] binds,
+/// each with its port's direction: a `--warn-no-port` line that names no port
 /// reserves no pin, and a line PnR rejects is an error. Without them, a
 /// `--warn-no-port` line may or may not bind, so it is reported unchecked.
 pub fn preflight_ice40_pcf(
     board: &BoardProfile,
     pcf_src: &str,
-    top_port_bits: Option<Vec<(String, &str, usize)>>,
+    top_ports: Option<&[TopPort]>,
     options: &PreflightOptions,
 ) -> PreflightReport {
-    let request = |line, port: &str, pin: &str| PinRequest {
+    let request = |line, port: &str, pin: &str, dir| PinRequest {
         line: Some(line),
-        ..PinRequest::single(port, pin, None, None)
+        ..PinRequest::single(port, pin, None, dir)
     };
     let reject = |code, e: Ice40PcfError| {
         let mut report = preflight_requests(board, &[], options);
@@ -208,11 +225,11 @@ pub fn preflight_ice40_pcf(
         Ok(set_io) => set_io,
         Err(e) => return reject(DiagnosticCode::SyntaxError, e),
     };
-    let Some(top_port_bits) = top_port_bits else {
+    let Some(top_ports) = top_ports else {
         let (unknown, bound): (Vec<_>, Vec<_>) = set_io.iter().partition(|io| io.warn_no_port);
         let requests: Vec<_> = bound
             .iter()
-            .map(|io| request(io.line, &io.port, &io.pin))
+            .map(|io| request(io.line, &io.port, &io.pin, None))
             .collect();
         let mut report = preflight_requests(board, &requests, options);
         report.unchecked.extend(unknown.iter().map(|io| UncheckedItem {
@@ -228,11 +245,15 @@ pub fn preflight_ice40_pcf(
         }));
         return report;
     };
-    match bind_ice40_set_io(&set_io, top_port_bits) {
+    let dirs: BTreeMap<&str, PinDirection> = top_ports
+        .iter()
+        .map(|tp| (tp.name.as_str(), tp.dir.into()))
+        .collect();
+    match bind_ice40_set_io(&set_io, top_ports.iter().flat_map(TopPort::bit_names)) {
         Ok(bound) => {
             let mut requests: Vec<_> = bound
                 .iter()
-                .map(|(name, b)| request(b.line, name, &b.pin))
+                .map(|(name, b)| request(b.line, name, &b.pin, Some(dirs[b.port.as_str()])))
                 .collect();
             requests.sort_by_key(|r| r.line);
             preflight_requests(board, &requests, options)
@@ -572,7 +593,8 @@ fn run_preflight(
                 // Never suppressed by reserved-pin overrides.
                 if res.board_drives {
                     match req.direction {
-                        Some(PinDirection::Output | PinDirection::Inout) => {
+                        // A tristate output is an error too: it is declared to drive.
+                        Some(PinDirection::Output) => {
                             report.errors.push(PreflightDiagnostic {
                                 code: DiagnosticCode::BoardDrivenContention,
                                 port: Some(req.port.clone()),
@@ -594,6 +616,19 @@ fn run_preflight(
                                 line: req.line,
                                 message: format!(
                                     "pin `{pin}` (port `{}`) is driven by the board ({}), but port direction is unknown so output contention was not checked",
+                                    req.port, res.reason
+                                ),
+                            });
+                        }
+                        Some(PinDirection::Inout) => {
+                            report.unchecked.push(UncheckedItem {
+                                reason: UncheckedReason::BoardDrivenInout,
+                                port: Some(req.port.clone()),
+                                pin: Some(pin.clone()),
+                                bank_id: bank_id_opt.clone(),
+                                line: req.line,
+                                message: format!(
+                                    "inout port `{}` on pin `{pin}`, which is driven by the board ({}), contends whenever the design drives it",
                                     req.port, res.reason
                                 ),
                             });

@@ -948,6 +948,7 @@ name = "siloom-board"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "siloom-ir",
  "thiserror 2.0.21",
  "toml",
 ]
