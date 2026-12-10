@@ -77,11 +77,12 @@ pub fn decode_lc_bits(x: u16, y: u16, z: u8, bits: &[bool; 20], neg_clk: bool) -
     }
 }
 
-/// Device-specific input-enable (`IoCtrl.IE_*`) polarity.
+/// Device-specific input-enable (`IoCtrl.IE_*`) polarity: active-low on the
+/// 1k die, active-high on 8k (IceStorm IO tile docs) and 5k.
 fn ie_active_high(device_code: &str) -> Result<bool, VerifyError> {
     match device_code {
-        "5k" | "u4k" | "mini" => Ok(true),
-        "1k" | "8k" | "384" => Ok(false),
+        "5k" | "u4k" | "8k" | "mini" => Ok(true),
+        "1k" | "384" => Ok(false),
         other => Err(VerifyError::Unsupported(format!(
             "unsupported iCE40 device `{other}` (unknown IE polarity contract)"
         ))),
