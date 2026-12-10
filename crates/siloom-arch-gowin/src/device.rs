@@ -769,7 +769,8 @@ impl GowinArchivedDevice {
         upstream_digest: u64,
         archive_path: &str,
     ) -> Result<Self, GowinError> {
-        let view = LoadedArchive::write_cache(device, upstream_digest, archive_path)?;
+        let arch = crate::GowinArch::from_device(device);
+        let view = LoadedArchive::write_cache(device, &arch, upstream_digest, archive_path)?;
         let names_bytes = GowinNamesArchive::from_device(device, upstream_digest)?.to_bytes()?;
         siloom_archive::write_file_atomic(Self::names_path(archive_path), &names_bytes)
             .map_err(siloom_archive::ArchiveError::from)?;

@@ -105,9 +105,10 @@ fn ice40_real_chipdb_graph_integrity_and_archive_roundtrip() {
 
     // Full .slmar binary archive round-trip on the real UP5K database.
     let digest = fnv1a_bytes(&raw);
-    let archive_bytes = ChipArchive::from_device_view(&device, digest)
-        .to_bytes()
-        .expect("serialize UP5K ChipArchive");
+    let archive_bytes =
+        ChipArchive::from_device_view(&device, &Ice40Arch::for_device(&device), digest)
+            .to_bytes()
+            .expect("serialize UP5K ChipArchive");
     let loaded = LoadedArchive::from_bytes(&archive_bytes).expect("validate UP5K ChipArchive");
     assert_eq!(loaded.upstream_digest(), digest);
     assert_eq!(loaded.num_bels(), device.num_bels());
@@ -150,9 +151,10 @@ fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
 
     // Full ChipArchive + GowinNamesArchive round-trip on the real GW1N-9C database.
     let digest = fnv1a_bytes(&raw);
-    let chip_bytes = ChipArchive::from_device_view(&device, digest)
-        .to_bytes()
-        .expect("serialize GW1N-9C ChipArchive");
+    let chip_bytes =
+        ChipArchive::from_device_view(&device, &GowinArch::from_device(&device), digest)
+            .to_bytes()
+            .expect("serialize GW1N-9C ChipArchive");
     let loaded_chip = LoadedArchive::from_bytes(&chip_bytes).expect("load GW1N-9C ChipArchive");
     let names_bytes = GowinNamesArchive::from_device(&device, digest)
         .expect("build GowinNamesArchive")

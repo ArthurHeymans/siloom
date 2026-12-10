@@ -12,15 +12,14 @@ use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize, Serialize};
 use rustc_hash::FxHashMap;
 use siloom_physdb::{
-    BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, FAST_EDGE_CLOCK, FastRouterGraph, PipId,
-    TileCoord, WireId,
+    Arch, BelId, DelayPair, DelayPs, DeviceMeta, DeviceView, FAST_EDGE_CLOCK, FastRouterGraph,
+    PipId, TileCoord, WireId,
 };
 use std::ops::Deref;
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 const COST_SCALE: i64 = 1024;
-const FABRIC_PIP_MAX_SPAN: i64 = 8;
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -100,7 +99,12 @@ pub struct ChipArchive {
 
 impl ChipArchive {
     /// Build a compact, deterministic [`ChipArchive`] from any [`DeviceView`].
-    pub fn from_device_view(view: &dyn DeviceView, upstream_digest: u64) -> Self {
+    ///
+    /// `arch` supplies [`Arch::max_fabric_pip_span`], the span that separates
+    /// fabric PIPs from global ones in the precomputed A* heuristics, so the
+    /// archived heuristics match the ones the router builds without an archive.
+    pub fn from_device_view(view: &dyn DeviceView, arch: &dyn Arch, upstream_digest: u64) -> Self {
+        let max_fabric_span = i64::from(arch.max_fabric_pip_span().max(1));
         let meta = view.meta();
         let num_bels = view.num_bels();
         let num_wires = view.num_wires();
@@ -182,7 +186,7 @@ impl ChipArchive {
                 if dist > 0 {
                     let rate = i64::from(d.max.0.max(1)).saturating_mul(COST_SCALE) / dist;
                     global_min = global_min.min(rate);
-                    if dist <= FABRIC_PIP_MAX_SPAN {
+                    if dist <= max_fabric_span {
                         fabric_min = fabric_min.min(rate);
                     }
                 }
@@ -394,10 +398,11 @@ impl LoadedArchive {
     /// return the loaded archive.
     pub fn write_cache(
         view: &dyn DeviceView,
+        arch: &dyn Arch,
         upstream_digest: u64,
         path: impl AsRef<std::path::Path>,
     ) -> Result<Self, ArchiveError> {
-        let bytes = ChipArchive::from_device_view(view, upstream_digest).to_bytes()?;
+        let bytes = ChipArchive::from_device_view(view, arch, upstream_digest).to_bytes()?;
         write_file_atomic(path, &bytes)?;
         Self::from_bytes(&bytes)
     }
@@ -773,14 +778,14 @@ pub fn fnv1a_bytes(data: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siloom_physdb::ChipDb;
+    use siloom_physdb::{ChipDb, MockArch};
 
     #[test]
     fn round_trip_parity_matches_mock_grid_exactly() {
         let (w, h) = if cfg!(miri) { (1, 1) } else { (6, 6) };
         let mut db = ChipDb::mock_grid(w, h);
         db.pips[0].is_clock = true;
-        let archive = ChipArchive::from_device_view(&db, 0xdead_beef);
+        let archive = ChipArchive::from_device_view(&db, &MockArch, 0xdead_beef);
         let bytes = archive.to_bytes().unwrap();
         let loaded = LoadedArchive::from_bytes(&bytes).unwrap();
 
@@ -824,7 +829,7 @@ mod tests {
     fn rejects_truncated_and_wrong_version_archives() {
         let (w, h) = if cfg!(miri) { (1, 1) } else { (2, 2) };
         let db = ChipDb::mock_grid(w, h);
-        let mut archive = ChipArchive::from_device_view(&db, 1);
+        let mut archive = ChipArchive::from_device_view(&db, &MockArch, 1);
         let bytes = archive.to_bytes().unwrap();
         assert!(LoadedArchive::from_bytes(&bytes[..bytes.len() / 2]).is_err());
 
@@ -836,7 +841,7 @@ mod tests {
         ));
 
         // Corrupt CSR ownership: assign PIP 0's pip_src to a different wire than its CSR row.
-        let mut bad_csr = ChipArchive::from_device_view(&db, 1);
+        let mut bad_csr = ChipArchive::from_device_view(&db, &MockArch, 1);
         let orig_src = bad_csr.pip_src[0];
         bad_csr.pip_src[0] = (orig_src + 1) % (bad_csr.wire_coords.len() as u32);
         let bad_csr_bytes = bad_csr.to_bytes().unwrap();
@@ -846,7 +851,7 @@ mod tests {
         ));
 
         // Corrupt fast-router edge table: OOB destination wire must be rejected on load.
-        let mut bad_edge = ChipArchive::from_device_view(&db, 1);
+        let mut bad_edge = ChipArchive::from_device_view(&db, &MockArch, 1);
         bad_edge.wire_downhill_edges[0].dst = u32::MAX;
         let bad_edge_bytes = bad_edge.to_bytes().unwrap();
         assert!(matches!(

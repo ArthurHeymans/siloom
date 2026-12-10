@@ -90,7 +90,8 @@ fn open_archive(
         Ok(a) => Ok((a, ArchiveUse::Hit)),
         Err(reason) => {
             eprintln!("siloom ice40: rebuilding archive `{path}` ({reason})");
-            let a = LoadedArchive::write_cache(device, digest, path)?;
+            let a =
+                LoadedArchive::write_cache(device, &Ice40Arch::for_device(device), digest, path)?;
             Ok((a, ArchiveUse::Rebuilt))
         }
     }
