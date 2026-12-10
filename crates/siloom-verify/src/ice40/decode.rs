@@ -586,10 +586,20 @@ pub fn decode_asc(
             clocks,
         });
     }
-    for &(x, y) in asc.ram_data.keys() {
-        if !decoded_rams.iter().any(|r| (r.x, r.y) == (x, y)) {
+    // iceunpack writes a `.ram_data` block for every RAMB tile, so an unused
+    // RAM may carry one, but only all zero.
+    for (&(x, y), rows) in &asc.ram_data {
+        if decoded_rams.iter().any(|r| (r.x, r.y) == (x, y)) {
+            continue;
+        }
+        if db.tiles.get(&(x, y)) != Some(&TileKind::RamB) {
+            return Err(VerifyError::Decode(format!(
+                ".ram_data {x} {y} is not at a RAMB tile"
+            )));
+        }
+        if rows.iter().any(|row| row.bytes().any(|b| b != b'0')) {
             return Err(VerifyError::Unsupported(format!(
-                ".ram_data {x} {y} does not belong to a powered-up block RAM"
+                ".ram_data {x} {y} is non-zero but its block RAM is not powered up"
             )));
         }
     }
