@@ -22,10 +22,12 @@ mod escape;
 mod forward_ports;
 mod inout;
 mod lower;
+mod trivia;
 
 pub(crate) use affine::{effective_shift_affine, try_fold_affine_cmp};
 use lower::lower_sv_netlist_with_elab;
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use siloom_ir::Netlist;
@@ -57,20 +59,17 @@ pub enum FrontendError {
 /// target packers lower to architecture-specific primitives.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TargetCapabilities {
-    /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry chains.
-    pub alu_carry_chains: bool,
-    /// Minimum operand width (bits) to use `ALU` carry chains for `+`/`-` when
-    /// `alu_carry_chains` is enabled (`0` uses the default threshold of `5`).
-    pub alu_min_width: usize,
+    /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry
+    /// chains. `Some(min_width)` uses them for `+`/`-` on operands at least
+    /// `min_width` bits wide; `None` keeps all arithmetic in LUTs.
+    pub alu_carry_chains: Option<NonZeroUsize>,
     /// Emit the full generic flip-flop set (negative edge, clock enable,
     /// synchronous and asynchronous reset/set; see [`siloom_synth::generic::GenericDff`]).
     pub extended_dffs: bool,
     /// Infer generic 18Kbit SDP block RAMs (`$siloom_sdp_ram`) before memory blasting.
     pub infer_block_ram: bool,
-    /// Maximum number of small (`<= 9x9`) hard multiplier macros (`$siloom_mul`) to infer (`0` disables).
-    pub max_dsp_mult9x9: usize,
-    /// Maximum number of wide (`<= 18x18`) hard multiplier macros (`$siloom_mul`) to infer (`0` disables).
-    pub max_dsp_mult18x18: usize,
+    /// Hard multipliers (`$siloom_mul`) lowering may infer.
+    pub dsp: DspBudget,
     /// Infer generic 16-deep distributed RAMs (`$siloom_dist_ram`) for small (`4..=16`-deep) memories.
     pub infer_ram16: bool,
 }
@@ -79,13 +78,68 @@ impl TargetCapabilities {
     /// Enable all optional target-assisted lowering passes (carry ALU, extended DFFs, block RAM, DSP, RAM16).
     pub const fn all() -> Self {
         Self {
-            alu_carry_chains: true,
-            alu_min_width: 5,
+            alu_carry_chains: Some(NonZeroUsize::new(5).unwrap()),
             extended_dffs: true,
             infer_block_ram: true,
-            max_dsp_mult9x9: usize::MAX,
-            max_dsp_mult18x18: usize::MAX,
+            dsp: DspBudget::Separate {
+                mult9x9: Budget::Unlimited,
+                mult18x18: Budget::Unlimited,
+            },
             infer_ram16: true,
+        }
+    }
+}
+
+/// How hard multipliers draw on the target's DSP resources. A multiply whose
+/// operands fit 9x9 takes a 9x9 multiplier if one is left, else an 18x18 one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DspBudget {
+    /// Independent pools of `<= 9x9` and `<= 18x18` multipliers.
+    Separate { mult9x9: Budget, mult18x18: Budget },
+    /// Slots that each hold one `<= 18x18` or two `<= 9x9` multipliers, as a
+    /// Gowin GW1N/GW2A `MULT18X18` slot doubles as two `MULT9X9` slots.
+    Shared { mult18x18_slots: Budget },
+}
+
+impl Default for DspBudget {
+    fn default() -> Self {
+        Self::Separate {
+            mult9x9: Budget::Off,
+            mult18x18: Budget::Off,
+        }
+    }
+}
+
+/// How many units of a hard resource lowering may use.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Budget {
+    /// None.
+    #[default]
+    Off,
+    /// At most this many.
+    AtMost(NonZeroUsize),
+    /// As many as the design needs.
+    Unlimited,
+}
+
+impl Budget {
+    /// `AtMost(n)`, or `Off` when `n` is 0.
+    pub const fn at_most(n: usize) -> Self {
+        match NonZeroUsize::new(n) {
+            Some(n) => Self::AtMost(n),
+            None => Self::Off,
+        }
+    }
+
+    /// Use one unit. Returns `false`, and changes nothing, when none is left.
+    pub(crate) fn take(&mut self) -> bool {
+        match *self {
+            Self::Off => false,
+            Self::AtMost(n) => {
+                *self = Self::at_most(n.get() - 1);
+                true
+            }
+            Self::Unlimited => true,
         }
     }
 }
@@ -159,16 +213,7 @@ pub fn elaborate_sv_source(
     src: &str,
     opts: &FrontendOptions,
 ) -> Result<Netlist, FrontendError> {
-    let mut driver = Driver::new().single_unit(opts.single_unit);
-    for dir in &opts.include_dirs {
-        driver = driver.include_dir(dir);
-    }
-    for (k, v) in &opts.defines {
-        driver = driver.define(k, v.clone());
-    }
-    if let Some(ref top) = opts.top {
-        driver = driver.top(top);
-    }
+    let mut driver = new_driver(opts);
     let unescaped = escape::rewrite_escaped_identifiers(src);
     let src_after_escape = unescaped.as_deref().unwrap_or(src);
     reject_inout_black_boxes(&inout::collect_module_inout_ports(src_after_escape), opts)?;
@@ -176,15 +221,7 @@ pub fn elaborate_sv_source(
         inout::rewrite_inout_source(src_after_escape).map_err(FrontendError::Unsupported)?;
     let body = effective.as_deref().unwrap_or(src_after_escape);
     driver = driver.add_source(name, body);
-    for (mod_name, stub_src) in &opts.black_box_stubs {
-        if body.contains(mod_name.as_str()) {
-            driver = driver.add_source(format!("$stub_{mod_name}.v"), stub_src.clone());
-        }
-    }
-    let comp = driver
-        .compile()
-        .map_err(|e| FrontendError::Driver(e.to_string()))?;
-    compile_and_lower(&comp, opts)
+    compile_with_stubs(driver, body, opts)
 }
 
 /// Parse, elaborate, and lower SystemVerilog CLI/filelist arguments (`-f`, `-F`, `+incdir+`,
@@ -198,16 +235,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut driver = Driver::new().single_unit(opts.single_unit);
-    for dir in &opts.include_dirs {
-        driver = driver.include_dir(dir);
-    }
-    for (k, v) in &opts.defines {
-        driver = driver.define(k, v.clone());
-    }
-    if let Some(ref top) = opts.top {
-        driver = driver.top(top);
-    }
+    let mut driver = new_driver(opts);
     let args = expand_sv_args(args)?;
     for dir in args.include_dirs {
         driver = driver.include_dir(dir);
@@ -287,8 +315,34 @@ where
             .add_args(&args.library_args)
             .map_err(|e| FrontendError::Driver(e.to_string()))?;
     }
+    compile_with_stubs(driver, &all_text, opts)
+}
+
+/// A [`Driver`] configured with the compilation-unit mode, include dirs,
+/// defines and top module from `opts`.
+fn new_driver(opts: &FrontendOptions) -> Driver {
+    let mut driver = Driver::new().single_unit(opts.single_unit);
+    for dir in &opts.include_dirs {
+        driver = driver.include_dir(dir);
+    }
+    for (k, v) in &opts.defines {
+        driver = driver.define(k, v.clone());
+    }
+    if let Some(ref top) = opts.top {
+        driver = driver.top(top);
+    }
+    driver
+}
+
+/// Add the black-box stub of every module in `opts` that `design_text`
+/// mentions, then compile and lower.
+fn compile_with_stubs(
+    mut driver: Driver,
+    design_text: &str,
+    opts: &FrontendOptions,
+) -> Result<Netlist, FrontendError> {
     for (mod_name, stub_src) in &opts.black_box_stubs {
-        if all_text.contains(mod_name.as_str()) {
+        if design_text.contains(mod_name.as_str()) {
             driver = driver.add_source(format!("$stub_{mod_name}.v"), stub_src.clone());
         }
     }
