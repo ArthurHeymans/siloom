@@ -16,11 +16,36 @@ pub enum GowinError {
     CstParse { line: usize, msg: String },
     #[error("pin `{pin}` not found in package `{pkg}`")]
     UnknownPin { pin: String, pkg: String },
+    #[error("unknown Gowin chip code `{0}` (expected GW1N*, GW2A* or GW5A*)")]
+    UnknownFamily(String),
     #[error("Gowin archive error: {0}")]
     Archive(String),
     /// Reading or writing a `.slmar` device cache failed.
     #[error(transparent)]
     Cache(#[from] siloom_archive::ArchiveError),
+}
+
+/// Gowin device series, parsed once from the Apycula chip code (e.g. `GW1N-9C`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GowinFamily {
+    /// LittleBee `GW1N*` (the reference `GW1N-9C`).
+    #[default]
+    Gw1n,
+    /// Arora `GW2A*`.
+    Gw2a,
+    /// Arora V `GW5A*`.
+    Gw5a,
+}
+
+impl GowinFamily {
+    pub fn from_chip_code(code: &str) -> Result<Self, GowinError> {
+        match code.get(..4) {
+            Some("GW1N") => Ok(Self::Gw1n),
+            Some("GW2A") => Ok(Self::Gw2a),
+            Some("GW5A") => Ok(Self::Gw5a),
+            _ => Err(GowinError::UnknownFamily(code.to_owned())),
+        }
+    }
 }
 
 impl From<GowinError> for siloom_pack::PackError {
@@ -54,6 +79,7 @@ pub struct GowinPip {
 pub struct GowinDevice {
     pub meta: DeviceMeta,
     pub family_code: String,
+    pub family: GowinFamily,
     pub bels: Vec<GowinBel>,
     pub bel_by_loc_name: FxHashMap<(u16, u16, String), BelId>,
     pub pin_to_bel: FxHashMap<String, BelId>,
@@ -351,6 +377,7 @@ impl GowinDevice {
                 ),
             });
         }
+        let family = GowinFamily::from_chip_code(&family_code)?;
 
         Ok(Self {
             meta: DeviceMeta {
@@ -363,6 +390,7 @@ impl GowinDevice {
                 height,
             },
             family_code,
+            family,
             bels,
             bel_by_loc_name,
             pin_to_bel,
@@ -488,27 +516,36 @@ pub trait GowinDb: DeviceView {
     fn iob_diff_is_true_lvds(&self, iob_bel: BelId) -> Option<bool>;
     /// True if the chipdb provides per-IOB differential (`is_diff`/`is_true_lvds`) metadata.
     fn has_diff_iob_metadata(&self) -> bool;
-    /// True for Arora V (`GW5A*`) devices.
-    fn is_gw5a(&self) -> bool {
-        self.family_code().starts_with("GW5A")
-    }
+    /// Device series parsed from [`Self::family_code`].
+    fn family(&self) -> GowinFamily;
     /// True if the device supports direct `OF{i} -> DI{i} -> XD{i}` wide-mux-to-DFF
     /// routing (GW1N / GW2A silicon).
-    fn has_of_to_di(&self) -> bool {
-        false
-    }
+    fn has_of_to_di(&self) -> bool;
+}
+
+/// True if `family` is not GW5A and the `(dst_local, src_local)` PIPs include
+/// `OF0 -> DI0`; the single rule behind [`GowinDb::has_of_to_di`].
+fn derive_has_of_to_di<'a>(
+    family: GowinFamily,
+    mut pips: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    family != GowinFamily::Gw5a && pips.any(|(dst, src)| dst == "DI0" && src == "OF0")
 }
 
 impl GowinDb for GowinDevice {
     fn family_code(&self) -> &str {
         &self.family_code
     }
+    fn family(&self) -> GowinFamily {
+        self.family
+    }
     fn has_of_to_di(&self) -> bool {
-        !self.is_gw5a()
-            && self
-                .pips
+        derive_has_of_to_di(
+            self.family,
+            self.pips
                 .iter()
-                .any(|p| p.dst_local == "DI0" && p.src_local == "OF0")
+                .map(|p| (p.dst_local.as_str(), p.src_local.as_str())),
+        )
     }
     fn pin_bel(&self, pin: &str) -> Result<BelId, GowinError> {
         GowinDevice::pin_bel(self, pin)
@@ -552,7 +589,7 @@ impl GowinDb for GowinDevice {
     }
 }
 
-pub const GOWIN_NAMES_SCHEMA_VERSION: u32 = 3;
+pub(crate) const GOWIN_NAMES_SCHEMA_VERSION: u32 = 3;
 
 /// Compact `rkyv` side-archive of Gowin vendor names (interned tile-local
 /// strings) and speed-grade timing, paired with a
@@ -723,6 +760,8 @@ impl LoadedGowinNames {
 pub struct GowinArchivedDevice {
     pub view: LoadedArchive,
     pub names: LoadedGowinNames,
+    family: GowinFamily,
+    has_of_to_di: bool,
     pin_to_bel: FxHashMap<String, BelId>,
     dqs_groups: BTreeMap<u32, TileCoord>,
     dqs_pads: FxHashMap<BelId, (u32, bool)>,
@@ -780,6 +819,7 @@ impl GowinArchivedDevice {
     pub fn new(view: LoadedArchive, names: LoadedGowinNames) -> Result<Self, GowinError> {
         let bad = |m: String| Err(GowinError::Archive(m));
         let root = names.root();
+        let family = GowinFamily::from_chip_code(root.family_code.as_str())?;
         let names_digest = root.upstream_digest.to_native();
         if view.upstream_digest() != names_digest {
             return bad(format!(
@@ -799,6 +839,18 @@ impl GowinArchivedDevice {
         {
             return bad("names archive sizes do not match the chip archive".into());
         }
+        let sym_str = |s: &rkyv::Archived<u32>| {
+            root.strings
+                .get(s.to_native() as usize)
+                .map_or("", |s| s.as_str())
+        };
+        let has_of_to_di = derive_has_of_to_di(
+            family,
+            root.pip_dst_sym
+                .iter()
+                .zip(root.pip_src_sym.iter())
+                .map(|(d, s)| (sym_str(d), sym_str(s))),
+        );
         let mut pin_to_bel =
             FxHashMap::with_capacity_and_hasher(root.pin_names.len(), Default::default());
         for (p, b) in root.pin_names.iter().zip(root.pin_bels.iter()) {
@@ -872,6 +924,8 @@ impl GowinArchivedDevice {
         Ok(Self {
             view,
             names,
+            family,
+            has_of_to_di,
             pin_to_bel,
             dqs_groups,
             dqs_pads,
@@ -945,6 +999,12 @@ impl DeviceView for GowinArchivedDevice {
 impl GowinDb for GowinArchivedDevice {
     fn family_code(&self) -> &str {
         self.names.root().family_code.as_str()
+    }
+    fn family(&self) -> GowinFamily {
+        self.family
+    }
+    fn has_of_to_di(&self) -> bool {
+        self.has_of_to_di
     }
     fn pin_bel(&self, pin: &str) -> Result<BelId, GowinError> {
         self.pin_to_bel

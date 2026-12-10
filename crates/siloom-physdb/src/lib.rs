@@ -1,9 +1,9 @@
 //! Storage-neutral physical device query API (`DeviceView`), `Arch` trait,
 //! independent `archcheck` legality validator, and a synthetic grid fixture.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use siloom_ir::{CellId, NetId, Netlist, PinKey, SymId};
+use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal, SymId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -526,6 +526,11 @@ pub trait Arch: Send + Sync {
     fn io_pad_port(&self, _cell_kind: &str) -> Option<&'static str> {
         None
     }
+    /// Whether `port` on `cell_kind` is wired to the package pad, outside fabric
+    /// routing. Such a port may stay connected to its top-port net after packing.
+    fn is_pad_pin(&self, _cell_kind: &str, _port: &str) -> bool {
+        false
+    }
     /// Whether `port` on `cell_kind` is a clock pin (not a data capture endpoint).
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool;
     /// Optional preferred clock pin name for data/control `pin_name` on a
@@ -1044,10 +1049,25 @@ pub fn archcheck(
     }
 
     // 2. Wire disjointness, PIP connectivity, and driver-to-sink reachability.
+    // Input/inout top-port nets are driven off-chip. Their only sinks may be pad pins.
+    let pad_driven: FxHashSet<NetId> = netlist
+        .top_ports
+        .iter()
+        .filter(|tp| tp.dir != PortDir::Output)
+        .flat_map(|tp| &tp.bits)
+        .filter_map(|s| match *s {
+            Signal::Net(n) => Some(n),
+            Signal::Const(_) => None,
+        })
+        .collect();
     let mut wire_owner: FxHashMap<WireId, NetId> = FxHashMap::default();
     for net in &netlist.nets {
         let Some(driver) = &net.driver else {
-            if !net.users.is_empty() {
+            let off_chip = pad_driven.contains(&net.id)
+                && net.users.iter().all(|u| {
+                    arch.is_pad_pin(netlist.cell_kind(u.cell), netlist.interner.resolve(u.port))
+                });
+            if !net.users.is_empty() && !off_chip {
                 return Err(ArchCheckError::UndrivenNetWithSinks(net.id));
             }
             continue;

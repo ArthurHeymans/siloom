@@ -3,7 +3,7 @@
 use crate::device::Ice40Device;
 use crate::timing::{Ice40SpeedGrade, Ice40Timing};
 use rustc_hash::FxHashMap;
-use siloom_ir::{CellId, NetId, Netlist, Signal, param};
+use siloom_ir::{Cell, CellId, NetId, Netlist, Signal, param};
 use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileCoord, WireId};
 use std::collections::BTreeMap;
 
@@ -17,6 +17,31 @@ struct TileControlSet {
     cen: Option<NetId>,
     sr: Option<NetId>,
     neg_clk: bool,
+}
+
+/// Control set an `ICESTORM_LC` imposes on its logic tile, or `None` when its
+/// flip-flop is unused.
+fn lc_control_set(netlist: &Netlist, cell: &Cell) -> Option<TileControlSet> {
+    if !cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let (mut clk, mut cen, mut sr) = (None, None, None);
+    for p in &cell.ports {
+        if let Signal::Net(nid) = p.signal {
+            match netlist.interner.resolve(p.port) {
+                "CLK" => clk = Some(nid),
+                "CEN" => cen = Some(nid),
+                "SR" => sr = Some(nid),
+                _ => {}
+            }
+        }
+    }
+    Some(TileControlSet {
+        clk,
+        cen,
+        sr,
+        neg_clk: cell.params.get("NEG_CLK").is_some_and(|v| v == "1"),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,33 +505,12 @@ impl Arch for Ice40Arch {
                             ));
                         }
                     }
-                    let dff_en = cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1");
-                    if !dff_en {
+                    let Some(ctrl) = lc_control_set(netlist, cell) else {
                         continue;
-                    }
+                    };
                     let coord = db
                         .bel_coord(bid)
                         .ok_or_else(|| format!("out-of-range BEL {bid:?}"))?;
-                    let mut clk = None;
-                    let mut cen = None;
-                    let mut sr = None;
-                    for p in &cell.ports {
-                        if let Signal::Net(nid) = p.signal {
-                            match netlist.interner.resolve(p.port) {
-                                "CLK" => clk = Some(nid),
-                                "CEN" => cen = Some(nid),
-                                "SR" => sr = Some(nid),
-                                _ => {}
-                            }
-                        }
-                    }
-                    let neg_clk = cell.params.get("NEG_CLK").is_some_and(|v| v == "1");
-                    let ctrl = TileControlSet {
-                        clk,
-                        cen,
-                        sr,
-                        neg_clk,
-                    };
                     if let Some(&prev) = tile_ctrl.get(&coord) {
                         if prev != ctrl {
                             return Err(format!(
@@ -634,29 +638,6 @@ impl Arch for Ice40Arch {
             return self.check_placement_legality(db, packed, &map);
         }
 
-        let lc_ctrl = |cell: &siloom_ir::Cell| -> Option<TileControlSet> {
-            if !cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1") {
-                return None;
-            }
-            let (mut clk, mut cen, mut sr) = (None, None, None);
-            for p in &cell.ports {
-                if let Signal::Net(nid) = p.signal {
-                    match netlist.interner.resolve(p.port) {
-                        "CLK" => clk = Some(nid),
-                        "CEN" => cen = Some(nid),
-                        "SR" => sr = Some(nid),
-                        _ => {}
-                    }
-                }
-            }
-            Some(TileControlSet {
-                clk,
-                cen,
-                sr,
-                neg_clk: cell.params.get("NEG_CLK").is_some_and(|v| v == "1"),
-            })
-        };
-
         let mut checked_tiles: Vec<TileCoord> = Vec::with_capacity(moved.len());
         for &cid in moved {
             let Some(bid) = cell_to_bel.get(cid.0 as usize).copied().flatten() else {
@@ -693,7 +674,7 @@ impl Arch for Ice40Arch {
                 if netlist.interner.resolve(occ_cell.kind) != "ICESTORM_LC" {
                     continue;
                 }
-                let Some(ctrl) = lc_ctrl(occ_cell) else {
+                let Some(ctrl) = lc_control_set(netlist, occ_cell) else {
                     continue;
                 };
                 if let Some(prev) = expected {

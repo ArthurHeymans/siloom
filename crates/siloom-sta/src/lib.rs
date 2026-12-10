@@ -259,6 +259,9 @@ impl StaEngine {
         let Some(drv) = &net.driver else {
             return Ok(FxHashMap::default());
         };
+        if net.users.is_empty() {
+            return Ok(FxHashMap::default());
+        }
         let Some(&drv_bel) = pr.cell_to_bel.get(&drv.cell) else {
             return Ok(FxHashMap::default());
         };
@@ -482,9 +485,11 @@ impl StaEngine {
             self.driver_arrival_min.insert(nid, drv_d.min);
 
             let wire_delays = Self::routed_wire_delays(db, packed, pr, nid)?;
+            // A driverless net (an off-chip pad net) has no routing to sink pins.
+            let routed = netlist.nets[nid].driver.is_some();
             for user in &netlist.nets[nid].users {
                 let pport = packed.physical_pin(user.cell, user.port);
-                let route_d = if let Some(&u_bel) = pr.cell_to_bel.get(&user.cell) {
+                let route_d = if routed && let Some(&u_bel) = pr.cell_to_bel.get(&user.cell) {
                     let u_wire =
                         db.bel_pin_wire(u_bel, pport)
                             .ok_or_else(|| StaError::MissingBelPin {

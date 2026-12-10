@@ -10,7 +10,7 @@ use siloom_ir::Netlist;
 use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView, archcheck};
 use siloom_sta::SdcConstraints;
-use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult, TechLibrary};
+use siloom_synth::{ConeEquivOracle, EquivalenceResult, TechLibrary};
 
 /// Estimate a device-calibrated LUT + local interconnect stage delay (ps) for
 /// `--phys-remap` cut mapping from `arch` cell arcs and `DelayTable`.

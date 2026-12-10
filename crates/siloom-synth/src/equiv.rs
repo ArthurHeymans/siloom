@@ -1,5 +1,5 @@
 use crate::cone::{Gate, lower_gate, parse_gate, parse_lut, signal_lit, topological};
-use crate::{Aig, AigLit, AigNode, EquivalenceOracle, EquivalenceResult, TechLibrary};
+use crate::{Aig, AigLit, AigNode, EquivalenceResult, TechLibrary};
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -42,10 +42,12 @@ impl ConeEquivOracle {
         self.library = library;
         self
     }
-}
 
-impl EquivalenceOracle for ConeEquivOracle {
-    fn check_combinational(&self, reference: &Netlist, candidate: &Netlist) -> EquivalenceResult {
+    pub fn check_combinational(
+        &self,
+        reference: &Netlist,
+        candidate: &Netlist,
+    ) -> EquivalenceResult {
         match check(reference, candidate, self.sat_step_budget, &self.library) {
             Ok(None) => EquivalenceResult::Verified,
             Ok(Some(details)) => EquivalenceResult::Counterexample(details),
