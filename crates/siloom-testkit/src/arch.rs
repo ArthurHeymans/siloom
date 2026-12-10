@@ -216,6 +216,9 @@ impl Arch for StrictTimingArch<'_> {
     fn is_io_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
         self.inner.is_io_endpoint(netlist, cell)
     }
+    fn is_pad_pin(&self, cell_kind: &str, port: &str) -> bool {
+        self.inner.is_pad_pin(cell_kind, port)
+    }
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
         self.inner.is_clock_port(cell_kind, port)
     }
