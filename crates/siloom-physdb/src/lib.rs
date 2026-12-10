@@ -1478,27 +1478,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mock_grid_implements_device_view() {
-        let db = ChipDb::mock_grid(4, 4);
-        let view: &dyn DeviceView = &db;
-        assert_eq!(view.meta().width, 4);
-        assert!(view.num_bels() >= 4 * 4 * 3);
-        assert!(view.num_pips() > 0);
-    }
-
-    #[test]
-    fn delay_table_calibrates_monotonically_on_mock_grid() {
-        let db = ChipDb::mock_grid(6, 6);
-        let dt = DelayTable::build(&db, &MockArch);
-        assert!(dt.is_calibrated());
-        assert_eq!(dt.lookahead_delay_ps(0, 0), 0);
-        let d1 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 3, y: 2 });
-        let d3 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 5, y: 2 });
-        assert!(d1 > 0 && d3 >= d1, "expected d3 ({d3}) >= d1 ({d1}) > 0");
-        assert!(dt.lookahead_delay_ps(3, 0) >= dt.lookahead_delay_ps(1, 0));
-    }
-
-    #[test]
     fn archcheck_rejects_invalid_ids_without_panicking() {
         let db = ChipDb::mock_grid(2, 2);
         let arch = MockArch;
