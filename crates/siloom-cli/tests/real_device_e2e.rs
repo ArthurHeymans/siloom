@@ -395,6 +395,56 @@ fn ice40_real_pnr_verify_and_preflight_agree_on_pcf_port_binding() {
     }
 }
 
+/// Run `siloom ice40` or `siloom gowin` on `constraints` with `--board`, and
+/// return whether it succeeded and its stderr, where preflight findings go.
+fn run_with_board(args: &[&str], tmp_dir: &Path, constraints: &str) -> (bool, String) {
+    fs::create_dir_all(tmp_dir).unwrap();
+    let path = tmp_dir.join("pins");
+    fs::write(&path, constraints).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_siloom"))
+        .args(args)
+        .arg(&path)
+        .output()
+        .expect("run siloom");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.success(), stderr)
+}
+
+/// `siloom ice40 --board` checks each pin with its port's direction: output
+/// `y` on MCH2022 pin 6, which the RP2040 drives, fails preflight, while the
+/// checked-in PCF, with input `a` there, passes.
+#[test]
+fn ice40_real_board_preflight_rejects_output_on_board_driven_pin() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_ice40_board_{}", std::process::id()));
+    let (chipdb, sv, asc) = (
+        chipdb_path.to_string_lossy(),
+        smoke_dir.join("inv_and.v").to_string_lossy().into_owned(),
+        tmp_dir.join("out.asc").to_string_lossy().into_owned(),
+    );
+    let args = [
+        "ice40", "--chipdb", &chipdb, "--sv", &sv, "--asc", &asc, "--board", "mch2022", "--pcf",
+    ];
+    let pcf = fs::read_to_string(smoke_dir.join("mch2022.pcf")).unwrap();
+    let (ok, stderr) = run_with_board(&args, &tmp_dir, &pcf);
+    assert!(ok, "checked-in mch2022.pcf:\n{stderr}");
+
+    let swapped = pcf
+        .replacen("set_io a 6", "set_io a 10", 1)
+        .replacen("set_io y 10", "set_io y 6", 1);
+    assert_ne!(swapped, pcf);
+    let (ok, stderr) = run_with_board(&args, &tmp_dir, &swapped);
+    assert!(
+        !ok && stderr.contains("[ERROR BoardDrivenContention] port `y` drives pin `6`"),
+        "y on pin 6:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
 /// PCF `x[i]` names HDL bit `x[i]` of a port declared `[0:1]` or `[4:1]`,
 /// and bit `i` of a multi-dimensional packed port, as Yosys flattens it to
 /// `[N-1:0]`, whether siloom reads the SV or Yosys JSON: the bitstream
@@ -827,6 +877,48 @@ fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
     .optimize(raw, &gowin_tech_library())
     .expect("optimize Gowin netlist")
     .netlist
+}
+
+/// `siloom gowin --board` checks each pin with its port's direction: output
+/// `y` on Tang Nano 9K pin 18, which the BL702 drives, fails preflight, while
+/// the checked-in CST passes.
+#[test]
+fn gowin_real_board_preflight_rejects_output_on_board_driven_pin() {
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
+        skip_or_fail(require_real_db(), "GW1N-9C.msgpack.xz not found");
+        return;
+    };
+    let smoke_dir = repo_root().join("benchmarks/gowin_smoke");
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_gowin_board_{}", std::process::id()));
+    let (db, sv, pnr_json) = (
+        db_path.to_string_lossy(),
+        smoke_dir.join("inv_and.v").to_string_lossy().into_owned(),
+        tmp_dir.join("out.json").to_string_lossy().into_owned(),
+    );
+    let args = [
+        "gowin",
+        "--db",
+        &db,
+        "--sv",
+        &sv,
+        "--pnr-json",
+        &pnr_json,
+        "--board",
+        "tangnano9k",
+        "--cst",
+    ];
+    let cst = fs::read_to_string(smoke_dir.join("tangnano9k.cst")).unwrap();
+    let (ok, stderr) = run_with_board(&args, &tmp_dir, &cst);
+    assert!(ok, "checked-in tangnano9k.cst:\n{stderr}");
+
+    let moved = cst.replacen("IO_LOC \"y\" 10;", "IO_LOC \"y\" 18;", 1);
+    assert_ne!(moved, cst);
+    let (ok, stderr) = run_with_board(&args, &tmp_dir, &moved);
+    assert!(
+        !ok && stderr.contains("[ERROR BoardDrivenContention] port `y` drives pin `18`"),
+        "y on pin 18:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
