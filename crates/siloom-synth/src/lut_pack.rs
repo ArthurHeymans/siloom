@@ -14,6 +14,7 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
 use crate::cone::{INPUTS, parse_lut};
 use crate::mapper::is_keep_attr;
+use crate::netlist_query::{has_inout_user, top_port_nets};
 use crate::{TechLibrary, truth_mask};
 
 const MAX_COMPOSE_VARS: usize = 6;
@@ -30,18 +31,6 @@ const VAR_TT_6: [u64; 6] = [
     0xFFFF_0000_FFFF_0000,
     0xFFFF_FFFF_0000_0000,
 ];
-
-fn top_port_nets(nl: &Netlist) -> FxHashSet<NetId> {
-    let mut set = FxHashSet::default();
-    for tp in &nl.top_ports {
-        for sig in &tp.bits {
-            if let Signal::Net(nid) = *sig {
-                set.insert(nid);
-            }
-        }
-    }
-    set
-}
 
 /// Evaluate an `arity`-input truth table (`arity <= 4`) over 6-variable `u64`
 /// input truth tables.
@@ -174,16 +163,6 @@ fn rewrite_lut_cell(
         signal: Signal::Net(out_net),
     });
     true
-}
-
-/// Whether `net` has any live `PortDir::Inout` user.
-fn has_inout_user(nl: &Netlist, dead: &FxHashSet<CellId>, net: NetId) -> bool {
-    nl.nets[net].users.iter().any(|u| {
-        !dead.contains(&u.cell)
-            && nl.cells[u.cell].ports.iter().any(|p| {
-                p.port == u.port && p.dir == PortDir::Inout && p.signal == Signal::Net(net)
-            })
-    })
 }
 
 /// Canonicalize a LUT's `(inputs, table)` by sorting its essential inputs so
@@ -506,9 +485,9 @@ fn eval_lut_on_7vars(table: u16, arity: usize, in_tts: &[u128]) -> u128 {
 }
 
 const MAX_ODC_LEAVES: usize = 10;
-type Tt10 = [u64; 16];
+pub(crate) type Tt10 = [u64; 16];
 
-fn var_tt10(v: usize) -> Tt10 {
+pub(crate) fn var_tt10(v: usize) -> Tt10 {
     let mut t = [0u64; 16];
     match v {
         0..=5 => {
@@ -528,7 +507,7 @@ fn var_tt10(v: usize) -> Tt10 {
     t
 }
 
-fn eval_lut_on_10vars(table: u16, arity: usize, in_tts: &[Tt10]) -> Tt10 {
+pub(crate) fn eval_lut_on_10vars(table: u16, arity: usize, in_tts: &[Tt10]) -> Tt10 {
     let mut out = [0u64; 16];
     for row in 0..(1usize << arity) {
         if ((table >> row) & 1) == 0 {
@@ -550,7 +529,7 @@ fn eval_lut_on_10vars(table: u16, arity: usize, in_tts: &[Tt10]) -> Tt10 {
 
 /// Fit a `<= 4`-input truth table to `(f_tt, care)` using `cand_tts` (up to 4 inputs).
 /// Returns `Some(table)` iff no care-set minterms conflict on any input assignment.
-fn fit_lut_under_care(f_tt: &Tt10, care: &Tt10, cand_tts: &[Tt10]) -> Option<u16> {
+pub(crate) fn fit_lut_under_care(f_tt: &Tt10, care: &Tt10, cand_tts: &[Tt10]) -> Option<u16> {
     let k = cand_tts.len();
     debug_assert!(k <= 4);
     let mut table = 0u16;
@@ -760,9 +739,8 @@ fn is_mux5_data_net(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>, n
         if dead.contains(&u.cell) || !matches!(nl.interner.resolve(u.port), "I0" | "I1") {
             return false;
         }
-        let k = nl.interner.resolve(nl.cells[u.cell].kind);
-        lib.mux5_kind == Some(k)
-            || matches!(k, "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8")
+        lib.wide_mux
+            .is_hard_mux(nl.interner.resolve(nl.cells[u.cell].kind))
     })
 }
 
@@ -2198,7 +2176,7 @@ mod tests {
 
     #[test]
     fn pack_luts_fuzz_verified_by_cone_equiv_oracle() {
-        use crate::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult};
+        use crate::{ConeEquivOracle, EquivalenceResult};
 
         let lib = TechLibrary::generic();
         let mut seed = 0x5EED_CAFE_1234_5678u64;

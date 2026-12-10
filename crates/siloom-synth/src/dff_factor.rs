@@ -15,6 +15,7 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use crate::cone::{INPUTS, parse_lut};
 use crate::generic::{DffReset, GenericDff};
 use crate::mapper::is_keep_attr;
+use crate::netlist_query::{cell_port_signal, top_port_nets};
 use crate::{EquivalenceResult, TechLibrary};
 
 const MIN_GROUP_SIZE: usize = 4;
@@ -286,18 +287,6 @@ fn bypasses_to_non_pairable(
     }
 }
 
-fn collect_top_port_nets(nl: &Netlist) -> FxHashSet<NetId> {
-    let mut out = FxHashSet::default();
-    for tp in &nl.top_ports {
-        for sig in &tp.bits {
-            if let Signal::Net(n) = *sig {
-                out.insert(n);
-            }
-        }
-    }
-    out
-}
-
 /// Factor shared synchronous `RESET`/`SET` and nested `CE` controls out of
 /// single-fanout `D`-input LUTs across groups of `>= 4` matching flip-flops.
 ///
@@ -346,7 +335,7 @@ fn factor_nested_ce(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) ->
         rem_table: u16,
     }
 
-    let top_port_nets = collect_top_port_nets(nl);
+    let top_nets = top_port_nets(nl);
     let mut groups: BTreeMap<CeGroupKey, Vec<CeCand>> = BTreeMap::new();
     for cell in &nl.cells {
         if is_keep_attr(cell) {
@@ -363,7 +352,7 @@ fn factor_nested_ce(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) ->
             continue;
         };
         // Only rewrite single-fanout D-LUTs not observed by any top-level port.
-        if nl.nets[d_net].users.len() != 1 || top_port_nets.contains(&d_net) {
+        if nl.nets[d_net].users.len() != 1 || top_nets.contains(&d_net) {
             continue;
         }
         let Some(drv) = nl.nets[d_net].driver.as_ref() else {
@@ -544,7 +533,7 @@ fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usiz
         rem_table: u16,
     }
 
-    let top_port_nets = collect_top_port_nets(nl);
+    let top_nets = top_port_nets(nl);
     let mut groups: BTreeMap<RstGroupKey, Vec<RstCand>> = BTreeMap::new();
     for cell in &nl.cells {
         if is_keep_attr(cell) {
@@ -561,7 +550,7 @@ fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usiz
         else {
             continue;
         };
-        if nl.nets[d_net].users.len() != 1 || top_port_nets.contains(&d_net) {
+        if nl.nets[d_net].users.len() != 1 || top_nets.contains(&d_net) {
             continue;
         }
         let Some(drv) = nl.nets[d_net].driver.as_ref() else {
@@ -931,14 +920,6 @@ fn check_dff_factoring(
         }
     }
 
-    fn port_sig(nl: &Netlist, cid: CellId, port: &str) -> Option<Signal> {
-        nl.cells[cid]
-            .ports
-            .iter()
-            .find(|p| nl.interner.resolve(p.port) == port)
-            .map(|p| p.signal)
-    }
-
     fn eval_next_state(
         nl: &Netlist,
         lib: &TechLibrary,
@@ -951,7 +932,7 @@ fn check_dff_factoring(
         let q = eval_sig(
             nl,
             lib,
-            port_sig(nl, cid, "Q").ok_or("missing Q port")?,
+            cell_port_signal(nl, cid, "Q").ok_or("missing Q port")?,
             stop_nets,
             expand_nets,
             env,
@@ -959,7 +940,7 @@ fn check_dff_factoring(
         let d = eval_sig(
             nl,
             lib,
-            port_sig(nl, cid, "D").ok_or("missing D port")?,
+            cell_port_signal(nl, cid, "D").ok_or("missing D port")?,
             stop_nets,
             expand_nets,
             env,
@@ -968,7 +949,7 @@ fn check_dff_factoring(
             eval_sig(
                 nl,
                 lib,
-                port_sig(nl, cid, "CE").ok_or("missing CE port")?,
+                cell_port_signal(nl, cid, "CE").ok_or("missing CE port")?,
                 stop_nets,
                 expand_nets,
                 env,
@@ -980,7 +961,7 @@ fn check_dff_factoring(
             eval_sig(
                 nl,
                 lib,
-                port_sig(nl, cid, p).ok_or("missing reset port")?,
+                cell_port_signal(nl, cid, p).ok_or("missing reset port")?,
                 stop_nets,
                 expand_nets,
                 env,
@@ -1068,7 +1049,7 @@ fn check_dff_factoring(
             .chain(a_desc.enable.then_some("CE"))
             .chain(a_desc.reset.port());
         for port in required {
-            if port_sig(after, a_cid, port).is_none() {
+            if cell_port_signal(after, a_cid, port).is_none() {
                 return Err(DffCheckFailure::Mismatch(format!(
                     "DFF `{name}` lost its `{port}` connection"
                 )));
@@ -1125,7 +1106,7 @@ fn check_dff_factoring(
             .into_iter()
             .flatten()
             {
-                if let Some(sig) = port_sig(nl, cid, port) {
+                if let Some(sig) = cell_port_signal(nl, cid, port) {
                     collect_support(
                         nl,
                         lib,

@@ -15,30 +15,14 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
 use crate::cone::{INPUTS, parse_lut};
 use crate::generic::GenericDff;
+use crate::lut_pack::{Tt10, eval_lut_on_10vars, fit_lut_under_care, var_tt10};
 use crate::mapper::is_keep_attr;
+use crate::netlist_query::{
+    cell_port_signal, dff_init_value, has_inout_user, is_protected_dff, top_port_nets,
+};
 use crate::{TechLibrary, truth_mask};
 
 const MAX_MERGED_FANOUT: usize = 32;
-
-fn top_port_nets(nl: &Netlist) -> FxHashSet<NetId> {
-    let mut set = FxHashSet::default();
-    for tp in &nl.top_ports {
-        for sig in &tp.bits {
-            if let Signal::Net(nid) = *sig {
-                set.insert(nid);
-            }
-        }
-    }
-    set
-}
-
-fn cell_port_signal(nl: &Netlist, cid: CellId, port: &str) -> Option<Signal> {
-    nl.cells[cid]
-        .ports
-        .iter()
-        .find(|p| nl.interner.resolve(p.port) == port)
-        .map(|p| p.signal)
-}
 
 fn cell_port_net(nl: &Netlist, cid: CellId, port: &str) -> Option<NetId> {
     match cell_port_signal(nl, cid, port)? {
@@ -47,72 +31,10 @@ fn cell_port_net(nl: &Netlist, cid: CellId, port: &str) -> Option<NetId> {
     }
 }
 
-fn matches_protected_name(hier_name: &str, protected: &[String]) -> bool {
-    protected.iter().any(|inst| {
-        let dot_inst = inst.replace('/', ".");
-        hier_name == inst
-            || hier_name == dot_inst
-            || hier_name.ends_with(&format!("/{inst}"))
-            || hier_name.ends_with(&format!(".{dot_inst}"))
-    })
-}
-
-fn is_protected_dff(nl: &Netlist, cid: CellId, protected: &[String]) -> bool {
-    let cell = &nl.cells[cid];
-    is_keep_attr(cell)
-        || cell.attrs.contains_key("LOC")
-        || cell.attrs.contains_key("BEL")
-        || cell.attrs.contains_key("NEXTPNR_BEL")
-        || cell.attrs.contains_key("LATCH")
-        || cell.params.contains_key("LATCH")
-        || matches_protected_name(&cell.hier_name, protected)
-}
-
-/// Whether `net` has any live `PortDir::Inout` user (bidirectional terminals
-/// must not be rewired as ordinary inputs).
-fn has_inout_user(nl: &Netlist, dead: &FxHashSet<CellId>, net: NetId) -> bool {
-    nl.nets[net].users.iter().any(|u| {
-        !dead.contains(&u.cell)
-            && nl.cells[u.cell].ports.iter().any(|p| {
-                p.port == u.port && p.dir == PortDir::Inout && p.signal == Signal::Net(net)
-            })
-    })
-}
-
-/// Parse a flip-flop's hardware power-up value if unambiguous for `lib`.
-///
-/// On Gowin (`lib.supports_dff_control_factoring`), power-up state is derived
-/// from the primitive kind (`DFFS`/`DFFSE`/`DFFP`/`DFFPE` power up at `1`,
-/// others at `0`); an explicit `INIT` param that contradicts the primitive's
-/// power-up value is rejected as ambiguous. On other targets (e.g. iCE40),
-/// all flops power up at `0` regardless of `SET`/`PRESET` kind.
-fn dff_init_value(nl: &Netlist, cid: CellId, dff: GenericDff, lib: &TechLibrary) -> Option<bool> {
-    let hw_default = if lib.supports_dff_control_factoring {
-        dff.reset.value().unwrap_or(false)
-    } else {
-        false
-    };
-    match nl.cells[cid].params.get("INIT").map(String::as_str) {
-        Some("0" | "1'b0") => {
-            if lib.supports_dff_control_factoring && hw_default {
-                None
-            } else {
-                Some(false)
-            }
-        }
-        Some("1" | "1'b1") => {
-            if lib.supports_dff_control_factoring && hw_default {
-                Some(true)
-            } else {
-                None
-            }
-        }
-        Some(_) => None,
-        None => Some(hw_default),
-    }
-}
-
-/// Evaluate constant value of a signal (constant bit, `GND`/`VCC`, or const LUT).
+/// Evaluate constant value of a signal (constant bit, an input-less
+/// [`TechLibrary::comb_cells`] driver such as `GND`/`VCC`, or a constant LUT).
+/// A comb cell counts only as the equivalence oracle models it: no params,
+/// driven from its spec output pin.
 fn signal_const_value(nl: &Netlist, lib: &TechLibrary, sig: Signal) -> Option<bool> {
     match sig {
         Signal::Const(ConstBit::Zero) => Some(false),
@@ -121,12 +43,12 @@ fn signal_const_value(nl: &Netlist, lib: &TechLibrary, sig: Signal) -> Option<bo
         Signal::Net(nid) => {
             let drv = nl.nets[nid].driver.as_ref()?;
             let cell = &nl.cells[drv.cell];
-            let kind = nl.interner.resolve(cell.kind);
-            if kind == "GND" {
-                return Some(false);
-            }
-            if kind == "VCC" {
-                return Some(true);
+            if let Some(spec) = lib.match_comb_cell(nl.interner.resolve(cell.kind))
+                && spec.inputs.is_empty()
+                && cell.params.is_empty()
+                && nl.interner.resolve(drv.port) == spec.output
+            {
+                return Some(spec.table & 1 != 0);
             }
             if let Ok(Some((_, gate))) = parse_lut(nl, cell, lib) {
                 let mask = truth_mask(gate.inputs.len());
@@ -159,84 +81,6 @@ fn cofactor_tt(tt: u16, arity: usize, var: usize, val: bool) -> u16 {
 }
 
 const MAX_SEQ_DC_LEAVES: usize = 10;
-type Tt10 = [u64; 16];
-
-const VAR_TT_6_DC: [u64; 6] = [
-    0xAAAA_AAAA_AAAA_AAAA,
-    0xCCCC_CCCC_CCCC_CCCC,
-    0xF0F0_F0F0_F0F0_F0F0,
-    0xFF00_FF00_FF00_FF00,
-    0xFFFF_0000_FFFF_0000,
-    0xFFFF_FFFF_0000_0000,
-];
-
-fn seq_var_tt10(v: usize) -> Tt10 {
-    let mut t = [0u64; 16];
-    match v {
-        0..=5 => t.fill(VAR_TT_6_DC[v]),
-        6..=9 => {
-            let bit = 1usize << (v - 6);
-            for (i, slot) in t.iter_mut().enumerate() {
-                if (i & bit) != 0 {
-                    *slot = u64::MAX;
-                }
-            }
-        }
-        _ => unreachable!(),
-    }
-    t
-}
-
-fn seq_eval_lut10(table: u16, arity: usize, in_tts: &[Tt10]) -> Tt10 {
-    let mut out = [0u64; 16];
-    for row in 0..(1usize << arity) {
-        if ((table >> row) & 1) == 0 {
-            continue;
-        }
-        let mut prod = [u64::MAX; 16];
-        for (bit, tt) in in_tts.iter().take(arity).enumerate() {
-            let pos = ((row >> bit) & 1) != 0;
-            for w in 0..16 {
-                prod[w] &= if pos { tt[w] } else { !tt[w] };
-            }
-        }
-        for w in 0..16 {
-            out[w] |= prod[w];
-        }
-    }
-    out
-}
-
-fn seq_fit_under_care(f_tt: &Tt10, care: &Tt10, cand_tts: &[Tt10]) -> Option<u16> {
-    let k = cand_tts.len();
-    let mut table = 0u16;
-    for row in 0..(1usize << k) {
-        let mut mask = *care;
-        for (bit, tt) in cand_tts.iter().enumerate() {
-            let pos = ((row >> bit) & 1) != 0;
-            for w in 0..16 {
-                mask[w] &= if pos { tt[w] } else { !tt[w] };
-            }
-        }
-        let mut has_one = false;
-        let mut has_zero = false;
-        for w in 0..16 {
-            if (mask[w] & f_tt[w]) != 0 {
-                has_one = true;
-            }
-            if (mask[w] & !f_tt[w]) != 0 {
-                has_zero = true;
-            }
-        }
-        if has_one && has_zero {
-            return None;
-        }
-        if has_one {
-            table |= 1u16 << row;
-        }
-    }
-    Some(table)
-}
 
 /// Windowed `<= 10`-leaf care-set (`CE = 1 ∧ sync_RESET = 0`) pin-removal for a
 /// single-fanout D-LUT whose `CE`/`RESET` cone shares upstream support with `D`.
@@ -349,7 +193,7 @@ fn try_windowed_seq_dc(
     sig_tts.insert(Signal::Const(ConstBit::Zero), [0u64; 16]);
     sig_tts.insert(Signal::Const(ConstBit::One), [u64::MAX; 16]);
     for (vi, &leaf) in w_leaves.iter().enumerate() {
-        sig_tts.insert(leaf, seq_var_tt10(vi));
+        sig_tts.insert(leaf, var_tt10(vi));
     }
     for (nid, g) in expanded_luts.iter().rev() {
         let in_tts: Vec<Tt10> = g
@@ -357,7 +201,7 @@ fn try_windowed_seq_dc(
             .iter()
             .map(|s| sig_tts.get(s).copied().unwrap_or([0u64; 16]))
             .collect();
-        let tt = seq_eval_lut10(g.table, g.inputs.len(), &in_tts);
+        let tt = eval_lut_on_10vars(g.table, g.inputs.len(), &in_tts);
         sig_tts.insert(Signal::Net(*nid), tt);
     }
 
@@ -379,7 +223,7 @@ fn try_windowed_seq_dc(
         .iter()
         .map(|s| sig_tts.get(s).copied())
         .collect::<Option<Vec<_>>>()?;
-    let d_tt10 = seq_eval_lut10(d_tt, d_inputs.len(), &d_in_tts);
+    let d_tt10 = eval_lut_on_10vars(d_tt, d_inputs.len(), &d_in_tts);
 
     let mut cur_in: Vec<Signal> = d_inputs.to_vec();
     let mut cur_tts: Vec<Tt10> = d_in_tts;
@@ -394,7 +238,7 @@ fn try_windowed_seq_dc(
                 .filter(|&(j, _)| j != drop_idx)
                 .map(|(_, &t)| t)
                 .collect();
-            if let Some(new_tt) = seq_fit_under_care(&d_tt10, &care, &sub_tts) {
+            if let Some(new_tt) = fit_lut_under_care(&d_tt10, &care, &sub_tts) {
                 cur_in.remove(drop_idx);
                 cur_tts.remove(drop_idx);
                 cur_table = new_tt;
@@ -575,14 +419,10 @@ pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
     simplified
 }
 
-/// Remove constant-driven flip-flops and merge structurally identical flip-flops.
+/// Remove constant-driven flip-flops and merge structurally identical flip-flops,
+/// leaving alone any cell whose `hier_name` matches an entry in
+/// `protected_instances` (e.g. Gowin `INS_LOC` constraints).
 /// Returns `(const_removed, dups_merged)`.
-pub fn optimize_dffs(nl: &mut Netlist, lib: &TechLibrary) -> (usize, usize) {
-    optimize_dffs_with_protected(nl, lib, &[])
-}
-
-/// Like [`optimize_dffs`], additionally protecting any cell whose `hier_name`
-/// matches an entry in `protected_instances` (e.g. Gowin `INS_LOC` constraints).
 pub fn optimize_dffs_with_protected(
     nl: &mut Netlist,
     lib: &TechLibrary,
@@ -861,7 +701,7 @@ mod tests {
         nl.connect(sink, "F", PortDir::Output, out).unwrap();
 
         let lib = TechLibrary::generic();
-        let (const_rem, dups) = optimize_dffs(&mut nl, &lib);
+        let (const_rem, dups) = optimize_dffs_with_protected(&mut nl, &lib, &[]);
         assert_eq!(const_rem, 1);
         assert_eq!(dups, 1);
         // Only 1 DFF + 1 LUT3 should remain.

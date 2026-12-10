@@ -1,7 +1,7 @@
 //! Microbenchmark for `AigLutMapper` rewriting and cut mapping on a 200-LUT network.
 
 use siloom_ir::{Netlist, PortDir, Signal, TopPort};
-use siloom_synth::{AigLutMapper, LogicPass};
+use siloom_synth::AigLutMapper;
 use siloom_testkit::bench::measure;
 use std::hint::black_box;
 
