@@ -140,7 +140,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
         } else {
             FxHashSet::default()
         };
-        let mut top_val_name: FxHashMap<ValueId, &str> = FxHashMap::default();
+        let mut top_val_name: FxHashMap<ValueId, (&str, SymbolId)> = FxHashMap::default();
         if let Some(top_inst) = design.instances.iter().find(|i| i.path == sv.top) {
             for &sym_id in &top_inst.symbols {
                 if let Some(&vid) = sym_to_val.get(&sym_id) {
@@ -152,11 +152,11 @@ pub(crate) fn lower_sv_netlist_with_elab(
                     top_val_name
                         .entry(vid)
                         .and_modify(|cur| {
-                            if (name.len(), name) < (cur.len(), *cur) {
-                                *cur = name;
+                            if (name.len(), name) < (cur.0.len(), cur.0) {
+                                *cur = (name, sym_id);
                             }
                         })
-                        .or_insert(name);
+                        .or_insert((name, sym_id));
                 }
             }
         }
@@ -176,18 +176,18 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 ) && let Some(&vid) = sym_to_val.get(&sym_id)
                 {
                     let w = sv.values[vid.0 as usize].width as usize;
-                    let base_name = top_val_name
-                        .get(&vid)
-                        .map(|s| (*s).to_owned())
-                        .unwrap_or_else(|| format!("{}.{}", inst.path, sym.name));
+                    let (base_name, range) = match top_val_name.get(&vid) {
+                        Some(&(name, top_sym)) => {
+                            (name.to_owned(), symbol_range(design, Some(top_sym))?)
+                        }
+                        None => (
+                            format!("{}.{}", inst.path, sym.name),
+                            symbol_range(design, Some(sym_id))?,
+                        ),
+                    };
                     let mut nets = Vec::with_capacity(w);
                     for i in 0..w {
-                        let nname = if w == 1 {
-                            base_name.clone()
-                        } else {
-                            format!("{base_name}[{i}]")
-                        };
-                        let nid = b.nl.add_net(nname);
+                        let nid = b.nl.add_net(range.bit_name(&base_name, w, i));
                         if opts.clock_output_ports.iter().any(|(kind, prefix)| {
                             kind == &inst.definition && sym.name.starts_with(prefix.as_str())
                         }) {
@@ -303,14 +303,14 @@ pub(crate) fn lower_sv_netlist_with_elab(
             )));
         }
         let w = st.width as usize;
+        // A whole register (`top.q`, not a slice `top.q[3:0]`) names its bits by its range.
+        let range = match elab {
+            Some(d) => symbol_range(d, d.symbol_by_path(&st.name))?,
+            None => PortRange::default(),
+        };
         let mut qs = Vec::with_capacity(w);
         for i in 0..w {
-            let qname = if w == 1 {
-                st.name.clone()
-            } else {
-                format!("{}[{i}]", st.name)
-            };
-            qs.push(Signal::Net(b.nl.add_net(qname)));
+            qs.push(Signal::Net(b.nl.add_net(range.bit_name(&st.name, w, i))));
         }
         state_q.push(qs);
     }
@@ -1232,29 +1232,40 @@ pub(crate) fn lower_sv_netlist_with_elab(
     Ok(dff_opt::sweep_dead_cells(&b.nl))
 }
 
-/// HDL range of top-level port `name` as the top module declares it:
-/// `[N-1:0]` unless the port is a one-dimensional vector, as Yosys
-/// `write_json` flattens a multi-dimensional packed port.
+/// HDL range of top-level port `name` as the top module declares it.
 fn top_port_range(
     elab: Option<&ElaboratedDesign>,
     top: &str,
     name: &str,
 ) -> Result<PortRange, FrontendError> {
-    let bounds = elab.and_then(|d| {
-        let inst = d.instance(d.instance_by_path(top)?);
-        let sym = d.symbol(inst.symbol(name)?);
-        // svlang reports the outer range of `nib_t [0:1]` too, whose
-        // type is a packed array of 4-bit elements.
-        matches!(sym.ty, RtlType::Integral { .. })
-            .then_some(sym.packed_bounds)
-            .flatten()
-    });
+    let Some(d) = elab else {
+        return Ok(PortRange::default());
+    };
+    let sym = d
+        .instance_by_path(top)
+        .and_then(|inst| d.instance(inst).symbol(name));
+    symbol_range(d, sym)
+}
+
+/// HDL range of vector `sym` as declared: `[N-1:0]` unless it is a
+/// one-dimensional vector, as Yosys `write_json` flattens a
+/// multi-dimensional packed one. Its bits are named by it, as nextpnr names
+/// a net's bits by its `offset` and `upto`.
+fn symbol_range(d: &ElaboratedDesign, sym: Option<SymbolId>) -> Result<PortRange, FrontendError> {
+    let Some(sym) = sym.map(|id| d.symbol(id)) else {
+        return Ok(PortRange::default());
+    };
+    // svlang reports the outer range of `nib_t [0:1]` too, whose type is a
+    // packed array of 4-bit elements.
+    let bounds = matches!(sym.ty, RtlType::Integral { .. })
+        .then_some(sym.packed_bounds)
+        .flatten();
     let Some((left, right)) = bounds else {
         return Ok(PortRange::default());
     };
     let index = |i: i128| {
         i64::try_from(i).map_err(|_| {
-            FrontendError::Unsupported(format!("port `{name}` index {i} is out of range"))
+            FrontendError::Unsupported(format!("`{}` index {i} is out of range", sym.full_path))
         })
     };
     Ok(PortRange::from_bounds(index(left)?, index(right)?))
