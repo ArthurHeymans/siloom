@@ -618,14 +618,22 @@ pub fn run_real_bench(
     root: &Path,
     compare_nextpnr: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Require both families, so a missing DB fails the bench instead of
+    // skipping that family.
+    let ice40_chipdb = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB").ok_or(
+        "iCE40 chipdb-5k.txt not found (set SILOOM_ICE40_CHIPDB or ICESTORM_INSTALL_PREFIX)",
+    )?;
+    let gowin_db = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB")
+        .ok_or("Gowin GW1N-9C.msgpack.xz not found (set SILOOM_GOWIN_DB or APYCULA_DIR)")?;
+
     let mut rows = Vec::new();
     let tmp_dir = std::env::temp_dir().join(format!("siloom_bench_real_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp_dir);
 
     // 1. iCE40 UP5K real-DB benchmarks (`inv_and`, `counter12_sv`, and optional `counter12_yosys`).
-    if let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") {
+    {
         let t_db = Instant::now();
-        let chipdb_txt = fs::read_to_string(&chipdb_path)?;
+        let chipdb_txt = fs::read_to_string(&ice40_chipdb)?;
         let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48")?;
         let db_ms = t_db.elapsed().as_millis();
         let bit_db = Ice40BitDb::parse(&chipdb_txt)?;
@@ -822,8 +830,6 @@ pub fn run_real_bench(
                 nextpnr_icetime_mhz: npnr.as_ref().and_then(|c| c.icetime_mhz),
             });
         }
-    } else {
-        eprintln!("xtask bench --real: skipping iCE40 UP5K (chipdb-5k.txt not found)");
     }
 
     // 1c. iCE40 HX8K PicoRV32 attosoc (~1726 cells, 4 BRAMs) when chipdb-8k + attosoc + yosys exist.
@@ -938,9 +944,9 @@ pub fn run_real_bench(
     }
 
     // 2. Gowin GW1N-9C real-DB benchmarks
-    if let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") {
+    {
         let t_db = Instant::now();
-        let raw = fs::read(&db_path)?;
+        let raw = fs::read(&gowin_db)?;
         let device =
             GowinDevice::from_apycula_msgpack_xz(&raw, "GW1N-9C", "GW1NR-LV9QN88PC6/I5", None)?;
         let db_ms = t_db.elapsed().as_millis();
@@ -1049,15 +1055,10 @@ pub fn run_real_bench(
                 nextpnr_icetime_mhz: None,
             });
         }
-    } else {
-        eprintln!("xtask bench --real: skipping Gowin (GW1N-9C.msgpack.xz not found)");
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
 
-    if rows.is_empty() {
-        return Err("no real device databases found for `cargo xtask bench --real`".into());
-    }
     println!("{}", serde_json::to_string_pretty(&rows)?);
     if compare_nextpnr {
         print_scorecard(&rows);
