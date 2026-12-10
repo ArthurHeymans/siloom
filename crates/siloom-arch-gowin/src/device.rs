@@ -520,9 +520,16 @@ pub trait GowinDb: DeviceView {
     fn family(&self) -> GowinFamily;
     /// True if the device supports direct `OF{i} -> DI{i} -> XD{i}` wide-mux-to-DFF
     /// routing (GW1N / GW2A silicon).
-    fn has_of_to_di(&self) -> bool {
-        false
-    }
+    fn has_of_to_di(&self) -> bool;
+}
+
+/// True if `family` is not GW5A and the `(dst_local, src_local)` PIPs include
+/// `OF0 -> DI0`; the single rule behind [`GowinDb::has_of_to_di`].
+fn derive_has_of_to_di<'a>(
+    family: GowinFamily,
+    mut pips: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    family != GowinFamily::Gw5a && pips.any(|(dst, src)| dst == "DI0" && src == "OF0")
 }
 
 impl GowinDb for GowinDevice {
@@ -533,11 +540,12 @@ impl GowinDb for GowinDevice {
         self.family
     }
     fn has_of_to_di(&self) -> bool {
-        self.family != GowinFamily::Gw5a
-            && self
-                .pips
+        derive_has_of_to_di(
+            self.family,
+            self.pips
                 .iter()
-                .any(|p| p.dst_local == "DI0" && p.src_local == "OF0")
+                .map(|p| (p.dst_local.as_str(), p.src_local.as_str())),
+        )
     }
     fn pin_bel(&self, pin: &str) -> Result<BelId, GowinError> {
         GowinDevice::pin_bel(self, pin)
@@ -753,6 +761,7 @@ pub struct GowinArchivedDevice {
     pub view: LoadedArchive,
     pub names: LoadedGowinNames,
     family: GowinFamily,
+    has_of_to_di: bool,
     pin_to_bel: FxHashMap<String, BelId>,
     dqs_groups: BTreeMap<u32, TileCoord>,
     dqs_pads: FxHashMap<BelId, (u32, bool)>,
@@ -829,6 +838,18 @@ impl GowinArchivedDevice {
         {
             return bad("names archive sizes do not match the chip archive".into());
         }
+        let sym_str = |s: &rkyv::Archived<u32>| {
+            root.strings
+                .get(s.to_native() as usize)
+                .map_or("", |s| s.as_str())
+        };
+        let has_of_to_di = derive_has_of_to_di(
+            family,
+            root.pip_dst_sym
+                .iter()
+                .zip(root.pip_src_sym.iter())
+                .map(|(d, s)| (sym_str(d), sym_str(s))),
+        );
         let mut pin_to_bel =
             FxHashMap::with_capacity_and_hasher(root.pin_names.len(), Default::default());
         for (p, b) in root.pin_names.iter().zip(root.pin_bels.iter()) {
@@ -903,6 +924,7 @@ impl GowinArchivedDevice {
             view,
             names,
             family,
+            has_of_to_di,
             pin_to_bel,
             dqs_groups,
             dqs_pads,
@@ -979,6 +1001,9 @@ impl GowinDb for GowinArchivedDevice {
     }
     fn family(&self) -> GowinFamily {
         self.family
+    }
+    fn has_of_to_di(&self) -> bool {
+        self.has_of_to_di
     }
     fn pin_bel(&self, pin: &str) -> Result<BelId, GowinError> {
         self.pin_to_bel
