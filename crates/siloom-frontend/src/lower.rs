@@ -9,7 +9,9 @@ use siloom_ir::{ConstBit, NetId, Netlist, PortDir, PortRange, Signal, TopPort};
 use siloom_synth::generic::{DffReset, GenericDff};
 use svlang::BitState;
 use svlang::netlist::{Edge, NetOp, Netlist as SvNetlist, ValueId, ValueKind};
-use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir as SvPortDir, SymbolId, SymbolKind};
+use svlang::semantic::elab_ir::{
+    ElaboratedDesign, PortDir as SvPortDir, RtlType, SymbolId, SymbolKind,
+};
 
 pub(crate) fn lower_sv_netlist_with_elab(
     sv: &SvNetlist,
@@ -1244,7 +1246,8 @@ pub(crate) fn lower_sv_netlist_with_elab(
 }
 
 /// HDL range of top-level port `name` as the top module declares it:
-/// `[N-1:0]` for a port without one packed range.
+/// `[N-1:0]` unless the port is a one-dimensional vector, as Yosys
+/// `write_json` flattens a multi-dimensional packed port.
 fn top_port_range(
     elab: Option<&ElaboratedDesign>,
     top: &str,
@@ -1252,7 +1255,12 @@ fn top_port_range(
 ) -> Result<PortRange, FrontendError> {
     let bounds = elab.and_then(|d| {
         let inst = d.instance(d.instance_by_path(top)?);
-        d.symbol(inst.symbol(name)?).packed_bounds
+        let sym = d.symbol(inst.symbol(name)?);
+        // svlang reports the outer range of `nib_t [0:1]` too, whose
+        // type is a packed array of 4-bit elements.
+        matches!(sym.ty, RtlType::Integral { .. })
+            .then_some(sym.packed_bounds)
+            .flatten()
     });
     let Some((left, right)) = bounds else {
         return Ok(PortRange::default());
