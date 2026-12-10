@@ -269,8 +269,7 @@ impl RelocCtx<'_, '_> {
             // paths get pulled once the primary path shortens.
             if stage > 0 && stage % 4 == 0 {
                 if total_cost > best_cost {
-                    state.cell_to_bel.copy_from_slice(&best_state.cell_to_bel);
-                    state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);
+                    state.restore_from(&best_state);
                 }
                 let (live_now, mut refreshed_edges) =
                     pt.placement_critical_edges(state, &self.ctx.coords, 850);
@@ -288,8 +287,7 @@ impl RelocCtx<'_, '_> {
                 total_cost = costs.iter().map(|&c| c as i64).sum::<i64>()
                     + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
                 best_cost = total_cost;
-                best_state.cell_to_bel.copy_from_slice(&state.cell_to_bel);
-                best_state.bel_to_cell.copy_from_slice(&state.bel_to_cell);
+                best_state.restore_from(state);
             }
             let greedy = stage + 1 == STAGES;
             let (mut proposed, mut accepted) = (0, 0);
@@ -316,17 +314,14 @@ impl RelocCtx<'_, '_> {
             }
             if total_cost < best_cost {
                 best_cost = total_cost;
-                best_state.cell_to_bel.copy_from_slice(&state.cell_to_bel);
-                best_state.bel_to_cell.copy_from_slice(&state.bel_to_cell);
+                best_state.restore_from(state);
             }
             temp_q8 = (temp_q8.saturating_mul(3) / 4).max(1);
             let rate_pm = accepted * 1000 / proposed.max(1);
             radius = ((radius * (560 + rate_pm) + 500) / 1000).clamp(1, 8);
         }
         if best_cost < total_cost {
-            state.cell_to_bel = best_state.cell_to_bel;
-            state.bel_to_cell = best_state.bel_to_cell;
-            state.revision += 1;
+            state.restore_from(&best_state);
         }
         self.tighten_critical(
             state,
@@ -408,11 +403,15 @@ impl RelocCtx<'_, '_> {
     }
 
     fn coord(&self, state: &PhysState, cell: CellId) -> Option<TileCoord> {
-        state.cell_to_bel[cell.0 as usize].and_then(|bel| self.ctx.coords[bel.0 as usize])
+        state
+            .bel_of(cell)
+            .and_then(|bel| self.ctx.coords[bel.0 as usize])
     }
 
     fn root_at(&self, state: &PhysState, bel: BelId) -> Option<usize> {
-        state.bel_to_cell[bel.0 as usize].and_then(|c| self.root_to_unit[c.0 as usize])
+        state
+            .cell_at(bel)
+            .and_then(|c| self.root_to_unit[c.0 as usize])
     }
 
     fn start_trial(
@@ -464,7 +463,7 @@ impl RelocCtx<'_, '_> {
         i: usize,
         bel: BelId,
     ) -> Result<bool, PlaceError> {
-        if state.bel_to_cell[bel.0 as usize].is_some()
+        if state.cell_at(bel).is_some()
             || !self
                 .ctx
                 .resolve(state, &self.ctx.units[i], bel, &mut trial.assignment)
@@ -473,7 +472,7 @@ impl RelocCtx<'_, '_> {
         }
         self.start_trial(state, crit_edges, trial, i, None);
         for &(cell, dest) in &trial.assignment {
-            state.place_cell(cell, dest, Some(&mut trial.journal))?;
+            state.place_cell(cell, dest, &mut trial.journal)?;
         }
         Ok(true)
     }
@@ -490,7 +489,7 @@ impl RelocCtx<'_, '_> {
             return Ok(false);
         }
         let (a, b) = (&self.ctx.units[i], &self.ctx.units[j]);
-        let bel_of = |cell: CellId| state.cell_to_bel[cell.0 as usize].unwrap();
+        let bel_of = |cell: CellId| state.bel_of(cell).unwrap();
         if a.members.len() != b.members.len()
             || !self.ctx.root_fits(a, bel_of(b.root))
             || !self.ctx.root_fits(b, bel_of(a.root))
@@ -511,7 +510,7 @@ impl RelocCtx<'_, '_> {
         }
         self.start_trial(state, crit_edges, trial, i, Some(j));
         for &(ca, cb) in &trial.pairs {
-            state.swap_cells(ca, cb, Some(&mut trial.journal))?;
+            state.swap_cells(ca, cb, &mut trial.journal)?;
         }
         Ok(true)
     }
@@ -541,7 +540,7 @@ impl RelocCtx<'_, '_> {
         let k = trial.assignment.len();
         let mut src_bels = [BelId(0); 16];
         for (m, &(cell, _)) in trial.assignment.iter().enumerate() {
-            let Some(sb) = state.cell_to_bel[cell.0 as usize] else {
+            let Some(sb) = state.bel_of(cell) else {
                 return Ok(false);
             };
             src_bels[m] = sb;
@@ -554,7 +553,7 @@ impl RelocCtx<'_, '_> {
         }
         let mut evicted: [Option<(CellId, usize)>; 16] = [None; 16];
         for (m, &(_, dbel)) in trial.assignment.iter().enumerate() {
-            if let Some(occ) = state.bel_to_cell[dbel.0 as usize] {
+            if let Some(occ) = state.cell_at(dbel) {
                 let Some(ju) = self.root_to_unit[occ.0 as usize] else {
                     return Ok(false);
                 };
@@ -605,9 +604,9 @@ impl RelocCtx<'_, '_> {
         }
         for (&(cell, dbel), &ev) in trial.assignment.iter().zip(&evicted[..k]) {
             if let Some((occ, _)) = ev {
-                state.swap_cells(cell, occ, Some(&mut trial.journal))?;
+                state.swap_cells(cell, occ, &mut trial.journal)?;
             } else {
-                state.place_cell(cell, dbel, Some(&mut trial.journal))?;
+                state.place_cell(cell, dbel, &mut trial.journal)?;
             }
         }
         Ok(true)
@@ -642,11 +641,11 @@ impl RelocCtx<'_, '_> {
             if !unit.members.is_empty() || !self.ctx.root_fits(unit, bel) {
                 return Ok(false);
             }
-            let Some(cb) = state.cell_to_bel[unit.root.0 as usize] else {
+            let Some(cb) = state.bel_of(unit.root) else {
                 return Ok(false);
             };
             cur_bels[idx] = cb;
-            if let Some(occ) = state.bel_to_cell[bel.0 as usize] {
+            if let Some(occ) = state.cell_at(bel) {
                 let Some(j) = self.root_to_unit[occ.0 as usize] else {
                     return Ok(false);
                 };
@@ -691,9 +690,9 @@ impl RelocCtx<'_, '_> {
         for idx in 0..k {
             let root = self.ctx.units[group[idx]].root;
             if let Some(j) = partners[idx] {
-                state.swap_cells(root, self.ctx.units[j].root, Some(&mut trial.journal))?;
+                state.swap_cells(root, self.ctx.units[j].root, &mut trial.journal)?;
             } else {
-                state.place_cell(root, bels[idx], Some(&mut trial.journal))?;
+                state.place_cell(root, bels[idx], &mut trial.journal)?;
             }
         }
         Ok(true)
@@ -712,7 +711,7 @@ impl RelocCtx<'_, '_> {
                     .tiles
                     .tile_bels(c.x, c.y)
                     .iter()
-                    .find_map(|b| state.bel_to_cell[b.0 as usize])
+                    .find_map(|b| state.cell_at(*b))
             {
                 trial.moved.push(resident);
             }
@@ -752,7 +751,7 @@ impl RelocCtx<'_, '_> {
         for (&ei, &cost) in trial.touched_edges.iter().zip(&trial.edge_costs) {
             crit_edges.costs[ei] = cost;
         }
-        trial.journal.clear();
+        trial.journal.commit();
     }
 
     fn random_trial(
@@ -883,15 +882,13 @@ impl RelocCtx<'_, '_> {
             if timing.is_some() && stage > 0 && stage % 3 == 0 {
                 let restored = total_cost > best_cost;
                 if restored {
-                    state.cell_to_bel.copy_from_slice(&best_state.cell_to_bel);
-                    state.bel_to_cell.copy_from_slice(&best_state.bel_to_cell);
+                    state.restore_from(&best_state);
                 }
                 if refresh_timing(state, weights, costs, crit_edges) {
                     total_cost = costs.iter().map(|&c| c as i64).sum::<i64>()
                         + crit_edges.costs.iter().map(|&c| c as i64).sum::<i64>();
                     best_cost = total_cost;
-                    best_state.cell_to_bel.copy_from_slice(&state.cell_to_bel);
-                    best_state.bel_to_cell.copy_from_slice(&state.bel_to_cell);
+                    best_state.restore_from(state);
                 } else if restored {
                     for (n, cost) in costs.iter_mut().enumerate() {
                         *cost = self.net_cost(state, n, weights[n]);
@@ -926,8 +923,7 @@ impl RelocCtx<'_, '_> {
             }
             if total_cost < best_cost {
                 best_cost = total_cost;
-                best_state.cell_to_bel.copy_from_slice(&state.cell_to_bel);
-                best_state.bel_to_cell.copy_from_slice(&state.bel_to_cell);
+                best_state.restore_from(state);
             }
             temp_q8 = (temp_q8.saturating_mul(3) / 4).max(1);
             let rate_pm = accepted * 1000 / proposed.max(1);
@@ -936,9 +932,7 @@ impl RelocCtx<'_, '_> {
                 .clamp(1, i32::from(meta.width.max(meta.height)).max(1));
         }
         if best_cost < total_cost {
-            state.cell_to_bel = best_state.cell_to_bel;
-            state.bel_to_cell = best_state.bel_to_cell;
-            state.revision += 1;
+            state.restore_from(&best_state);
             for (n, cost) in costs.iter_mut().enumerate() {
                 *cost = self.net_cost(state, n, weights[n]);
             }
@@ -1207,7 +1201,7 @@ impl RelocCtx<'_, '_> {
                 unit_i_cells.extend(self.ctx.units[i].cells());
                 let unit_i_before =
                     pt.local_cells_slack(&snap, state, &self.ctx.coords, &unit_i_cells);
-                let unit_i_bel = state.cell_to_bel[self.ctx.units[i].root.0 as usize].unwrap();
+                let unit_i_bel = state.bel_of(self.ctx.units[i].root).unwrap();
                 let unit_i_len = self.ctx.units[i].members.len();
                 for (origin_opt, radius, limit) in origins {
                     let Some(origin) = origin_opt else {
@@ -1243,7 +1237,7 @@ impl RelocCtx<'_, '_> {
                             }
                             (TightenMove::Swap(j), bw, bt)
                         } else if partner.is_none()
-                            && state.bel_to_cell[bel.0 as usize].is_none()
+                            && state.cell_at(bel).is_none()
                             && self.try_move(state, crit_edges, trial, i, bel)?
                         {
                             touched_cells.clear();
@@ -1539,7 +1533,7 @@ impl RelocCtx<'_, '_> {
                                     .copied()
                                     .find(|&b| {
                                         !cand_bels.contains(&b)
-                                            && state.bel_to_cell[b.0 as usize].is_none()
+                                            && state.cell_at(b).is_none()
                                             && self.ctx.root_fits(unit, b)
                                     })
                                     .or_else(|| {

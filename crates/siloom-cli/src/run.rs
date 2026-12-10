@@ -3,7 +3,7 @@
 
 use crate::CliResult;
 use crate::args::{OptArgs, SourceArgs};
-use siloom_flow::{OptFlags, PnrOutcome, maybe_phys_remap, place_route_and_refine};
+use siloom_flow::{LutOpt, PnrOutcome, maybe_phys_remap, place_route_and_refine};
 use siloom_frontend::FrontendOptions;
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
@@ -60,13 +60,13 @@ pub(crate) fn load_design_with_protected(
             siloom_frontend::elaborate_sv_args(src.sv_args(), &opts)?
         }
     };
-    let flags = OptFlags {
-        enabled: opt.opt_flags().enabled || src.json.is_none(),
-        ..opt.opt_flags()
-    };
+    let mut flags = opt.opt_flags();
+    if src.json.is_none() && !flags.lut_opt.is_enabled() {
+        flags.lut_opt = LutOpt::On;
+    }
     let out = flags.optimize_with_protected(raw, &lib, protected_instances)?;
-    if flags.enabled {
-        if out.verified {
+    if flags.lut_opt.is_enabled() {
+        if out.mode.is_verified() {
             println!("siloom: LUT optimization equivalence verified");
         }
         println!("siloom: LUT count {} → {}", out.before_luts, out.after_luts);
@@ -141,7 +141,7 @@ pub(crate) fn implement(
     for msg in &outcome.internal_errors {
         eprintln!("siloom: internal error (please report): {msg}");
     }
-    let config = emitter.emit_config(view, &outcome.packed, &outcome.pr)?;
+    let config = emitter.emit_config(view, &outcome.legal)?;
     fs::write(output, &config)?;
     Ok(Implemented {
         outcome,
@@ -187,9 +187,9 @@ pub(crate) fn print_summary(
     };
     println!(
         "siloom {target} OK: {device} cells={} nets={} pips={} hpwl={} pin_swaps={} td_place={}{phys_remap} wns={}ps whs={}ps fmax={}MHz reg_fmax={}MHz (initial={}MHz/{}ps, td_passes={}){clocks} unconstrained={} unmatched_clocks={:?}{derived_clocks} device={archive_use} {db_load} place={}ms route={}ms(iters={},pops={}) sta={}ms refine={}ms pnr={}ms total={}ms",
-        o.packed.netlist.cells.len(),
-        o.packed.netlist.nets.len(),
-        o.pr.total_pips(),
+        o.packed().netlist.cells.len(),
+        o.packed().netlist.nets.len(),
+        o.pr().total_pips(),
         o.hpwl,
         o.pin_swaps,
         if o.td_place { "yes" } else { "no" },

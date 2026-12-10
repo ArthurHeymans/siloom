@@ -5,7 +5,7 @@ use crate::legality::check_gowin_placement_legality;
 use serde_json::{Map, Value, json};
 use siloom_ir::{PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, EmitError};
-use siloom_physdb::{DeviceView, PackedDesign, PlacedRouted};
+use siloom_physdb::DeviceView;
 
 /// Emits `gowin_pack`-compatible PNR JSON (`NEXTPNR_BEL` + `ROUTING`).
 pub struct GowinEmitter<'a> {
@@ -15,10 +15,20 @@ pub struct GowinEmitter<'a> {
 impl BitstreamEmitter for GowinEmitter<'_> {
     fn emit_config(
         &self,
-        _db: &dyn DeviceView,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
+        db: &dyn DeviceView,
+        design: &siloom_physdb::LegalDesign,
     ) -> Result<String, EmitError> {
+        if design.device_meta() != db.meta() || design.device_meta() != self.device.meta() {
+            return Err(EmitError::Failed(format!(
+                "LegalDesign was validated for {}/{} but emitting for {}/{}",
+                design.device_meta().family,
+                design.device_meta().part,
+                self.device.meta().family,
+                self.device.meta().part,
+            )));
+        }
+        let packed = design.packed();
+        let pr = design.pr();
         let nl = &packed.netlist;
 
         let mut ports_obj = Map::new();
@@ -46,7 +56,8 @@ impl BitstreamEmitter for GowinEmitter<'_> {
 
         // Defense-in-depth: verify CLS, slice, and DSP legality before emitting JSON.
         let view: &dyn DeviceView = self.device;
-        check_gowin_placement_legality(view, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
+        check_gowin_placement_legality(view, self.device.family(), nl, &pr.cell_to_bel)
+            .map_err(EmitError::Failed)?;
 
         let mut cells_obj = Map::new();
         for cell in &nl.cells {

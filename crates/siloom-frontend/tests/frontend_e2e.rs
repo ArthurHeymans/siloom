@@ -1,7 +1,6 @@
 use siloom_frontend::{FrontendError, FrontendOptions, TargetCapabilities, elaborate_sv_source};
 use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, FlopSchema, LogicPass,
-    LutSpec, TechLibrary,
+    AigLutMapper, ConeEquivOracle, EquivalenceResult, FlopSchema, LutSpec, TechLibrary,
 };
 
 #[test]

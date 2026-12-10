@@ -6,7 +6,7 @@ use siloom_pack::{MockPacker, Packer};
 use siloom_physdb::{ChipDb, MockArch, archcheck};
 use siloom_place::{BaselinePlacer, Placer};
 use siloom_route::{PathFinderRouter, RouteTarget, Router};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_sta::{SdcConstraints, StaEngine};
 
 /// `DFF -> LUT4 -> LUT4 -> DFF` pipeline.
 fn demo_netlist() -> CliResult<Netlist> {
