@@ -5,11 +5,13 @@ use crate::blaster::{Blaster, flatten_next_state_mux_tree};
 use crate::{FrontendError, FrontendOptions, collect_bb_input_roots, format_sv_param};
 use crate::{bsram, dff_opt, inout};
 use rustc_hash::{FxHashMap, FxHashSet};
-use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
+use siloom_ir::{ConstBit, NetId, Netlist, PortDir, PortRange, Signal, TopPort};
 use siloom_synth::generic::{DffReset, GenericDff};
 use svlang::BitState;
 use svlang::netlist::{Edge, NetOp, Netlist as SvNetlist, ValueId, ValueKind};
-use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir as SvPortDir, SymbolId, SymbolKind};
+use svlang::semantic::elab_ir::{
+    ElaboratedDesign, PortDir as SvPortDir, RtlType, SymbolId, SymbolKind,
+};
 
 pub(crate) fn lower_sv_netlist_with_elab(
     sv: &SvNetlist,
@@ -268,6 +270,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
             }
         }
         b.nl.top_ports.push(TopPort {
+            range: top_port_range(elab, &sv.top, &inp.name)?,
             name: inp.name.clone(),
             dir: PortDir::Input,
             bits: pad_bits,
@@ -1191,6 +1194,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
             }
         }
         b.nl.top_ports.push(TopPort {
+            range: top_port_range(elab, &sv.top, &out.name)?,
             name: out.name.clone(),
             dir: PortDir::Output,
             bits: pad_bits,
@@ -1224,6 +1228,8 @@ pub(crate) fn lower_sv_netlist_with_elab(
             pad_bits.push(Signal::Net(pad_net));
         }
         b.nl.top_ports.push(TopPort {
+            // The inout was split before elaboration; its input half keeps the range.
+            range: top_port_range(elab, &sv.top, &format!("{base}{}", inout::IN_SUFFIX))?,
             name: base,
             dir: PortDir::Inout,
             bits: pad_bits,
@@ -1237,6 +1243,34 @@ pub(crate) fn lower_sv_netlist_with_elab(
     }
 
     Ok(dff_opt::sweep_dead_cells(&b.nl))
+}
+
+/// HDL range of top-level port `name` as the top module declares it:
+/// `[N-1:0]` unless the port is a one-dimensional vector, as Yosys
+/// `write_json` flattens a multi-dimensional packed port.
+fn top_port_range(
+    elab: Option<&ElaboratedDesign>,
+    top: &str,
+    name: &str,
+) -> Result<PortRange, FrontendError> {
+    let bounds = elab.and_then(|d| {
+        let inst = d.instance(d.instance_by_path(top)?);
+        let sym = d.symbol(inst.symbol(name)?);
+        // svlang reports the outer range of `nib_t [0:1]` too, whose
+        // type is a packed array of 4-bit elements.
+        matches!(sym.ty, RtlType::Integral { .. })
+            .then_some(sym.packed_bounds)
+            .flatten()
+    });
+    let Some((left, right)) = bounds else {
+        return Ok(PortRange::default());
+    };
+    let index = |i: i128| {
+        i64::try_from(i).map_err(|_| {
+            FrontendError::Unsupported(format!("port `{name}` index {i} is out of range"))
+        })
+    };
+    Ok(PortRange::from_bounds(index(left)?, index(right)?))
 }
 
 /// Bypass and disconnect redundant frontend-inserted `IBUF`/`OBUF` wrappers on top-level

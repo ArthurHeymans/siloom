@@ -2,7 +2,6 @@
 
 use super::PackCtx;
 use super::params::{classify_sb_dff, fold_lut4_const, parse_exact_bin_param, parse_u32_param};
-use siloom_board::constraints::ice40_port_bit_name;
 use siloom_ir::{Cell, CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_pack::PackError;
 use std::collections::BTreeMap;
@@ -431,7 +430,7 @@ impl PackCtx<'_> {
         let top_ports = self.out.top_ports.clone();
         for tp in &top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
-                let port_key = ice40_port_bit_name(&tp.name, tp.bits.len(), bit_idx);
+                let port_key = tp.bit_name(bit_idx);
                 if self.handled_top_ports.contains(&port_key) {
                     continue;
                 }

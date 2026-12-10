@@ -1,0 +1,13 @@
+# MCH2022 iCE40UP5K-SG48 pins for port_ranges.v, named by HDL bit index
+set_io a[0] 6
+set_io a[1] 9
+set_io b[1] 10
+set_io b[2] 11
+set_io b[3] 12
+set_io b[4] 13
+set_io y[0] 18
+set_io y[1] 19
+set_io z[0] 20
+set_io z[1] 21
+set_io z[2] 23
+set_io z[3] 25

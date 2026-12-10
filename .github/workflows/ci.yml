@@ -48,10 +48,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # `yosys-config` (used to locate `cells_sim.v`) ships in `yosys-dev`.
-      - name: Install IceStorm, Yosys, Icarus Verilog & Apycula
+      - name: Install IceStorm, Yosys, nextpnr-ice40, Icarus Verilog & Apycula
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fpga-icestorm fpga-icestorm-chipdb yosys yosys-dev iverilog python3-pip
+          sudo apt-get install -y --no-install-recommends fpga-icestorm fpga-icestorm-chipdb yosys yosys-dev iverilog nextpnr-ice40 python3-pip
           pip install --break-system-packages apycula
       - name: Fetch nextpnr PicoRV32 attosoc smoketest (pinned)
         env:

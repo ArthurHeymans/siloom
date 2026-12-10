@@ -16,7 +16,9 @@ use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
 };
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
-use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst};
+use siloom_board::{
+    BoardProfile, DiagnosticCode, PreflightOptions, preflight_gowin_cst, preflight_ice40_pcf,
+};
 use siloom_cli::targets::{
     gowin_frontend_options, gowin_wire_resolver, ice40_boundary_map, ice40_frontend_options,
 };
@@ -445,13 +447,13 @@ fn ice40_real_lp384_inv_and_verify() {
     assert!(verdict.is_fully_verified(), "LP384 inv_and: {verdict:?}");
 }
 
-/// PnR and `--verify` must accept or reject a PCF together, as nextpnr-ice40
-/// does: `--warn-no-port` drops a line that names no port and leaves its pin
+/// PnR, `--verify` and `--board` preflight must accept or reject a PCF
+/// together, binding it as nextpnr-ice40 does: `--warn-no-port` drops a line that names no port and leaves its pin
 /// free, `a[0]` names a 1-bit port `a`, and a second line for one port bit is
 /// an error. A line naming no port without `--warn-no-port` is an error here,
 /// unlike nextpnr.
 #[test]
-fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
+fn ice40_real_pnr_verify_and_preflight_agree_on_pcf_port_binding() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
         skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
         return;
@@ -577,8 +579,27 @@ fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
             Some("unknown port `nope`"),
         ),
     ];
+    let board = BoardProfile::mch2022();
     for (what, nl, baseline, pcf, reject) in cases {
         let got = pnr(nl, &pcf).and_then(|implemented| verify(nl, &implemented, &pcf));
+        let preflight = preflight_ice40_pcf(
+            &board,
+            &pcf,
+            Some(&nl.top_ports),
+            &PreflightOptions::default(),
+        );
+        // counter12.pcf puts outputs cnt[0] and cnt[11] on pins 6 and 25,
+        // which the board drives; only binding errors matter here.
+        let binding_errors: Vec<_> = preflight
+            .errors
+            .iter()
+            .filter(|e| e.code != DiagnosticCode::BoardDrivenContention)
+            .collect();
+        assert_eq!(
+            binding_errors.is_empty(),
+            reject.is_none(),
+            "{what}: preflight {binding_errors:?}\n{pcf}"
+        );
         match reject {
             None => assert!(got.is_ok(), "{what}: {got:?}\n{pcf}"),
             Some(err) => {
@@ -590,6 +611,185 @@ fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
                 assert!(alone.is_err(), "{what}: verify alone accepted\n{pcf}");
             }
         }
+    }
+}
+
+/// Run `siloom ice40` or `siloom gowin` on `constraints` with `--board`, and
+/// return whether it succeeded and its stderr, where preflight findings go.
+fn run_with_board(args: &[&str], tmp_dir: &Path, constraints: &str) -> (bool, String) {
+    fs::create_dir_all(tmp_dir).unwrap();
+    let path = tmp_dir.join("pins");
+    fs::write(&path, constraints).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_siloom"))
+        .args(args)
+        .arg(&path)
+        .output()
+        .expect("run siloom");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.success(), stderr)
+}
+
+/// `siloom ice40 --board` checks each pin with its port's direction: output
+/// `y` on MCH2022 pin 6, which the RP2040 drives, fails preflight, while the
+/// checked-in PCF, with input `a` there, passes.
+#[test]
+fn ice40_real_board_preflight_rejects_output_on_board_driven_pin() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_ice40_board_{}", std::process::id()));
+    let (chipdb, sv, asc) = (
+        chipdb_path.to_string_lossy(),
+        smoke_dir.join("inv_and.v").to_string_lossy().into_owned(),
+        tmp_dir.join("out.asc").to_string_lossy().into_owned(),
+    );
+    let args = [
+        "ice40", "--chipdb", &chipdb, "--sv", &sv, "--asc", &asc, "--board", "mch2022", "--pcf",
+    ];
+    let pcf = fs::read_to_string(smoke_dir.join("mch2022.pcf")).unwrap();
+    let (ok, stderr) = run_with_board(&args, &tmp_dir, &pcf);
+    assert!(ok, "checked-in mch2022.pcf:\n{stderr}");
+
+    let swapped =
+        pcf.replacen("set_io a 6", "set_io a 10", 1)
+            .replacen("set_io y 10", "set_io y 6", 1);
+    assert_ne!(swapped, pcf);
+    let (ok, stderr) = run_with_board(&args, &tmp_dir, &swapped);
+    assert!(
+        !ok && stderr.contains("[ERROR BoardDrivenContention] port `y` drives pin `6`"),
+        "y on pin 6:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+/// PCF `x[i]` names HDL bit `x[i]` of a port declared `[0:1]` or `[4:1]`,
+/// and bit `i` of a multi-dimensional packed port, as Yosys flattens it to
+/// `[N-1:0]`, whether siloom reads the SV or Yosys JSON: the bitstream
+/// behaves like nextpnr-ice40's for the same PCF, pin for pin.
+#[test]
+fn ice40_real_pcf_names_hdl_port_bits_like_nextpnr() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    if let Some(tool) = ["yosys", "nextpnr-ice40", "icebox_vlog"]
+        .into_iter()
+        .find(|t| !tool_in_path(t))
+    {
+        skip_or_fail(require_real_db(), &format!("{tool} not in PATH"));
+        return;
+    }
+    let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48").expect("parse chipdb-5k");
+    let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
+    let arch = Ice40Arch::for_device(&device);
+    let lib = ice40_tech_library();
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    for (design, pcf_name) in [
+        ("port_ranges.v", "port_ranges.pcf"),
+        ("port_ranges_packed.sv", "port_ranges_packed.pcf"),
+    ] {
+        let (sv_path, pcf_path) = (smoke_dir.join(design), smoke_dir.join(pcf_name));
+        let pcf_txt = fs::read_to_string(&pcf_path).expect("read PCF");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("siloom_{pcf_name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let run = |cmd: &str, args: &[&str]| {
+            let out = Command::new(cmd)
+                .current_dir(&tmp_dir)
+                .args(args)
+                .output()
+                .unwrap_or_else(|e| panic!("run {cmd}: {e}"));
+            assert!(
+                out.status.success(),
+                "{cmd} {args:?} failed:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let (sv, pcf) = (sv_path.to_string_lossy(), pcf_path.to_string_lossy());
+        run("yosys", &["-q", "-p", "synth_ice40 -json yosys.json", &sv]);
+        run(
+            "nextpnr-ice40",
+            &[
+                "-q",
+                "--up5k",
+                "--package",
+                "sg48",
+                "--json",
+                "yosys.json",
+                "--pcf",
+                &pcf,
+                "--asc",
+                "nextpnr.asc",
+            ],
+        );
+        let to_verilog = |asc: &str, v: &str| {
+            let vlog = run("icebox_vlog", &["-p", &pcf, asc]);
+            fs::write(tmp_dir.join(v), vlog).unwrap();
+        };
+        to_verilog("nextpnr.asc", "nextpnr.v");
+
+        let from_sv = OptFlags {
+            lut_opt: LutOpt::On,
+            phys_remap: false,
+        }
+        .optimize(
+            elaborate_sv_args(&[sv.to_string()], &ice40_frontend_options()).expect("elaborate SV"),
+            &lib,
+        )
+        .expect("optimize SV")
+        .netlist;
+        let from_json = Netlist::from_yosys_json(
+            &fs::read_to_string(tmp_dir.join("yosys.json")).unwrap(),
+            None,
+        )
+        .expect("read yosys.json");
+        for (what, nl) in [("sv", &from_sv), ("json", &from_json)] {
+            let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse PCF");
+            let packed = Ice40Packer {
+                device: &device,
+                pcf: &pcf,
+            }
+            .pack(nl, &device)
+            .unwrap_or_else(|e| panic!("{design} {what}: pack: {e}"));
+            let out = place_route_and_refine(
+                &device,
+                &arch,
+                packed,
+                lib.clone(),
+                &SdcConstraints::default(),
+                Effort::Fast,
+                1,
+            )
+            .unwrap_or_else(|e| panic!("{design} {what}: PnR: {e}"));
+            let asc = Ice40Emitter { device: &device }
+                .emit_config(&device, &out.legal)
+                .expect("emit .asc");
+            let verdict = verify_ice40_asc(nl, &asc, &bit_db, &pcf_txt, "sg48", None);
+            assert!(verdict.is_fully_verified(), "{design} {what}: {verdict:?}");
+            fs::write(tmp_dir.join(format!("{what}.asc")), &asc).unwrap();
+            to_verilog(&format!("{what}.asc"), &format!("{what}.v"));
+            // Both decompiled bitstreams have one port per PCF line, so a miter
+            // compares them pin for pin.
+            run(
+                "yosys",
+                &[
+                    "-q",
+                    "-p",
+                    &format!(
+                        "read_verilog nextpnr.v; rename chip gold; read_verilog {what}.v; \
+                         rename chip gate; miter -equiv -flatten -make_assert gold gate miter; \
+                         sat -verify -prove-asserts -show-ports miter"
+                    ),
+                ],
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
 
@@ -898,6 +1098,48 @@ fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
     .netlist
 }
 
+/// `siloom gowin --board` checks each pin with its port's direction: output
+/// `y` on Tang Nano 9K pin 18, which the BL702 drives, fails preflight, while
+/// the checked-in CST passes.
+#[test]
+fn gowin_real_board_preflight_rejects_output_on_board_driven_pin() {
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
+        skip_or_fail(require_real_db(), "GW1N-9C.msgpack.xz not found");
+        return;
+    };
+    let smoke_dir = repo_root().join("benchmarks/gowin_smoke");
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_gowin_board_{}", std::process::id()));
+    let (db, sv, pnr_json) = (
+        db_path.to_string_lossy(),
+        smoke_dir.join("inv_and.v").to_string_lossy().into_owned(),
+        tmp_dir.join("out.json").to_string_lossy().into_owned(),
+    );
+    let args = [
+        "gowin",
+        "--db",
+        &db,
+        "--sv",
+        &sv,
+        "--pnr-json",
+        &pnr_json,
+        "--board",
+        "tangnano9k",
+        "--cst",
+    ];
+    let cst = fs::read_to_string(smoke_dir.join("tangnano9k.cst")).unwrap();
+    let (ok, stderr) = run_with_board(&args, &tmp_dir, &cst);
+    assert!(ok, "checked-in tangnano9k.cst:\n{stderr}");
+
+    let moved = cst.replacen("IO_LOC \"y\" 10;", "IO_LOC \"y\" 18;", 1);
+    assert_ne!(moved, cst);
+    let (ok, stderr) = run_with_board(&args, &tmp_dir, &moved);
+    assert!(
+        !ok && stderr.contains("[ERROR BoardDrivenContention] port `y` drives pin `18`"),
+        "y on pin 18:\n{stderr}"
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
 #[test]
 fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
@@ -954,14 +1196,19 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let hw_dir = repo_root().join("benchmarks/hw_selftest");
     let cst_txt = fs::read_to_string(hw_dir.join("tangnano9k_selftest.cst")).unwrap();
     let profile = BoardProfile::builtin("tangnano9k").expect("builtin tangnano9k profile");
-    let preflight = preflight_gowin_cst(&profile, &cst_txt, &PreflightOptions::default());
+    let mut st_nl = elaborate_for_gowin(&device, &hw_dir.join("tangnano9k_selftest.sv"));
+    let preflight = preflight_gowin_cst(
+        &profile,
+        &cst_txt,
+        Some(&st_nl.top_ports),
+        &PreflightOptions::default(),
+    );
     assert!(
         preflight.is_ok(),
         "tangnano9k_selftest.cst preflight failed: {:?}",
         preflight.errors
     );
 
-    let mut st_nl = elaborate_for_gowin(&device, &hw_dir.join("tangnano9k_selftest.sv"));
     promote_global_clocks(&device, &mut st_nl).expect("promote global clocks");
     let st_cst = GowinCst::parse(&cst_txt).expect("parse tangnano9k_selftest.cst");
     let st_sdc = SdcConstraints::parse_subset(

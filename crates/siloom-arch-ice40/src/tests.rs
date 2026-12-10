@@ -230,11 +230,13 @@ IOB_1.PINTYPE_5 B0[11]
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_a)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(n_y)],
+        range: Default::default(),
     });
     let lut = nl.add_cell("u_lut", "SB_LUT4");
     nl.cells[lut]
@@ -330,6 +332,7 @@ padin_glb_netwk.0 2 10 20
         name: "clk_in".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_pad)],
+        range: Default::default(),
     });
     let gb_io = nl.add_cell("u_gb_io", "SB_GB_IO");
     nl.cells[gb_io]
@@ -414,6 +417,7 @@ padin_glb_netwk.0 2 10 20
         name: "clk_in".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_pu_pad)],
+        range: Default::default(),
     });
     let io_pu = pu_nl.add_cell("u_io", "SB_IO");
     pu_nl.cells[io_pu]
@@ -847,6 +851,7 @@ ENABLE_ICEGATE_PORTA 0 1 PLLCONFIG_19
         name: "clk_pad".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_pad)],
+        range: Default::default(),
     });
     let pll = nl.add_cell("u_pll", "SB_PLL40_PAD");
     let p = &mut nl.cells[pll].params;
@@ -1162,6 +1167,7 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let lut = nl.add_cell("u_inv", "LUT1");
@@ -1253,6 +1259,7 @@ CarryInSet B1[10]
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let carry = nl.add_cell("u_c0", "SB_CARRY");
