@@ -284,13 +284,7 @@ impl TopPort {
     /// index 0, else `name[i]` with `i` the HDL index. This is the IO cell
     /// name nextpnr's JSON frontend gives the bit (`get_bit_name`).
     pub fn bit_name(&self, bit: usize) -> String {
-        let width = self.bits.len();
-        let PortRange { offset, upto } = self.range;
-        if width == 1 && offset == 0 {
-            return self.name.clone();
-        }
-        let from_lsb = if upto { width - 1 - bit } else { bit };
-        format!("{}[{}]", self.name, offset + from_lsb as i64)
+        self.range.bit_name(&self.name, self.bits.len(), bit)
     }
 
     /// `(bit_name(bit), name, bit)` for each bit, LSB first: the port bits a
@@ -317,6 +311,18 @@ impl PortRange {
             offset: left.min(right),
             upto: left < right,
         }
+    }
+
+    /// Name of bit `bit` (LSB first) of `width`-bit vector `name` with this
+    /// range, as nextpnr's `get_bit_name`. Port bits and vector nets are both
+    /// named this way, as in nextpnr, so SDC `get_ports`, `get_nets` and a
+    /// bare name agree on which bit `name[i]` is.
+    pub fn bit_name(self, name: &str, width: usize, bit: usize) -> String {
+        if width == 1 && self.offset == 0 {
+            return name.to_owned();
+        }
+        let from_lsb = if self.upto { width - 1 - bit } else { bit };
+        format!("{name}[{}]", self.offset + from_lsb as i64)
     }
 }
 
@@ -661,6 +667,10 @@ impl Netlist {
             bits: Vec<serde_json::Value>,
             #[serde(default)]
             attributes: BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            offset: i64,
+            #[serde(default)]
+            upto: i64,
         }
 
         let parsed: YosysFile = serde_json::from_str(json)?;
@@ -727,15 +737,14 @@ impl Netlist {
                 .and_then(|v| v.as_str())
                 .map(|s| nl.provenance.parse_yosys_src(s))
                 .unwrap_or_default();
+            let range = PortRange {
+                offset: info.offset,
+                upto: info.upto != 0,
+            };
             for (bit_idx, bit_val) in info.bits.iter().enumerate() {
                 if let Some(bit_num) = bit_val.as_u64() {
                     let net_id = *bit_to_net.entry(bit_num).or_insert_with(|| {
-                        let name = if info.bits.len() == 1 {
-                            net_name.clone()
-                        } else {
-                            format!("{net_name}[{bit_idx}]")
-                        };
-                        nl.add_net(name)
+                        nl.add_net(range.bit_name(net_name, info.bits.len(), bit_idx))
                     });
                     for &sp in &spans {
                         nl.provenance.attach_net_span(net_id, sp);

@@ -230,17 +230,14 @@ pub(crate) fn lower_sv_netlist_with_elab(
     let mut inout_in_nets: FxHashMap<String, Vec<NetId>> = FxHashMap::default();
     for inp in &sv.inputs {
         let w = inp.width as usize;
+        let range = top_port_range(elab, &sv.top, &inp.name)?;
         if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX)
             && inout_bases.contains(base)
         {
             let mut fab_nets = Vec::with_capacity(w);
             let mut fab_sigs = Vec::with_capacity(w);
             for i in 0..w {
-                let pname = if w == 1 {
-                    format!("{base}$iobuf_o")
-                } else {
-                    format!("{base}[{i}]$iobuf_o")
-                };
+                let pname = format!("{}$iobuf_o", range.bit_name(base, w, i));
                 let n = b.nl.add_net(pname);
                 fab_nets.push(n);
                 fab_sigs.push(Signal::Net(n));
@@ -252,11 +249,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
         let mut pad_bits = Vec::with_capacity(w);
         let mut fab_bits = Vec::with_capacity(w);
         for i in 0..w {
-            let pname = if w == 1 {
-                inp.name.clone()
-            } else {
-                format!("{}[{i}]", inp.name)
-            };
+            let pname = range.bit_name(&inp.name, w, i);
             let pad_net = b.nl.add_net(pname.clone());
             pad_bits.push(Signal::Net(pad_net));
             if let Some((ref ibuf_kind, _)) = opts.io_buffers {
@@ -270,7 +263,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
             }
         }
         b.nl.top_ports.push(TopPort {
-            range: top_port_range(elab, &sv.top, &inp.name)?,
+            range,
             name: inp.name.clone(),
             dir: PortDir::Input,
             bits: pad_bits,
@@ -1173,14 +1166,11 @@ pub(crate) fn lower_sv_netlist_with_elab(
             continue;
         }
         let w = out.width as usize;
+        let range = top_port_range(elab, &sv.top, &out.name)?;
         let src_bits = &val_bits[out.value.0 as usize];
         let mut pad_bits = Vec::with_capacity(w);
         for (i, &src_sig) in src_bits.iter().enumerate().take(w) {
-            let pname = if w == 1 {
-                out.name.clone()
-            } else {
-                format!("{}[{i}]", out.name)
-            };
+            let pname = range.bit_name(&out.name, w, i);
             if let Some((_, ref obuf_kind)) = opts.io_buffers {
                 let pad_net = b.nl.add_net(pname.clone());
                 let cid = b.nl.add_cell(format!("{pname}$obuf_cell"), obuf_kind);
@@ -1194,7 +1184,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
             }
         }
         b.nl.top_ports.push(TopPort {
-            range: top_port_range(elab, &sv.top, &out.name)?,
+            range,
             name: out.name.clone(),
             dir: PortDir::Output,
             bits: pad_bits,
@@ -1209,13 +1199,11 @@ pub(crate) fn lower_sv_netlist_with_elab(
         let oe_sigs = &inout_oe_sigs[&base];
         let w = in_nets.len();
         let iobuf_kind = opts.iobuf_kind.as_deref().unwrap_or("IOBUF");
+        // The inout was split before elaboration; its input half keeps the range.
+        let range = top_port_range(elab, &sv.top, &format!("{base}{}", inout::IN_SUFFIX))?;
         let mut pad_bits = Vec::with_capacity(w);
         for i in 0..w {
-            let pname = if w == 1 {
-                base.clone()
-            } else {
-                format!("{base}[{i}]")
-            };
+            let pname = range.bit_name(&base, w, i);
             let pad_net = b.nl.add_net(pname.clone());
             let cid = b.nl.add_cell(format!("{pname}$iobuf_cell"), iobuf_kind);
             let i_net = b.ensure_net(out_sigs[i])?;
@@ -1228,8 +1216,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
             pad_bits.push(Signal::Net(pad_net));
         }
         b.nl.top_ports.push(TopPort {
-            // The inout was split before elaboration; its input half keeps the range.
-            range: top_port_range(elab, &sv.top, &format!("{base}{}", inout::IN_SUFFIX))?,
+            range,
             name: base,
             dir: PortDir::Inout,
             bits: pad_bits,
