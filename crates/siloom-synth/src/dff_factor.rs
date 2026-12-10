@@ -1506,6 +1506,7 @@ mod tests {
             name: "obs".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(d0)],
+            range: Default::default(),
         });
         assert_eq!(factor_dff_controls(&mut nl_port, &gowin), 0);
 

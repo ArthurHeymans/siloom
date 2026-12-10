@@ -42,8 +42,6 @@ pub struct BoardMeta {
     pub part: String,
     pub package: String,
     pub family: String,
-    #[serde(default)]
-    pub package_aliases: Vec<String>,
 }
 
 /// Whether `[package]` lists every pin on the physical package or only a verified subset.

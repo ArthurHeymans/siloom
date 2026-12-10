@@ -471,12 +471,7 @@ impl GowinPacker<'_> {
         for tp in &st.nl.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
                 if let Signal::Net(nid) = *sig {
-                    let pname = if tp.bits.len() == 1 {
-                        tp.name.clone()
-                    } else {
-                        format!("{}[{bit_idx}]", tp.name)
-                    };
-                    port_net_to_info.insert(nid, (pname, tp.dir));
+                    port_net_to_info.insert(nid, (tp.bit_name(bit_idx), tp.dir));
                 }
             }
         }
@@ -765,8 +760,8 @@ impl GowinPacker<'_> {
             let n_sym = st.nl.interner.intern(n_port);
             st.nl.cells[ci].ports.retain(|p| p.port != n_sym);
         }
-        st.nl.nets[pad_net].driver = None;
-        st.nl.nets[pad_net].users.clear();
+        // The P pad port stays on its top-port net (`Arch::is_pad_pin`), so the net
+        // keeps the matching terminal. The router skips nets without a driver or users.
         Ok(())
     }
 

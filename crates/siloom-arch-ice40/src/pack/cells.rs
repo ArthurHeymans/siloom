@@ -2,9 +2,70 @@
 
 use super::PackCtx;
 use super::params::{classify_sb_dff, fold_lut4_const, parse_exact_bin_param, parse_u32_param};
-use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
+use siloom_ir::{Cell, CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_pack::PackError;
 use std::collections::BTreeMap;
+
+impl<'a> PackCtx<'a> {
+    /// Pad net, top-level port bit and PCF pin behind the `pin_port` pad pin
+    /// (`PACKAGE_PIN`, `PACKAGEPIN`) of an `SB_IO`, `SB_GB_IO` or PLL PAD cell.
+    pub(super) fn resolve_pad(
+        &self,
+        netlist: &Netlist,
+        cell: &Cell,
+        kind: &str,
+        pin_port: &str,
+    ) -> Result<(NetId, String, &'a str), PackError> {
+        let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, pin_port) else {
+            return Err(PackError::Failed(format!(
+                "{kind} `{}` missing {pin_port} top-port connection",
+                cell.hier_name
+            )));
+        };
+        let port_key = self
+            .top_port_net_to_key
+            .get(&pad_net)
+            .ok_or_else(|| {
+                PackError::Failed(format!(
+                    "{kind} `{}` {pin_port} is not connected to a top-level port",
+                    cell.hier_name
+                ))
+            })?
+            .clone();
+        let pcf_pins: &'a _ = self.pcf_pins;
+        let binding = pcf_pins.get(&port_key).ok_or_else(|| {
+            PackError::Failed(format!(
+                "missing PCF `set_io` for {kind} {pin_port} `{port_key}`"
+            ))
+        })?;
+        Ok((pad_net, port_key, binding.pin.as_str()))
+    }
+
+    /// Copy the `PIN_TYPE`, `PULLUP` and `NEG_TRIGGER` parameters of an
+    /// `SB_IO`-like `cell` onto the packed `SB_IO` `io_cid`.
+    fn copy_io_params(
+        &mut self,
+        cell: &Cell,
+        io_cid: CellId,
+        default_pin_type: u32,
+    ) -> Result<(), PackError> {
+        let pin_type = cell
+            .params
+            .get("PIN_TYPE")
+            .map(|s| parse_u32_param(s, "PIN_TYPE"))
+            .transpose()?
+            .unwrap_or(default_pin_type);
+        let params = &mut self.out.cells[io_cid].params;
+        params.insert("PIN_TYPE".into(), format!("{:06b}", pin_type & 0x3f));
+        for name in ["PULLUP", "NEG_TRIGGER"] {
+            if let Some(raw) = cell.params.get(name) {
+                let v = parse_u32_param(raw, name)?;
+                params.insert(name.into(), (v & 1).to_string());
+            }
+        }
+        Ok(())
+    }
+}
 
 impl PackCtx<'_> {
     pub(super) fn pack_remaining_cells(&mut self, netlist: &Netlist) -> Result<(), PackError> {
@@ -204,56 +265,18 @@ impl PackCtx<'_> {
                     self.out.connect(cid, mapped.0, mapped.1, nid)?;
                 }
             } else if kind == "SB_IO" {
-                let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, "PACKAGE_PIN") else {
-                    return Err(PackError::Failed(format!(
-                        "SB_IO `{}` missing PACKAGE_PIN top-port connection",
-                        cell.hier_name
-                    )));
-                };
-                let port_key = self
-                    .top_port_net_to_key
-                    .get(&pad_net)
-                    .ok_or_else(|| {
-                        PackError::Failed(format!(
-                            "SB_IO `{}` PACKAGE_PIN is not connected to a top-level port",
-                            cell.hier_name
-                        ))
-                    })?
-                    .clone();
-                let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
-                    PackError::Failed(format!("missing PCF `set_io` for SB_IO port `{port_key}`"))
-                })?;
+                let (_, port_key, pin_name) =
+                    self.resolve_pad(netlist, cell, kind, "PACKAGE_PIN")?;
                 let bel_id = self.device.pin_bel(pin_name)?;
                 if !self.used_pad_bels.insert(bel_id) {
                     return Err(PackError::Failed(format!(
                         "pad BEL {bel_id:?} (pin `{pin_name}`) already occupied"
                     )));
                 }
-                self.matched_pcf_ports.insert(port_key.clone());
                 self.handled_top_ports.insert(port_key.clone());
 
                 let io_cid = self.out.add_cell(cell.hier_name.clone(), "SB_IO");
-                let pin_type = cell
-                    .params
-                    .get("PIN_TYPE")
-                    .map(|s| parse_u32_param(s, "PIN_TYPE"))
-                    .transpose()?
-                    .unwrap_or(0);
-                self.out.cells[io_cid]
-                    .params
-                    .insert("PIN_TYPE".into(), format!("{:06b}", pin_type & 0x3f));
-                if let Some(pu) = cell.params.get("PULLUP") {
-                    let v = parse_u32_param(pu, "PULLUP")?;
-                    self.out.cells[io_cid]
-                        .params
-                        .insert("PULLUP".into(), (v & 1).to_string());
-                }
-                if let Some(nt) = cell.params.get("NEG_TRIGGER") {
-                    let v = parse_u32_param(nt, "NEG_TRIGGER")?;
-                    self.out.cells[io_cid]
-                        .params
-                        .insert("NEG_TRIGGER".into(), (v & 1).to_string());
-                }
+                self.copy_io_params(cell, io_cid, 0)?;
                 for p in &cell.ports {
                     let pname = netlist.interner.resolve(p.port);
                     if pname == "PACKAGE_PIN" {
@@ -309,27 +332,8 @@ impl PackCtx<'_> {
                     }
                 }
             } else if kind == "SB_GB_IO" {
-                let Some(Signal::Net(pad_net)) = netlist.port_signal(cell.id, "PACKAGE_PIN") else {
-                    return Err(PackError::Failed(format!(
-                        "SB_GB_IO `{}` missing PACKAGE_PIN top-port connection",
-                        cell.hier_name
-                    )));
-                };
-                let port_key = self
-                    .top_port_net_to_key
-                    .get(&pad_net)
-                    .ok_or_else(|| {
-                        PackError::Failed(format!(
-                            "SB_GB_IO `{}` PACKAGE_PIN is not connected to a top-level port",
-                            cell.hier_name
-                        ))
-                    })?
-                    .clone();
-                let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
-                    PackError::Failed(format!(
-                        "missing PCF `set_io` for SB_GB_IO port `{port_key}`"
-                    ))
-                })?;
+                let (pad_net, port_key, pin_name) =
+                    self.resolve_pad(netlist, cell, kind, "PACKAGE_PIN")?;
                 let loc = self.device.pin_loc(pin_name)?;
                 let io_bel = self.device.pin_bel(pin_name)?;
                 let &glb = self.device.gbufpin.get(&loc).ok_or_else(|| {
@@ -353,35 +357,14 @@ impl PackCtx<'_> {
                         "global network {glb} already driven by another dedicated buffer"
                     )));
                 }
-                self.matched_pcf_ports.insert(port_key.clone());
                 self.handled_top_ports.insert(port_key.clone());
 
                 // 1) Companion SB_IO locked to the pad with IE forced on.
                 let io_cid = self.out.add_cell(format!("{}$io", cell.hier_name), "SB_IO");
-                let pin_type = cell
-                    .params
-                    .get("PIN_TYPE")
-                    .map(|s| parse_u32_param(s, "PIN_TYPE"))
-                    .transpose()?
-                    .unwrap_or(0b000001);
-                self.out.cells[io_cid]
-                    .params
-                    .insert("PIN_TYPE".into(), format!("{:06b}", pin_type & 0x3f));
+                self.copy_io_params(cell, io_cid, 0b000001)?;
                 self.out.cells[io_cid]
                     .params
                     .insert("FORCE_IE".into(), "1".into());
-                if let Some(pu) = cell.params.get("PULLUP") {
-                    let v = parse_u32_param(pu, "PULLUP")?;
-                    self.out.cells[io_cid]
-                        .params
-                        .insert("PULLUP".into(), (v & 1).to_string());
-                }
-                if let Some(nt) = cell.params.get("NEG_TRIGGER") {
-                    let v = parse_u32_param(nt, "NEG_TRIGGER")?;
-                    self.out.cells[io_cid]
-                        .params
-                        .insert("NEG_TRIGGER".into(), (v & 1).to_string());
-                }
                 let has_other_pad_users = netlist.nets[pad_net].users.iter().any(|u| {
                     !(u.cell == cell.id && netlist.interner.resolve(u.port) == "PACKAGE_PIN")
                 });
@@ -443,22 +426,21 @@ impl PackCtx<'_> {
     }
 
     pub(super) fn pack_bare_top_ports(&mut self) -> Result<(), PackError> {
-        // 3. Insert SB_IO cells for remaining bare top-level ports and reject surplus/typo PCF entries.
+        // 3. Insert SB_IO cells for remaining bare top-level ports.
         let top_ports = self.out.top_ports.clone();
         for tp in &top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
-                let port_key = if tp.bits.len() == 1 {
-                    tp.name.clone()
-                } else {
-                    format!("{}[{bit_idx}]", tp.name)
-                };
+                let port_key = tp.bit_name(bit_idx);
                 if self.handled_top_ports.contains(&port_key) {
                     continue;
                 }
-                let pin_name = self.pcf.port_to_pin.get(&port_key).ok_or_else(|| {
-                    PackError::Failed(format!("missing PCF `set_io` for top port `{port_key}`"))
-                })?;
-                self.matched_pcf_ports.insert(port_key.clone());
+                let pin_name = &self
+                    .pcf_pins
+                    .get(&port_key)
+                    .ok_or_else(|| {
+                        PackError::Failed(format!("missing PCF `set_io` for top port `{port_key}`"))
+                    })?
+                    .pin;
                 let bel_id = self.device.pin_bel(pin_name)?;
                 if !self.used_pad_bels.insert(bel_id) {
                     return Err(PackError::Failed(format!(
@@ -504,16 +486,6 @@ impl PackCtx<'_> {
                     }
                 }
                 self.fixed_bels.insert(io_cid, bel_id);
-            }
-        }
-
-        for pcf_port in self.pcf.port_to_pin.keys() {
-            if !self.matched_pcf_ports.contains(pcf_port)
-                && !self.pcf.warn_no_port.contains(pcf_port)
-            {
-                return Err(PackError::Failed(format!(
-                    "PCF binds unknown port `{pcf_port}` (not in top module; pass `--warn-no-port` if intentional)"
-                )));
             }
         }
         Ok(())

@@ -43,6 +43,7 @@ fn packer_rejects_mismatched_top_port_direction() {
         name: "a".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(n_pad)],
+        range: Default::default(),
     });
     let ibuf = nl.add_cell("u_ibuf", "IBUF");
     nl.connect(ibuf, "I", PortDir::Input, n_pad).unwrap();
@@ -78,6 +79,7 @@ fn packer_pairs_lut_dff_and_inserts_passthrough_for_unpaired_dff() {
         name: "clk".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_clk_pad)],
+        range: Default::default(),
     });
     let ibuf = nl.add_cell("u_clk", "IBUF");
     nl.connect(ibuf, "I", PortDir::Input, n_clk_pad).unwrap();
@@ -1124,11 +1126,13 @@ fn iobuf_tbuf_and_io_port_pack_and_emit_with_default_gsr() {
         name: "bidir".into(),
         dir: PortDir::Inout,
         bits: vec![Signal::Net(n_bidir_pad)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "tri_o".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(n_tri_pad)],
+        range: Default::default(),
     });
     let iobuf = nl.add_cell("u_iobuf", "IOBUF");
     nl.connect(iobuf, "I", PortDir::Input, n_i).unwrap();
@@ -2244,16 +2248,19 @@ PIN 4 0 1 IOBB
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_a_pad)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "clk".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_clk_pad)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(n_y_pad)],
+        range: Default::default(),
     });
 
     let ib_a = nl.add_cell("ib_a", "IBUF");
@@ -2619,21 +2626,25 @@ fn ddr3_phy_dll_dqs_iologic_diff_io_and_ins_loc_pack_place_and_emit() {
         name: "sys_clk".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_clk_pad)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "DDR3_DQ".into(),
         dir: PortDir::Inout,
         bits: vec![Signal::Net(n_dq_pad)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "DDR3_DQS".into(),
         dir: PortDir::Inout,
         bits: vec![Signal::Net(n_dqs_pad)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "DDR3_nRAS".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(n_cmd_pad)],
+        range: Default::default(),
     });
 
     let n_clk_in = nl.add_net("clk_in");
@@ -3012,6 +3023,7 @@ fn ddr3_phy_negative_fail_closed_checks() {
             name: "o".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(n_o)],
+            range: Default::default(),
         });
         let ob = nl.add_cell("ob", "OBUF");
         nl.connect_signal(
@@ -3043,6 +3055,7 @@ fn ddr3_phy_negative_fail_closed_checks() {
             name: "o".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(n_o)],
+            range: Default::default(),
         });
         let ob = nl.add_cell("ob", "OBUF");
         nl.connect_signal(
@@ -3075,6 +3088,7 @@ fn ddr3_phy_negative_fail_closed_checks() {
             name: "dqs_pad".into(),
             dir: PortDir::Input,
             bits: vec![Signal::Net(n_pad)],
+            range: Default::default(),
         });
         let ib = nl.add_cell("ib", "IBUF");
         nl.connect(ib, "I", PortDir::Input, n_pad).unwrap();
@@ -3123,11 +3137,13 @@ fn ddr3_phy_negative_fail_closed_checks() {
             name: "dqs6".into(),
             dir: PortDir::Input,
             bits: vec![Signal::Net(n_dqs_pad)],
+            range: Default::default(),
         });
         nl.top_ports.push(siloom_ir::TopPort {
             name: "dq5".into(),
             dir: PortDir::Input,
             bits: vec![Signal::Net(n_dq_pad)],
+            range: Default::default(),
         });
         let ib_dqs = nl.add_cell("ib_dqs", "IBUF");
         nl.connect(ib_dqs, "I", PortDir::Input, n_dqs_pad).unwrap();
@@ -3209,6 +3225,7 @@ fn ddr3_phy_negative_fail_closed_checks() {
             name: "dq".into(),
             dir: PortDir::Inout,
             bits: vec![Signal::Net(n_dq)],
+            range: Default::default(),
         });
         let iob = nl.add_cell("iob", "IOBUF");
         nl.connect(iob, "IO", PortDir::Inout, n_dq).unwrap();
@@ -3293,6 +3310,7 @@ fn ddr3_phy_negative_fail_closed_checks() {
             name: "o".into(),
             dir: PortDir::Output,
             bits: vec![Signal::Net(n_o)],
+            range: Default::default(),
         });
         let ob = nl.add_cell("ob", "OBUF");
         nl.connect(ob, "I", PortDir::Input, n_q0).unwrap();
@@ -3331,6 +3349,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
             name: name.into(),
             dir,
             bits: vec![siloom_ir::Signal::Net(net)],
+            range: Default::default(),
         });
     };
 
@@ -3984,6 +4003,7 @@ fn ddr3_phy_bottom_edge_dll_iobb_direction_and_shared_wire_checks() {
             name: name.into(),
             dir,
             bits: vec![siloom_ir::Signal::Net(net)],
+            range: Default::default(),
         });
     };
 
@@ -4204,6 +4224,7 @@ fn dhcen_pack_route_and_emit() {
         name: "pad_a".into(),
         dir: PortDir::Output,
         bits: vec![siloom_ir::Signal::Net(n_pad)],
+        range: Default::default(),
     });
     let pll = nl.add_cell("u_pll", "rPLL");
     nl.connect(pll, "CLKOUT", PortDir::Output, n_fclk).unwrap();

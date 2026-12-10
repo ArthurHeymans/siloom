@@ -178,6 +178,9 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
         mix_u64(&mut h, 0xff);
         mix_u64(&mut h, tp.dir as u64);
         mix_u64(&mut h, tp.bits.len() as u64);
+        // `get_ports` names bits by the HDL range.
+        mix_u64(&mut h, tp.range.offset as u64);
+        mix_u64(&mut h, u64::from(tp.range.upto));
         for &sig in &tp.bits {
             match sig {
                 Signal::Net(n) => mix_u64(&mut h, (u64::from(n.0) << 1) | 1),

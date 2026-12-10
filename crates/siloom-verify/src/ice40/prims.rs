@@ -1,21 +1,31 @@
 //! Lowering of pre-PnR Lattice iCE40 reference netlists (`SB_LUT4`,
-//! `SB_CARRY`, `SB_DFF*`, `SB_GB`, `SB_IO`, `VCC`, `GND`) into canonical form.
+//! `SB_CARRY`, `SB_DFF*`, `SB_GB`, `SB_RAM40_4K*`, `VCC`, `GND`) into
+//! canonical form.
 
-use crate::canon::{CanonDffSpec, CanonicalBuilder, SyncPriority, VerifyError, const_sig};
+use crate::canon::{CanonDffSpec, CanonicalBuilder, Reset, SyncPriority, VerifyError, const_sig};
+use crate::ice40::bram::{
+    RDATA_BITS, RamConfig, RefPin, add_ram_box, classify_sb_ram40, reference_pin,
+};
 use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
+use std::collections::BTreeMap;
 
+/// iCE40 flip-flop semantics of a reference flip-flop cell, with its pin names.
 #[derive(Debug, Clone, Copy)]
-struct SbDffInfo {
-    has_en: bool,
-    has_sr: bool,
-    sr_pin: &'static str,
-    sr_val: bool,
-    async_sr: bool,
-    neg_clk: bool,
+pub struct DffInfo {
+    pub has_en: bool,
+    pub has_sr: bool,
+    pub clk_pin: &'static str,
+    pub ce_pin: &'static str,
+    pub sr_pin: &'static str,
+    pub sr_val: bool,
+    pub async_sr: bool,
+    pub neg_clk: bool,
 }
 
-fn classify_sb_dff(kind: &str) -> Option<SbDffInfo> {
+/// Classify an `SB_DFF*` primitive. This table is the verifier's own copy;
+/// `siloom-arch-ice40` tests that its packer table agrees.
+pub fn classify_sb_dff(kind: &str) -> Option<DffInfo> {
     let (base, neg_clk) = if let Some(rest) = kind.strip_prefix("SB_DFFN") {
         (rest, true)
     } else {
@@ -35,9 +45,11 @@ fn classify_sb_dff(kind: &str) -> Option<SbDffInfo> {
         "ESS" => (true, true, "S", true, false),
         _ => return None,
     };
-    Some(SbDffInfo {
+    Some(DffInfo {
         has_en,
         has_sr,
+        clk_pin: "C",
+        ce_pin: "E",
         sr_pin,
         sr_val,
         async_sr,
@@ -91,30 +103,31 @@ fn check_allowed_ports(nl: &Netlist, cell: &Cell, allowed: &[&str]) -> Result<()
 }
 
 /// iCE40 flip-flop semantics of a generic frontend flip-flop (see
-/// [`siloom_synth::generic`]) with its `(clk, ce, sr)` port names. Clock enable
-/// combined with reset/set is unsupported, as in the iCE40 packer.
-fn classify_generic_dff_for_ice40(
-    kind: &str,
-) -> Option<(SbDffInfo, &'static str, &'static str, &'static str)> {
+/// [`siloom_synth::generic`]). Clock enable combined with reset/set is
+/// unsupported, as in the iCE40 packer.
+fn classify_generic_dff_for_ice40(kind: &str) -> Option<DffInfo> {
     let dff = siloom_synth::generic::GenericDff::parse(kind)?;
     if dff.enable && dff.reset.port().is_some() {
         return None;
     }
-    let info = SbDffInfo {
+    Some(DffInfo {
         has_en: dff.enable,
         has_sr: dff.reset.port().is_some(),
+        clk_pin: "CLK",
+        ce_pin: "CE",
         sr_pin: dff.reset.port().unwrap_or(""),
         sr_val: dff.reset.value().unwrap_or(false),
         async_sr: dff.reset.is_async(),
         neg_clk: dff.negedge,
-    };
-    Some((info, "CLK", "CE", info.sr_pin))
+    })
 }
 
-/// Lower a pre-PnR iCE40 [`Netlist`] into canonical form (`LUT1..4` + `CANON_DFF`).
+/// Lower a pre-PnR iCE40 [`Netlist`] into canonical form (`LUT1..4` +
+/// `CANON_DFF` + `CANON_BOX` block RAMs).
 ///
-/// Fails closed on any unsupported primitive, parameter, constant (`X`/`Z`),
-/// or conflicting initial-state attribute.
+/// Fails closed on any unsupported primitive (including `SB_SPRAM256KA`,
+/// `SB_MAC16`, and `SB_PLL40_*`), parameter, constant (`X`/`Z`), or
+/// conflicting initial-state attribute.
 pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError> {
     let mut builder = CanonicalBuilder::new(reference.top_module.clone());
     let mut net_map: FxHashMap<NetId, NetId> = FxHashMap::default();
@@ -330,8 +343,61 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                 )?;
                 builder.add_buf_to(cell.hier_name.clone(), inp, out)?;
             }
-            _ if classify_sb_dff(kind).is_some() => {
-                let info = classify_sb_dff(kind).expect("checked above");
+            _ if let Some(clocks) = classify_sb_ram40(kind) => {
+                let config = RamConfig::from_reference(&cell.hier_name, kind, &cell.params)?;
+                let mut inputs = BTreeMap::new();
+                let mut rdata: [Option<NetId>; RDATA_BITS as usize] = [None; RDATA_BITS as usize];
+                for p in &cell.ports {
+                    let pname = reference.interner.resolve(p.port);
+                    let dup = || {
+                        VerifyError::Decode(format!(
+                            "{kind} `{}` has duplicate port `{pname}`",
+                            cell.hier_name
+                        ))
+                    };
+                    match (reference_pin(pname, clocks), p.dir) {
+                        (Some(RefPin::Input(input)), PortDir::Input) => {
+                            if inputs.insert(input, map_sig(p.signal)?).is_some() {
+                                return Err(dup());
+                            }
+                        }
+                        (Some(RefPin::Output(bit)), PortDir::Output) => {
+                            let net = map_out_net(p.signal, &cell.hier_name)?;
+                            if rdata[bit as usize].replace(net).is_some() {
+                                return Err(dup());
+                            }
+                        }
+                        _ => {
+                            return Err(VerifyError::Unsupported(format!(
+                                "{kind} `{}` has unsupported port `{pname}` ({:?})",
+                                cell.hier_name, p.dir
+                            )));
+                        }
+                    }
+                }
+                let rdata = rdata.map(|net| {
+                    net.unwrap_or_else(|| builder.add_net(format!("{}$rdata", cell.hier_name)))
+                });
+                add_ram_box(
+                    &mut builder,
+                    &cell.hier_name,
+                    &config,
+                    clocks,
+                    &inputs,
+                    &rdata,
+                )?;
+            }
+            _ => {
+                let Some(info) =
+                    classify_sb_dff(kind).or_else(|| classify_generic_dff_for_ice40(kind))
+                else {
+                    return Err(VerifyError::Unsupported(format!(
+                        "unsupported iCE40 reference primitive `{kind}` ({}); the verifier \
+                         covers SB_LUT4, SB_CARRY, SB_DFF*, SB_GB, and SB_RAM40_4K*, not \
+                         SB_SPRAM256KA, SB_MAC16, or SB_PLL40_*",
+                        cell.hier_name
+                    )));
+                };
                 if !cell.params.is_empty() {
                     return Err(VerifyError::Unsupported(format!(
                         "{kind} `{}` has unexpected parameters",
@@ -347,9 +413,9 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                         cell.hier_name
                     )));
                 }
-                let mut allowed = vec!["D", "C", "Q"];
+                let mut allowed = vec!["D", info.clk_pin, "Q"];
                 if info.has_en {
-                    allowed.push("E");
+                    allowed.push(info.ce_pin);
                 }
                 if info.has_sr {
                     allowed.push(info.sr_pin);
@@ -357,109 +423,29 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                 check_allowed_ports(reference, cell, &allowed)?;
 
                 let d = map_sig(find_port(reference, cell, "D", PortDir::Input)?)?;
-                let clk = map_sig(find_port(reference, cell, "C", PortDir::Input)?)?;
+                let clk = map_sig(find_port(reference, cell, info.clk_pin, PortDir::Input)?)?;
                 let q_net = map_out_net(
                     find_port(reference, cell, "Q", PortDir::Output)?,
                     &cell.hier_name,
                 )?;
-                let ce = if info.has_en {
-                    Some(map_sig(find_port(reference, cell, "E", PortDir::Input)?)?)
-                } else {
-                    None
-                };
-                let sr = if info.has_sr {
-                    Some(map_sig(find_port(
-                        reference,
-                        cell,
-                        info.sr_pin,
-                        PortDir::Input,
-                    )?)?)
-                } else {
-                    None
-                };
-
                 // Keep consistent with hardware: unrouted/absent CE is Const(1).
-                let ce = match ce {
-                    Some(Signal::Const(ConstBit::One)) => None,
-                    other => other,
-                };
-                let sr = match sr {
-                    Some(Signal::Const(ConstBit::Zero)) => None,
-                    other => other,
-                };
-
-                builder.add_canon_dff(CanonDffSpec {
-                    hier_name: cell.hier_name.clone(),
-                    q_net,
-                    d,
-                    clk,
-                    neg_clk: info.neg_clk,
-                    ce,
-                    sr,
-                    sr_val: info.sr_val,
-                    async_sr: info.async_sr,
-                    sync_priority: SyncPriority::CeGatesSr,
-                    init_val: false,
-                })?;
-            }
-            _ if classify_generic_dff_for_ice40(kind).is_some() => {
-                let (info, clk_pin, ce_pin, sr_pin) =
-                    classify_generic_dff_for_ice40(kind).expect("checked above");
-                if !cell.params.is_empty() {
-                    return Err(VerifyError::Unsupported(format!(
-                        "{kind} `{}` has unexpected parameters",
-                        cell.hier_name
-                    )));
-                }
-                if let Some(init_attr) = cell.attrs.get("init")
-                    && init_attr.trim() != "0"
-                {
-                    return Err(VerifyError::Unsupported(format!(
-                        "{kind} `{}` requests non-zero init `{init_attr}` (iCE40 powers up to 0)",
-                        cell.hier_name
-                    )));
-                }
-                let mut allowed = vec!["D", clk_pin, "Q"];
-                if info.has_en {
-                    allowed.push(ce_pin);
-                }
-                if info.has_sr {
-                    allowed.push(sr_pin);
-                }
-                check_allowed_ports(reference, cell, &allowed)?;
-
-                let d = map_sig(find_port(reference, cell, "D", PortDir::Input)?)?;
-                let clk = map_sig(find_port(reference, cell, clk_pin, PortDir::Input)?)?;
-                let q_net = map_out_net(
-                    find_port(reference, cell, "Q", PortDir::Output)?,
-                    &cell.hier_name,
-                )?;
                 let ce = if info.has_en {
-                    match Some(map_sig(find_port(
-                        reference,
-                        cell,
-                        ce_pin,
-                        PortDir::Input,
-                    )?)?) {
-                        Some(Signal::Const(ConstBit::One)) => None,
-                        other => other,
+                    match map_sig(find_port(reference, cell, info.ce_pin, PortDir::Input)?)? {
+                        Signal::Const(ConstBit::One) => None,
+                        ce => Some(ce),
                     }
                 } else {
                     None
                 };
                 let sr = if info.has_sr {
-                    match Some(map_sig(find_port(
-                        reference,
-                        cell,
-                        sr_pin,
-                        PortDir::Input,
-                    )?)?) {
-                        Some(Signal::Const(ConstBit::Zero)) => None,
-                        other => other,
+                    match map_sig(find_port(reference, cell, info.sr_pin, PortDir::Input)?)? {
+                        Signal::Const(ConstBit::Zero) => None,
+                        sr => Some(sr),
                     }
                 } else {
                     None
                 };
+
                 builder.add_canon_dff(CanonDffSpec {
                     hier_name: cell.hier_name.clone(),
                     q_net,
@@ -467,18 +453,9 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                     clk,
                     neg_clk: info.neg_clk,
                     ce,
-                    sr,
-                    sr_val: info.sr_val,
-                    async_sr: info.async_sr,
-                    sync_priority: SyncPriority::CeGatesSr,
+                    reset: Reset::new(sr, info.sr_val, info.async_sr, SyncPriority::CeGatesSr),
                     init_val: false,
                 })?;
-            }
-            other => {
-                return Err(VerifyError::Unsupported(format!(
-                    "unsupported iCE40 reference primitive `{other}` ({})",
-                    cell.hier_name
-                )));
             }
         }
     }
