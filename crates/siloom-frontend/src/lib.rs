@@ -62,15 +62,14 @@ pub struct TargetCapabilities {
     /// Lower wide arithmetic (`+`, `-`, `<`, `<=`) directly to `ALU` carry
     /// chains. `Some(min_width)` uses them for `+`/`-` on operands at least
     /// `min_width` bits wide; `None` keeps all arithmetic in LUTs.
-    pub alu_carry_chains: Option<usize>,
+    pub alu_carry_chains: Option<NonZeroUsize>,
     /// Emit the full generic flip-flop set (negative edge, clock enable,
     /// synchronous and asynchronous reset/set; see [`siloom_synth::generic::GenericDff`]).
     pub extended_dffs: bool,
     /// Infer generic 18Kbit SDP block RAMs (`$siloom_sdp_ram`) before memory blasting.
     pub infer_block_ram: bool,
-    /// DSP macros available for hard multipliers (`$siloom_mul`). Each macro
-    /// holds one `<= 18x18` or two `<= 9x9` multipliers.
-    pub dsp_macros: Budget,
+    /// Hard multipliers (`$siloom_mul`) lowering may infer.
+    pub dsp: DspBudget,
     /// Infer generic 16-deep distributed RAMs (`$siloom_dist_ram`) for small (`4..=16`-deep) memories.
     pub infer_ram16: bool,
 }
@@ -79,11 +78,34 @@ impl TargetCapabilities {
     /// Enable all optional target-assisted lowering passes (carry ALU, extended DFFs, block RAM, DSP, RAM16).
     pub const fn all() -> Self {
         Self {
-            alu_carry_chains: Some(5),
+            alu_carry_chains: Some(NonZeroUsize::new(5).unwrap()),
             extended_dffs: true,
             infer_block_ram: true,
-            dsp_macros: Budget::Unlimited,
+            dsp: DspBudget::Separate {
+                mult9x9: Budget::Unlimited,
+                mult18x18: Budget::Unlimited,
+            },
             infer_ram16: true,
+        }
+    }
+}
+
+/// How hard multipliers draw on the target's DSP resources. A multiply whose
+/// operands fit 9x9 takes a 9x9 multiplier if one is left, else an 18x18 one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DspBudget {
+    /// Independent pools of `<= 9x9` and `<= 18x18` multipliers.
+    Separate { mult9x9: Budget, mult18x18: Budget },
+    /// Slots that each hold one `<= 18x18` or two `<= 9x9` multipliers, as a
+    /// Gowin GW1N/GW2A `MULT18X18` slot doubles as two `MULT9X9` slots.
+    Shared { mult18x18_slots: Budget },
+}
+
+impl Default for DspBudget {
+    fn default() -> Self {
+        Self::Separate {
+            mult9x9: Budget::Off,
+            mult18x18: Budget::Off,
         }
     }
 }

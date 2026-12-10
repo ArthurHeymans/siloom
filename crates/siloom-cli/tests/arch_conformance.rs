@@ -10,7 +10,7 @@ use siloom_arch_gowin::gowin_tech_library;
 use siloom_arch_ice40::ice40_tech_library;
 use siloom_cli::targets::gowin_frontend_options;
 use siloom_frontend::{
-    Budget, FrontendOptions, TargetCapabilities, elaborate_sv_args, elaborate_sv_source,
+    Budget, DspBudget, FrontendOptions, TargetCapabilities, elaborate_sv_args, elaborate_sv_source,
 };
 use siloom_ir::Netlist;
 use siloom_synth::{
@@ -22,7 +22,9 @@ use siloom_testkit::netlist::{count_cells, count_kind};
 fn gowin_opts() -> FrontendOptions {
     FrontendOptions {
         target: TargetCapabilities {
-            dsp_macros: Budget::at_most(4),
+            dsp: DspBudget::Shared {
+                mult18x18_slots: Budget::at_most(4),
+            },
             infer_ram16: true,
             ..TargetCapabilities::all()
         },

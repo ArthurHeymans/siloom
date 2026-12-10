@@ -7,6 +7,7 @@ use crate::{bsram, dff_opt, inout};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal, TopPort};
 use siloom_synth::generic::{DffReset, GenericDff};
+use std::num::NonZeroUsize;
 use svlang::BitState;
 use svlang::netlist::{Edge, NetOp, Netlist as SvNetlist, ValueId, ValueKind};
 use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir as SvPortDir, SymbolId, SymbolKind};
@@ -54,8 +55,8 @@ pub(crate) fn lower_sv_netlist_with_elab(
     let mut b = Blaster::new(
         &sv.top,
         &opts.lib,
-        opts.target.alu_carry_chains,
-        opts.target.dsp_macros,
+        opts.target.alu_carry_chains.map(NonZeroUsize::get),
+        opts.target.dsp,
     )?;
     let mut bsram_mem_read_nets: FxHashMap<ValueId, Vec<Signal>> = FxHashMap::default();
     for plan in &bsram_plans {

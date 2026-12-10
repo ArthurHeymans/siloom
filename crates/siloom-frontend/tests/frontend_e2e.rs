@@ -1,5 +1,5 @@
 use siloom_frontend::{
-    Budget, FrontendError, FrontendOptions, TargetCapabilities, elaborate_sv_source,
+    Budget, DspBudget, FrontendError, FrontendOptions, TargetCapabilities, elaborate_sv_source,
 };
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, FlopSchema, LogicPass,
@@ -1392,7 +1392,7 @@ endmodule
     // Disabling DSP budgets falls back cleanly to fabric multipliers.
     let no_dsp_opts = FrontendOptions {
         target: TargetCapabilities {
-            dsp_macros: Budget::Off,
+            dsp: DspBudget::default(),
             ..TargetCapabilities::all()
         },
         ..opts.clone()
@@ -1406,11 +1406,14 @@ endmodule
         "zero DSP budgets must emit no $siloom_mul cells"
     );
 
-    // One DSP macro fits the 8x8 (half a macro) or the 12x12 (a whole macro),
-    // not both: the other multiply stays in fabric.
+    // Budgeted DSP inference: 0 small + 1 wide uses at most 1 18x18 $siloom_mul
+    // and leaves excess multiplies in fabric.
     let budgeted_opts = FrontendOptions {
         target: TargetCapabilities {
-            dsp_macros: Budget::at_most(1),
+            dsp: DspBudget::Separate {
+                mult9x9: Budget::Off,
+                mult18x18: Budget::at_most(1),
+            },
             ..TargetCapabilities::all()
         },
         ..opts
@@ -1420,9 +1423,18 @@ endmodule
     assert_eq!(
         budgeted
             .cells_of_kind(siloom_synth::generic::GENERIC_MUL)
+            .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("9"))
+            .count(),
+        0,
+        "an Off 9x9 budget must emit no 9x9 $siloom_mul"
+    );
+    assert_eq!(
+        budgeted
+            .cells_of_kind(siloom_synth::generic::GENERIC_MUL)
+            .filter(|c| c.params.get("A_WIDTH").map(String::as_str) == Some("18"))
             .count(),
         1,
-        "a one-macro DSP budget must cap $siloom_mul at 1"
+        "an 18x18 budget of 1 must cap 18x18 $siloom_mul at 1"
     );
 }
 

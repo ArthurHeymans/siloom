@@ -1,6 +1,6 @@
 //! Word-level expression bit-blaster and mux-tree CE flattener.
 
-use crate::{Budget, FrontendError};
+use crate::{DspBudget, FrontendError};
 use rustc_hash::FxHashMap;
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_synth::TechLibrary;
@@ -370,9 +370,10 @@ pub(crate) struct Blaster<'a> {
     next_id: u32,
     /// Minimum `+`/`-` operand width for `ALU` chains; `None` disables them.
     alu_min_width: Option<usize>,
-    /// Unused DSP macros.
-    dsp_macros: Budget,
-    /// Whether one 9x9 half of an already used DSP macro is still free.
+    /// Unused hard multipliers.
+    dsp: DspBudget,
+    /// With [`DspBudget::Shared`], whether one 9x9 half of an already used
+    /// slot is still free.
     dsp_half_free: bool,
     onehot_cache: FxHashMap<ValueId, Vec<Signal>>,
     lut_memo: FxHashMap<(Vec<Signal>, u16), NetId>,
@@ -384,7 +385,7 @@ impl<'a> Blaster<'a> {
         top: &str,
         lib: &'a TechLibrary,
         alu_min_width: Option<usize>,
-        dsp_macros: Budget,
+        dsp: DspBudget,
     ) -> Result<Self, FrontendError> {
         if lib.luts.is_empty() || lib.flops.is_empty() {
             return Err(FrontendError::Unsupported(
@@ -396,7 +397,7 @@ impl<'a> Blaster<'a> {
             lib,
             next_id: 0,
             alu_min_width,
-            dsp_macros,
+            dsp,
             dsp_half_free: false,
             onehot_cache: FxHashMap::default(),
             lut_memo: FxHashMap::default(),
@@ -404,14 +405,27 @@ impl<'a> Blaster<'a> {
         })
     }
 
-    /// Claim a 9x9 multiplier: the free half of a used DSP macro, else a new macro.
+    /// Claim a 9x9 multiplier. A shared budget uses the free half of a used
+    /// slot first, else a new slot.
     fn take_mult9x9(&mut self) -> bool {
-        if self.dsp_half_free {
-            self.dsp_half_free = false;
-            true
-        } else {
-            self.dsp_half_free = self.dsp_macros.take();
-            self.dsp_half_free
+        match &mut self.dsp {
+            DspBudget::Separate { mult9x9, .. } => mult9x9.take(),
+            DspBudget::Shared { .. } if self.dsp_half_free => {
+                self.dsp_half_free = false;
+                true
+            }
+            DspBudget::Shared { mult18x18_slots } => {
+                self.dsp_half_free = mult18x18_slots.take();
+                self.dsp_half_free
+            }
+        }
+    }
+
+    /// Claim an 18x18 multiplier.
+    fn take_mult18x18(&mut self) -> bool {
+        match &mut self.dsp {
+            DspBudget::Separate { mult18x18, .. } => mult18x18.take(),
+            DspBudget::Shared { mult18x18_slots } => mult18x18_slots.take(),
         }
     }
 
@@ -1404,7 +1418,7 @@ impl<'a> Blaster<'a> {
                 {
                     if aw <= 9 && bw <= 9 && self.take_mult9x9() {
                         Some((9usize, 18usize))
-                    } else if self.dsp_macros.take() {
+                    } else if self.take_mult18x18() {
                         Some((18usize, 36usize))
                     } else {
                         None
