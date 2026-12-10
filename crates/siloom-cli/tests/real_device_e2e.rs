@@ -16,7 +16,7 @@ use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
 };
 use siloom_archive::{ChipArchive, LoadedArchive, fnv1a_bytes};
-use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst};
+use siloom_board::{BoardProfile, PreflightOptions, preflight_gowin_cst, preflight_ice40_pcf};
 use siloom_cli::targets::{
     gowin_frontend_options, gowin_wire_resolver, ice40_boundary_map, ice40_frontend_options,
 };
@@ -233,13 +233,13 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
     );
 }
 
-/// PnR and `--verify` must accept or reject a PCF together, as nextpnr-ice40
-/// does: `--warn-no-port` drops a line that names no port and leaves its pin
+/// PnR, `--verify` and `--board` preflight must accept or reject a PCF
+/// together, binding it as nextpnr-ice40 does: `--warn-no-port` drops a line that names no port and leaves its pin
 /// free, `a[0]` names a 1-bit port `a`, and a second line for one port bit is
 /// an error. A line naming no port without `--warn-no-port` is an error here,
 /// unlike nextpnr.
 #[test]
-fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
+fn ice40_real_pnr_verify_and_preflight_agree_on_pcf_port_binding() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
         skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
         return;
@@ -365,8 +365,16 @@ fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
             Some("unknown port `nope`"),
         ),
     ];
+    let board = BoardProfile::mch2022();
     for (what, nl, baseline, pcf, reject) in cases {
         let got = pnr(nl, &pcf).and_then(|implemented| verify(nl, &implemented, &pcf));
+        let preflight = preflight_ice40_pcf(&board, &pcf, &PreflightOptions::default());
+        assert_eq!(
+            preflight.is_ok(),
+            reject.is_none(),
+            "{what}: preflight {:?}\n{pcf}",
+            preflight.errors
+        );
         match reject {
             None => assert!(got.is_ok(), "{what}: {got:?}\n{pcf}"),
             Some(err) => {
