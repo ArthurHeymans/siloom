@@ -1,6 +1,7 @@
 //! Strict IceStorm `.asc` bitstream text parser.
 
 use crate::canon::VerifyError;
+use crate::ice40::bram::{INIT_ROWS, ram_data_row};
 use crate::ice40::chipdb::TileKind;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,18 +35,53 @@ pub struct AscFile {
     pub device_code: String,
     pub tiles: BTreeMap<(u16, u16), AscTile>,
     pub extra_bits: BTreeSet<(u8, u16, u16)>,
+    /// `.ram_data X Y` block RAM contents: row `i` is `INIT_i` as 64
+    /// lower-case hex digits (bit 255 first).
+    pub ram_data: BTreeMap<(u16, u16), [String; INIT_ROWS]>,
+}
+
+/// A `.ram_data` block being read.
+struct RamBlock {
+    coord: (u16, u16),
+    rows: Vec<String>,
 }
 
 impl AscFile {
     /// Parse an IceStorm `.asc` text file strictly.
     ///
-    /// Rejects duplicate `.device`, duplicate tile coordinates, `.ram_data`,
-    /// unknown directives, ragged tile rows, and non-binary data.
+    /// Rejects duplicate `.device`, duplicate tile or `.ram_data`
+    /// coordinates, unknown directives, ragged tile rows, non-binary tile
+    /// data, and `.ram_data` blocks that are not exactly 16 rows of 64 hex
+    /// digits.
     pub fn parse(text: &str) -> Result<Self, VerifyError> {
         let mut device_code: Option<String> = None;
         let mut tiles: BTreeMap<(u16, u16), AscTile> = BTreeMap::new();
         let mut extra_bits: BTreeSet<(u8, u16, u16)> = BTreeSet::new();
+        let mut ram_data: BTreeMap<(u16, u16), [String; INIT_ROWS]> = BTreeMap::new();
         let mut current: Option<AscTile> = None;
+        let mut current_ram: Option<RamBlock> = None;
+
+        let flush_ram = |current_ram: &mut Option<RamBlock>,
+                         ram_data: &mut BTreeMap<(u16, u16), [String; INIT_ROWS]>|
+         -> Result<(), VerifyError> {
+            if let Some(RamBlock { coord, rows }) = current_ram.take() {
+                let rows: [String; INIT_ROWS] = rows.try_into().map_err(|rows: Vec<_>| {
+                    VerifyError::Decode(format!(
+                        ".ram_data {} {} has {} rows, expected {INIT_ROWS}",
+                        coord.0,
+                        coord.1,
+                        rows.len()
+                    ))
+                })?;
+                if ram_data.insert(coord, rows).is_some() {
+                    return Err(VerifyError::Decode(format!(
+                        "duplicate .ram_data {} {}",
+                        coord.0, coord.1
+                    )));
+                }
+            }
+            Ok(())
+        };
 
         let flush_tile = |current: &mut Option<AscTile>,
                           tiles: &mut BTreeMap<(u16, u16), AscTile>|
@@ -75,10 +111,36 @@ impl AscFile {
             let line_no = line_idx + 1;
             let line = raw_line.trim();
             if line.is_empty() {
+                // icepack reads a blank line inside `.ram_data` as an all-zero
+                // row. A 17th row lands outside any section and is rejected.
+                if current_ram.is_some() {
+                    return Err(VerifyError::Decode(format!(
+                        ".asc line {line_no}: blank line inside .ram_data"
+                    )));
+                }
+                continue;
+            }
+            if let Some(block) = current_ram.as_mut()
+                && !line.starts_with('.')
+            {
+                // icepack reads each character of the raw line as a hex digit,
+                // so surrounding whitespace is not allowed here.
+                let row = ram_data_row(raw_line).ok_or_else(|| {
+                    VerifyError::Decode(format!(
+                        ".asc line {line_no}: .ram_data row is not 64 hex digits"
+                    ))
+                })?;
+                block.rows.push(row);
+                // Like icepack, a block ends after its 16th row, so a blank
+                // separator line after it (as nextpnr writes) is fine.
+                if block.rows.len() == INIT_ROWS {
+                    flush_ram(&mut current_ram, &mut ram_data)?;
+                }
                 continue;
             }
             if line.starts_with('.') {
                 flush_tile(&mut current, &mut tiles)?;
+                flush_ram(&mut current_ram, &mut ram_data)?;
                 let mut parts = line.split_whitespace();
                 let directive = parts.next().unwrap_or("");
                 match directive {
@@ -135,9 +197,28 @@ impl AscFile {
                         extra_bits.insert((bank, ax, ay));
                     }
                     ".ram_data" => {
-                        return Err(VerifyError::Unsupported(format!(
-                            ".asc line {line_no}: unsupported directive `{directive}`"
-                        )));
+                        let mut coord = [0u16; 2];
+                        for (slot, what) in coord.iter_mut().zip(["x", "y"]) {
+                            let tok = parts.next().ok_or_else(|| {
+                                VerifyError::Decode(format!(
+                                    ".asc line {line_no}: missing .ram_data {what}"
+                                ))
+                            })?;
+                            *slot = tok.parse().map_err(|_| {
+                                VerifyError::Decode(format!(
+                                    ".asc line {line_no}: invalid .ram_data {what} `{tok}`"
+                                ))
+                            })?;
+                        }
+                        if parts.next().is_some() {
+                            return Err(VerifyError::Decode(format!(
+                                ".asc line {line_no}: extra tokens in .ram_data"
+                            )));
+                        }
+                        current_ram = Some(RamBlock {
+                            coord: (coord[0], coord[1]),
+                            rows: Vec::new(),
+                        });
                     }
                     other => {
                         let Some(kind) = TileKind::from_asc_header(other) else {
@@ -198,6 +279,7 @@ impl AscFile {
             }
         }
         flush_tile(&mut current, &mut tiles)?;
+        flush_ram(&mut current_ram, &mut ram_data)?;
 
         let device_code = device_code
             .ok_or_else(|| VerifyError::Decode(".asc missing required .device directive".into()))?;
@@ -205,6 +287,7 @@ impl AscFile {
             device_code,
             tiles,
             extra_bits,
+            ram_data,
         })
     }
 }

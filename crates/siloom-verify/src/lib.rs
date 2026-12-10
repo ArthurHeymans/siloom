@@ -4,8 +4,8 @@
 //! crate**. It independently decodes emitted configuration artifacts—Lattice
 //! iCE40 `.asc` bitstreams and Gowin `gowin_pack`-compatible PNR JSON—into a
 //! canonical [`siloom_ir::Netlist`] (`LUT1..4` + `CANON_DFF`, plus `CANON_BOX`
-//! for Gowin block RAM, whose configuration and pins are checked but whose
-//! memory array is not modeled), aligns primary
+//! for Gowin and iCE40 block RAM, whose configuration, initial contents, and
+//! pins are checked but whose memory array is not modeled), aligns primary
 //! I/O and sequential register boundaries under an explicit clock/reset/init
 //! contract, and proves functional equivalence using
 //! [`siloom_synth::ConeEquivOracle`].
@@ -20,7 +20,7 @@ pub mod gowin;
 pub mod ice40;
 pub mod verilog;
 
-pub use align::{BoundaryMap, TileSite, align_boundaries, site_flop_name};
+pub use align::{BoundaryMap, TileSite, align_boundaries, site_flop_name, site_ram_name};
 pub use canon::{CANON_BOX_KIND, CANON_DFF_KIND, VerifyError, canonical_library};
 pub use gowin::{
     DecodedGowin, GowinWireResolver, MapWireResolver, decode_gowin_pnr_json, lower_gowin_reference,
@@ -148,7 +148,7 @@ fn collect_unmodeled_boxes(nl: &Netlist) -> Vec<UnmodeledBlock> {
             hier_name: c.hier_name.clone(),
             box_kind: c
                 .params
-                .get("BOX_KIND")
+                .get("PRIM")
                 .cloned()
                 .unwrap_or_else(|| CANON_BOX_KIND.to_owned()),
             reason: "opaque CANON_BOX: pins and configuration verified, internal state not modeled",

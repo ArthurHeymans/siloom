@@ -173,7 +173,7 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     if args.run.verify {
         let bit_db = Ice40BitDb::parse(chipdb_txt)?;
         let bmap = ice40_boundary_map(&netlist, packed, pr, view);
-        let bmap = (!bmap.ref_flop_to_site.is_empty()).then_some(&bmap);
+        let bmap = (!bmap.is_empty()).then_some(&bmap);
         let verdict = verify_ice40_asc(
             &netlist,
             &done.config,

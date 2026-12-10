@@ -1,7 +1,8 @@
 //! Independent bit-level Lattice iCE40 `.asc` decoder.
 //!
 //! Decodes `.asc` tile bit grids using an independently parsed [`Ice40BitDb`]
-//! and [`Ice40Pcf`] into a canonical [`Netlist`] (`LUT1..4` + `CANON_DFF`).
+//! and [`Ice40Pcf`] into a canonical [`Netlist`] (`LUT1..4` + `CANON_DFF`,
+//! plus one `CANON_BOX` per powered-up block RAM tile pair).
 //!
 //! Security/soundness properties:
 //! - Full bit accounting: every set (`1`) bit in every tile must be explained
@@ -15,9 +16,12 @@
 //!   switches form directed edges. Multi-driver nets, routing cycles, and
 //!   enabled-but-undriven routes fail closed across all active components.
 
-use crate::align::site_flop_name;
+use crate::align::{site_flop_name, site_ram_name};
 use crate::canon::{CanonDffSpec, CanonicalBuilder, Reset, SyncPriority, VerifyError, const_sig};
 use crate::ice40::asc::AscFile;
+use crate::ice40::bram::{
+    INIT_HEX_DIGITS, RDATA_BITS, RamClocks, RamConfig, RamInput, add_ram_box, rdata_wire,
+};
 use crate::ice40::chipdb::{CBit, Ice40BitDb, SwitchKind, TileKind};
 use crate::ice40::pcf::{Ice40Pcf, PortBitKey};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -77,6 +81,42 @@ pub fn decode_lc_bits(x: u16, y: u16, z: u8, bits: &[bool; 20], neg_clk: bool) -
     }
 }
 
+/// Whether `RamConfig.PowerUp` is set on a used block RAM: active-low on the
+/// 1k die, active-high on 8k, 5k and u4k (IceStorm RAM tile docs and
+/// `icebox_vlog`). Other dies are not supported.
+fn ram_powerup_active_high(device_code: &str) -> Result<bool, VerifyError> {
+    match device_code {
+        "8k" | "5k" | "u4k" => Ok(true),
+        "1k" => Ok(false),
+        other => Err(VerifyError::Unsupported(format!(
+            "block RAM on iCE40 device `{other}` (unknown RamConfig.PowerUp polarity)"
+        ))),
+    }
+}
+
+/// A powered-up block RAM decoded from its RAMB tile `(x, y)` and RAMT tile
+/// `(x, y + 1)`.
+#[derive(Debug, Clone)]
+struct DecodedRam {
+    x: u16,
+    y: u16,
+    config: RamConfig,
+    clocks: RamClocks,
+}
+
+/// Row of the tile holding chipdb wire `wire` of the RAM whose RAMB tile is
+/// `(x, y)`; each RAM wire lives in exactly one of the two tiles.
+fn ram_wire_tile(db: &Ice40BitDb, x: u16, y: u16, wire: &str) -> Result<u16, VerifyError> {
+    let has = |ty: u16| db.wire_to_net.contains_key(&(x, ty, wire.to_owned()));
+    match (has(y), has(y + 1)) {
+        (true, false) => Ok(y),
+        (false, true) => Ok(y + 1),
+        _ => Err(VerifyError::Decode(format!(
+            "chipdb RAM ({x},{y}) wire `{wire}` is not in exactly one of its two tiles"
+        ))),
+    }
+}
+
 /// Device-specific input-enable (`IoCtrl.IE_*`) polarity: active-low on the
 /// 1k die, active-high on 8k (IceStorm IO tile docs) and 5k.
 fn ie_active_high(device_code: &str) -> Result<bool, VerifyError> {
@@ -130,6 +170,7 @@ enum ElectricalSource {
     LcOut { x: u16, y: u16, z: u8 },
     LcLout { x: u16, y: u16, z: u8 },
     LcCout { x: u16, y: u16, z: u8 },
+    RamRdata { x: u16, y: u16, bit: u8 },
 }
 
 /// Independently decode an iCE40 `.asc` bitstream into a canonical [`Netlist`].
@@ -468,6 +509,100 @@ pub fn decode_asc(
         }
     }
 
+    // 4b. Decode block RAM tile pairs. `RamConfig.PowerUp` (RAMB) says whether
+    //     the RAM is used; a used RAM's width comes from `RamConfig.CBIT_*`
+    //     (RAMT) and each port's clock polarity from the `NegClk` bit of the
+    //     tile that holds that port's clock wire. Bits of unused RAMs and
+    //     `RamCascade.*` stay unclaimed and fail closed below.
+    let mut decoded_rams: Vec<DecodedRam> = Vec::new();
+    for (&(x, y), &tk) in &db.tiles {
+        if tk != TileKind::RamB {
+            continue;
+        }
+        if db.tiles.get(&(x, y + 1)) != Some(&TileKind::RamT) {
+            return Err(VerifyError::Decode(format!(
+                "chipdb RAMB tile ({x},{y}) has no RAMT tile above it"
+            )));
+        }
+        let entry_bits = |coord: (u16, u16), kind: TileKind, name: &str| {
+            db.tile_bits[&kind]
+                .entries
+                .get(name)
+                .filter(|cbits| cbits.len() == 1)
+                .map(|cbits| (coord, cbits[0]))
+                .ok_or_else(|| {
+                    VerifyError::Decode(format!("chipdb {kind:?} tile_bits missing 1-bit `{name}`"))
+                })
+        };
+        let (ramb, ramt) = ((x, y), (x, y + 1));
+        let powerup = entry_bits(ramb, TileKind::RamB, "RamConfig.PowerUp")?;
+        claim_cbit(&mut claimed, powerup.0, powerup.1);
+        for (coord, kind) in [(ramb, TileKind::RamB), (ramt, TileKind::RamT)] {
+            for g in 0..8 {
+                let name = format!("ColBufCtrl.glb_netwk_{g}");
+                if let Some(cbits) = db.tile_bits[&kind].entries.get(&name) {
+                    for &cb in cbits {
+                        claim_cbit(&mut claimed, coord, cb);
+                    }
+                }
+            }
+        }
+        let used = read_cbit(powerup.0, powerup.1)? == ram_powerup_active_high(&db.device_code)?;
+        if !used {
+            continue;
+        }
+        let mut read_used = |(coord, cb): ((u16, u16), CBit)| -> Result<bool, VerifyError> {
+            claim_cbit(&mut claimed, coord, cb);
+            read_cbit(coord, cb)
+        };
+        let mut cbit = [false; 4];
+        for (i, slot) in cbit.iter_mut().enumerate() {
+            *slot = read_used(entry_bits(
+                ramt,
+                TileKind::RamT,
+                &format!("RamConfig.CBIT_{i}"),
+            )?)?;
+        }
+        let neg_clk_of = |wire: &str| -> Result<((u16, u16), CBit), VerifyError> {
+            if ram_wire_tile(db, x, y, wire)? == y {
+                entry_bits(ramb, TileKind::RamB, "NegClk")
+            } else {
+                entry_bits(ramt, TileKind::RamT, "NegClk")
+            }
+        };
+        let (neg_w_bit, neg_r_bit) = (neg_clk_of("ram/WCLK")?, neg_clk_of("ram/RCLK")?);
+        if neg_w_bit == neg_r_bit {
+            return Err(VerifyError::Decode(format!(
+                "chipdb RAM ({x},{y}) has WCLK and RCLK in the same tile"
+            )));
+        }
+        let clocks = RamClocks {
+            neg_write: read_used(neg_w_bit)?,
+            neg_read: read_used(neg_r_bit)?,
+        };
+        let init = match asc.ram_data.get(&ramb) {
+            Some(rows) => rows.clone(),
+            None => std::array::from_fn(|_| "0".repeat(INIT_HEX_DIGITS)),
+        };
+        decoded_rams.push(DecodedRam {
+            x,
+            y,
+            config: RamConfig {
+                read_mode: u8::from(cbit[2]) | (u8::from(cbit[3]) << 1),
+                write_mode: u8::from(cbit[0]) | (u8::from(cbit[1]) << 1),
+                init,
+            },
+            clocks,
+        });
+    }
+    for &(x, y) in asc.ram_data.keys() {
+        if !decoded_rams.iter().any(|r| (r.x, r.y) == (x, y)) {
+            return Err(VerifyError::Unsupported(format!(
+                ".ram_data {x} {y} does not belong to a powered-up block RAM"
+            )));
+        }
+    }
+
     // 5. Decode all `.io_tile` pads and bind PCF ports.
     let mut pcf_site_to_port: BTreeMap<(u16, u16, u8), PortBitKey> = BTreeMap::new();
     for (port_key, pin_name) in &pcf.port_to_pin {
@@ -761,6 +896,24 @@ pub fn decode_asc(
         }
     }
 
+    // Register block RAM read-data outputs.
+    for ram in &decoded_rams {
+        for bit in 0..RDATA_BITS {
+            let wire = rdata_wire(bit);
+            let tile_y = ram_wire_tile(db, ram.x, ram.y, &wire)?;
+            let net = db.wire_to_net[&(ram.x, tile_y, wire)];
+            register_source(
+                net,
+                ElectricalSource::RamRdata {
+                    x: ram.x,
+                    y: ram.y,
+                    bit,
+                },
+                &mut uf,
+            );
+        }
+    }
+
     // Helper: trace a net class root back through `rev_edges` to its driving sources.
     let trace_root = |start_root: u32,
                       rev_edges: &FxHashMap<u32, Vec<u32>>,
@@ -893,12 +1046,22 @@ pub fn decode_asc(
         }
     }
 
+    let mut ram_rdata_nets: BTreeMap<(u16, u16), [NetId; RDATA_BITS as usize]> = BTreeMap::new();
+    for ram in &decoded_rams {
+        let (x, y) = (ram.x, ram.y);
+        let nets = std::array::from_fn(|bit| builder.add_net(format!("ram_{x}_{y}_rdata_{bit}")));
+        ram_rdata_nets.insert((x, y), nets);
+    }
+
     let source_to_signal = |src: ElectricalSource| -> Result<Signal, VerifyError> {
         match src {
             ElectricalSource::PrimaryInput(n) => Ok(Signal::Net(n)),
             ElectricalSource::LcOut { x, y, z } => Ok(Signal::Net(lc_out_nets[&(x, y, z)])),
             ElectricalSource::LcLout { x, y, z } => Ok(Signal::Net(lc_lut_nets[&(x, y, z)])),
             ElectricalSource::LcCout { x, y, z } => Ok(Signal::Net(lc_cout_nets[&(x, y, z)])),
+            ElectricalSource::RamRdata { x, y, bit } => {
+                Ok(Signal::Net(ram_rdata_nets[&(x, y)][bit as usize]))
+            }
         }
     };
 
@@ -975,6 +1138,27 @@ pub fn decode_asc(
                 init_val: false,
             })?;
         }
+    }
+
+    // 10b. Emit one canonical box per powered-up block RAM.
+    for ram in &decoded_rams {
+        let (x, y) = (ram.x, ram.y);
+        let mut inputs = BTreeMap::new();
+        for input in RamInput::all() {
+            let wire = input.wire();
+            let tile_y = ram_wire_tile(db, x, y, &wire)?;
+            if let Some(src) = trace_wire(x, tile_y, &wire, &mut uf)? {
+                inputs.insert(input.pin(), source_to_signal(src)?);
+            }
+        }
+        add_ram_box(
+            &mut builder,
+            &site_ram_name(x, y),
+            &ram.config,
+            ram.clocks,
+            inputs,
+            &ram_rdata_nets[&(x, y)],
+        )?;
     }
 
     // 11. Emit top-level primary input and output ports.
