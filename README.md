@@ -31,7 +31,7 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 | `siloom-route` | Core | Deterministic negotiated-congestion A* router (`RouterCtx`), parallel disjoint-batch routing |
 | `siloom-flow` | Core | Reusable PnR + STA orchestration (`Effort::Fast` / `Default` / `High`), physical synthesis (LUT pin swapping, critical-cone remapping), and the arch conformance harness (`conformance` feature, for tests) |
 | `siloom-verify` | Core | Independent post-emit functional equivalence verifier (decodes iCE40 `.asc` & Gowin PNR JSON back to canonical netlists and checks with `ConeEquivOracle`) |
-| `siloom-report` | Core | Structured design/timing/congestion analysis, transactional what-if moves, and offline single-file HTML report generator |
+| `siloom-report` | Core | Offline single-file HTML report with design summary, timing paths, and congestion |
 | `siloom-arch-*` | Arch | Family-specific device DB, timing/legality `Arch`, packer, and emitter (`ice40`, `gowin`, experimental `interchange`) |
 | `siloom-cli` | App | `siloom` binary, plus a small library (`siloom_cli::targets`) with the per-architecture frontend presets shared by tests and `xtask` |
 | `siloom-testkit` | Dev | Helpers shared by tests, benches and `xtask` (device-database discovery, netlist builders, bench timing) |
@@ -92,7 +92,7 @@ Options shared by `ice40` and `gowin`: `--json` or `--sv`/`-f`/`-F` (+ `--top`),
 
 ### Visual Reports & Analysis (`siloom-report`)
 
-`siloom-report` is a core library crate (no `siloom-arch-*` dependencies) providing structured design summaries, timing reports with HDL provenance spans, per-tile congestion maps, transactional speculative `what_if_move` evaluation, and self-contained offline HTML/SVG floorplan reports.
+`siloom-report` is a core library crate (no `siloom-arch-*` dependencies). Its `render_html_report` writes a self-contained offline HTML/SVG floorplan report with a design summary, timing paths with HDL provenance spans, and per-tile congestion.
 
 ## Development & CI
 
