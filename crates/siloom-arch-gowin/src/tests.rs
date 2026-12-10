@@ -1,4 +1,6 @@
 use super::*;
+use crate::arch::gowin_mux_level;
+use crate::legality::check_gowin_placement_legality;
 use crate::pack::{promote_small_luts_to_fast_pins, rewire_port};
 use rustc_hash::FxHashMap;
 use serde_json::Value;

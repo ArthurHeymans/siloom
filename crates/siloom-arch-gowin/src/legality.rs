@@ -342,7 +342,7 @@ fn check_alu_carry(
 }
 
 /// Check whole-design Gowin placement legality (CLS, slice, ALU carry, DSP).
-pub fn check_gowin_placement_legality(
+pub(crate) fn check_gowin_placement_legality(
     db: &dyn DeviceView,
     family: GowinFamily,
     nl: &Netlist,
