@@ -104,8 +104,9 @@ cargo xtask bench --fast             # Fast synthetic subset (used by CI)
 cargo xtask bench --real             # Real iCE40 UP5K + Gowin GW1N-9C QoR & stage-timing suite (add --compare-nextpnr)
 cargo bench --workspace              # Hot-loop microbenchmarks (router A*, placer, incremental STA, AIG mapper)
 
-# Real-device end-to-end tests (skip without device databases; CI requires them)
-nix-shell --run 'SILOOM_REQUIRE_REAL_DB=1 cargo test --release -p siloom-cli --test real_device_e2e'
+# Workspace tests with the real-device tests required (they skip without device databases; CI requires them).
+# The PicoRV32 test also needs nextpnr's ice40/smoketest/attosoc: set SILOOM_ATTOSOC_DIR or check out nextpnr next to this repo.
+nix-shell --run 'SILOOM_REQUIRE_REAL_DB=1 cargo test --workspace --release'
 ```
 
 ### Workspace Invariants
