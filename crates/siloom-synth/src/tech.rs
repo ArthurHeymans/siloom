@@ -5,12 +5,12 @@
 //! their own [`TechLibrary`] describing LUT, flip-flop, and combinational
 //! primitive schemas so `siloom-synth` stays completely free of device names.
 
-/// Schema for a K-input LUT primitive (`1 <= arity <= 4`, pins `I0..I{arity-1}`).
+/// Schema for a K-input LUT primitive (`1 <= arity <= 6`, pins `I0..I{arity-1}`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LutSpec {
-    /// Cell kind name (e.g. `"LUT4"`).
+    /// Cell kind name (e.g. `"LUT4"` or `"LUT6"`).
     pub kind: &'static str,
-    /// Number of inputs (`1..=4`).
+    /// Number of inputs (`1..=6`).
     pub arity: usize,
     /// Output port name (e.g. `"F"` or `"O"`).
     pub output_port: &'static str,
@@ -42,7 +42,7 @@ pub struct CombCellSpec {
     pub kind: &'static str,
     pub inputs: &'static [&'static str],
     pub output: &'static str,
-    pub table: u16,
+    pub table: u64,
 }
 
 /// Architecture-supplied carry-chain timing model for pre-PnR structural arrival
@@ -57,6 +57,56 @@ pub struct CarryChainTiming {
     pub cin_to_cout_ps: i32,
     pub data_to_sum_ps: i32,
     pub cin_to_sum_ps: i32,
+}
+
+/// Hard wide-mux primitives of a fabric (e.g. Gowin `MUX2_LUT5..8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HardMuxes {
+    /// 5-input mux kind driven by two 4-LUTs (`I0`, `I1`) and a select pin
+    /// (`S0`) with output `O`; the only kind the mapper emits.
+    pub mux5: &'static str,
+    /// Wider hard-mux kinds (e.g. `MUX2_LUT6..8`), never emitted.
+    pub wider: &'static [&'static str],
+}
+
+/// Whether a fabric has hard wide muxes and whether mapping may emit them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WideMux {
+    Absent,
+    /// Existing hard muxes keep their LUT data leaves, but the mapper stays
+    /// at K=4 (e.g. the flow's K=4 pass).
+    Protected(HardMuxes),
+    /// The mapper also enumerates K=5 cuts and emits [`HardMuxes::mux5`].
+    Enabled(HardMuxes),
+}
+
+impl WideMux {
+    /// Same muxes, recognized but never emitted.
+    pub fn protect_only(self) -> Self {
+        match self {
+            Self::Enabled(muxes) => Self::Protected(muxes),
+            other => other,
+        }
+    }
+
+    /// The kind the mapper may emit for 5-input cuts.
+    pub fn emitted_mux5(self) -> Option<&'static str> {
+        match self {
+            Self::Enabled(muxes) => Some(muxes.mux5),
+            Self::Absent | Self::Protected(_) => None,
+        }
+    }
+
+    /// Whether `kind` is a hard mux (`mux5` or a `wider` kind). `lut_pack`
+    /// and the mapper keep the LUTs on its `I0`/`I1` data pins in place.
+    pub fn is_hard_mux(self, kind: &str) -> bool {
+        match self {
+            Self::Absent => false,
+            Self::Protected(muxes) | Self::Enabled(muxes) => {
+                muxes.mux5 == kind || muxes.wider.contains(&kind)
+            }
+        }
+    }
 }
 
 /// Architecture-supplied primitive library for `siloom-synth`.
@@ -90,15 +140,8 @@ pub struct TechLibrary {
     pub boundary_output_arrivals_ps: Vec<(&'static str, i32)>,
     /// Optional carry-chain timing descriptor for pre-PnR arrival propagation.
     pub carry_chain_timing: Option<CarryChainTiming>,
-    /// Optional hard 5-input wide-mux primitive kind (e.g. `"MUX2_LUT5"` on Gowin)
-    /// driven by two 4-LUTs (`I0`, `I1`) and a select pin (`S0`) with output `O`.
-    /// Recognized by `lut_pack` and `mapper` to protect existing hard-mux leaves
-    /// even when `mux5_enabled` is `false`.
-    pub mux5_kind: Option<&'static str>,
-    /// Whether `AigLutMapper` should actively enumerate K=5 cuts and emit
-    /// `mux5_kind` cells. Separated from `mux5_kind` so Pass 1 can map to K=4
-    /// while still protecting pre-existing hard-mux leaves.
-    pub mux5_enabled: bool,
+    /// Hard wide-mux primitives, and whether the mapper may emit them.
+    pub wide_mux: WideMux,
 }
 
 impl Default for TechLibrary {
@@ -210,8 +253,7 @@ impl TechLibrary {
             lut_delay_ps: 600,
             boundary_output_arrivals_ps: Vec::new(),
             carry_chain_timing: None,
-            mux5_kind: None,
-            mux5_enabled: false,
+            wide_mux: WideMux::Absent,
         }
     }
 

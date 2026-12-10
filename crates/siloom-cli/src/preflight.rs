@@ -5,6 +5,7 @@ use clap::Args;
 use siloom_board::{
     BoardProfile, PreflightOptions, PreflightReport, preflight_gowin_cst, preflight_ice40_pcf,
 };
+use siloom_ir::TopPort;
 use std::fs;
 
 #[derive(Debug, Args)]
@@ -34,8 +35,8 @@ pub(crate) enum Constraints {
 
 pub(crate) fn run(args: PreflightArgs) -> CliResult<()> {
     match (&args.cst, &args.pcf) {
-        (Some(cst), None) => check_board(&args.board, cst, Constraints::Cst, args.strict),
-        (None, Some(pcf)) => check_board(&args.board, pcf, Constraints::Pcf, args.strict),
+        (Some(cst), None) => check_board(&args.board, cst, Constraints::Cst, None, args.strict),
+        (None, Some(pcf)) => check_board(&args.board, pcf, Constraints::Pcf, None, args.strict),
         (Some(_), Some(_)) => Err("cannot combine --cst and --pcf".into()),
         (None, None) => Err("missing --cst <path> or --pcf <path>".into()),
     }
@@ -43,18 +44,21 @@ pub(crate) fn run(args: PreflightArgs) -> CliResult<()> {
 
 /// Check `constraints_path` against board profile `board_spec`, print the
 /// findings, and fail on errors (or, with `strict`, on unchecked facts).
+/// With the design's `top_ports`, bind the constraints to its port bits and
+/// check each pin with its port's direction.
 pub(crate) fn check_board(
     board_spec: &str,
     constraints_path: &str,
     format: Constraints,
+    top_ports: Option<&[TopPort]>,
     strict: bool,
 ) -> CliResult<()> {
     let profile = BoardProfile::resolve(board_spec)?;
     let raw = fs::read_to_string(constraints_path)?;
     let opts = PreflightOptions::default();
     let report = match format {
-        Constraints::Cst => preflight_gowin_cst(&profile, &raw, &opts),
-        Constraints::Pcf => preflight_ice40_pcf(&profile, &raw, &opts),
+        Constraints::Cst => preflight_gowin_cst(&profile, &raw, top_ports, &opts),
+        Constraints::Pcf => preflight_ice40_pcf(&profile, &raw, top_ports, &opts),
     };
     print_report(&profile, &report);
     if !report.is_ok() {

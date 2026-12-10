@@ -9,7 +9,7 @@ use bsram::{pack_bsram_cell, pack_ram16_cell};
 pub(crate) use clb::promote_small_luts_to_fast_pins;
 use clb::{AluPos, WideLutPos, infer_gowin_wide_muxes, pack_alu_chains, pack_wide_luts};
 use ddr::{
-    DiffNCompanion, detach_dqs_dedicated_ports, is_true_lvds_io_type, lock_dll_for_dqs_lanes,
+    DiffNCompanion, disconnect_dqs_dedicated_ports, is_true_lvds_io_type, lock_dll_for_dqs_lanes,
     pack_dll_cell, pack_dqs_cell_place_and_validate, pack_iologic_cell, pack_osc_cell,
     pack_pll_cell, resolve_ins_loc_bel,
 };
@@ -20,7 +20,7 @@ use crate::arch::{
     is_gowin_iologic, is_gowin_lut, is_gowin_osc,
 };
 use crate::cst::GowinCst;
-use crate::device::GowinDb;
+use crate::device::{GowinDb, GowinFamily};
 use crate::legality::{DffSig, dff_sig};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
@@ -33,6 +33,16 @@ pub(crate) fn net_driven_by(nl: &Netlist, net: NetId, kind: &str, port: &str) ->
     let drv = nl.nets[net].driver.as_ref()?;
     let dk = nl.cell_kind(drv.cell);
     (dk == kind && nl.interner.resolve(drv.port) == port).then_some(drv.cell)
+}
+
+/// `gowin_pack`'s `NET_<port>` class of the signal on an IO buffer port
+/// (nextpnr `make_iob_nets`).
+pub(crate) fn iob_net_class(nl: &Netlist, sig: Signal) -> &'static str {
+    match sig {
+        Signal::Net(n) if nl.nets[n].hier_name == "$PACKER_VCC" => "VCC",
+        Signal::Net(n) if nl.nets[n].hier_name == "$PACKER_GND" => "GND",
+        _ => "NET",
+    }
 }
 
 pub(crate) fn rewire_port(
@@ -262,27 +272,6 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
     Ok(consts)
 }
 
-/// Detach a cell's port from fabric net routing (driver or user list) while
-/// preserving the port entry on the cell for downstream `gowin_pack` emission.
-fn detach_port_from_routing(nl: &mut Netlist, cell: CellId, port_name: &str) {
-    let Some(sig) = nl.port_signal(cell, port_name) else {
-        return;
-    };
-    let Signal::Net(nid) = sig else {
-        return;
-    };
-    let net = &mut nl.nets[nid];
-    if net
-        .driver
-        .as_ref()
-        .is_some_and(|d| d.cell == cell && nl.interner.resolve(d.port) == port_name)
-    {
-        net.driver = None;
-    }
-    net.users
-        .retain(|u| !(u.cell == cell && nl.interner.resolve(u.port) == port_name));
-}
-
 pub struct GowinPacker<'a> {
     pub device: &'a dyn GowinDb,
     pub cst: &'a GowinCst,
@@ -436,7 +425,7 @@ impl GowinPacker<'_> {
     /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` (`--ff-d-from-sel`;
     /// GW5A only).
     fn use_ff_d_from_sel(&self) -> bool {
-        self.cst.ff_d_from_sel && self.device.is_gw5a()
+        self.cst.ff_d_from_sel && self.device.family() == GowinFamily::Gw5a
     }
 
     /// Cells named by `INS_LOC`, using the same hierarchical suffix / slash-to-dot
@@ -471,12 +460,7 @@ impl GowinPacker<'_> {
         for tp in &st.nl.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
                 if let Signal::Net(nid) = *sig {
-                    let pname = if tp.bits.len() == 1 {
-                        tp.name.clone()
-                    } else {
-                        format!("{}[{bit_idx}]", tp.name)
-                    };
-                    port_net_to_info.insert(nid, (pname, tp.dir));
+                    port_net_to_info.insert(nid, (tp.bit_name(bit_idx), tp.dir));
                 }
             }
         }
@@ -759,14 +743,11 @@ impl GowinPacker<'_> {
             cells.diff_n_companions.push(companion);
         }
 
-        if let Some((n_port, n_net)) = pad_n_net {
-            st.nl.nets[n_net].driver = None;
-            st.nl.nets[n_net].users.clear();
-            let n_sym = st.nl.interner.intern(n_port);
-            st.nl.cells[ci].ports.retain(|p| p.port != n_sym);
+        if let Some((n_port, _)) = pad_n_net {
+            st.nl.disconnect_port(cell_id, n_port);
         }
-        st.nl.nets[pad_net].driver = None;
-        st.nl.nets[pad_net].users.clear();
+        // The P pad port stays on its top-port net (`Arch::is_pad_pin`), so the net
+        // keeps the matching terminal. The router skips nets without a driver or users.
         Ok(())
     }
 
@@ -939,7 +920,7 @@ impl GowinPacker<'_> {
     ) -> Result<(), PackError> {
         // Pack BSRAM (`SP`/`SDP`), `rPLL`, `OSC*`, and DSP cells (may create `$PACKER_VCC`/`$PACKER_GND`).
         for bsram in std::mem::take(&mut cells.bsram) {
-            pack_bsram_cell(&mut st.nl, &mut st.consts, bsram, self.device.family_code())?;
+            pack_bsram_cell(&mut st.nl, &mut st.consts, bsram, self.device)?;
         }
         for pll in std::mem::take(&mut cells.pll) {
             pack_pll_cell(&mut st.nl, &st.consts, pll)?;
@@ -987,7 +968,7 @@ impl GowinPacker<'_> {
             )?;
         }
         for &dqs in &cells.dqs {
-            detach_dqs_dedicated_ports(&mut st.nl, dqs);
+            disconnect_dqs_dedicated_ports(&mut st.nl, dqs);
         }
         self.lock_dhcens(st, std::mem::take(&mut cells.dhcen))?;
         if !absorbed_luts.is_empty() {
@@ -1488,6 +1469,9 @@ impl Packer for GowinPacker<'_> {
         let unpaired = pair_dffs_with_alus(&mut st, std::mem::take(&mut cells.dff), &alu_pos);
         self.pair_dffs_with_luts(&mut st, unpaired, &wide_pos, &wide_mux_roots)?;
         self.check_cst_coverage(&st.matched_cst)?;
+        // Every later stage indexes nets by their driver and users; fail here in
+        // every build profile rather than at a debug assert downstream.
+        st.nl.check_consistency()?;
 
         // Auto-BUFG promotion stays opt-in (`--auto-bufg` / `promote_global_clocks`)
         // because Gowin clock-capable IOBs already drive global clock spines directly

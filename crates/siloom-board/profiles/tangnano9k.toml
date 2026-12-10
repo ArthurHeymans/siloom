@@ -6,7 +6,6 @@ revision = "3672"
 part = "GW1NR-LV9QN88PC6/I5"
 package = "QN88P"
 family = "gowin"
-package_aliases = ["QFN88P"]
 
 [package]
 coverage = "complete"

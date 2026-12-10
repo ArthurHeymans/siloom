@@ -3,8 +3,7 @@
 use crate::CliResult;
 use clap::{Args, Subcommand};
 use siloom_ir::Netlist;
-use siloom_synth::EquivalenceResult;
-use siloom_verify::{Ice40BitDb, Verdict, verify_gowin_pnr_json, verify_ice40_asc};
+use siloom_verify::{Ice40BitDb, Verdict, VerdictOutcome, verify_gowin_pnr_json, verify_ice40_asc};
 use std::fs;
 
 #[derive(Debug, Args)]
@@ -74,21 +73,26 @@ pub(crate) fn run(args: VerifyArgs) -> CliResult<()> {
 
 /// Print a successful verdict, or turn a failed one into an error.
 pub(crate) fn report_verdict(target: &str, verdict: &Verdict) -> CliResult<()> {
-    match &verdict.result {
-        EquivalenceResult::Verified => {
-            println!(
-                "siloom verify {target} OK: equivalence verified (coverage={:?})",
-                verdict.coverage
-            );
+    match &verdict.outcome {
+        VerdictOutcome::Proved {
+            coverage,
+            unmodeled,
+        } => {
+            if unmodeled.is_empty() {
+                println!("siloom verify {target} OK: equivalence verified (coverage={coverage:?})");
+            } else {
+                println!(
+                    "siloom verify {target} OK: equivalence verified (coverage={coverage:?}, unmodeled_boxes={})",
+                    unmodeled.len()
+                );
+            }
             Ok(())
         }
-        EquivalenceResult::Counterexample(ce) => {
+        VerdictOutcome::Refuted(ce) => {
             Err(format!("siloom verify {target} FAILED: counterexample found ({ce:?})").into())
         }
-        EquivalenceResult::NotVerified(reason) => Err(format!(
-            "siloom verify {target} NOT VERIFIED ({:?}): {reason}",
-            verdict.coverage
-        )
-        .into()),
+        VerdictOutcome::Inconclusive(reason) => {
+            Err(format!("siloom verify {target} NOT VERIFIED: {reason}").into())
+        }
     }
 }

@@ -1,8 +1,7 @@
-//! Dense And-Inverter Graph (AIG), synthesis pass traits, and formal
-//! equivalence oracle contract.
+//! Dense And-Inverter Graph (AIG), synthesis passes, and the formal
+//! equivalence oracle result.
 
 use rustc_hash::FxHashMap;
-use siloom_ir::Netlist;
 use thiserror::Error;
 
 mod cone;
@@ -13,6 +12,7 @@ mod fraig;
 pub mod generic;
 mod lut_pack;
 mod mapper;
+mod netlist_query;
 mod npn4_lib;
 mod refactor;
 mod resub;
@@ -23,13 +23,13 @@ pub mod tech;
 
 pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};
 pub use dff_factor::{factor_dff_controls, verify_dff_factoring};
-pub use dff_opt::{optimize_dffs, optimize_dffs_with_protected, simplify_dff_d_dont_cares};
+pub use dff_opt::{optimize_dffs_with_protected, simplify_dff_d_dont_cares};
 pub use equiv::ConeEquivOracle;
 pub use lut_pack::pack_luts;
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;
 pub use scorr::scorr_dffs_with_protected;
-pub use tech::{CombCellSpec, FlopSchema, LutSpec, TechLibrary};
+pub use tech::{CombCellSpec, FlopSchema, HardMuxes, LutSpec, TechLibrary, WideMux};
 
 #[cfg(test)]
 mod tests;
@@ -195,8 +195,8 @@ impl Aig {
 
     /// Shannon decomposition, with `inputs[0]` the least-significant index
     /// bit of `table`. Constant cofactors and equal branches collapse early.
-    pub fn add_lut(&mut self, inputs: &[AigLit], table: u16) -> AigLit {
-        assert!(inputs.len() <= 4);
+    pub fn add_lut(&mut self, inputs: &[AigLit], table: u64) -> AigLit {
+        assert!(inputs.len() <= 6);
         let mask = truth_mask(inputs.len());
         let table = table & mask;
         if table == 0 || table == mask {
@@ -225,24 +225,29 @@ impl Aig {
         self.add_and(left.inv(), right.inv()).inv()
     }
 
-    /// Evaluate an output over up to four ordered cut leaves. A leaf may be
+    /// Evaluate an output over up to six ordered cut leaves. A leaf may be
     /// any positive AIG node, and is treated as an independent input. Returns
     /// `None` if a reachable PI is not covered by the leaves.
-    pub fn truth_table(&self, output: AigLit, leaves: &[AigLit]) -> Option<u16> {
-        if leaves.len() > 4 || output.node_index() >= self.nodes.len() {
+    pub fn truth_table(&self, output: AigLit, leaves: &[AigLit]) -> Option<u64> {
+        const VAR_MASKS: [u64; 6] = [
+            0xaaaa_aaaa_aaaa_aaaa,
+            0xcccc_cccc_cccc_cccc,
+            0xf0f0_f0f0_f0f0_f0f0,
+            0xff00_ff00_ff00_ff00,
+            0xffff_0000_ffff_0000,
+            0xffff_ffff_0000_0000,
+        ];
+        if leaves.len() > 6 || output.node_index() >= self.nodes.len() {
             return None;
         }
         let mask = truth_mask(leaves.len());
-        let mut values = FxHashMap::from_iter([(0, 0)]);
+        let mut values = FxHashMap::from_iter([(0, 0u64)]);
         for (i, leaf) in leaves.iter().enumerate() {
             if leaf.is_inverted()
                 || leaf.node_index() >= self.nodes.len()
                 || leaf.node_index() == 0
                 || values
-                    .insert(
-                        leaf.node_index(),
-                        [0xaaaa, 0xcccc, 0xf0f0, 0xff00][i] & mask,
-                    )
+                    .insert(leaf.node_index(), VAR_MASKS[i] & mask)
                     .is_some()
             {
                 return None;
@@ -270,6 +275,36 @@ impl Aig {
             }
         }
         Some(values[&output.node_index()] ^ if output.is_inverted() { mask } else { 0 })
+    }
+
+    /// Nodes reachable from `pos`, and per-node fanout counted over reachable
+    /// ANDs plus POs only, so dead intermediates (e.g. left by `balance()`)
+    /// never inflate it.
+    pub(crate) fn reachable_fanout(&self) -> (Vec<bool>, Vec<u32>) {
+        let n = self.nodes.len();
+        let mut reachable = vec![false; n];
+        let mut stack: Vec<usize> = self.pos.iter().map(|po| po.node_index()).collect();
+        while let Some(u) = stack.pop() {
+            if !std::mem::replace(&mut reachable[u], true)
+                && let AigNode::And(a, b) = self.nodes[u]
+            {
+                stack.push(a.node_index());
+                stack.push(b.node_index());
+            }
+        }
+        let mut fanout = vec![0u32; n];
+        for (idx, node) in self.nodes.iter().enumerate().skip(1) {
+            if reachable[idx]
+                && let AigNode::And(a, b) = *node
+            {
+                fanout[a.node_index()] += 1;
+                fanout[b.node_index()] += 1;
+            }
+        }
+        for &po in &self.pos {
+            fanout[po.node_index()] += 1;
+        }
+        (reachable, fanout)
     }
 
     /// Compact to nodes reachable from `pos` in topological order. Old literals
@@ -439,11 +474,6 @@ pub enum SynthError {
     Failed(String),
 }
 
-pub trait LogicPass: Send + Sync {
-    fn name(&self) -> &str;
-    fn run(&self, netlist: &mut Netlist) -> Result<(), SynthError>;
-}
-
 /// Explicit formal verification outcome—timeouts and unsupported constructs
 /// must return `NotVerified`, never silently pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,8 +481,4 @@ pub enum EquivalenceResult {
     Verified,
     Counterexample(String),
     NotVerified(String),
-}
-
-pub trait EquivalenceOracle: Send + Sync {
-    fn check_combinational(&self, reference: &Netlist, candidate: &Netlist) -> EquivalenceResult;
 }
