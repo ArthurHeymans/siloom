@@ -5,14 +5,16 @@
 use crate::{FlowError, FlowResult, sta_rejects_candidate};
 use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal};
 use siloom_physdb::{
-    Arch, BelId, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileBelIndex, TileCoord,
-    WireId, archcheck,
+    Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileCoord, WireId, archcheck,
 };
+#[cfg(test)]
+use siloom_physdb::{BelId, TileBelIndex};
 use siloom_route::{Criticality, FreePinAlts, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
+#[cfg(test)]
+use siloom_synth::parse_lut;
 use siloom_synth::{
-    AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut,
-    parse_lut_partial,
+    AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut_partial,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -237,13 +239,9 @@ impl PhysicalPinSwapper {
         Self { library }
     }
 
-    /// Fast O(V + E) topological pre-route LUT pin assignment using calibrated
-    /// `(dx, dy)` interconnect delay estimates.
-    ///
-    /// Visits all combinational LUTs in topological order before routing and
-    /// permutes connected `I0..I{k-1}` inputs (updating `INIT`) so latest-arriving
-    /// inputs land on the fastest physical LUT pins (e.g. `I3` on Gowin).
-    pub fn assign_pins_preroute(
+    /// [`Self::assign_pins_preroute_with_delay`] with a freshly built [`DelayTable`].
+    #[cfg(test)]
+    pub(crate) fn assign_pins_preroute(
         &self,
         db: &dyn DeviceView,
         arch: &dyn Arch,
@@ -254,7 +252,12 @@ impl PhysicalPinSwapper {
         self.assign_pins_preroute_with_delay(db, arch, packed, pr, &delay_table)
     }
 
-    /// Like [`Self::assign_pins_preroute`], reusing a prebuilt [`DelayTable`].
+    /// Fast O(V + E) topological pre-route LUT pin assignment using calibrated
+    /// `(dx, dy)` interconnect delay estimates from `delay_table`.
+    ///
+    /// Visits all combinational LUTs in topological order before routing and
+    /// permutes connected `I0..I{k-1}` inputs (updating `INIT`) so latest-arriving
+    /// inputs land on the fastest physical LUT pins (e.g. `I3` on Gowin).
     pub fn assign_pins_preroute_with_delay(
         &self,
         db: &dyn DeviceView,
@@ -478,7 +481,8 @@ impl PhysicalPinSwapper {
     /// A swap must lower the worst driver/sink arrival across the design
     /// without worsening setup WNS. The caller's STA cache describes the
     /// resulting design on success.
-    pub fn run(
+    #[cfg(test)]
+    pub(crate) fn run(
         &self,
         db: &dyn DeviceView,
         arch: &dyn Arch,
@@ -637,6 +641,21 @@ impl PhysicalPinSwapper {
         Ok(accepted)
     }
 
+    /// [`Self::run_routed_aware_with_ctx`] with a fresh single-thread [`RouterCtx`].
+    #[cfg(test)]
+    pub(crate) fn run_routed_aware(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &mut PackedDesign,
+        pr: &mut PlacedRouted,
+        sdc: &SdcConstraints,
+        sta: &mut StaEngine,
+    ) -> FlowResult<usize> {
+        let mut router_ctx = RouterCtx::new(db, arch, 1);
+        self.run_routed_aware_with_ctx(db, arch, packed, pr, sdc, sta, &mut router_ctx)
+    }
+
     /// Post-route, arrival-aware LUT equivalent-pin swapping with selective net
     /// rerouting.
     ///
@@ -650,19 +669,6 @@ impl PhysicalPinSwapper {
     /// legality/routing or does not improve global timing, falls back to
     /// trying the most critical LUTs individually. Never regresses timing or
     /// legality: on zero improvement `packed`, `pr`, and `sta` are untouched.
-    pub fn run_routed_aware(
-        &self,
-        db: &dyn DeviceView,
-        arch: &dyn Arch,
-        packed: &mut PackedDesign,
-        pr: &mut PlacedRouted,
-        sdc: &SdcConstraints,
-        sta: &mut StaEngine,
-    ) -> FlowResult<usize> {
-        let mut router_ctx = RouterCtx::new(db, arch, 1);
-        self.run_routed_aware_with_ctx(db, arch, packed, pr, sdc, sta, &mut router_ctx)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn run_routed_aware_with_ctx(
         &self,
@@ -1387,6 +1393,7 @@ fn swap_inputs(nl: &mut Netlist, id: CellId, a: InputPin, b: InputPin) {
 ///
 /// Automatically restores both the cell/net port links and the original `INIT`
 /// string on drop unless [`Self::commit`] is called.
+#[cfg(test)]
 struct PinSwapGuard<'a> {
     packed: &'a mut PackedDesign,
     cell: CellId,
@@ -1396,6 +1403,7 @@ struct PinSwapGuard<'a> {
     old_init: Option<String>,
 }
 
+#[cfg(test)]
 impl<'a> PinSwapGuard<'a> {
     fn try_new(
         packed: &'a mut PackedDesign,
@@ -1429,6 +1437,7 @@ impl<'a> PinSwapGuard<'a> {
     }
 }
 
+#[cfg(test)]
 impl Drop for PinSwapGuard<'_> {
     fn drop(&mut self) {
         if let Some(old_init) = self.old_init.take() {
