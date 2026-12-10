@@ -118,11 +118,12 @@ fn ram_wire_tile(db: &Ice40BitDb, x: u16, y: u16, wire: &str) -> Result<u16, Ver
 }
 
 /// Device-specific input-enable (`IoCtrl.IE_*`) polarity: active-low on the
-/// 1k die, active-high on 8k (IceStorm IO tile docs) and 5k.
+/// 1k die only (IceStorm IO tile docs; nextpnr `set_ie_bit_logical` inverts
+/// it for LP1K/HX1K alone).
 fn ie_active_high(device_code: &str) -> Result<bool, VerifyError> {
     match device_code {
-        "5k" | "u4k" | "8k" | "mini" => Ok(true),
-        "1k" | "384" => Ok(false),
+        "5k" | "u4k" | "8k" | "384" | "mini" => Ok(true),
+        "1k" => Ok(false),
         other => Err(VerifyError::Unsupported(format!(
             "unsupported iCE40 device `{other}` (unknown IE polarity contract)"
         ))),

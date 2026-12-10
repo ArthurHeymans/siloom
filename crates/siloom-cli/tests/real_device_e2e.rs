@@ -393,6 +393,49 @@ fn ice40_real_bram_verify_and_mutations() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
+/// LP384 reads `IoCtrl.IE_*` active-high, as nextpnr writes it: the checked-in
+/// `inv_and.json` verifies after PnR on the real 384 chipdb.
+#[test]
+fn ice40_real_lp384_inv_and_verify() {
+    let Some(chipdb_path) = find_ice40_chipdb("384", "SILOOM_ICE40_CHIPDB_384") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-384.txt not found");
+        return;
+    };
+    let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-384.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "qn32").expect("parse chipdb-384");
+    let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
+    let arch = Ice40Arch::for_device(&device);
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let nl = Netlist::from_yosys_json(
+        &fs::read_to_string(smoke_dir.join("inv_and.json")).unwrap(),
+        None,
+    )
+    .unwrap();
+    let pcf_txt = "set_io a 1\nset_io b 2\nset_io y 12\n";
+    let pcf = Ice40Pcf::parse(pcf_txt).unwrap();
+    let packed = Ice40Packer {
+        device: &device,
+        pcf: &pcf,
+    }
+    .pack(&nl, &device)
+    .expect("pack inv_and");
+    let out = place_route_and_refine(
+        &device,
+        &arch,
+        packed,
+        ice40_tech_library(),
+        &SdcConstraints::default(),
+        Effort::Fast,
+        1,
+    )
+    .expect("PnR inv_and");
+    let asc = Ice40Emitter { device: &device }
+        .emit_config(&device, &out.legal)
+        .expect("emit inv_and");
+    let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "qn32", None);
+    assert!(verdict.is_fully_verified(), "LP384 inv_and: {verdict:?}");
+}
+
 #[test]
 fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
