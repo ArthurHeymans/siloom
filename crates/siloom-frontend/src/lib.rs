@@ -151,31 +151,14 @@ pub fn elaborate_sv_source(
     src: &str,
     opts: &FrontendOptions,
 ) -> Result<Netlist, FrontendError> {
-    let mut driver = Driver::new().single_unit(opts.single_unit);
-    for dir in &opts.include_dirs {
-        driver = driver.include_dir(dir);
-    }
-    for (k, v) in &opts.defines {
-        driver = driver.define(k, v.clone());
-    }
-    if let Some(ref top) = opts.top {
-        driver = driver.top(top);
-    }
+    let mut driver = new_driver(opts);
     let unescaped = escape::rewrite_escaped_identifiers(src);
     let src_after_escape = unescaped.as_deref().unwrap_or(src);
     let effective =
         inout::rewrite_inout_source(src_after_escape).map_err(FrontendError::Unsupported)?;
     let body = effective.as_deref().unwrap_or(src_after_escape);
     driver = driver.add_source(name, body);
-    for (mod_name, stub_src) in &opts.black_box_stubs {
-        if body.contains(mod_name.as_str()) {
-            driver = driver.add_source(format!("$stub_{mod_name}.v"), stub_src.clone());
-        }
-    }
-    let comp = driver
-        .compile()
-        .map_err(|e| FrontendError::Driver(e.to_string()))?;
-    compile_and_lower(&comp, opts)
+    compile_with_stubs(driver, body, opts)
 }
 
 /// Parse, elaborate, and lower SystemVerilog CLI/filelist arguments (`-f`, `-F`, `+incdir+`,
@@ -185,16 +168,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut driver = Driver::new().single_unit(opts.single_unit);
-    for dir in &opts.include_dirs {
-        driver = driver.include_dir(dir);
-    }
-    for (k, v) in &opts.defines {
-        driver = driver.define(k, v.clone());
-    }
-    if let Some(ref top) = opts.top {
-        driver = driver.top(top);
-    }
+    let mut driver = new_driver(opts);
     let mut pass_args: Vec<String> = Vec::new();
     let mut hdl_files: Vec<(String, String, bool)> = Vec::new();
     let mut child_inout_ports = inout::ModuleInoutMap::new();
@@ -245,8 +219,34 @@ where
             .add_args(&pass_args)
             .map_err(|e| FrontendError::Driver(e.to_string()))?;
     }
+    compile_with_stubs(driver, &all_text, opts)
+}
+
+/// A [`Driver`] configured with the compilation-unit mode, include dirs,
+/// defines and top module from `opts`.
+fn new_driver(opts: &FrontendOptions) -> Driver {
+    let mut driver = Driver::new().single_unit(opts.single_unit);
+    for dir in &opts.include_dirs {
+        driver = driver.include_dir(dir);
+    }
+    for (k, v) in &opts.defines {
+        driver = driver.define(k, v.clone());
+    }
+    if let Some(ref top) = opts.top {
+        driver = driver.top(top);
+    }
+    driver
+}
+
+/// Add the black-box stub of every module in `opts` that `design_text`
+/// mentions, then compile and lower.
+fn compile_with_stubs(
+    mut driver: Driver,
+    design_text: &str,
+    opts: &FrontendOptions,
+) -> Result<Netlist, FrontendError> {
     for (mod_name, stub_src) in &opts.black_box_stubs {
-        if all_text.contains(mod_name.as_str()) {
+        if design_text.contains(mod_name.as_str()) {
             driver = driver.add_source(format!("$stub_{mod_name}.v"), stub_src.clone());
         }
     }
