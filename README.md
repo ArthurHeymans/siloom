@@ -32,6 +32,7 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 | `siloom-flow` | Core | Reusable PnR + STA orchestration (`Effort::Fast` / `Default` / `High`), physical synthesis (LUT pin swapping, critical-cone remapping), and the arch conformance harness (`conformance` feature, for tests) |
 | `siloom-verify` | Core | Independent post-emit functional equivalence verifier (decodes iCE40 `.asc` & Gowin PNR JSON back to canonical netlists and checks with `ConeEquivOracle`) |
 | `siloom-report` | Core | Structured design/timing/congestion analysis, transactional what-if moves, and offline single-file HTML report generator |
+| `siloom-repro` | Core | Failure bundles with checksummed manifests, a deterministic `ddmin` reducer for Yosys JSON netlists and constraints, and an identifier anonymizer for sharing proprietary designs (library only; not in the CLI yet) |
 | `siloom-arch-*` | Arch | Family-specific device DB, timing/legality `Arch`, packer, and emitter (`ice40`, `gowin`, experimental `interchange`) |
 | `siloom-cli` | App | `siloom` binary, plus a small library (`siloom_cli::targets`) with the per-architecture frontend presets shared by tests and `xtask` |
 | `siloom-testkit` | Dev | Helpers shared by tests, benches and `xtask` (device-database discovery, netlist builders, bench timing) |

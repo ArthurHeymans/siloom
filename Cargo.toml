@@ -17,6 +17,7 @@ members = [
     "crates/siloom-arch-interchange",
     "crates/siloom-flow",
     "crates/siloom-report",
+    "crates/siloom-repro",
     "crates/siloom-testkit",
     "crates/siloom-cli",
     "xtask",
