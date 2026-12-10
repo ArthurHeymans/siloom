@@ -20,7 +20,7 @@ use crate::arch::{
     is_gowin_iologic, is_gowin_lut, is_gowin_osc,
 };
 use crate::cst::GowinCst;
-use crate::device::GowinDb;
+use crate::device::{GowinDb, GowinFamily};
 use crate::legality::{DffSig, dff_sig};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
@@ -436,7 +436,7 @@ impl GowinPacker<'_> {
     /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` (`--ff-d-from-sel`;
     /// GW5A only).
     fn use_ff_d_from_sel(&self) -> bool {
-        self.cst.ff_d_from_sel && self.device.is_gw5a()
+        self.cst.ff_d_from_sel && self.device.family() == GowinFamily::Gw5a
     }
 
     /// Cells named by `INS_LOC`, using the same hierarchical suffix / slash-to-dot
@@ -934,7 +934,7 @@ impl GowinPacker<'_> {
     ) -> Result<(), PackError> {
         // Pack BSRAM (`SP`/`SDP`), `rPLL`, `OSC*`, and DSP cells (may create `$PACKER_VCC`/`$PACKER_GND`).
         for bsram in std::mem::take(&mut cells.bsram) {
-            pack_bsram_cell(&mut st.nl, &mut st.consts, bsram, self.device.family_code())?;
+            pack_bsram_cell(&mut st.nl, &mut st.consts, bsram, self.device)?;
         }
         for pll in std::mem::take(&mut cells.pll) {
             pack_pll_cell(&mut st.nl, &st.consts, pll)?;

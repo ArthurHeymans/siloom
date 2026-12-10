@@ -10,7 +10,8 @@
 
 use siloom_arch_gowin::{
     GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
-    GowinNamesArchive, GowinPacker, LoadedGowinNames, gowin_tech_library, promote_global_clocks,
+    GowinNamesArchive, GowinPacker, LoadedGowinNames, apycula_archive_digest, gowin_tech_library,
+    promote_global_clocks,
 };
 use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, ice40_tech_library,
@@ -1455,6 +1456,125 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
             "gowin_pack not in PATH (Tang Nano 9K self-test bitstream check)",
         );
     }
+}
+
+/// The `.slmar` archive backing must pack, place, route, and emit exactly what
+/// the text backing does. Yosys `synth_gowin` maps PicoRV32 attosoc onto
+/// `MUX2_LUT5..8` roots that feed DFFs, which pair through `OF -> DI` only when
+/// [`GowinDb::has_of_to_di`] holds.
+#[test]
+fn gowin_real_archive_and_text_device_emit_identical_attosoc_pnr_json() {
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
+        skip_or_fail(require_real_db(), "GW1N-9C.msgpack.xz not found");
+        return;
+    };
+    let Some(attosoc_dir) = find_attosoc_dir() else {
+        skip_or_fail(
+            require_real_db(),
+            "PicoRV32 attosoc not found (set SILOOM_ATTOSOC_DIR or check out nextpnr next to the repo)",
+        );
+        return;
+    };
+    if !tool_in_path("yosys") {
+        skip_or_fail(require_real_db(), "yosys not in PATH");
+        return;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "siloom_gowin_attosoc_archive_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    fs::copy(
+        attosoc_dir.join("firmware.hex"),
+        tmp_dir.join("firmware.hex"),
+    )
+    .unwrap();
+    let yosys_out = Command::new("yosys")
+        .current_dir(&tmp_dir)
+        .args([
+            "-q",
+            "-p",
+            "synth_gowin -json attosoc.json -top attosoc",
+            &attosoc_dir.join("attosoc.v").to_string_lossy(),
+            &attosoc_dir.join("picorv32.v").to_string_lossy(),
+        ])
+        .output()
+        .expect("run yosys on attosoc");
+    assert!(
+        yosys_out.status.success(),
+        "yosys synth_gowin failed: {}",
+        String::from_utf8_lossy(&yosys_out.stderr)
+    );
+    let nl = Netlist::from_yosys_json(
+        &fs::read_to_string(tmp_dir.join("attosoc.json")).unwrap(),
+        None,
+    )
+    .expect("parse attosoc.json");
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let raw = fs::read(&db_path).expect("read GW1N-9C.msgpack.xz");
+    let (family, part) = ("GW1N-9C", "GW1NR-LV9QN88PC6/I5");
+    let text = GowinDevice::from_apycula_msgpack_xz(&raw, family, part, None)
+        .expect("load GW1N-9C.msgpack.xz");
+    let digest = apycula_archive_digest(&raw, family, part);
+    let chip_bytes = ChipArchive::from_device_view(&text, digest)
+        .to_bytes()
+        .expect("serialize GW1N-9C ChipArchive");
+    let names_bytes = GowinNamesArchive::from_device(&text, digest)
+        .expect("build GowinNamesArchive")
+        .to_bytes()
+        .expect("serialize GowinNamesArchive");
+    let archived = GowinArchivedDevice::new(
+        LoadedArchive::from_bytes(&chip_bytes).expect("load GW1N-9C ChipArchive"),
+        LoadedGowinNames::from_bytes(&names_bytes).expect("load GowinNamesArchive"),
+    )
+    .expect("build GowinArchivedDevice");
+    assert!(text.has_of_to_di(), "GW1N-9C must expose OF0 -> DI0");
+    assert_eq!(archived.has_of_to_di(), text.has_of_to_di());
+
+    // Tang Nano 9K: 27 MHz oscillator, six onboard LEDs, two header pins.
+    let mut cst_txt = String::from("IO_LOC \"clk\" 52;\nIO_PORT \"clk\" IO_TYPE=LVCMOS33;\n");
+    for (i, (pin, io)) in [10, 11, 13, 14, 15, 16]
+        .map(|p| (p, "LVCMOS18"))
+        .into_iter()
+        .chain([(25, "LVCMOS33"), (26, "LVCMOS33")])
+        .enumerate()
+    {
+        cst_txt.push_str(&format!(
+            "IO_LOC \"led[{i}]\" {pin};\nIO_PORT \"led[{i}]\" IO_TYPE={io};\n"
+        ));
+    }
+    let cst = GowinCst::parse(&cst_txt).expect("parse attosoc CST");
+    let pnr_json = |device: &dyn GowinDb| -> String {
+        let arch = GowinArch::from_device(device);
+        let packed = GowinPacker { device, cst: &cst }
+            .pack(&nl, device)
+            .expect("pack attosoc");
+        let out = place_route_and_refine(
+            device,
+            &arch,
+            packed,
+            gowin_tech_library(),
+            &SdcConstraints::default(),
+            Effort::Default,
+            4,
+        )
+        .expect("PnR attosoc");
+        GowinEmitter { device }
+            .emit_config(device, &out.legal)
+            .expect("emit attosoc PNR JSON")
+    };
+    let text_json = pnr_json(&text);
+    assert!(
+        text_json.contains("\"MUX2_LUT5\""),
+        "attosoc must map onto MUX2_LUT5 wide muxes"
+    );
+    assert!(
+        text_json == pnr_json(&archived),
+        "archive-backed GW1N-9C attosoc PNR JSON differs from the text-backed run"
+    );
 }
 
 #[test]
