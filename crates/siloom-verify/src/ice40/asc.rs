@@ -40,6 +40,10 @@ pub struct AscFile {
     pub ram_data: BTreeMap<(u16, u16), [String; INIT_ROWS]>,
 }
 
+/// Bit rows of every tile section. IceStorm `icepack` reads exactly this
+/// many lines after a tile header, whatever the tile kind.
+const TILE_ROWS: usize = 16;
+
 /// A `.ram_data` block being read.
 struct RamBlock {
     coord: (u16, u16),
@@ -50,9 +54,9 @@ impl AscFile {
     /// Parse an IceStorm `.asc` text file strictly.
     ///
     /// Rejects duplicate `.device`, duplicate tile or `.ram_data`
-    /// coordinates, unknown directives, ragged tile rows, non-binary tile
-    /// data, and `.ram_data` blocks that are not exactly 16 rows of 64 hex
-    /// digits.
+    /// coordinates, unknown directives, ragged tile rows, tile rows that are
+    /// not exactly `0`/`1` characters (no whitespace, no blank lines), and
+    /// `.ram_data` blocks that are not exactly 16 rows of 64 hex digits.
     pub fn parse(text: &str) -> Result<Self, VerifyError> {
         let mut device_code: Option<String> = None;
         let mut tiles: BTreeMap<(u16, u16), AscTile> = BTreeMap::new();
@@ -109,6 +113,32 @@ impl AscFile {
 
         for (line_idx, raw_line) in text.lines().enumerate() {
             let line_no = line_idx + 1;
+            if let Some(tile) = current.as_mut()
+                && !raw_line.starts_with('.')
+            {
+                // icepack reads the next 16 raw lines as tile rows: character
+                // `i` is column `i`, anything but `1` reads 0, and only a
+                // leading `.` ends the section early. Accept only rows that
+                // read the same way here, so no whitespace or blank lines.
+                let row: Option<Vec<bool>> = raw_line
+                    .bytes()
+                    .map(|ch| match ch {
+                        b'0' => Some(false),
+                        b'1' => Some(true),
+                        _ => None,
+                    })
+                    .collect();
+                let row = row.filter(|r| !r.is_empty()).ok_or_else(|| {
+                    VerifyError::Decode(format!(
+                        ".asc line {line_no}: tile row is not a run of 0 and 1"
+                    ))
+                })?;
+                tile.bits.push(row);
+                if tile.bits.len() == TILE_ROWS {
+                    flush_tile(&mut current, &mut tiles)?;
+                }
+                continue;
+            }
             let line = raw_line.trim();
             if line.is_empty() {
                 // icepack reads a blank line inside `.ram_data` as an all-zero
@@ -257,25 +287,10 @@ impl AscFile {
                     }
                 }
             } else {
-                let Some(tile) = current.as_mut() else {
-                    return Err(VerifyError::Decode(format!(
-                        ".asc line {line_no}: bit row outside tile section"
-                    )));
-                };
-                let mut row = Vec::with_capacity(line.len());
-                for ch in line.bytes() {
-                    match ch {
-                        b'0' => row.push(false),
-                        b'1' => row.push(true),
-                        _ => {
-                            return Err(VerifyError::Decode(format!(
-                                ".asc line {line_no}: invalid bit character `{}`",
-                                ch as char
-                            )));
-                        }
-                    }
-                }
-                tile.bits.push(row);
+                // icepack: "Unexpected data line".
+                return Err(VerifyError::Decode(format!(
+                    ".asc line {line_no}: data line outside a tile or .ram_data section"
+                )));
             }
         }
         flush_tile(&mut current, &mut tiles)?;
