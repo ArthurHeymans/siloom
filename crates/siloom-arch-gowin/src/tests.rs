@@ -610,9 +610,10 @@ fn names_archive_round_trips_and_archived_device_emits_identical_json() {
         .insert(siloom_physdb::TileCoord { x: 1, y: 0 });
     db.diff_iob_true_lvds.insert(BelId(0), true);
     let digest = siloom_archive::fnv1a_bytes(txt.as_bytes());
-    let chip = siloom_archive::ChipArchive::from_device_view(&db, digest)
-        .to_bytes()
-        .unwrap();
+    let chip =
+        siloom_archive::ChipArchive::from_device_view(&db, &GowinArch::from_device(&db), digest)
+            .to_bytes()
+            .unwrap();
     let names = GowinNamesArchive::from_device(&db, digest)
         .unwrap()
         .to_bytes()

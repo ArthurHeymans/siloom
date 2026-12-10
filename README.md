@@ -22,7 +22,7 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 | `siloom-ir` | Leaf IR | Typed netlist IR, string interning, hierarchical IDs, HDL source provenance, Yosys JSON import |
 | `siloom-board` | Core | Board-aware electrical & PCB preflight checker (Tang Nano 9K, MCH2022, custom TOML profiles, explicit `unchecked` reporting) |
 | `siloom-physdb` | Core | Storage-neutral `DeviceView` & `Arch` traits, `ChipDb`, `TileBelIndex`, independent `archcheck` legality validator |
-| `siloom-archive` | Core | Zero-copy `rkyv` + `memmap2` `.slmar` binary device archive (sole crate allowed `unsafe_code`) |
+| `siloom-archive` | Core | Zero-copy `rkyv` `.slmar` binary device archive (sole crate allowed `unsafe_code`) |
 | `siloom-sta` | Core | Incremental setup + hold STA, expanded SDC subset (`create_clock`, `create_generated_clock`, `set_input/output_delay`, `set_clock_groups`, `set_false_path`, `set_multicycle_path`), and HDL `file:line:col` provenance |
 | `siloom-synth` | Core | `TechLibrary`, AIG LUT mapper, combinational equivalence oracle, and the generic primitive cell set (`siloom_synth::generic`); depends only on `siloom-ir` |
 | `siloom-frontend` | Core | Pure-Rust SystemVerilog/Verilog frontend (`svlang`) lowering to generic cells; optional block-RAM/DSP inference emits generic `$siloom_sdp_ram`, `$siloom_dist_ram` and `$siloom_mul` macro cells, which the Gowin packer lowers |
