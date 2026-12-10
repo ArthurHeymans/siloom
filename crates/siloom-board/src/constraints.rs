@@ -711,25 +711,13 @@ pub fn parse_ice40_set_io(src: &str) -> Result<Vec<Ice40SetIo>, Ice40PcfError> {
     Ok(out)
 }
 
-/// Name of bit `bit` of a `width`-bit top-level port: `port` for a 1-bit
-/// port, `port[bit]` otherwise. This is nextpnr's IO cell name for a port
-/// declared `[width-1:0]`; siloom's netlist drops other HDL ranges.
-pub fn ice40_port_bit_name(port: &str, width: usize, bit: usize) -> String {
-    if width == 1 {
-        port.to_owned()
-    } else {
-        format!("{port}[{bit}]")
-    }
-}
-
-/// Bind `set_io` lines to the design's top-level port bits, keyed by
-/// [`ice40_port_bit_name`]. PnR and the verifier both call this, so they
+/// Bind `set_io` lines to the design's top-level port bits, given as
+/// `(name, port, bit)` with `name` from `siloom_ir::TopPort::bit_name`, and
+/// key the result by `name`. PnR and the verifier both call this, so they
 /// cannot disagree on which pin a port bit uses.
 ///
-/// Follows nextpnr-ice40 `apply_pcf` and `Context::getCellForPinConstraint`
-/// on siloom's zero-based port-bit names (nextpnr also honours a Yosys port's
-/// HDL range, such as bit `a[7]` of `[7:7]`; siloom's netlist does not keep
-/// it): a name matches a port bit exactly, or, failing that, a trailing `[0]`
+/// Follows nextpnr-ice40 `apply_pcf` and `Context::getCellForPinConstraint`:
+/// a name matches a port bit exactly, or, failing that, a trailing `[0]`
 /// matches a 1-bit port. A second line for the same port bit is an error.
 /// Ignored lines are skipped entirely, as in nextpnr, so their pins stay free.
 ///
@@ -742,14 +730,12 @@ pub fn ice40_port_bit_name(port: &str, width: usize, bit: usize) -> String {
 /// - Names match top-level port bits only; nextpnr matches any cell name.
 pub fn bind_ice40_set_io<'a>(
     set_io: &[Ice40SetIo],
-    top_ports: impl IntoIterator<Item = (&'a str, usize)>,
+    top_port_bits: impl IntoIterator<Item = (String, &'a str, usize)>,
 ) -> Result<BTreeMap<String, Ice40IoBinding>, Ice40PcfError> {
-    let mut bits: BTreeMap<String, (&str, usize)> = BTreeMap::new();
-    for (port, width) in top_ports {
-        for bit in 0..width {
-            bits.insert(ice40_port_bit_name(port, width, bit), (port, bit));
-        }
-    }
+    let bits: BTreeMap<String, (&str, usize)> = top_port_bits
+        .into_iter()
+        .map(|(name, port, bit)| (name, (port, bit)))
+        .collect();
     let mut out: BTreeMap<String, Ice40IoBinding> = BTreeMap::new();
     let mut pin_users: BTreeMap<&str, &str> = BTreeMap::new();
     for io in set_io {

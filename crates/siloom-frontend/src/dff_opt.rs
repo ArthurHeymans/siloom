@@ -352,6 +352,7 @@ pub(crate) fn sweep_dead_cells(nl: &Netlist) -> Netlist {
             name: tp.name.clone(),
             dir: tp.dir,
             bits,
+            range: tp.range,
         });
     }
     out

@@ -274,7 +274,50 @@ pub enum Signal {
 pub struct TopPort {
     pub name: String,
     pub dir: PortDir,
+    /// LSB first.
     pub bits: Vec<Signal>,
+    pub range: PortRange,
+}
+
+impl TopPort {
+    /// Name of `bits[bit]` in pin constraints: `name` for a 1-bit port at
+    /// index 0, else `name[i]` with `i` the HDL index. This is the IO cell
+    /// name nextpnr's JSON frontend gives the bit (`get_bit_name`).
+    pub fn bit_name(&self, bit: usize) -> String {
+        let width = self.bits.len();
+        let PortRange { offset, upto } = self.range;
+        if width == 1 && offset == 0 {
+            return self.name.clone();
+        }
+        let from_lsb = if upto { width - 1 - bit } else { bit };
+        format!("{}[{}]", self.name, offset + from_lsb as i64)
+    }
+
+    /// `(bit_name(bit), name, bit)` for each bit, LSB first: the port bits a
+    /// pin constraint can name.
+    pub fn bit_names(&self) -> impl Iterator<Item = (String, &str, usize)> {
+        (0..self.bits.len()).map(|bit| (self.bit_name(bit), self.name.as_str(), bit))
+    }
+}
+
+/// HDL index range of a top-level port, as Yosys `write_json` records it in
+/// the port's `offset` and `upto`. The default is `[N-1:0]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortRange {
+    /// Lowest index: `1` for `[4:1]`.
+    pub offset: i64,
+    /// Ascending, such as `[0:7]`: the LSB has the highest index.
+    pub upto: bool,
+}
+
+impl PortRange {
+    /// The range declared `[left:right]`.
+    pub fn from_bounds(left: i64, right: i64) -> Self {
+        Self {
+            offset: left.min(right),
+            upto: left < right,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,6 +637,10 @@ impl Netlist {
         struct YosysPort {
             direction: String,
             bits: Vec<serde_json::Value>,
+            #[serde(default)]
+            offset: i64,
+            #[serde(default)]
+            upto: i64,
         }
         #[derive(Deserialize)]
         struct YosysCell {
@@ -708,6 +755,10 @@ impl Netlist {
                 name: port_name.clone(),
                 dir,
                 bits,
+                range: PortRange {
+                    offset: yp.offset,
+                    upto: yp.upto != 0,
+                },
             });
         }
 

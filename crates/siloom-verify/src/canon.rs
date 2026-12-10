@@ -177,6 +177,7 @@ impl CanonicalBuilder {
             name: name.into(),
             dir,
             bits,
+            range: Default::default(),
         });
     }
 

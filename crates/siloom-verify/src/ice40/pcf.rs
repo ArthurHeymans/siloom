@@ -31,11 +31,8 @@ impl Ice40Pcf {
         let decode =
             |e: siloom_board::constraints::Ice40PcfError| VerifyError::Decode(e.to_string());
         let set_io = parse_ice40_set_io(text).map_err(decode)?;
-        let bound = bind_ice40_set_io(
-            &set_io,
-            top_ports.iter().map(|tp| (tp.name.as_str(), tp.bits.len())),
-        )
-        .map_err(decode)?;
+        let bound = bind_ice40_set_io(&set_io, top_ports.iter().flat_map(TopPort::bit_names))
+            .map_err(decode)?;
         let port_to_pin = bound
             .into_values()
             .map(|b| {

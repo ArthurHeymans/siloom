@@ -14,16 +14,19 @@ fn make_gowin_inv_and_ref() -> Netlist {
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(a)],
+        range: Default::default(),
     });
     nl.top_ports.push(TopPort {
         name: "b".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(b)],
+        range: Default::default(),
     });
     nl.top_ports.push(TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(y)],
+        range: Default::default(),
     });
 
     let ib_a = nl.add_cell("a_ibuf", "IBUF");
@@ -130,16 +133,19 @@ fn gowin_asymmetric_mutations_and_routing_soundness_regressions() {
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(a)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "b".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(b)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(y)],
+        range: Default::default(),
     });
     let lut = ref_nl.add_cell("u_andnot", "LUT2");
     ref_nl.cells[lut]
@@ -314,6 +320,7 @@ fn gowin_dff_reset_polarity_ce_sr_priority_latch_and_full_routing_mutations() {
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let ff = ref_nl.add_cell("u_ff", "DFFRE");
@@ -478,6 +485,7 @@ fn gowin_alu_add_and_fail_closed_checks() {
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let alu = ref_nl.add_cell("u_add", "ALU");
@@ -556,6 +564,7 @@ fn gowin_alu_add_and_fail_closed_checks() {
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let alu2 = c2l_ref.add_cell("u_add", "ALU");
@@ -645,6 +654,7 @@ fn sdp_fixture(width: u32) -> (Netlist, serde_json::Value) {
             name: name.into(),
             dir,
             bits: nets.iter().copied().map(Signal::Net).collect(),
+            range: Default::default(),
         });
         nets
     };

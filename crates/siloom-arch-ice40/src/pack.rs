@@ -18,8 +18,8 @@ use crate::pcf::Ice40Pcf;
 use globals::promote_ice40_globals;
 use normalize::normalize_generic_sv_cells;
 use rustc_hash::{FxHashMap, FxHashSet};
-use siloom_board::constraints::{Ice40IoBinding, bind_ice40_set_io, ice40_port_bit_name};
-use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
+use siloom_board::constraints::{Ice40IoBinding, bind_ice40_set_io};
+use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal, TopPort};
 use siloom_pack::{PackError, Packer};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, RelativeCluster};
 use std::collections::BTreeMap;
@@ -34,7 +34,7 @@ pub struct Ice40Packer<'a> {
 
 pub(super) struct PackCtx<'a> {
     pub(super) device: &'a Ice40Device,
-    /// PCF `set_io` lines bound to top-port bits, keyed by [`ice40_port_bit_name`].
+    /// PCF `set_io` lines bound to top-port bits, keyed by [`siloom_ir::TopPort::bit_name`].
     pub(super) pcf_pins: &'a BTreeMap<String, Ice40IoBinding>,
     pub(super) out: Netlist,
     const0_net: Option<NetId>,
@@ -70,7 +70,7 @@ impl<'a> PackCtx<'a> {
         for tp in &netlist.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
                 if let Signal::Net(nid) = *sig {
-                    let port_key = ice40_port_bit_name(&tp.name, tp.bits.len(), bit_idx);
+                    let port_key = tp.bit_name(bit_idx);
                     top_port_net_to_key.insert(nid, port_key);
                 }
             }
@@ -138,10 +138,7 @@ impl Packer for Ice40Packer<'_> {
         let netlist = normalized.as_ref().unwrap_or(netlist);
         let pcf_pins = bind_ice40_set_io(
             &self.pcf.set_io,
-            netlist
-                .top_ports
-                .iter()
-                .map(|tp| (tp.name.as_str(), tp.bits.len())),
+            netlist.top_ports.iter().flat_map(TopPort::bit_names),
         )
         .map_err(|e| PackError::Failed(e.to_string()))?;
         let mut ctx = PackCtx::new(self.device, &pcf_pins, netlist);

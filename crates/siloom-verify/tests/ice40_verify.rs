@@ -463,16 +463,19 @@ fn ice40_inv_and_verifies_including_pintype_011001_and_symmetric_pin_swap() {
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(a)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "b".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(b)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(y)],
+        range: Default::default(),
     });
     let lut = ref_nl.add_cell("u_nand", "SB_LUT4");
     ref_nl.cells[lut]
@@ -524,16 +527,19 @@ fn ice40_asymmetric_mutations_caught_with_concrete_witnesses_and_fail_closed() {
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(a)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "b".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(b)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(y)],
+        range: Default::default(),
     });
     let lut = ref_nl.add_cell("u_andnot", "SB_LUT4");
     ref_nl.cells[lut]
@@ -684,6 +690,7 @@ fn ice40_cross_tile_carry_in_mux_switch_disabling_is_caught() {
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let c0 = ref_nl.add_net("c0");
@@ -761,6 +768,7 @@ fn ice40_dff_colbuf_gating_ce_sr_priority_and_mutations_caught() {
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let dff = ref_nl.add_cell("u_ff", "SB_DFFSR");
@@ -899,11 +907,13 @@ fn ice40_counter4_carry_chain_verifies_and_catches_carry_and_dff_mutations() {
         name: "clk".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(clk)],
+        range: Default::default(),
     });
     ref_nl.top_ports.push(TopPort {
         name: "cnt".into(),
         dir: PortDir::Output,
         bits: cnt.iter().map(|&n| Signal::Net(n)).collect(),
+        range: Default::default(),
     });
 
     let mut cin = Signal::Const(ConstBit::One);

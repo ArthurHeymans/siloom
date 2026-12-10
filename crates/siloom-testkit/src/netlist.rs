@@ -8,6 +8,7 @@ pub fn add_top_port(nl: &mut Netlist, name: &str, dir: PortDir, nets: &[NetId]) 
         name: name.into(),
         dir,
         bits: nets.iter().copied().map(Signal::Net).collect(),
+        range: Default::default(),
     });
 }
 
