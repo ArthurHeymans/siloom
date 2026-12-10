@@ -3011,6 +3011,9 @@ impl PathFinderRouter {
 
     /// Selectively rip up and reroute only `dirty_nets` (plus any nets that become
     /// congested with them during PathFinder negotiation).
+    ///
+    /// `num_threads` only parallelizes the lookahead table builds; the net
+    /// repair loop itself is serial.
     pub fn reroute_nets(
         &self,
         target: RouteTarget<'_>,
@@ -3018,7 +3021,7 @@ impl PathFinderRouter {
         dirty_nets: &[NetId],
         crit: Criticality<'_>,
     ) -> Result<RouteDiff, RouteError> {
-        let mut ctx = RouterCtx::new(target.db, target.arch, 1);
+        let mut ctx = RouterCtx::new(target.db, target.arch, self.num_threads);
         ctx.reroute_nets(target, pr, dirty_nets, crit, self.max_iters)
     }
 }
