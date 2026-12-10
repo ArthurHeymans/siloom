@@ -1937,7 +1937,6 @@ pub struct RouterCtx {
     batch_wire_stamp: Vec<u32>,
     cur_batch_stamp: u32,
     pool: Option<rayon::ThreadPool>,
-    num_threads: usize,
     last_stats: RouteStats,
     last_pin_moves: BTreeMap<SinkCritKey, String>,
 }
@@ -1961,11 +1960,6 @@ impl RouterCtx {
     ) -> Self {
         let max_span = i64::from(arch.max_fabric_pip_span().max(1));
         Self::new_with_parts(db, delay_table, max_span, num_threads)
-    }
-
-    /// Return the prebuilt `(dx, dy)` delay table held by this routing context.
-    pub fn delay_table(&self) -> &DelayTable {
-        &self.delay_table
     }
 
     fn new_with_parts(
@@ -2006,7 +2000,6 @@ impl RouterCtx {
             batch_wire_stamp: vec![0u32; num_wires],
             cur_batch_stamp: 0,
             pool,
-            num_threads: threads,
             last_stats: RouteStats::default(),
             last_pin_moves: BTreeMap::new(),
         }
@@ -2952,10 +2945,6 @@ impl RouterCtx {
         })();
         self.owned_graph = owned;
         res
-    }
-
-    pub fn num_threads(&self) -> usize {
-        self.num_threads
     }
 }
 

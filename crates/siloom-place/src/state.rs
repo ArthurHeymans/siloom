@@ -77,7 +77,6 @@ impl UndoJournal {
 pub struct PhysState {
     cell_to_bel: Vec<Option<BelId>>,
     bel_to_cell: Vec<Option<CellId>>,
-    revision: u64,
 }
 
 impl PhysState {
@@ -85,7 +84,6 @@ impl PhysState {
         Self {
             cell_to_bel: vec![None; num_cells],
             bel_to_cell: vec![None; num_bels],
-            revision: 0,
         }
     }
 
@@ -109,11 +107,6 @@ impl PhysState {
         &self.bel_to_cell
     }
 
-    #[inline]
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
     /// Copy the full placement bijection from `other` into `self` without
     /// reallocating. Validates matching dimensions before mutating either map.
     pub fn restore_from(&mut self, other: &Self) {
@@ -129,7 +122,6 @@ impl PhysState {
         );
         self.cell_to_bel.copy_from_slice(&other.cell_to_bel);
         self.bel_to_cell.copy_from_slice(&other.bel_to_cell);
-        self.revision += 1;
     }
 
     /// Verify that `cell_to_bel` and `bel_to_cell` form an exact partial bijection.
@@ -194,7 +186,6 @@ impl PhysState {
         }
         self.cell_to_bel[cell.0 as usize] = Some(bel);
         self.bel_to_cell[bel.0 as usize] = Some(cell);
-        self.revision += 1;
         Ok(prev_bel)
     }
 
@@ -222,7 +213,6 @@ impl PhysState {
         self.cell_to_bel[b.0 as usize] = Some(bel_a);
         self.bel_to_cell[bel_a.0 as usize] = Some(b);
         self.bel_to_cell[bel_b.0 as usize] = Some(a);
-        self.revision += 1;
         Ok(true)
     }
 
@@ -240,7 +230,6 @@ impl PhysState {
                     if let Some(p) = prev_bel {
                         self.bel_to_cell[p.0 as usize] = Some(cell);
                     }
-                    self.revision += 1;
                 }
                 UndoOp::RestoreSwap { a, b } => {
                     let _ = self.swap_cells_inner(a, b);
