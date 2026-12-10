@@ -484,8 +484,16 @@ impl StaEngine {
             unmatched_clocks: prep.unmatched_clocks.clone(),
             derived_clocks: prep.derived_clocks.clone(),
             driver_arrival_max: self.driver_arrival_max.clone(),
-            sink_arrival_max: self.sink_arrival_max.clone(),
-            sink_arrival_min: self.sink_arrival_min.clone(),
+            sink_arrival_max: self
+                .sink_arrival_max_sym
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            sink_arrival_min: self
+                .sink_arrival_min_sym
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
             sink_slack_ps: bwd.sink_slack_ps,
             sink_criticality: bwd.sink_criticality,
             net_criticality: bwd.net_criticality,

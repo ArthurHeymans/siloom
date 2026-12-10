@@ -146,8 +146,6 @@ type SymPinKey = PinKey;
 pub struct StaEngine {
     driver_arrival_max: BTreeMap<NetId, DelayPs>,
     driver_arrival_min: BTreeMap<NetId, DelayPs>,
-    sink_arrival_max: BTreeMap<SinkPinKey, DelayPs>,
-    sink_arrival_min: BTreeMap<SinkPinKey, DelayPs>,
     /// Internal zero-allocation arrival & route-delay maps keyed by `(CellId, Sym)`.
     sink_arrival_max_sym: FxHashMap<SymPinKey, DelayPs>,
     sink_arrival_min_sym: FxHashMap<SymPinKey, DelayPs>,
@@ -243,8 +241,6 @@ impl StaEngine {
     fn clear_state(&mut self) {
         self.driver_arrival_max.clear();
         self.driver_arrival_min.clear();
-        self.sink_arrival_max.clear();
-        self.sink_arrival_min.clear();
         self.sink_arrival_max_sym.clear();
         self.sink_arrival_min_sym.clear();
         self.sink_route_delay_sym.clear();
@@ -505,8 +501,6 @@ impl StaEngine {
                 self.sink_route_delay_sym.insert(sym_key, route_d);
                 self.sink_arrival_max_sym.insert(sym_key, arr_max);
                 self.sink_arrival_min_sym.insert(sym_key, arr_min);
-                self.sink_arrival_max.insert(sym_key, arr_max);
-                self.sink_arrival_min.insert(sym_key, arr_min);
             }
         }
 
