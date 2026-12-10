@@ -382,8 +382,9 @@ fn ice40_real_pnr_and_verify_agree_on_pcf_port_binding() {
 }
 
 /// PCF `x[i]` names HDL bit `x[i]` of a port declared `[0:1]` or `[4:1]`,
-/// whether siloom reads the SV or Yosys JSON: the bitstream behaves like
-/// nextpnr-ice40's for the same PCF, pin for pin.
+/// and bit `i` of a multi-dimensional packed port, as Yosys flattens it to
+/// `[N-1:0]`, whether siloom reads the SV or Yosys JSON: the bitstream
+/// behaves like nextpnr-ice40's for the same PCF, pin for pin.
 #[test]
 fn ice40_real_pcf_names_hdl_port_bits_like_nextpnr() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
@@ -403,107 +404,110 @@ fn ice40_real_pcf_names_hdl_port_bits_like_nextpnr() {
     let arch = Ice40Arch::for_device(&device);
     let lib = ice40_tech_library();
     let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
-    let (sv_path, pcf_path) = (
-        smoke_dir.join("port_ranges.v"),
-        smoke_dir.join("port_ranges.pcf"),
-    );
-    let pcf_txt = fs::read_to_string(&pcf_path).expect("read port_ranges.pcf");
-    let tmp_dir = std::env::temp_dir().join(format!("siloom_port_ranges_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir).unwrap();
-    let run = |cmd: &str, args: &[&str]| {
-        let out = Command::new(cmd)
-            .current_dir(&tmp_dir)
-            .args(args)
-            .output()
-            .unwrap_or_else(|e| panic!("run {cmd}: {e}"));
-        assert!(
-            out.status.success(),
-            "{cmd} {args:?} failed:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        out.stdout
-    };
-    let (sv, pcf) = (sv_path.to_string_lossy(), pcf_path.to_string_lossy());
-    run("yosys", &["-q", "-p", "synth_ice40 -json yosys.json", &sv]);
-    run(
-        "nextpnr-ice40",
-        &[
-            "-q",
-            "--up5k",
-            "--package",
-            "sg48",
-            "--json",
-            "yosys.json",
-            "--pcf",
-            &pcf,
-            "--asc",
-            "nextpnr.asc",
-        ],
-    );
-    let to_verilog = |asc: &str, v: &str| {
-        let vlog = run("icebox_vlog", &["-p", &pcf, asc]);
-        fs::write(tmp_dir.join(v), vlog).unwrap();
-    };
-    to_verilog("nextpnr.asc", "nextpnr.v");
-
-    let from_sv = OptFlags {
-        lut_opt: LutOpt::On,
-        phys_remap: false,
-    }
-    .optimize(
-        elaborate_sv_args(&[sv.to_string()], &ice40_frontend_options()).expect("elaborate SV"),
-        &lib,
-    )
-    .expect("optimize SV")
-    .netlist;
-    let from_json = Netlist::from_yosys_json(
-        &fs::read_to_string(tmp_dir.join("yosys.json")).unwrap(),
-        None,
-    )
-    .expect("read yosys.json");
-    for (what, nl) in [("sv", &from_sv), ("json", &from_json)] {
-        let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse port_ranges.pcf");
-        let packed = Ice40Packer {
-            device: &device,
-            pcf: &pcf,
-        }
-        .pack(nl, &device)
-        .unwrap_or_else(|e| panic!("{what}: pack: {e}"));
-        let out = place_route_and_refine(
-            &device,
-            &arch,
-            packed,
-            lib.clone(),
-            &SdcConstraints::default(),
-            Effort::Fast,
-            1,
-        )
-        .unwrap_or_else(|e| panic!("{what}: PnR: {e}"));
-        let asc = Ice40Emitter { device: &device }
-            .emit_config(&device, &out.legal)
-            .expect("emit .asc");
-        let verdict = verify_ice40_asc(nl, &asc, &bit_db, &pcf_txt, "sg48", None);
-        assert!(verdict.is_fully_verified(), "{what}: {verdict:?}");
-        fs::write(tmp_dir.join(format!("{what}.asc")), &asc).unwrap();
-        to_verilog(&format!("{what}.asc"), &format!("{what}.v"));
-        // Both decompiled bitstreams have one port per PCF line, so a miter
-        // compares them pin for pin.
+    for (design, pcf_name) in [
+        ("port_ranges.v", "port_ranges.pcf"),
+        ("port_ranges_packed.sv", "port_ranges_packed.pcf"),
+    ] {
+        let (sv_path, pcf_path) = (smoke_dir.join(design), smoke_dir.join(pcf_name));
+        let pcf_txt = fs::read_to_string(&pcf_path).expect("read PCF");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("siloom_{pcf_name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let run = |cmd: &str, args: &[&str]| {
+            let out = Command::new(cmd)
+                .current_dir(&tmp_dir)
+                .args(args)
+                .output()
+                .unwrap_or_else(|e| panic!("run {cmd}: {e}"));
+            assert!(
+                out.status.success(),
+                "{cmd} {args:?} failed:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let (sv, pcf) = (sv_path.to_string_lossy(), pcf_path.to_string_lossy());
+        run("yosys", &["-q", "-p", "synth_ice40 -json yosys.json", &sv]);
         run(
-            "yosys",
+            "nextpnr-ice40",
             &[
                 "-q",
-                "-p",
-                &format!(
-                    "read_verilog nextpnr.v; rename chip gold; read_verilog {what}.v; \
-                     rename chip gate; miter -equiv -flatten -make_assert gold gate miter; \
-                     sat -verify -prove-asserts -show-ports miter"
-                ),
+                "--up5k",
+                "--package",
+                "sg48",
+                "--json",
+                "yosys.json",
+                "--pcf",
+                &pcf,
+                "--asc",
+                "nextpnr.asc",
             ],
         );
+        let to_verilog = |asc: &str, v: &str| {
+            let vlog = run("icebox_vlog", &["-p", &pcf, asc]);
+            fs::write(tmp_dir.join(v), vlog).unwrap();
+        };
+        to_verilog("nextpnr.asc", "nextpnr.v");
+
+        let from_sv = OptFlags {
+            lut_opt: LutOpt::On,
+            phys_remap: false,
+        }
+        .optimize(
+            elaborate_sv_args(&[sv.to_string()], &ice40_frontend_options()).expect("elaborate SV"),
+            &lib,
+        )
+        .expect("optimize SV")
+        .netlist;
+        let from_json = Netlist::from_yosys_json(
+            &fs::read_to_string(tmp_dir.join("yosys.json")).unwrap(),
+            None,
+        )
+        .expect("read yosys.json");
+        for (what, nl) in [("sv", &from_sv), ("json", &from_json)] {
+            let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse PCF");
+            let packed = Ice40Packer {
+                device: &device,
+                pcf: &pcf,
+            }
+            .pack(nl, &device)
+            .unwrap_or_else(|e| panic!("{design} {what}: pack: {e}"));
+            let out = place_route_and_refine(
+                &device,
+                &arch,
+                packed,
+                lib.clone(),
+                &SdcConstraints::default(),
+                Effort::Fast,
+                1,
+            )
+            .unwrap_or_else(|e| panic!("{design} {what}: PnR: {e}"));
+            let asc = Ice40Emitter { device: &device }
+                .emit_config(&device, &out.legal)
+                .expect("emit .asc");
+            let verdict = verify_ice40_asc(nl, &asc, &bit_db, &pcf_txt, "sg48", None);
+            assert!(verdict.is_fully_verified(), "{design} {what}: {verdict:?}");
+            fs::write(tmp_dir.join(format!("{what}.asc")), &asc).unwrap();
+            to_verilog(&format!("{what}.asc"), &format!("{what}.v"));
+            // Both decompiled bitstreams have one port per PCF line, so a miter
+            // compares them pin for pin.
+            run(
+                "yosys",
+                &[
+                    "-q",
+                    "-p",
+                    &format!(
+                        "read_verilog nextpnr.v; rename chip gold; read_verilog {what}.v; \
+                         rename chip gate; miter -equiv -flatten -make_assert gold gate miter; \
+                         sat -verify -prove-asserts -show-ports miter"
+                    ),
+                ],
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
-    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
