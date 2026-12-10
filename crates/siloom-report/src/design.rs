@@ -1,7 +1,7 @@
 //! Immutable placed-and-routed design snapshot for reporting.
 
 use siloom_physdb::{Arch, ArchCheckError, DeviceView, PackedDesign, PlacedRouted, archcheck};
-use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingEngine, TimingReport};
+use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingReport};
 use std::sync::Arc;
 use thiserror::Error;
 

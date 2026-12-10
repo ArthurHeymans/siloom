@@ -1,6 +1,6 @@
 use super::*;
 use siloom_ir::{ConstBit, Netlist, PortDir, Signal};
-use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult, TechLibrary};
+use siloom_synth::{ConeEquivOracle, EquivalenceResult, TechLibrary};
 use siloom_testkit::netlist::{add_lut, add_top_port, input_design};
 
 fn compare(a: &Netlist, b: &Netlist) -> EquivalenceResult {
@@ -8,7 +8,7 @@ fn compare(a: &Netlist, b: &Netlist) -> EquivalenceResult {
 }
 
 use siloom_physdb::{BelId, ChipDb, DelayPair, PackedDesign, PlacedRouted};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::arch::TestArch;
 
 fn uniform_lut_arch() -> TestArch {

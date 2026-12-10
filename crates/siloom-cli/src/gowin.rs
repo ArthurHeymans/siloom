@@ -130,9 +130,6 @@ impl GowinArgs {
 
 pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     args.source.validate()?;
-    if let Some(board) = &args.run.board {
-        check_board(board, &args.cst, Constraints::Cst, false)?;
-    }
 
     let t0 = Instant::now();
     let (loaded, archive_use) = args.load_device()?;
@@ -151,6 +148,10 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     let lib = frontend.lib.clone();
     let mut netlist =
         run::load_design_with_protected(&args.source, &args.opt, frontend, &protected_insts)?;
+    if let Some(board) = &args.run.board {
+        let top_ports = Some(netlist.top_ports.as_slice());
+        check_board(board, &args.cst, Constraints::Cst, top_ports, false)?;
+    }
     if args.auto_bufg {
         promote_global_clocks(device, &mut netlist)?;
     }

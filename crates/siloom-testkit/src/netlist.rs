@@ -8,6 +8,7 @@ pub fn add_top_port(nl: &mut Netlist, name: &str, dir: PortDir, nets: &[NetId]) 
         name: name.into(),
         dir,
         bits: nets.iter().copied().map(Signal::Net).collect(),
+        range: Default::default(),
     });
 }
 
@@ -117,18 +118,4 @@ pub fn max_lut_depth(nl: &Netlist, is_lut: impl Fn(&str) -> bool) -> usize {
         .map(|i| visit(nl, NetId(i as u32), &is_lut, &mut memo, &mut visiting))
         .max()
         .unwrap_or(0)
-}
-
-/// Net bound to bit `bit` of top-level port `name`.
-pub fn top_port_net(nl: &Netlist, name: &str, bit: usize) -> Option<NetId> {
-    match nl
-        .top_ports
-        .iter()
-        .find(|p| p.name == name)?
-        .bits
-        .get(bit)?
-    {
-        Signal::Net(n) => Some(*n),
-        Signal::Const(_) => None,
-    }
 }

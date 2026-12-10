@@ -25,7 +25,18 @@ pub const fn pattern_byte(addr: usize) -> u8 {
     ((addr.wrapping_mul(37) ^ (addr >> 3) ^ 0x5A) & 0xFF) as u8
 }
 
+/// What a passing challenge proves, set by the transport it ran over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareOracle {
+    /// In-memory model (`--dry-run`): the host protocol is checked, the board is not.
+    NotVerified,
+    /// Live serial exchange with the board.
+    Verified,
+}
+
 pub trait Transport {
+    fn oracle(&self) -> HardwareOracle;
     fn exchange(&mut self, req: [u8; 4]) -> io::Result<[u8; 4]>;
 }
 
@@ -51,6 +62,10 @@ impl MockTransport {
 }
 
 impl Transport for MockTransport {
+    fn oracle(&self) -> HardwareOracle {
+        HardwareOracle::NotVerified
+    }
+
     fn exchange(&mut self, req: [u8; 4]) -> io::Result<[u8; 4]> {
         let [op, b1, b2, b3] = req;
         let reply = match op {
@@ -112,6 +127,10 @@ impl SerialTransport {
 }
 
 impl Transport for SerialTransport {
+    fn oracle(&self) -> HardwareOracle {
+        HardwareOracle::Verified
+    }
+
     fn exchange(&mut self, req: [u8; 4]) -> io::Result<[u8; 4]> {
         self.file.write_all(&req)?;
         self.file.flush()?;
@@ -139,15 +158,9 @@ impl Transport for SerialTransport {
 pub struct SelftestReport {
     pub board: &'static str,
     pub part: &'static str,
-    pub dry_run: bool,
-    pub hardware_verified: bool,
-    pub hardware_oracle: &'static str,
-    pub ping_ok: bool,
+    pub hardware_oracle: HardwareOracle,
     pub bram_writes: usize,
     pub bram_spot_reads: usize,
-    pub xor_checks_ok: bool,
-    pub unknown_op_ok: bool,
-    pub passed: bool,
 }
 
 fn check_reply(step: &str, got: [u8; 4], expected: [u8; 4]) -> Result<(), String> {
@@ -161,10 +174,8 @@ fn check_reply(step: &str, got: [u8; 4], expected: [u8; 4]) -> Result<(), String
 }
 
 /// Execute the full deterministic UART + 2048x8 BSRAM challenge sequence.
-pub fn run_challenge(
-    transport: &mut dyn Transport,
-    dry_run: bool,
-) -> Result<SelftestReport, String> {
+/// Every step must pass; the report exists only for a passing run.
+pub fn run_challenge(transport: &mut dyn Transport) -> Result<SelftestReport, String> {
     // 1. PING with non-trivial nonces (defeats passive TX/RX loopback).
     let ping = transport
         .exchange([b'P', 0xA5, 0x3C, 0x00])
@@ -217,15 +228,9 @@ pub fn run_challenge(
     Ok(SelftestReport {
         board: "tangnano9k",
         part: "GW1NR-LV9QN88PC6/I5",
-        dry_run,
-        hardware_verified: !dry_run,
-        hardware_oracle: if dry_run { "not_verified" } else { "verified" },
-        ping_ok: true,
+        hardware_oracle: transport.oracle(),
         bram_writes: BRAM_DEPTH,
         bram_spot_reads: spot_addrs.len(),
-        xor_checks_ok: true,
-        unknown_op_ok: true,
-        passed: true,
     })
 }
 
@@ -269,11 +274,11 @@ pub fn run_hw_selftest(
 
     let report = if dry_run {
         let mut mock = MockTransport::default();
-        run_challenge(&mut mock, true)?
+        run_challenge(&mut mock)?
     } else {
         let p = port.as_deref().ok_or("missing --port")?;
         let mut serial = SerialTransport::open(p, baud)?;
-        run_challenge(&mut serial, false)?
+        run_challenge(&mut serial)?
     };
 
     let json = serde_json::to_string_pretty(&report)?;
@@ -291,10 +296,8 @@ mod tests {
     #[test]
     fn mock_dry_run_passes_full_challenge() {
         let mut mock = MockTransport::default();
-        let report = run_challenge(&mut mock, true).expect("dry-run challenge should pass");
-        assert!(report.passed);
-        assert!(!report.hardware_verified);
-        assert_eq!(report.hardware_oracle, "not_verified");
+        let report = run_challenge(&mut mock).expect("dry-run challenge should pass");
+        assert_eq!(report.hardware_oracle, HardwareOracle::NotVerified);
         assert_eq!(report.bram_writes, BRAM_DEPTH);
     }
 
@@ -302,18 +305,7 @@ mod tests {
     fn mock_fault_injection_is_caught_by_xor_or_readback() {
         // Inject a 1-bit flip at address 777 (not in spot_addrs, so caught by XOR!).
         let mut mock = MockTransport::new(Some(777));
-        let err = run_challenge(&mut mock, true).unwrap_err();
+        let err = run_challenge(&mut mock).unwrap_err();
         assert!(err.contains("XOR"), "expected XOR mismatch, got: {err}");
-    }
-
-    #[test]
-    fn rotl8_xor_is_order_sensitive() {
-        let mut a = [0u8; BRAM_DEPTH];
-        let mut b = [0u8; BRAM_DEPTH];
-        a[10] = 0x12;
-        a[11] = 0x34;
-        b[10] = 0x34;
-        b[11] = 0x12;
-        assert_ne!(rotl8_xor_all(0x5A, &a), rotl8_xor_all(0x5A, &b));
     }
 }

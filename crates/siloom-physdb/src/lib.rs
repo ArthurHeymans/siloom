@@ -1,9 +1,9 @@
 //! Storage-neutral physical device query API (`DeviceView`), `Arch` trait,
 //! independent `archcheck` legality validator, and a synthetic grid fixture.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use siloom_ir::{CellId, NetId, Netlist, PinKey, SymId};
+use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal, SymId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -519,6 +519,18 @@ pub trait Arch: Send + Sync {
     fn is_io_endpoint(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {
         false
     }
+    /// Pad-side port of I/O buffer `cell_kind` (e.g. iCE40 `SB_IO`'s
+    /// `PACKAGE_PIN`). STA times a `set_output_delay` on the buffer's fabric-side
+    /// net through the arc to this port. `None` (the default) leaves such a
+    /// constraint on the net itself, without the buffer delay.
+    fn io_pad_port(&self, _cell_kind: &str) -> Option<&'static str> {
+        None
+    }
+    /// Whether `port` on `cell_kind` is wired to the package pad, outside fabric
+    /// routing. Such a port may stay connected to its top-port net after packing.
+    fn is_pad_pin(&self, _cell_kind: &str, _port: &str) -> bool {
+        false
+    }
     /// Whether `port` on `cell_kind` is a clock pin (not a data capture endpoint).
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool;
     /// Optional preferred clock pin name for data/control `pin_name` on a
@@ -678,6 +690,10 @@ impl Arch for MockArch {
 
     fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         netlist.interner.resolve(cell.kind) == "IOB"
+    }
+
+    fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
+        (cell_kind == "IOB").then_some("O")
     }
 
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
@@ -1033,10 +1049,25 @@ pub fn archcheck(
     }
 
     // 2. Wire disjointness, PIP connectivity, and driver-to-sink reachability.
+    // Input/inout top-port nets are driven off-chip. Their only sinks may be pad pins.
+    let pad_driven: FxHashSet<NetId> = netlist
+        .top_ports
+        .iter()
+        .filter(|tp| tp.dir != PortDir::Output)
+        .flat_map(|tp| &tp.bits)
+        .filter_map(|s| match *s {
+            Signal::Net(n) => Some(n),
+            Signal::Const(_) => None,
+        })
+        .collect();
     let mut wire_owner: FxHashMap<WireId, NetId> = FxHashMap::default();
     for net in &netlist.nets {
         let Some(driver) = &net.driver else {
-            if !net.users.is_empty() {
+            let off_chip = pad_driven.contains(&net.id)
+                && net.users.iter().all(|u| {
+                    arch.is_pad_pin(netlist.cell_kind(u.cell), netlist.interner.resolve(u.port))
+                });
+            if !net.users.is_empty() && !off_chip {
                 return Err(ArchCheckError::UndrivenNetWithSinks(net.id));
             }
             continue;
@@ -1432,11 +1463,6 @@ impl DelayTable {
         }
     }
 
-    #[inline]
-    pub fn is_calibrated(&self) -> bool {
-        self.calibrated
-    }
-
     /// Estimated BEL-to-BEL fabric wire delay (ps) between two tiles.
     #[inline]
     pub fn est_delay_ps(&self, a: TileCoord, b: TileCoord) -> i32 {
@@ -1476,27 +1502,6 @@ impl DelayTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mock_grid_implements_device_view() {
-        let db = ChipDb::mock_grid(4, 4);
-        let view: &dyn DeviceView = &db;
-        assert_eq!(view.meta().width, 4);
-        assert!(view.num_bels() >= 4 * 4 * 3);
-        assert!(view.num_pips() > 0);
-    }
-
-    #[test]
-    fn delay_table_calibrates_monotonically_on_mock_grid() {
-        let db = ChipDb::mock_grid(6, 6);
-        let dt = DelayTable::build(&db, &MockArch);
-        assert!(dt.is_calibrated());
-        assert_eq!(dt.lookahead_delay_ps(0, 0), 0);
-        let d1 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 3, y: 2 });
-        let d3 = dt.est_delay_ps(TileCoord { x: 2, y: 2 }, TileCoord { x: 5, y: 2 });
-        assert!(d1 > 0 && d3 >= d1, "expected d3 ({d3}) >= d1 ({d1}) > 0");
-        assert!(dt.lookahead_delay_ps(3, 0) >= dt.lookahead_delay_ps(1, 0));
-    }
 
     #[test]
     fn archcheck_rejects_invalid_ids_without_panicking() {

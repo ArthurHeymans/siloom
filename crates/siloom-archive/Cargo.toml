@@ -8,7 +8,6 @@ license.workspace = true
 bytemuck.workspace = true
 rend.workspace = true
 rustc-hash.workspace = true
-memmap2.workspace = true
 rkyv.workspace = true
 thiserror.workspace = true
 siloom-physdb.workspace = true

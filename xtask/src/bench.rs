@@ -23,7 +23,7 @@ use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
 use siloom_physdb::{ChipDb, DeviceView, MockArch, PlacedRouted, archcheck};
 use siloom_place::{AnalyticalPlacer, BaselinePlacer, Placer};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::devices::{find_apycula_db, find_attosoc_dir, find_ice40_chipdb, tool_in_path};
 use siloom_testkit::netlist::count_cells;
 use siloom_verify::{Ice40BitDb, verify_ice40_asc};
@@ -31,6 +31,47 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+
+/// Which `cargo xtask bench` suite to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchMode {
+    /// Every synthetic stress case (no flags).
+    Synthetic,
+    /// The two smallest synthetic cases, used by CI (`--fast`).
+    SyntheticFast,
+    /// Real iCE40 and Gowin designs (`--real`).
+    Real,
+    /// Real designs plus nextpnr runs and a scorecard (`--real --compare-nextpnr`).
+    RealVsNextpnr,
+}
+
+impl BenchMode {
+    /// Parse the `bench` flags, rejecting unknown flags and mixed modes.
+    pub fn from_args(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut flags: Vec<String> = args.collect();
+        flags.sort();
+        flags.dedup();
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        match flags.as_slice() {
+            [] => Ok(Self::Synthetic),
+            ["--fast"] => Ok(Self::SyntheticFast),
+            ["--real"] => Ok(Self::Real),
+            ["--compare-nextpnr", "--real"] => Ok(Self::RealVsNextpnr),
+            _ => Err(format!(
+                "invalid bench flags {flags:?} (expected none, `--fast`, `--real`, or `--real --compare-nextpnr`)"
+            )),
+        }
+    }
+}
+
+pub fn run_bench(mode: BenchMode, root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    match mode {
+        BenchMode::Synthetic => run_synthetic_bench(false),
+        BenchMode::SyntheticFast => run_synthetic_bench(true),
+        BenchMode::Real => run_real_bench(root, false),
+        BenchMode::RealVsNextpnr => run_real_bench(root, true),
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct BenchRow {
@@ -331,7 +372,7 @@ fn run_synthetic_case(
     })
 }
 
-pub fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>> {
     let db8 = ChipDb::mock_grid(8, 8);
     let db12 = ChipDb::mock_grid(12, 12);
 
@@ -614,18 +655,23 @@ fn ice40_dff_count(nl: &Netlist) -> usize {
         .count()
 }
 
-pub fn run_real_bench(
-    root: &Path,
-    compare_nextpnr: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn run_real_bench(root: &Path, compare_nextpnr: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // Require both families, so a missing DB fails the bench instead of
+    // skipping that family.
+    let ice40_chipdb = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB").ok_or(
+        "iCE40 chipdb-5k.txt not found (set SILOOM_ICE40_CHIPDB or ICESTORM_INSTALL_PREFIX)",
+    )?;
+    let gowin_db = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB")
+        .ok_or("Gowin GW1N-9C.msgpack.xz not found (set SILOOM_GOWIN_DB or APYCULA_DIR)")?;
+
     let mut rows = Vec::new();
     let tmp_dir = std::env::temp_dir().join(format!("siloom_bench_real_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp_dir);
 
     // 1. iCE40 UP5K real-DB benchmarks (`inv_and`, `counter12_sv`, and optional `counter12_yosys`).
-    if let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") {
+    {
         let t_db = Instant::now();
-        let chipdb_txt = fs::read_to_string(&chipdb_path)?;
+        let chipdb_txt = fs::read_to_string(&ice40_chipdb)?;
         let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "sg48")?;
         let db_ms = t_db.elapsed().as_millis();
         let bit_db = Ice40BitDb::parse(&chipdb_txt)?;
@@ -822,8 +868,6 @@ pub fn run_real_bench(
                 nextpnr_icetime_mhz: npnr.as_ref().and_then(|c| c.icetime_mhz),
             });
         }
-    } else {
-        eprintln!("xtask bench --real: skipping iCE40 UP5K (chipdb-5k.txt not found)");
     }
 
     // 1c. iCE40 HX8K PicoRV32 attosoc (~1726 cells, 4 BRAMs) when chipdb-8k + attosoc + yosys exist.
@@ -938,9 +982,9 @@ pub fn run_real_bench(
     }
 
     // 2. Gowin GW1N-9C real-DB benchmarks
-    if let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") {
+    {
         let t_db = Instant::now();
-        let raw = fs::read(&db_path)?;
+        let raw = fs::read(&gowin_db)?;
         let device =
             GowinDevice::from_apycula_msgpack_xz(&raw, "GW1N-9C", "GW1NR-LV9QN88PC6/I5", None)?;
         let db_ms = t_db.elapsed().as_millis();
@@ -1049,15 +1093,10 @@ pub fn run_real_bench(
                 nextpnr_icetime_mhz: None,
             });
         }
-    } else {
-        eprintln!("xtask bench --real: skipping Gowin (GW1N-9C.msgpack.xz not found)");
     }
 
     let _ = fs::remove_dir_all(&tmp_dir);
 
-    if rows.is_empty() {
-        return Err("no real device databases found for `cargo xtask bench --real`".into());
-    }
     println!("{}", serde_json::to_string_pretty(&rows)?);
     if compare_nextpnr {
         print_scorecard(&rows);

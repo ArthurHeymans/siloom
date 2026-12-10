@@ -8,7 +8,7 @@ use siloom_physdb::{
     Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileCoord, WireId, archcheck,
 };
 use siloom_route::{Criticality, FreePinAlts, RouteTarget, RouterCtx};
-use siloom_sta::{SdcConstraints, StaEngine, TimingEngine, TimingReport};
+use siloom_sta::{SdcConstraints, StaEngine, TimingReport};
 use siloom_synth::{
     AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut_partial,
 };
