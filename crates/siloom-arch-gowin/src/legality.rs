@@ -1,9 +1,9 @@
 //! Unified Gowin tile legality checks (CLS shared-control, ALU/LUT slice
 //! compatibility, dedicated carry continuity, and DSP sub-slot overlap/width/control).
 //!
-//! Both whole-design [`check_gowin_cls_legality`] / [`check_gowin_slice_legality`] /
-//! [`check_gowin_dsp_legality`] and incremental [`check_gowin_move_legality`] share
-//! the same per-tile validation core so they can never drift apart.
+//! Whole-design [`check_gowin_placement_legality`] and incremental
+//! [`check_gowin_move_legality`] share the same per-tile validation core so they
+//! can never drift apart.
 
 use crate::pack::net_driven_by;
 use crate::{ALU0_Z, DSP_BASE_Z};
@@ -363,36 +363,6 @@ pub fn check_gowin_placement_legality(
         check_single_tile(db, is_gw5a, nl, x, y, occ.into_iter())?;
     }
     Ok(())
-}
-
-/// Check Gowin CLS shared-control legality (kept as a public entrypoint).
-pub fn check_gowin_cls_legality(
-    db: &dyn DeviceView,
-    is_gw5a: bool,
-    nl: &Netlist,
-    cell_to_bel: &BTreeMap<CellId, BelId>,
-) -> Result<(), String> {
-    check_gowin_placement_legality(db, is_gw5a, nl, cell_to_bel)
-}
-
-/// Check Gowin slice legality (kept as a public entrypoint).
-pub fn check_gowin_slice_legality(
-    db: &dyn DeviceView,
-    is_gw5a: bool,
-    nl: &Netlist,
-    cell_to_bel: &BTreeMap<CellId, BelId>,
-) -> Result<(), String> {
-    check_gowin_placement_legality(db, is_gw5a, nl, cell_to_bel)
-}
-
-/// Check Gowin DSP legality (kept as a public entrypoint).
-pub fn check_gowin_dsp_legality(
-    db: &dyn DeviceView,
-    is_gw5a: bool,
-    nl: &Netlist,
-    cell_to_bel: &BTreeMap<CellId, BelId>,
-) -> Result<(), String> {
-    check_gowin_placement_legality(db, is_gw5a, nl, cell_to_bel)
 }
 
 /// O(1) incremental per-tile move legality check using the same unified core.

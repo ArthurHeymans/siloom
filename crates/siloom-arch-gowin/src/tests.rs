@@ -408,7 +408,7 @@ fn alu_chain_spans_tiles_and_places_through_cin0_cout5_node() {
     let mut bad = map.clone();
     bad.insert(a6, bel_at(2, "ALU2"));
     bad.insert(d6, bel_at(2, "DFF2"));
-    let err = check_gowin_slice_legality(&db, db.is_gw5a(), &packed.netlist, &bad).unwrap_err();
+    let err = check_gowin_placement_legality(&db, db.is_gw5a(), &packed.netlist, &bad).unwrap_err();
     assert!(err.contains("dedicated carry"), "{err}");
 }
 
@@ -584,13 +584,13 @@ fn slice_legality_rejects_alu_lut_mixing() {
     let mut map = BTreeMap::new();
     map.insert(alu, bel_at("ALU0"));
     map.insert(lut, bel_at("LUT0"));
-    let e = check_gowin_slice_legality(&db, db.is_gw5a(), &nl, &map).unwrap_err();
+    let e = check_gowin_placement_legality(&db, db.is_gw5a(), &nl, &map).unwrap_err();
     assert!(e.contains("share Gowin slice"), "{e}");
     map.insert(lut, bel_at("LUT1"));
-    let e = check_gowin_slice_legality(&db, db.is_gw5a(), &nl, &map).unwrap_err();
+    let e = check_gowin_placement_legality(&db, db.is_gw5a(), &nl, &map).unwrap_err();
     assert!(e.contains("ALU-mode CLS"), "{e}");
     map.insert(lut, bel_at("LUT2"));
-    check_gowin_slice_legality(&db, db.is_gw5a(), &nl, &map).unwrap();
+    check_gowin_placement_legality(&db, db.is_gw5a(), &nl, &map).unwrap();
     assert!(GowinArch::default().bel_accepts_cell("ALU", "ALU"));
     assert!(!GowinArch::default().bel_accepts_cell("LUT4", "ALU"));
 }
@@ -901,7 +901,7 @@ fn assert_wide_wiring(db: &GowinDevice, nl: &Netlist, map: &BTreeMap<CellId, Bel
             }
         }
     }
-    check_gowin_slice_legality(db, db.is_gw5a(), nl, map).unwrap();
+    check_gowin_placement_legality(db, db.is_gw5a(), nl, map).unwrap();
 }
 
 #[test]
@@ -2404,7 +2404,7 @@ fn ram16sdp4_pack_place_legality_and_emit() {
     bad_pr.cell_to_bel.insert(ram_id, BelId(2));
     bad_pr.cell_to_bel.insert(lut_id, BelId(3));
     assert!(
-        check_gowin_slice_legality(&db, db.is_gw5a(), &packed.netlist, &bad_pr.cell_to_bel)
+        check_gowin_placement_legality(&db, db.is_gw5a(), &packed.netlist, &bad_pr.cell_to_bel)
             .is_err(),
         "RAM16SDP4 sharing tile with LUT4 must be rejected"
     );
@@ -2416,7 +2416,7 @@ fn ram16sdp4_pack_place_legality_and_emit() {
     }
     pr.cell_to_bel.insert(ram_id, BelId(2));
     pr.cell_to_bel.insert(lut_id, BelId(4));
-    check_gowin_slice_legality(&db, db.is_gw5a(), &packed.netlist, &pr.cell_to_bel)
+    check_gowin_placement_legality(&db, db.is_gw5a(), &packed.netlist, &pr.cell_to_bel)
         .expect("standalone RAM16SDP4 is legal");
     let json_txt = GowinEmitter { device: &db }
         .emit_config(

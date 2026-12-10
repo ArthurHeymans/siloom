@@ -32,10 +32,7 @@ pub use device::{
     GowinNamesArchive, GowinPip, LoadedGowinNames, apycula_archive_digest,
 };
 pub use emit::GowinEmitter;
-pub use legality::{
-    check_gowin_cls_legality, check_gowin_dsp_legality, check_gowin_placement_legality,
-    check_gowin_slice_legality,
-};
+pub use legality::check_gowin_placement_legality;
 pub use pack::{GowinPacker, promote_global_clocks};
 pub use stubs::{
     gowin_blackbox_module_names, gowin_explicit_io_pad_ports, gowin_primitive_stub_list,
