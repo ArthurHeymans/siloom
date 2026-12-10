@@ -32,7 +32,10 @@ use siloom_testkit::devices::{
     env_flag, find_apycula_db, find_attosoc_dir, find_ice40_chipdb, repo_root, require_real_db,
     skip_or_fail, tool_in_path,
 };
-use siloom_verify::{BoundaryMap, Ice40BitDb, verify_gowin_pnr_json, verify_ice40_asc};
+use siloom_verify::ice40::TileKind;
+use siloom_verify::{
+    BoundaryMap, Ice40BitDb, VerdictOutcome, verify_gowin_pnr_json, verify_ice40_asc,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -172,10 +175,11 @@ fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
     }
 }
 
-/// Registers that do not drive outputs directly cannot be matched by the
-/// verifier on its own; `siloom ice40 --verify` must supply a correct map.
+/// Registers that do not drive outputs directly verify with the map
+/// `siloom ice40 --verify` passes, and without one, as `siloom verify ice40`
+/// runs.
 #[test]
-fn ice40_real_verify_internal_registers_with_boundary_map() {
+fn ice40_real_verify_internal_registers() {
     let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
         skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
         return;
@@ -226,11 +230,219 @@ fn ice40_real_verify_internal_registers_with_boundary_map() {
 
     let bmap = ice40_boundary_map(&nl, out.packed(), out.pr(), &device);
     assert_eq!(bmap.ref_flop_to_site.len(), 8, "{bmap:?}");
-    let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "sg48", Some(&bmap));
-    assert!(
-        verdict.is_fully_verified(),
-        "parity counter failed ASC verification: {verdict:?}"
-    );
+    for map in [Some(&bmap), None] {
+        let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "sg48", map);
+        assert!(
+            verdict.is_fully_verified(),
+            "parity counter, map {}: {verdict:?}",
+            map.is_some()
+        );
+    }
+}
+
+/// Flip bit `B<row>[<col>]` of the `.asc` tile section headed `header`.
+fn flip_asc_tile_bit(asc: &str, header: &str, row: u8, col: u8) -> String {
+    let mut lines: Vec<String> = asc.lines().map(str::to_owned).collect();
+    let at = lines.iter().position(|l| l == header).expect(header) + 1 + usize::from(row);
+    let mut bits = lines[at].clone().into_bytes();
+    bits[usize::from(col)] ^= b'0' ^ b'1';
+    lines[at] = String::from_utf8(bits).unwrap();
+    lines.join("\n") + "\n"
+}
+
+/// Flip bit 0 of `INIT_<row>` in the `.ram_data` block of RAMB tile `(x, y)`.
+fn flip_ram_init_bit(asc: &str, x: u16, y: u16, row: usize) -> String {
+    let header = format!(".ram_data {x} {y}");
+    let mut lines: Vec<String> = asc.lines().map(str::to_owned).collect();
+    let at = lines.iter().position(|l| *l == header).expect(&header) + 1 + row;
+    let last = lines[at].pop().unwrap().to_digit(16).unwrap();
+    lines[at].push(char::from_digit(last ^ 1, 16).unwrap());
+    lines.join("\n") + "\n"
+}
+
+/// `bram4.sv` (every `SB_RAM40_4K*` clock variant and width, with initial
+/// contents) verifies on UP5K and HX8K from both frontends, and one flipped
+/// init bit or RAM config bit in the emitted `.asc` fails verification.
+/// A Yosys-inferred RAM without initial contents verifies too.
+#[test]
+fn ice40_real_bram_verify_and_mutations() {
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let have_yosys = tool_in_path("yosys");
+    if !have_yosys {
+        skip_or_fail(require_real_db(), "yosys not in PATH (bram4 Yosys flow)");
+    }
+    let tmp_dir = std::env::temp_dir().join(format!("siloom_bram4_{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let lib = ice40_tech_library();
+    for (code, env, package, pcf_file) in [
+        ("5k", "SILOOM_ICE40_CHIPDB", "sg48", "bram4_up5k.pcf"),
+        ("8k", "SILOOM_ICE40_CHIPDB_8K", "ct256", "bram4_hx8k.pcf"),
+    ] {
+        let Some(chipdb_path) = find_ice40_chipdb(code, env) else {
+            skip_or_fail(
+                require_real_db(),
+                &format!("iCE40 chipdb-{code}.txt not found"),
+            );
+            continue;
+        };
+        let chipdb_txt = fs::read_to_string(&chipdb_path).unwrap();
+        let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, package).unwrap();
+        let bit_db = Ice40BitDb::parse(&chipdb_txt).unwrap();
+        let arch = Ice40Arch::for_device(&device);
+        let pcf_txt = fs::read_to_string(smoke_dir.join(pcf_file)).unwrap();
+        let pcf = Ice40Pcf::parse(&pcf_txt).unwrap();
+
+        let sv = smoke_dir.join("bram4.sv").to_string_lossy().into_owned();
+        // (design, frontend, netlist, block RAM count)
+        let mut designs = vec![(
+            "bram4",
+            "siloom",
+            elaborate_sv_args(std::slice::from_ref(&sv), &ice40_frontend_options())
+                .expect("elaborate bram4"),
+            4,
+        )];
+        if have_yosys {
+            let yosys = |top: &str, src: &str| {
+                let json = tmp_dir.join(format!("{top}.json"));
+                let out = Command::new("yosys")
+                    .args([
+                        "-q",
+                        "-p",
+                        &format!("synth_ice40 -top {top} -json {}", json.display()),
+                        src,
+                    ])
+                    .output()
+                    .expect("run yosys");
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Netlist::from_yosys_json(&fs::read_to_string(&json).unwrap(), None).unwrap()
+            };
+            designs.push(("bram4", "yosys", yosys("bram4", &sv), 4));
+            // Inferred RAM without initial contents: Yosys writes `x` INIT rows.
+            let infer = smoke_dir.join("bram_infer.v");
+            designs.push((
+                "bram_infer",
+                "yosys",
+                yosys("bram_infer", &infer.to_string_lossy()),
+                1,
+            ));
+        }
+        for (design, frontend, raw, rams) in designs {
+            let what = format!("{design} {frontend} {code}");
+            let nl = OptFlags {
+                lut_opt: LutOpt::On,
+                phys_remap: false,
+            }
+            .optimize(raw, &lib)
+            .expect(&what)
+            .netlist;
+            let packed = Ice40Packer {
+                device: &device,
+                pcf: &pcf,
+            }
+            .pack(&nl, &device)
+            .expect(&what);
+            let sdc = SdcConstraints::default();
+            let out =
+                place_route_and_refine(&device, &arch, packed, lib.clone(), &sdc, Effort::Fast, 1)
+                    .expect(&what);
+            let asc = Ice40Emitter { device: &device }
+                .emit_config(&device, &out.legal)
+                .expect(&what);
+            let bmap = ice40_boundary_map(&nl, out.packed(), out.pr(), &device);
+            assert_eq!(bmap.ref_ram_to_site.len(), rams, "{what}: {bmap:?}");
+            let verify =
+                |asc: &str| verify_ice40_asc(&nl, asc, &bit_db, &pcf_txt, package, Some(&bmap));
+
+            let verdict = verify(&asc);
+            assert!(verdict.is_fully_verified(), "{what}: {verdict:?}");
+            assert_eq!(verdict.unmodeled().len(), rams, "{what}: {verdict:?}");
+            // `siloom verify ice40` has no map: flops and RAMs pair by function.
+            let alone = verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, package, None);
+            assert!(alone.is_fully_verified(), "{what} without map: {alone:?}");
+            if design != "bram4" {
+                continue;
+            }
+
+            // `ram_pp`: both clocks positive-edge, non-zero INIT_0.
+            let (_, &(x, y)) = bmap
+                .ref_ram_to_site
+                .iter()
+                .find(|(name, _)| name.ends_with("ram_pp"))
+                .expect("ram_pp placed");
+            let ramt = format!(".ramt_tile {x} {}", y + 1);
+            let ramt_bit = |name: &str| bit_db.tile_bits[&TileKind::RamT].entries[name][0];
+
+            let rejects = |v: &siloom_verify::Verdict, param: &str| {
+                matches!(&v.outcome, VerdictOutcome::Inconclusive(m)
+                    if m.contains(&format!("parameter `{param}` differs")))
+            };
+            let init = verify(&flip_ram_init_bit(&asc, x, y, 0));
+            assert!(rejects(&init, "INIT_0"), "{what}: INIT_0 flip: {init:?}");
+
+            let mode = ramt_bit("RamConfig.CBIT_2");
+            let mode = verify(&flip_asc_tile_bit(&asc, &ramt, mode.row, mode.col));
+            assert!(
+                rejects(&mode, "READ_MODE"),
+                "{what}: READ_MODE flip: {mode:?}"
+            );
+
+            // On 5k and 8k the RAMT tile holds WCLK, so its NegClk inverts it.
+            let neg = ramt_bit("NegClk");
+            let neg = verify(&flip_asc_tile_bit(&asc, &ramt, neg.row, neg.col));
+            assert!(
+                matches!(&neg.outcome, VerdictOutcome::Refuted(m) if m.contains(".WCLK differs")),
+                "{what}: NegClk flip not refuted on WCLK: {neg:?}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+/// LP384 reads `IoCtrl.IE_*` active-high, as nextpnr writes it: the checked-in
+/// `inv_and.json` verifies after PnR on the real 384 chipdb.
+#[test]
+fn ice40_real_lp384_inv_and_verify() {
+    let Some(chipdb_path) = find_ice40_chipdb("384", "SILOOM_ICE40_CHIPDB_384") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-384.txt not found");
+        return;
+    };
+    let chipdb_txt = fs::read_to_string(&chipdb_path).expect("read chipdb-384.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb_txt, "qn32").expect("parse chipdb-384");
+    let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
+    let arch = Ice40Arch::for_device(&device);
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let nl = Netlist::from_yosys_json(
+        &fs::read_to_string(smoke_dir.join("inv_and.json")).unwrap(),
+        None,
+    )
+    .unwrap();
+    let pcf_txt = "set_io a 1\nset_io b 2\nset_io y 12\n";
+    let pcf = Ice40Pcf::parse(pcf_txt).unwrap();
+    let packed = Ice40Packer {
+        device: &device,
+        pcf: &pcf,
+    }
+    .pack(&nl, &device)
+    .expect("pack inv_and");
+    let out = place_route_and_refine(
+        &device,
+        &arch,
+        packed,
+        ice40_tech_library(),
+        &SdcConstraints::default(),
+        Effort::Fast,
+        1,
+    )
+    .expect("PnR inv_and");
+    let asc = Ice40Emitter { device: &device }
+        .emit_config(&device, &out.legal)
+        .expect("emit inv_and");
+    let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "qn32", None);
+    assert!(verdict.is_fully_verified(), "LP384 inv_and: {verdict:?}");
 }
 
 /// PnR and `--verify` must accept or reject a PCF together, as nextpnr-ice40
@@ -879,6 +1091,7 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
         siloom_arch_ice40::Ice40SpeedGrade::Hx,
     )
     .expect("parse chipdb-8k.txt");
+    let bit_db = Ice40BitDb::parse(&chipdb_txt).expect("parse Ice40BitDb");
     let arch = Ice40Arch::for_device(&device);
     // Fail on any timing arc the model does not cover.
     let arch = StrictTimingArch::new(&arch);
@@ -920,6 +1133,14 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
             .expect("emit attosoc.asc");
         let asc_path = tmp_dir.join(format!("attosoc_t{threads}.asc"));
         fs::write(&asc_path, &asc).unwrap();
+        // Without a map, as `siloom verify ice40` runs: every flop and RAM
+        // pairs by function (`instr_xor` and `instr_xori` are the hardest).
+        // The 1-thread placement exhausts the SAT budget at `reg_next_pc`,
+        // with or without a map.
+        if threads == 4 {
+            let verdict = verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "ct256", None);
+            assert!(verdict.is_fully_verified(), "attosoc: {verdict:?}");
+        }
 
         // 3. Decompile with icebox_vlog, simulate in iverilog/vvp, and diff against golden.txt.
         let vlog = Command::new("icebox_vlog")

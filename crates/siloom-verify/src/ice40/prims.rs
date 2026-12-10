@@ -1,9 +1,14 @@
 //! Lowering of pre-PnR Lattice iCE40 reference netlists (`SB_LUT4`,
-//! `SB_CARRY`, `SB_DFF*`, `SB_GB`, `SB_IO`, `VCC`, `GND`) into canonical form.
+//! `SB_CARRY`, `SB_DFF*`, `SB_GB`, `SB_RAM40_4K*`, `VCC`, `GND`) into
+//! canonical form.
 
 use crate::canon::{CanonDffSpec, CanonicalBuilder, Reset, SyncPriority, VerifyError, const_sig};
+use crate::ice40::bram::{
+    RDATA_BITS, RamConfig, RefPin, add_ram_box, classify_sb_ram40, reference_pin,
+};
 use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, ConstBit, NetId, Netlist, PortDir, Signal};
+use std::collections::BTreeMap;
 
 /// iCE40 flip-flop semantics of a reference flip-flop cell, with its pin names.
 #[derive(Debug, Clone, Copy)]
@@ -117,10 +122,12 @@ fn classify_generic_dff_for_ice40(kind: &str) -> Option<DffInfo> {
     })
 }
 
-/// Lower a pre-PnR iCE40 [`Netlist`] into canonical form (`LUT1..4` + `CANON_DFF`).
+/// Lower a pre-PnR iCE40 [`Netlist`] into canonical form (`LUT1..4` +
+/// `CANON_DFF` + `CANON_BOX` block RAMs).
 ///
-/// Fails closed on any unsupported primitive, parameter, constant (`X`/`Z`),
-/// or conflicting initial-state attribute.
+/// Fails closed on any unsupported primitive (including `SB_SPRAM256KA`,
+/// `SB_MAC16`, and `SB_PLL40_*`), parameter, constant (`X`/`Z`), or
+/// conflicting initial-state attribute.
 pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError> {
     let mut builder = CanonicalBuilder::new(reference.top_module.clone());
     let mut net_map: FxHashMap<NetId, NetId> = FxHashMap::default();
@@ -336,12 +343,58 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                 )?;
                 builder.add_buf_to(cell.hier_name.clone(), inp, out)?;
             }
+            _ if let Some(clocks) = classify_sb_ram40(kind) => {
+                let config = RamConfig::from_reference(&cell.hier_name, kind, &cell.params)?;
+                let mut inputs = BTreeMap::new();
+                let mut rdata: [Option<NetId>; RDATA_BITS as usize] = [None; RDATA_BITS as usize];
+                for p in &cell.ports {
+                    let pname = reference.interner.resolve(p.port);
+                    let dup = || {
+                        VerifyError::Decode(format!(
+                            "{kind} `{}` has duplicate port `{pname}`",
+                            cell.hier_name
+                        ))
+                    };
+                    match (reference_pin(pname, clocks), p.dir) {
+                        (Some(RefPin::Input(input)), PortDir::Input) => {
+                            if inputs.insert(input, map_sig(p.signal)?).is_some() {
+                                return Err(dup());
+                            }
+                        }
+                        (Some(RefPin::Output(bit)), PortDir::Output) => {
+                            let net = map_out_net(p.signal, &cell.hier_name)?;
+                            if rdata[bit as usize].replace(net).is_some() {
+                                return Err(dup());
+                            }
+                        }
+                        _ => {
+                            return Err(VerifyError::Unsupported(format!(
+                                "{kind} `{}` has unsupported port `{pname}` ({:?})",
+                                cell.hier_name, p.dir
+                            )));
+                        }
+                    }
+                }
+                let rdata = rdata.map(|net| {
+                    net.unwrap_or_else(|| builder.add_net(format!("{}$rdata", cell.hier_name)))
+                });
+                add_ram_box(
+                    &mut builder,
+                    &cell.hier_name,
+                    &config,
+                    clocks,
+                    &inputs,
+                    &rdata,
+                )?;
+            }
             _ => {
                 let Some(info) =
                     classify_sb_dff(kind).or_else(|| classify_generic_dff_for_ice40(kind))
                 else {
                     return Err(VerifyError::Unsupported(format!(
-                        "unsupported iCE40 reference primitive `{kind}` ({})",
+                        "unsupported iCE40 reference primitive `{kind}` ({}); the verifier \
+                         covers SB_LUT4, SB_CARRY, SB_DFF*, SB_GB, and SB_RAM40_4K*, not \
+                         SB_SPRAM256KA, SB_MAC16, or SB_PLL40_*",
                         cell.hier_name
                     )));
                 };

@@ -2,6 +2,7 @@
 //! canonical post-emit decoder.
 
 pub mod asc;
+mod bram;
 pub mod chipdb;
 pub mod decode;
 pub mod pcf;
