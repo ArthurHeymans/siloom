@@ -32,6 +32,47 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+/// Which `cargo xtask bench` suite to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BenchMode {
+    /// Every synthetic stress case (no flags).
+    Synthetic,
+    /// The two smallest synthetic cases, used by CI (`--fast`).
+    SyntheticFast,
+    /// Real iCE40 and Gowin designs (`--real`).
+    Real,
+    /// Real designs plus nextpnr runs and a scorecard (`--real --compare-nextpnr`).
+    RealVsNextpnr,
+}
+
+impl BenchMode {
+    /// Parse the `bench` flags, rejecting unknown flags and mixed modes.
+    pub fn from_args(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut flags: Vec<String> = args.collect();
+        flags.sort();
+        flags.dedup();
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        match flags.as_slice() {
+            [] => Ok(Self::Synthetic),
+            ["--fast"] => Ok(Self::SyntheticFast),
+            ["--real"] => Ok(Self::Real),
+            ["--compare-nextpnr", "--real"] => Ok(Self::RealVsNextpnr),
+            _ => Err(format!(
+                "invalid bench flags {flags:?} (expected none, `--fast`, `--real`, or `--real --compare-nextpnr`)"
+            )),
+        }
+    }
+}
+
+pub fn run_bench(mode: BenchMode, root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    match mode {
+        BenchMode::Synthetic => run_synthetic_bench(false),
+        BenchMode::SyntheticFast => run_synthetic_bench(true),
+        BenchMode::Real => run_real_bench(root, false),
+        BenchMode::RealVsNextpnr => run_real_bench(root, true),
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct BenchRow {
     design: String,
@@ -331,7 +372,7 @@ fn run_synthetic_case(
     })
 }
 
-pub fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn run_synthetic_bench(fast: bool) -> Result<(), Box<dyn std::error::Error>> {
     let db8 = ChipDb::mock_grid(8, 8);
     let db12 = ChipDb::mock_grid(12, 12);
 
@@ -614,10 +655,7 @@ fn ice40_dff_count(nl: &Netlist) -> usize {
         .count()
 }
 
-pub fn run_real_bench(
-    root: &Path,
-    compare_nextpnr: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn run_real_bench(root: &Path, compare_nextpnr: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Require both families, so a missing DB fails the bench instead of
     // skipping that family.
     let ice40_chipdb = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB").ok_or(
