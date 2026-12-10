@@ -112,7 +112,10 @@ fn dff_init_value(nl: &Netlist, cid: CellId, dff: GenericDff, lib: &TechLibrary)
     }
 }
 
-/// Evaluate constant value of a signal (constant bit, `GND`/`VCC`, or const LUT).
+/// Evaluate constant value of a signal (constant bit, an input-less
+/// [`TechLibrary::comb_cells`] driver such as `GND`/`VCC`, or a constant LUT).
+/// A comb cell counts only as the equivalence oracle models it: no params,
+/// driven from its spec output pin.
 fn signal_const_value(nl: &Netlist, lib: &TechLibrary, sig: Signal) -> Option<bool> {
     match sig {
         Signal::Const(ConstBit::Zero) => Some(false),
@@ -121,12 +124,12 @@ fn signal_const_value(nl: &Netlist, lib: &TechLibrary, sig: Signal) -> Option<bo
         Signal::Net(nid) => {
             let drv = nl.nets[nid].driver.as_ref()?;
             let cell = &nl.cells[drv.cell];
-            let kind = nl.interner.resolve(cell.kind);
-            if kind == "GND" {
-                return Some(false);
-            }
-            if kind == "VCC" {
-                return Some(true);
+            if let Some(spec) = lib.match_comb_cell(nl.interner.resolve(cell.kind))
+                && spec.inputs.is_empty()
+                && cell.params.is_empty()
+                && nl.interner.resolve(drv.port) == spec.output
+            {
+                return Some(spec.table & 1 != 0);
             }
             if let Ok(Some((_, gate))) = parse_lut(nl, cell, lib) {
                 let mask = truth_mask(gate.inputs.len());
