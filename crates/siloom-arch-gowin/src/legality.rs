@@ -93,6 +93,7 @@ pub(crate) fn is_registered_dsp(cell: &Cell) -> bool {
 
 fn check_single_tile(
     db: &dyn DeviceView,
+    is_gw5a: bool,
     nl: &Netlist,
     x: u16,
     y: u16,
@@ -233,7 +234,6 @@ fn check_single_tile(
     }
 
     let name = |c: CellId| nl.cells[c].hier_name.as_str();
-    let is_gw5a = db.meta().family.starts_with("GW5A");
     for i in 0..8 {
         let occ = slices[i];
         if let (Some(alu), Some(lut)) = (occ.alu, occ.lut) {
@@ -344,6 +344,7 @@ fn check_alu_carry(
 /// Check whole-design Gowin placement legality (CLS, slice, ALU carry, DSP).
 pub fn check_gowin_placement_legality(
     db: &dyn DeviceView,
+    is_gw5a: bool,
     nl: &Netlist,
     cell_to_bel: &BTreeMap<CellId, BelId>,
 ) -> Result<(), String> {
@@ -359,7 +360,7 @@ pub fn check_gowin_placement_legality(
         check_alu_carry(db, nl, cid, bid, |c| cell_to_bel.get(&c).copied())?;
     }
     for ((x, y), occ) in by_tile {
-        check_single_tile(db, nl, x, y, occ.into_iter())?;
+        check_single_tile(db, is_gw5a, nl, x, y, occ.into_iter())?;
     }
     Ok(())
 }
@@ -367,33 +368,37 @@ pub fn check_gowin_placement_legality(
 /// Check Gowin CLS shared-control legality (kept as a public entrypoint).
 pub fn check_gowin_cls_legality(
     db: &dyn DeviceView,
+    is_gw5a: bool,
     nl: &Netlist,
     cell_to_bel: &BTreeMap<CellId, BelId>,
 ) -> Result<(), String> {
-    check_gowin_placement_legality(db, nl, cell_to_bel)
+    check_gowin_placement_legality(db, is_gw5a, nl, cell_to_bel)
 }
 
 /// Check Gowin slice legality (kept as a public entrypoint).
 pub fn check_gowin_slice_legality(
     db: &dyn DeviceView,
+    is_gw5a: bool,
     nl: &Netlist,
     cell_to_bel: &BTreeMap<CellId, BelId>,
 ) -> Result<(), String> {
-    check_gowin_placement_legality(db, nl, cell_to_bel)
+    check_gowin_placement_legality(db, is_gw5a, nl, cell_to_bel)
 }
 
 /// Check Gowin DSP legality (kept as a public entrypoint).
 pub fn check_gowin_dsp_legality(
     db: &dyn DeviceView,
+    is_gw5a: bool,
     nl: &Netlist,
     cell_to_bel: &BTreeMap<CellId, BelId>,
 ) -> Result<(), String> {
-    check_gowin_placement_legality(db, nl, cell_to_bel)
+    check_gowin_placement_legality(db, is_gw5a, nl, cell_to_bel)
 }
 
 /// O(1) incremental per-tile move legality check using the same unified core.
 pub(crate) fn check_gowin_move_legality(
     db: &dyn DeviceView,
+    is_gw5a: bool,
     packed: &PackedDesign,
     cell_to_bel: &[Option<BelId>],
     bel_to_cell: &[Option<CellId>],
@@ -418,7 +423,7 @@ pub(crate) fn check_gowin_move_legality(
             .tile_bels(x, y)
             .iter()
             .filter_map(|&bid| bel_to_cell[bid.0 as usize].map(|cid| (cid, bid)));
-        check_single_tile(db, nl, x, y, occupants)?;
+        check_single_tile(db, is_gw5a, nl, x, y, occupants)?;
     }
     Ok(())
 }

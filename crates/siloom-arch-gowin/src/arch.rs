@@ -122,9 +122,14 @@ pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
     lib
 }
 
+/// Gowin placement, timing, and legality rules. [`Default`] is the reference
+/// `GW1N-9C` (timing table and non-GW5A legality); use [`GowinArch::from_device`]
+/// for a real device.
 #[derive(Debug, Clone, Default)]
 pub struct GowinArch {
     pub timing: GowinTiming,
+    /// Arora V (`GW5A*`) legality rules apply.
+    is_gw5a: bool,
 }
 
 impl GowinArch {
@@ -188,6 +193,7 @@ impl GowinArch {
     pub fn from_device(db: &dyn GowinDb) -> Self {
         Self {
             timing: db.timing().clone(),
+            is_gw5a: db.is_gw5a(),
         }
     }
 }
@@ -544,7 +550,7 @@ impl Arch for GowinArch {
         packed: &PackedDesign,
         cell_to_bel: &BTreeMap<CellId, BelId>,
     ) -> Result<(), String> {
-        check_gowin_placement_legality(db, &packed.netlist, cell_to_bel)
+        check_gowin_placement_legality(db, self.is_gw5a, &packed.netlist, cell_to_bel)
     }
     fn check_move_legality(
         &self,
@@ -555,6 +561,14 @@ impl Arch for GowinArch {
         tile_bels: &TileBelIndex,
         moved: &[CellId],
     ) -> Result<(), String> {
-        check_gowin_move_legality(db, packed, cell_to_bel, bel_to_cell, tile_bels, moved)
+        check_gowin_move_legality(
+            db,
+            self.is_gw5a,
+            packed,
+            cell_to_bel,
+            bel_to_cell,
+            tile_bels,
+            moved,
+        )
     }
 }

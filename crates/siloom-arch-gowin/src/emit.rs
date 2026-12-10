@@ -56,7 +56,8 @@ impl BitstreamEmitter for GowinEmitter<'_> {
 
         // Defense-in-depth: verify CLS, slice, and DSP legality before emitting JSON.
         let view: &dyn DeviceView = self.device;
-        check_gowin_placement_legality(view, nl, &pr.cell_to_bel).map_err(EmitError::Failed)?;
+        check_gowin_placement_legality(view, self.device.is_gw5a(), nl, &pr.cell_to_bel)
+            .map_err(EmitError::Failed)?;
 
         let mut cells_obj = Map::new();
         for cell in &nl.cells {

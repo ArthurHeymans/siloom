@@ -408,7 +408,7 @@ fn alu_chain_spans_tiles_and_places_through_cin0_cout5_node() {
     let mut bad = map.clone();
     bad.insert(a6, bel_at(2, "ALU2"));
     bad.insert(d6, bel_at(2, "DFF2"));
-    let err = check_gowin_slice_legality(&db, &packed.netlist, &bad).unwrap_err();
+    let err = check_gowin_slice_legality(&db, db.is_gw5a(), &packed.netlist, &bad).unwrap_err();
     assert!(err.contains("dedicated carry"), "{err}");
 }
 
@@ -584,13 +584,13 @@ fn slice_legality_rejects_alu_lut_mixing() {
     let mut map = BTreeMap::new();
     map.insert(alu, bel_at("ALU0"));
     map.insert(lut, bel_at("LUT0"));
-    let e = check_gowin_slice_legality(&db, &nl, &map).unwrap_err();
+    let e = check_gowin_slice_legality(&db, db.is_gw5a(), &nl, &map).unwrap_err();
     assert!(e.contains("share Gowin slice"), "{e}");
     map.insert(lut, bel_at("LUT1"));
-    let e = check_gowin_slice_legality(&db, &nl, &map).unwrap_err();
+    let e = check_gowin_slice_legality(&db, db.is_gw5a(), &nl, &map).unwrap_err();
     assert!(e.contains("ALU-mode CLS"), "{e}");
     map.insert(lut, bel_at("LUT2"));
-    check_gowin_slice_legality(&db, &nl, &map).unwrap();
+    check_gowin_slice_legality(&db, db.is_gw5a(), &nl, &map).unwrap();
     assert!(GowinArch::default().bel_accepts_cell("ALU", "ALU"));
     assert!(!GowinArch::default().bel_accepts_cell("LUT4", "ALU"));
 }
@@ -901,7 +901,7 @@ fn assert_wide_wiring(db: &GowinDevice, nl: &Netlist, map: &BTreeMap<CellId, Bel
             }
         }
     }
-    check_gowin_slice_legality(db, nl, map).unwrap();
+    check_gowin_slice_legality(db, db.is_gw5a(), nl, map).unwrap();
 }
 
 #[test]
@@ -2404,7 +2404,8 @@ fn ram16sdp4_pack_place_legality_and_emit() {
     bad_pr.cell_to_bel.insert(ram_id, BelId(2));
     bad_pr.cell_to_bel.insert(lut_id, BelId(3));
     assert!(
-        check_gowin_slice_legality(&db, &packed.netlist, &bad_pr.cell_to_bel).is_err(),
+        check_gowin_slice_legality(&db, db.is_gw5a(), &packed.netlist, &bad_pr.cell_to_bel)
+            .is_err(),
         "RAM16SDP4 sharing tile with LUT4 must be rejected"
     );
 
@@ -2415,7 +2416,7 @@ fn ram16sdp4_pack_place_legality_and_emit() {
     }
     pr.cell_to_bel.insert(ram_id, BelId(2));
     pr.cell_to_bel.insert(lut_id, BelId(4));
-    check_gowin_slice_legality(&db, &packed.netlist, &pr.cell_to_bel)
+    check_gowin_slice_legality(&db, db.is_gw5a(), &packed.netlist, &pr.cell_to_bel)
         .expect("standalone RAM16SDP4 is legal");
     let json_txt = GowinEmitter { device: &db }
         .emit_config(
@@ -4274,4 +4275,90 @@ fn dhcen_pack_route_and_emit() {
         json["modules"]["dhcen_test"]["cells"]["u_dhcen"]["attributes"]["DHCEN_USED"],
         serde_json::json!("1")
     );
+}
+
+/// `--ff-d-from-sel` on a real GW5A-25A: standalone `SEL->XD` DFFs must avoid
+/// even slices, whose `SEL0/2/4/6` share `X05..X08` with `CE`/`LSR`.
+#[test]
+fn gw5a_real_ff_d_from_sel_keeps_standalone_dffs_on_odd_slices() {
+    use siloom_place::{AnalyticalPlacer, Placer};
+    use siloom_testkit::devices::{find_apycula_db, require_real_db, skip_or_fail};
+    let Some(db_path) = find_apycula_db("GW5A-25A", "SILOOM_GOWIN_DB_GW5A25A") else {
+        skip_or_fail(require_real_db(), "GW5A-25A.msgpack.xz not found");
+        return;
+    };
+    let raw = std::fs::read(&db_path).expect("read GW5A-25A.msgpack.xz");
+    let db = GowinDevice::from_apycula_msgpack_xz(&raw, "GW5A-25A", "GW5A-LV25MG121NC1/I0", None)
+        .expect("load GW5A-25A.msgpack.xz");
+    let sv = r#"
+        module top(input clk, input d, output q);
+            reg [7:0] s;
+            always @(posedge clk) s <= {s[6:0], d};
+            assign q = s[7];
+        endmodule
+    "#;
+    let opts = siloom_frontend::FrontendOptions {
+        top: Some("top".into()),
+        lib: gowin_tech_library(),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        ..Default::default()
+    };
+    let nl = siloom_frontend::elaborate_sv_source("top.v", sv, &opts).expect("elaborate");
+    let mut pins: Vec<&str> = db.pin_to_bel.keys().map(String::as_str).collect();
+    pins.sort_unstable();
+    let mut cst = GowinCst::parse(&format!(
+        "IO_LOC \"clk\" {};\nIO_LOC \"d\" {};\nIO_LOC \"q\" {};\n",
+        pins[0], pins[1], pins[2]
+    ))
+    .unwrap();
+    cst.ff_d_from_sel = true;
+    let packed = GowinPacker {
+        device: &db,
+        cst: &cst,
+    }
+    .pack(&nl, &db)
+    .expect("pack");
+    let dffs: Vec<CellId> = packed
+        .netlist
+        .cells
+        .iter()
+        .filter(|c| packed.netlist.interner.resolve(c.kind) == "DFF")
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(dffs.len(), 8);
+    assert!(
+        packed.clusters.is_empty(),
+        "`--ff-d-from-sel` must leave the shift-register DFFs standalone"
+    );
+
+    let arch = GowinArch::from_device(&db);
+    let pr = AnalyticalPlacer::default()
+        .place(&db, &arch, &packed, 1)
+        .expect("place")
+        .to_placed_routed();
+    for &ff in &dffs {
+        let slice = db.bel_z(pr.cell_to_bel[&ff]).unwrap() / 2;
+        assert_eq!(slice % 2, 1, "standalone DFF placed on even slice {slice}");
+    }
+
+    // Moving one DFF onto an even slice of its tile must be rejected.
+    let odd = pr.cell_to_bel[&dffs[0]];
+    let coord = db.bel_coord(odd).unwrap();
+    let even = (0..db.num_bels())
+        .map(|i| BelId(i as u32))
+        .find(|&b| {
+            db.bel_coord(b) == Some(coord)
+                && db.bel_kind(b) == Some("DFF")
+                && db.bel_z(b) == db.bel_z(odd).map(|z| z - 2)
+        })
+        .unwrap();
+    let mut bad = pr.cell_to_bel.clone();
+    if let Some((&other, _)) = bad.iter().find(|&(_, &b)| b == even) {
+        bad.insert(other, odd);
+    }
+    bad.insert(dffs[0], even);
+    let err = arch
+        .check_placement_legality(&db, &packed, &bad)
+        .unwrap_err();
+    assert!(err.contains("contends with CE/LSR"), "{err}");
 }
