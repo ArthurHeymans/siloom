@@ -423,7 +423,8 @@ fn checked_in_ice40_smoke_asc_fixtures_parse_and_decode_lc_bits() {
 }
 
 /// icepack reads tile rows raw: an indented row programs every bit one column
-/// right. The parser must not read it as the untouched row.
+/// right, and an indented tile header after `.comment` is comment text, so
+/// the tile is not programmed. The parser must not read either as written.
 #[test]
 fn asc_tile_rows_are_read_raw_like_icepack() {
     let asc =
@@ -434,6 +435,9 @@ fn asc_tile_rows_are_read_raw_like_icepack() {
     let indented = asc.replacen(header, &format!("{header} "), 1);
     assert_ne!(indented, asc);
     assert!(AscFile::parse(&indented).is_err(), "indented row accepted");
+    let commented = asc.replacen(header, &format!(".comment\n {header}"), 1);
+    let parsed = AscFile::parse(&commented).expect("parse commented tile");
+    assert!(!parsed.tiles.contains_key(&(1, 1)), "commented tile read");
 }
 
 /// PnR accepts `set_io "a" 6`, so `--verify` must accept the same PCF.

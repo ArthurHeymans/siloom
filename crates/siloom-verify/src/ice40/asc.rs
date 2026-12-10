@@ -64,6 +64,7 @@ impl AscFile {
         let mut ram_data: BTreeMap<(u16, u16), [String; INIT_ROWS]> = BTreeMap::new();
         let mut current: Option<AscTile> = None;
         let mut current_ram: Option<RamBlock> = None;
+        let mut in_comment = false;
 
         let flush_ram = |current_ram: &mut Option<RamBlock>,
                          ram_data: &mut BTreeMap<(u16, u16), [String; INIT_ROWS]>|
@@ -113,6 +114,13 @@ impl AscFile {
 
         for (line_idx, raw_line) in text.lines().enumerate() {
             let line_no = line_idx + 1;
+            // icepack reads every line after `.comment` as comment text until
+            // one whose first character is `.`, so an indented directive
+            // there is text, not a directive.
+            if in_comment && !raw_line.starts_with('.') {
+                continue;
+            }
+            in_comment = false;
             if let Some(tile) = current.as_mut()
                 && !raw_line.starts_with('.')
             {
@@ -174,7 +182,8 @@ impl AscFile {
                 let mut parts = line.split_whitespace();
                 let directive = parts.next().unwrap_or("");
                 match directive {
-                    ".comment" | ".sym" => {
+                    ".comment" => in_comment = true,
+                    ".sym" => {
                         // Diagnostic metadata only; never trusted for semantics.
                     }
                     ".device" => {
