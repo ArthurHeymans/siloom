@@ -409,6 +409,11 @@ impl GowinDevice {
                     continue;
                 }
                 let (ru, cu) = (r as usize, c as usize);
+                if ru >= rows || cu >= cols {
+                    return Err(db_err(format!(
+                        "`extra_func` tile ({r}, {c}) outside the {rows}x{cols} grid"
+                    )));
+                }
                 let pll_disabled = map_get(v, "disabled")
                     .and_then(|d| map_get(d, "PLL"))
                     .is_some_and(|pv| {
@@ -468,6 +473,11 @@ impl GowinDevice {
                         else {
                             continue;
                         };
+                        if hy >= rows || hx >= cols {
+                            return Err(db_err(format!(
+                                "`extra_func` DHCEN tile {tile_s} outside the {rows}x{cols} grid"
+                            )));
+                        }
                         entries.push(DhcenEntry {
                             ce_w: ce_w.to_owned(),
                             hclk_r: hy,
