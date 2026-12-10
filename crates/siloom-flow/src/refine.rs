@@ -412,17 +412,21 @@ impl<'a> RefineSession<'a> {
             self.run_incremental_repair();
         }
 
-        let max_td_rounds: u64 =
-            if primary_wns(&self.report) < TIGHT_MARGIN_TD_REFINE_PS || auto_tighten {
-                2
-            } else {
-                0
-            };
+        let td_margin_ps = if self.best_packed.netlist.cells.len() > 4000 {
+            0
+        } else {
+            TIGHT_MARGIN_TD_REFINE_PS
+        };
+        let max_td_rounds: u64 = if primary_wns(&self.report) < td_margin_ps || auto_tighten {
+            2
+        } else {
+            0
+        };
 
         for refine_round in 0..max_td_rounds {
             if !(self.report.worst_reg_period_ps > 0
                 && !self.report.net_criticality.is_empty()
-                && (primary_wns(&self.report) < TIGHT_MARGIN_TD_REFINE_PS || auto_tighten))
+                && (primary_wns(&self.report) < td_margin_ps || auto_tighten))
             {
                 break;
             }
