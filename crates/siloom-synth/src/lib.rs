@@ -271,6 +271,36 @@ impl Aig {
         Some(values[&output.node_index()] ^ if output.is_inverted() { mask } else { 0 })
     }
 
+    /// Nodes reachable from `pos`, and per-node fanout counted over reachable
+    /// ANDs plus POs only, so dead intermediates (e.g. left by `balance()`)
+    /// never inflate it.
+    pub(crate) fn reachable_fanout(&self) -> (Vec<bool>, Vec<u32>) {
+        let n = self.nodes.len();
+        let mut reachable = vec![false; n];
+        let mut stack: Vec<usize> = self.pos.iter().map(|po| po.node_index()).collect();
+        while let Some(u) = stack.pop() {
+            if !std::mem::replace(&mut reachable[u], true)
+                && let AigNode::And(a, b) = self.nodes[u]
+            {
+                stack.push(a.node_index());
+                stack.push(b.node_index());
+            }
+        }
+        let mut fanout = vec![0u32; n];
+        for (idx, node) in self.nodes.iter().enumerate().skip(1) {
+            if reachable[idx]
+                && let AigNode::And(a, b) = *node
+            {
+                fanout[a.node_index()] += 1;
+                fanout[b.node_index()] += 1;
+            }
+        }
+        for &po in &self.pos {
+            fanout[po.node_index()] += 1;
+        }
+        (reachable, fanout)
+    }
+
     /// Compact to nodes reachable from `pos` in topological order. Old literals
     /// must be translated through the returned (positive node) map, then have
     /// their phase reapplied.
