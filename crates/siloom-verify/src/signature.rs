@@ -165,15 +165,32 @@ impl<'a> Model<'a> {
     fn simulate(&self, colors: &Colors, flip: Option<CellId>) -> Vec<Words> {
         let nl = self.nl;
         let mut values = vec![[0u64; WORDS]; nl.nets.len()];
-        for tp in nl.top_ports.iter().filter(|tp| tp.dir == PortDir::Input) {
-            for (bit, sig) in tp.bits.iter().enumerate() {
-                if let Signal::Net(net) = *sig {
-                    values[net.index()] = random((&tp.name, bit));
-                }
-            }
+        // A net under several input names takes the lowest `(name, bit)`,
+        // as the oracle names it: write in descending order, lowest last.
+        let mut inputs: Vec<(&str, usize, NetId)> = nl
+            .top_ports
+            .iter()
+            .filter(|tp| tp.dir == PortDir::Input)
+            .flat_map(|tp| {
+                tp.bits
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(bit, sig)| match *sig {
+                        Signal::Net(net) => Some((tp.name.as_str(), bit, net)),
+                        Signal::Const(_) => None,
+                    })
+            })
+            .collect();
+        inputs.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        for (name, bit, net) in inputs {
+            values[net.index()] = random((name, bit));
         }
         for &id in &self.state {
-            for p in nl.cells[id].ports.iter().filter(|p| p.dir == PortDir::Output) {
+            for p in nl.cells[id]
+                .ports
+                .iter()
+                .filter(|p| p.dir == PortDir::Output)
+            {
                 if let Signal::Net(net) = p.signal {
                     let v = random((colors[&id], nl.interner.resolve(p.port)));
                     values[net.index()] = if flip == Some(id) { v.map(|w| !w) } else { v };
@@ -206,7 +223,11 @@ impl<'a> Model<'a> {
         let nl = self.nl;
         let mut out: Vec<(u64, String, Words)> = Vec::new();
         for &id in &self.state {
-            for p in nl.cells[id].ports.iter().filter(|p| p.dir == PortDir::Input) {
+            for p in nl.cells[id]
+                .ports
+                .iter()
+                .filter(|p| p.dir == PortDir::Input)
+            {
                 let pin = nl.interner.resolve(p.port).to_owned();
                 out.push((colors[&id], pin, value(values, p.signal)));
             }
@@ -262,7 +283,10 @@ impl<'a> Model<'a> {
             .iter()
             .map(|&id| {
                 let cell = &self.nl.cells[id];
-                (id, hash((self.nl.interner.resolve(cell.kind), &cell.params)))
+                (
+                    id,
+                    hash((self.nl.interner.resolve(cell.kind), &cell.params)),
+                )
             })
             .collect()
     }
@@ -283,8 +307,9 @@ pub(crate) fn align_by_function(
         let (rm, cm) = (Model::new(reference)?, Model::new(candidate)?);
         let (mut rc, mut cc) = (rm.initial_colors(), cm.initial_colors());
         // Fan-out costs one simulation per tied cell, so use it only once
-        // fan-in alone stops splitting. Every round but the last two splits a
-        // class, so this many rounds always reach the fixed point.
+        // fan-in alone stops splitting. Each split takes at most two rounds
+        // (fan-in, then fan-out), and there are fewer splits than cells, so
+        // this many rounds always reach the fixed point.
         let mut fanout = false;
         for _ in 0..=2 * rc.len().max(cc.len()) + 1 {
             let (nr, nc) = (rm.recolor(&rc, fanout), cm.recolor(&cc, fanout));
@@ -318,7 +343,7 @@ pub(crate) fn align_by_function(
         if rename.len() != rc.len() || rename.len() != cc.len() {
             return Err(VerifyError::Alignment(format!(
                 "cannot pair {unpaired} of {} reference flip-flop(s) and block(s) with \
-                 the candidate's ({}) by function; supply a BoundaryMap",
+                 the candidate's ({}) by function",
                 rc.len(),
                 cc.len()
             )));

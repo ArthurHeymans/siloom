@@ -68,8 +68,7 @@ pub fn site_ram_name(x: u16, y: u16) -> String {
 ///    in both netlists directly drives a unique primary output port bit (for
 ///    example `cnt[0]..cnt[3]` in a counter), infer the unique bijection from
 ///    matching `(port_name, bit_idx)`.
-/// 5. Otherwise pair flops and boxes by function
-///    ([`align_by_function`](crate::signature::align_by_function)), or fail
+/// 5. Otherwise pair flops and boxes by function (`signature.rs`), or fail
 ///    closed with [`VerifyError::Alignment`] if that is ambiguous.
 ///
 /// With a `boundary_map`, block RAM boxes are renamed through
