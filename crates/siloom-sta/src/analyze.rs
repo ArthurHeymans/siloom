@@ -615,12 +615,8 @@ impl StaEngine {
                                 clock: Some(idelay.clock_info.name.clone()),
                                 from_matches,
                             });
-                            let max_v = idelay
-                                .has_max
-                                .then_some(i64::from(idelay.delay.max.0) + i64::from(cd.max.0));
-                            let min_v = idelay
-                                .has_min
-                                .then_some(i64::from(idelay.delay.min.0) + i64::from(cd.min.0));
+                            let max_v = idelay.max.map(|d| i64::from(d.0) + i64::from(cd.max.0));
+                            let min_v = idelay.min.map(|d| i64::from(d.0) + i64::from(cd.min.0));
                             seed_net(
                                 &mut net_arrivals,
                                 core_net,
@@ -663,12 +659,8 @@ impl StaEngine {
                     clock: Some(idelay.clock_info.name.clone()),
                     from_matches,
                 });
-                let max_v = idelay
-                    .has_max
-                    .then_some(i64::from(idelay.delay.max.0) + i64::from(cd.max.0));
-                let min_v = idelay
-                    .has_min
-                    .then_some(i64::from(idelay.delay.min.0) + i64::from(cd.min.0));
+                let max_v = idelay.max.map(|d| i64::from(d.0) + i64::from(cd.max.0));
+                let min_v = idelay.min.map(|d| i64::from(d.0) + i64::from(cd.min.0));
                 seed_net(
                     &mut net_arrivals,
                     pad_net,
@@ -702,8 +694,8 @@ impl StaEngine {
                     clock: Some(idelay.clock_info.name.clone()),
                     from_matches,
                 });
-                let max_v = idelay.has_max.then_some(i64::from(idelay.delay.max.0));
-                let min_v = idelay.has_min.then_some(i64::from(idelay.delay.min.0));
+                let max_v = idelay.max.map(|d| i64::from(d.0));
+                let min_v = idelay.min.map(|d| i64::from(d.0));
                 seed_net(
                     &mut net_arrivals,
                     pad_net,
@@ -1005,7 +997,7 @@ impl StaEngine {
         let mut has_reg_paths = false;
         let mut has_constrained_setup_paths = false;
         for cap in &prep.captures {
-            let check_max = cap.output_delay.is_none_or(|(_, _, hmax, _)| hmax);
+            let check_max = cap.output_delay.is_none_or(|(omax, _)| omax.is_some());
             for &(cid, ref arr) in &fwd.net_arrivals[cap.net.0 as usize] {
                 if eval_exceptions(cid, cap).is_none() {
                     continue;
@@ -1076,20 +1068,15 @@ impl StaEngine {
                 let launch_clk_info = ck.clock.as_ref().and_then(|ln| prep.clock_infos.get(ln));
                 let is_constrained_launch =
                     ck.kind != LaunchKind::IoUnconstrained && launch_clk_info.is_some();
-                let (setup_off, hold_off, check_max, check_min) = match cap.output_delay {
-                    Some((omax, omin, hmax, hmin)) => (omax, omin, hmax, hmin),
-                    None => (
-                        cap.setup_time_ps,
-                        i64::from(DEFAULT_HOLD_TIME_PS),
-                        true,
-                        true,
-                    ),
-                };
+                let (setup_off, hold_off) = cap.output_delay.unwrap_or((
+                    Some(cap.setup_time_ps),
+                    Some(i64::from(DEFAULT_HOLD_TIME_PS)),
+                ));
                 let io_cd_max = i64::from(cap.io_cell_delay.max.0);
                 let io_cd_min = i64::from(cap.io_cell_delay.min.0);
 
                 if let Some(drv_max) = arr.max
-                    && check_max
+                    && let Some(setup_off) = setup_off
                 {
                     let pin_max = drv_max.saturating_add(i64::from(route_d.max.0));
                     let arr_max = pin_max.saturating_add(io_cd_max);
@@ -1224,7 +1211,7 @@ impl StaEngine {
                 // Hold check: only on constrained clocked launch -> clocked capture.
                 if let (Some(drv_min), Some(l_info), Some(c_info)) =
                     (arr.min, launch_clk_info, &cap.capture_clock)
-                    && check_min
+                    && let Some(hold_off) = hold_off
                     && is_constrained_launch
                 {
                     let pin_min = drv_min.saturating_add(i64::from(route_d.min.0));
@@ -1729,10 +1716,8 @@ fn collect_capture_endpoints(
                             capture_clock: Some(od.clock_info.clone()),
                             is_io: true,
                             output_delay: Some((
-                                i64::from(od.delay.max.0),
-                                i64::from(od.delay.min.0),
-                                od.has_max,
-                                od.has_min,
+                                od.max.map(|d| i64::from(d.0)),
+                                od.min.map(|d| i64::from(d.0)),
                             )),
                             io_cell_delay,
                             setup_time_ps: 0,
@@ -1779,10 +1764,8 @@ fn collect_capture_endpoints(
                 capture_clock: Some(od.clock_info.clone()),
                 is_io: true,
                 output_delay: Some((
-                    i64::from(od.delay.max.0),
-                    i64::from(od.delay.min.0),
-                    od.has_max,
-                    od.has_min,
+                    od.max.map(|d| i64::from(d.0)),
+                    od.min.map(|d| i64::from(d.0)),
                 )),
                 io_cell_delay: DelayPair::default(),
                 setup_time_ps: 0,

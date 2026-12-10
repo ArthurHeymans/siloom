@@ -661,8 +661,8 @@ fn input_and_output_delays_include_iob_delay_for_setup_and_hold() {
     let delay = |entries: &[IoDelayEntry], max: bool| {
         entries
             .iter()
-            .find(|e| if max { e.has_max } else { e.has_min })
-            .map(|e| if max { e.delay.max.0 } else { e.delay.min.0 })
+            .find_map(|e| if max { e.max } else { e.min })
+            .map(|d| d.0)
     };
     assert_eq!(delay(&sdc.input_delay_entries, true), Some(1700));
     assert_eq!(delay(&sdc.input_delay_entries, false), Some(-600));

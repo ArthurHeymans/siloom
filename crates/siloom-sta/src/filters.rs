@@ -6,7 +6,7 @@ use crate::sdc::{IoDelayEntry, PathFilter, TargetKind};
 use crate::{EndpointKey, StaError, SymPinKey};
 use rustc_hash::FxHashMap;
 use siloom_ir::{CellId, NetId, Netlist, PortDir};
-use siloom_physdb::DelayPair;
+use siloom_physdb::{DelayPair, DelayPs};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -54,9 +54,8 @@ pub(crate) struct ClassNetArrival {
 pub(crate) struct ResolvedIoDelay {
     pub(crate) net: NetId,
     pub(crate) clock_info: ClockInfo,
-    pub(crate) delay: DelayPair,
-    pub(crate) has_min: bool,
-    pub(crate) has_max: bool,
+    pub(crate) min: Option<DelayPs>,
+    pub(crate) max: Option<DelayPs>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,9 +70,9 @@ pub(crate) struct CaptureEndpoint {
     pub(crate) io_net: Option<NetId>,
     pub(crate) capture_clock: Option<ClockInfo>,
     pub(crate) is_io: bool,
-    /// `Some((max_offset, min_offset, has_max, has_min))` for constrained outputs;
-    /// `None` for registers or unconstrained I/O.
-    pub(crate) output_delay: Option<(i64, i64, bool, bool)>,
+    /// `Some((max_offset, min_offset))` for constrained outputs, where a `None`
+    /// offset skips that corner's check; `None` for registers or unconstrained I/O.
+    pub(crate) output_delay: Option<(Option<i64>, Option<i64>)>,
     /// Output buffer cell delay (`D_OUT_0 -> PACKAGE_PIN` or `I -> O`) for constrained I/O.
     pub(crate) io_cell_delay: DelayPair,
     pub(crate) setup_time_ps: i64,
@@ -337,9 +336,8 @@ pub(crate) fn resolve_io_delays(
         out.push(ResolvedIoDelay {
             net,
             clock_info,
-            delay: entry.delay,
-            has_min: entry.has_min,
-            has_max: entry.has_max,
+            min: entry.min,
+            max: entry.max,
         });
     }
     // Merge aliased targets that resolve to the same `NetId` (e.g. `[get_ports led]`
@@ -353,20 +351,16 @@ pub(crate) fn resolve_io_delays(
                     item.net, existing.clock_info.name, item.clock_info.name
                 )));
             }
-            if (existing.has_min && item.has_min) || (existing.has_max && item.has_max) {
+            if (existing.min.is_some() && item.min.is_some())
+                || (existing.max.is_some() && item.max.is_some())
+            {
                 return Err(StaError::UnmatchedConstraint(format!(
                     "aliased {kind_label} constraints on net {:?} specify the same min/max corner twice",
                     item.net
                 )));
             }
-            if item.has_min {
-                existing.delay.min = item.delay.min;
-                existing.has_min = true;
-            }
-            if item.has_max {
-                existing.delay.max = item.delay.max;
-                existing.has_max = true;
-            }
+            existing.min = existing.min.or(item.min);
+            existing.max = existing.max.or(item.max);
         } else {
             by_net.insert(item.net, item);
         }
