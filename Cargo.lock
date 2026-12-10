@@ -1675,6 +1675,8 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "lzma-rs",
+ "rmpv",
  "serde",
  "serde_json",
  "siloom-arch-gowin",

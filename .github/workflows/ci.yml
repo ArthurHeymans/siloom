@@ -67,3 +67,44 @@ jobs:
         run: cargo test --locked --release --workspace
       - name: Run real-device QoR benchmark suite
         run: cargo run --locked --release --package xtask -- bench --real
+
+  fuzz:
+    name: Fuzz Smoke (cargo-fuzz, real-artifact seeds)
+    runs-on: ubuntu-latest
+    env:
+      ICESTORM_INSTALL_PREFIX: /usr
+      SILOOM_REQUIRE_REAL_DB: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> target
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Install IceStorm chipdbs, Yosys & Apycula (seed sources)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fpga-icestorm-chipdb yosys python3-pip
+          pip install --break-system-packages apycula
+      - name: Fetch nextpnr PicoRV32 attosoc sources (pinned)
+        env:
+          NEXTPNR_REV: ff473630dce6f4bd4859f1bdff397eec428ab160
+        run: |
+          git init -q "$RUNNER_TEMP/nextpnr"
+          git -C "$RUNNER_TEMP/nextpnr" remote add origin https://github.com/YosysHQ/nextpnr.git
+          git -C "$RUNNER_TEMP/nextpnr" sparse-checkout set ice40/smoketest/attosoc
+          git -C "$RUNNER_TEMP/nextpnr" fetch -q --depth 1 --filter=blob:none origin "$NEXTPNR_REV"
+          git -C "$RUNNER_TEMP/nextpnr" checkout -q FETCH_HEAD
+          echo "SILOOM_ATTOSOC_DIR=$RUNNER_TEMP/nextpnr/ice40/smoketest/attosoc" >> "$GITHUB_ENV"
+      - name: Fuzz every target for 10 s
+        run: cargo run --locked --release --package xtask -- fuzz --smoke
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/

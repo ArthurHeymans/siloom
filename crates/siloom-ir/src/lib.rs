@@ -989,6 +989,10 @@ mod tests {
 
         // Verify deserialized interner & provenance rebuild lookup maps without duplicate IDs.
         let ser = serde_json::to_string(&nl).unwrap();
+        // `IdVec` is `#[serde(transparent)]`: cells and nets stay bare arrays.
+        let value: serde_json::Value = serde_json::from_str(&ser).unwrap();
+        assert_eq!(value["cells"].as_array().map(Vec::len), Some(1));
+        assert!(value["nets"].is_array());
         let mut de: Netlist = serde_json::from_str(&ser).unwrap();
         let sym_before = de.cells[0].kind;
         assert_eq!(de.interner.intern("LUT4"), sym_before);

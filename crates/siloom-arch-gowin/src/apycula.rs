@@ -300,22 +300,23 @@ impl GowinDevice {
             return Err(db_err("empty `grid`"));
         }
         let mut grid: Vec<Vec<i64>> = Vec::with_capacity(rows);
-        let mut cols = 0usize;
+        let mut cols: Option<usize> = None;
         for row_v in grid_rows {
             let arr = row_v
                 .as_array()
                 .ok_or_else(|| db_err("`grid` row is not an array"))?;
-            if cols == 0 {
-                cols = arr.len();
-            } else if arr.len() != cols {
+            if *cols.get_or_insert(arr.len()) != arr.len() {
                 return Err(db_err("ragged `grid` rows"));
             }
-            let mut r = Vec::with_capacity(cols);
+            let mut r = Vec::with_capacity(arr.len());
             for cell in arr {
                 r.push(as_i64(cell, "grid cell")?);
             }
             grid.push(r);
         }
+        let cols = cols
+            .filter(|&c| c > 0)
+            .ok_or_else(|| db_err("empty `grid` rows"))?;
         let width = u16::try_from(cols).map_err(|_| db_err("cols overflow u16"))?;
         let height = u16::try_from(rows).map_err(|_| db_err("rows overflow u16"))?;
 
@@ -429,6 +430,11 @@ impl GowinDevice {
                     continue;
                 }
                 let (ru, cu) = (r as usize, c as usize);
+                if ru >= rows || cu >= cols {
+                    return Err(db_err(format!(
+                        "`extra_func` tile ({r}, {c}) outside the {rows}x{cols} grid"
+                    )));
+                }
                 let pll_disabled = map_get(v, "disabled")
                     .and_then(|d| map_get(d, "PLL"))
                     .is_some_and(|pv| {
@@ -488,6 +494,11 @@ impl GowinDevice {
                         else {
                             continue;
                         };
+                        if hy >= rows || hx >= cols {
+                            return Err(db_err(format!(
+                                "`extra_func` DHCEN tile {tile_s} outside the {rows}x{cols} grid"
+                            )));
+                        }
                         entries.push(DhcenEntry {
                             ce_w: ce_w.to_owned(),
                             hclk_r: hy,

@@ -13,11 +13,19 @@ use siloom_place::{
     AnalyticalPlacer, PhysState, placement_sink_criticality_with_clocks_and_delay,
     placement_wns_and_period_with_delay,
 };
-use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
+use siloom_route::{Criticality, FreePinAlts, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingReport};
 use siloom_synth::TechLibrary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
+
+/// A timing-driven re-placement of the best design, not yet routed.
+struct TdCandidate {
+    state: PhysState,
+    packed: PackedDesign,
+    pr: PlacedRouted,
+    free_pins: FreePinAlts,
+}
 
 /// Shared state for post-route timing-driven refinement passes.
 struct RefineSession<'a> {
@@ -387,6 +395,73 @@ impl<'a> RefineSession<'a> {
         }
     }
 
+    /// Re-place the best design driven by the current criticalities, or `None`
+    /// (recorded as an internal error) when the placer fails.
+    fn td_replace(&mut self, seed: u64) -> Option<TdCandidate> {
+        let state = match self.placer.refine_timing_with_delay(
+            self.view,
+            self.arch,
+            &self.best_packed,
+            &self.best_state,
+            seed,
+            &self.report.net_criticality,
+            &self.report.sink_criticality,
+            self.clock_periods,
+            self.delay_table,
+        ) {
+            Ok(state) => state,
+            Err(err) => {
+                self.internal(format_args!("TD refine placement failed ({err})"));
+                return None;
+            }
+        };
+        let packed = self.best_packed.clone();
+        let pr = state.to_placed_routed();
+        let free_pins = self.pin_swapper.collect_free_lut_pins(
+            self.view,
+            self.arch,
+            &packed,
+            &pr,
+            &self.report.net_criticality,
+            700,
+        );
+        Some(TdCandidate {
+            state,
+            packed,
+            pr,
+            free_pins,
+        })
+    }
+
+    /// Make a routed and analyzed re-placement the best design if
+    /// [`td_candidate_better`] ranks it above the current one.
+    fn adopt_if_better(
+        &mut self,
+        cand: TdCandidate,
+        report: TimingReport,
+        pin_swaps: usize,
+    ) -> bool {
+        let hpwl = cand.state.hpwl(self.view, &cand.packed.netlist);
+        if !td_candidate_better(
+            &report,
+            cand.pr.total_pips(),
+            hpwl,
+            &self.report,
+            self.best_pr.total_pips(),
+            self.best_hpwl,
+        ) {
+            return false;
+        }
+        self.best_state = cand.state;
+        self.best_packed = cand.packed;
+        self.best_pr = cand.pr;
+        self.best_hpwl = hpwl;
+        self.report = report;
+        self.best_pin_swaps += pin_swaps;
+        self.td_place = true;
+        true
+    }
+
     fn run_default_effort(&mut self) {
         const TIGHT_MARGIN_PIN_SWAP_PS: i32 = 600;
         const TIGHT_MARGIN_TD_REFINE_PS: i32 = 400;
@@ -426,41 +501,18 @@ impl<'a> RefineSession<'a> {
             {
                 break;
             }
-            let cand_state = match self.placer.refine_timing_with_delay(
-                self.view,
-                self.arch,
-                &self.best_packed,
-                &self.best_state,
-                10 + refine_round,
-                &self.report.net_criticality,
-                &self.report.sink_criticality,
-                self.clock_periods,
-                self.delay_table,
-            ) {
-                Ok(state) => state,
-                Err(err) => {
-                    self.internal(format_args!("TD refine placement failed ({err})"));
-                    break;
-                }
+            let Some(mut cand) = self.td_replace(10 + refine_round) else {
+                break;
             };
-            let mut cand_packed = self.best_packed.clone();
-            let mut cand_pr = cand_state.to_placed_routed();
-            let cand_free_pins = self.pin_swapper.collect_free_lut_pins(
-                self.view,
-                self.arch,
-                &cand_packed,
-                &cand_pr,
-                &self.report.net_criticality,
-                700,
-            );
 
             let mut dirty_cells: BTreeSet<CellId> = BTreeSet::new();
-            for (&cid, &bel) in &cand_pr.cell_to_bel {
+            for (&cid, &bel) in &cand.pr.cell_to_bel {
                 if self.best_pr.cell_to_bel.get(&cid) != Some(&bel) {
                     dirty_cells.insert(cid);
                 }
             }
-            let dirty_nets: Vec<NetId> = cand_packed
+            let dirty_nets: Vec<NetId> = cand
+                .packed
                 .netlist
                 .nets
                 .iter()
@@ -476,10 +528,10 @@ impl<'a> RefineSession<'a> {
             let mut routed_ok = false;
             if !dirty_nets.is_empty()
                 && dirty_nets.len() <= MAX_INCREMENTAL_DIRTY_NETS
-                && dirty_nets.len() * 4 < cand_packed.netlist.nets.len()
+                && dirty_nets.len() * 4 < cand.packed.netlist.nets.len()
             {
                 let dirty_set: BTreeSet<NetId> = dirty_nets.iter().copied().collect();
-                let mut inc_pr = cand_pr.clone();
+                let mut inc_pr = cand.pr.clone();
                 for (&nid, pips) in &self.best_pr.net_pips {
                     if !dirty_set.contains(&nid) {
                         inc_pr.net_pips.insert(nid, pips.clone());
@@ -488,7 +540,7 @@ impl<'a> RefineSession<'a> {
                 if self
                     .router_ctx
                     .reroute_nets(
-                        RouteTarget::new(self.view, self.arch, &cand_packed),
+                        RouteTarget::new(self.view, self.arch, &cand.packed),
                         &mut inc_pr,
                         &dirty_nets,
                         report_criticality(&self.report),
@@ -496,9 +548,9 @@ impl<'a> RefineSession<'a> {
                     )
                     .is_ok()
                 {
-                    match archcheck(self.view, self.arch, &cand_packed, &inc_pr) {
+                    match archcheck(self.view, self.arch, &cand.packed, &inc_pr) {
                         Ok(()) => {
-                            cand_pr = inc_pr;
+                            cand.pr = inc_pr;
                             routed_ok = true;
                         }
                         Err(err) => self.internal(format_args!(
@@ -512,19 +564,19 @@ impl<'a> RefineSession<'a> {
                 && self
                     .router_ctx
                     .route(
-                        RouteTarget::new(self.view, self.arch, &cand_packed),
-                        &mut cand_pr,
+                        RouteTarget::new(self.view, self.arch, &cand.packed),
+                        &mut cand.pr,
                         report_criticality(&self.report),
                         RouteOptions::new(32)
                             .parallel(self.parallel)
-                            .free_pins(&cand_free_pins),
+                            .free_pins(&cand.free_pins),
                     )
                     .is_ok()
             {
                 let chosen = self.router_ctx.take_pin_moves();
                 self.pin_swapper
-                    .apply_chosen_pin_moves(&mut cand_packed, &chosen);
-                match archcheck(self.view, self.arch, &cand_packed, &cand_pr) {
+                    .apply_chosen_pin_moves(&mut cand.packed, &chosen);
+                match archcheck(self.view, self.arch, &cand.packed, &cand.pr) {
                     Ok(()) => routed_ok = true,
                     Err(err) => self.internal(format_args!(
                         "TD refine route reported success but failed archcheck ({err})"
@@ -535,7 +587,7 @@ impl<'a> RefineSession<'a> {
             let mut accepted_round = false;
             let mut cand_sta = StaEngine::default();
             let cand_report = if routed_ok {
-                match cand_sta.full_analyze(self.view, self.arch, &cand_packed, &cand_pr, self.sdc)
+                match cand_sta.full_analyze(self.view, self.arch, &cand.packed, &cand.pr, self.sdc)
                 {
                     Ok(report) => Some(report),
                     Err(err) => {
@@ -559,15 +611,15 @@ impl<'a> RefineSession<'a> {
                     match self.pin_swapper.run_routed_aware_with_ctx(
                         self.view,
                         self.arch,
-                        &mut cand_packed,
-                        &mut cand_pr,
+                        &mut cand.packed,
+                        &mut cand.pr,
                         self.sdc,
                         &mut cand_sta,
                         self.router_ctx,
                     ) {
                         Ok(rs) if rs > 0 => {
                             if let Err(err) =
-                                archcheck(self.view, self.arch, &cand_packed, &cand_pr)
+                                archcheck(self.view, self.arch, &cand.packed, &cand.pr)
                             {
                                 cand_valid = false;
                                 self.internal(format_args!(
@@ -578,8 +630,8 @@ impl<'a> RefineSession<'a> {
                                 match cand_sta.full_analyze(
                                     self.view,
                                     self.arch,
-                                    &cand_packed,
-                                    &cand_pr,
+                                    &cand.packed,
+                                    &cand.pr,
                                     self.sdc,
                                 ) {
                                     Ok(swapped_rep) => {
@@ -603,25 +655,8 @@ impl<'a> RefineSession<'a> {
                         }
                     }
                 }
-                let cand_hpwl = cand_state.hpwl(self.view, &cand_packed.netlist);
-                if cand_valid
-                    && td_candidate_better(
-                        &cand_report,
-                        cand_pr.total_pips(),
-                        cand_hpwl,
-                        &self.report,
-                        self.best_pr.total_pips(),
-                        self.best_hpwl,
-                    )
-                {
-                    self.best_state = cand_state;
-                    self.best_packed = cand_packed;
-                    self.best_pr = cand_pr;
-                    self.best_hpwl = cand_hpwl;
-                    self.report = cand_report;
+                if cand_valid && self.adopt_if_better(cand, cand_report, cand_swaps) {
                     *self.sta = cand_sta;
-                    self.best_pin_swaps += cand_swaps;
-                    self.td_place = true;
                     accepted_round = true;
                 }
             }
@@ -642,41 +677,17 @@ impl<'a> RefineSession<'a> {
         }
 
         if self.report.worst_reg_period_ps > 0 && !self.report.net_criticality.is_empty() {
-            for pass in 0..2usize {
-                let cand_state = match self.placer.refine_timing_with_delay(
-                    self.view,
-                    self.arch,
-                    &self.best_packed,
-                    &self.best_state,
-                    10 + pass as u64,
-                    &self.report.net_criticality,
-                    &self.report.sink_criticality,
-                    self.clock_periods,
-                    self.delay_table,
-                ) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        self.internal(format_args!("TD refine placement failed ({err})"));
-                        break;
-                    }
+            for pass in 0..2u64 {
+                let Some(mut cand) = self.td_replace(10 + pass) else {
+                    break;
                 };
-                let mut cand_packed = self.best_packed.clone();
-                let mut cand_pr = cand_state.to_placed_routed();
-                let cand_free_pins = self.pin_swapper.collect_free_lut_pins(
-                    self.view,
-                    self.arch,
-                    &cand_packed,
-                    &cand_pr,
-                    &self.report.net_criticality,
-                    700,
-                );
                 if let Err(err) = self.router_ctx.route(
-                    RouteTarget::new(self.view, self.arch, &cand_packed),
-                    &mut cand_pr,
+                    RouteTarget::new(self.view, self.arch, &cand.packed),
+                    &mut cand.pr,
                     report_criticality(&self.report),
                     RouteOptions::new(32)
                         .parallel(self.parallel)
-                        .free_pins(&cand_free_pins),
+                        .free_pins(&cand.free_pins),
                 ) {
                     self.diagnostics
                         .push(format!("TD refine route failed ({err})"));
@@ -685,8 +696,8 @@ impl<'a> RefineSession<'a> {
                 let chosen = self.router_ctx.take_pin_moves();
                 let moved = self
                     .pin_swapper
-                    .apply_chosen_pin_moves(&mut cand_packed, &chosen);
-                if let Err(err) = archcheck(self.view, self.arch, &cand_packed, &cand_pr) {
+                    .apply_chosen_pin_moves(&mut cand.packed, &chosen);
+                if let Err(err) = archcheck(self.view, self.arch, &cand.packed, &cand.pr) {
                     self.internal(format_args!(
                         "TD refine route reported success but failed archcheck ({err})"
                     ));
@@ -695,8 +706,8 @@ impl<'a> RefineSession<'a> {
                 let mut cand_report = match self.sta.full_analyze(
                     self.view,
                     self.arch,
-                    &cand_packed,
-                    &cand_pr,
+                    &cand.packed,
+                    &cand.pr,
                     self.sdc,
                 ) {
                     Ok(r) => r,
@@ -708,35 +719,17 @@ impl<'a> RefineSession<'a> {
                 };
                 if primary_wns(&cand_report) < 0 {
                     let extra = self.incremental_timing_repair_on(
-                        &cand_packed,
-                        &mut cand_pr,
+                        &cand.packed,
+                        &mut cand.pr,
                         &mut cand_report,
                     );
                     self.td_passes += extra;
                 }
-                let cand_pips = cand_pr.total_pips();
-                let best_pips = self.best_pr.total_pips();
-                let cand_hpwl = cand_state.hpwl(self.view, &cand_packed.netlist);
-                if td_candidate_better(
-                    &cand_report,
-                    cand_pips,
-                    cand_hpwl,
-                    &self.report,
-                    best_pips,
-                    self.best_hpwl,
-                ) {
-                    self.best_packed = cand_packed;
-                    self.best_state = cand_state;
-                    self.best_pr = cand_pr;
-                    self.report = cand_report;
-                    self.best_hpwl = cand_hpwl;
-                    self.best_pin_swaps += moved;
-                    self.td_place = true;
-                    if primary_wns(&self.report) >= 0 {
-                        break;
-                    }
-                } else {
+                if !self.adopt_if_better(cand, cand_report, moved) {
                     self.resync_sta("a rejected TD refine candidate");
+                    break;
+                }
+                if primary_wns(&self.report) >= 0 {
                     break;
                 }
             }
