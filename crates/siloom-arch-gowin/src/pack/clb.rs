@@ -48,24 +48,55 @@ struct Mux2Match {
 }
 
 /// If `lut_kind`/`init` implements a 2:1 mux `sel ? (d1 ^ inv_d1) : (d0 ^ inv_d0)`
-/// over `I0..I2`, return its pin mapping and input polarities.
+/// over any 3 of its inputs (`I0..I2` for `LUT3`, any 3 of `I0..I3` for `LUT4`),
+/// return its pin mapping and input polarities.
 fn match_mux2_lut(kind: &str, init: &str) -> Option<Mux2Match> {
-    let tt: u16 = match kind {
-        "LUT3" => siloom_ir::param::parse_exact_lut_init(init, 3)?,
+    const PORTS4: [&str; 4] = ["I0", "I1", "I2", "I3"];
+    let (tt, active_ports): (u16, [&'static str; 3]) = match kind {
+        "LUT3" => (
+            siloom_ir::param::parse_exact_lut_init(init, 3)?,
+            ["I0", "I1", "I2"],
+        ),
         "LUT4" => {
             let full = siloom_ir::param::parse_exact_lut_init(init, 4)?;
-            // Must be independent of I3 (upper and lower 8 bits identical).
-            if (full >> 8) != (full & 0xff) {
-                return None;
+            // Find the single unused variable (if any) among I0..I3.
+            let mut unused = None;
+            for v in 0..4usize {
+                let stride = 1usize << v;
+                let indep = (0..16usize)
+                    .filter(|&i| (i & stride) == 0)
+                    .all(|i| ((full >> i) & 1) == ((full >> (i | stride)) & 1));
+                if indep {
+                    unused = Some(v);
+                    break;
+                }
             }
-            full & 0xff
+            let drop_v = unused?;
+            let mut rem = [0usize; 3];
+            let mut ri = 0;
+            for v in 0..4usize {
+                if v != drop_v {
+                    rem[ri] = v;
+                    ri += 1;
+                }
+            }
+            let mut compact = 0u16;
+            for r in 0..8usize {
+                let mut idx4 = 0usize;
+                for (bit, &v) in rem.iter().enumerate() {
+                    if ((r >> bit) & 1) != 0 {
+                        idx4 |= 1 << v;
+                    }
+                }
+                compact |= ((full >> idx4) & 1) << r;
+            }
+            (compact, [PORTS4[rem[0]], PORTS4[rem[1]], PORTS4[rem[2]]])
         }
         _ => return None,
     };
-    const PORTS: [&str; 3] = ["I0", "I1", "I2"];
     // Try non-inverted polarities first so we avoid unnecessary child INIT flips.
     for &(inv0, inv1) in &[(false, false), (true, false), (false, true), (true, true)] {
-        for (sel, &sel_port) in PORTS.iter().enumerate() {
+        for (sel, &sel_port) in active_ports.iter().enumerate() {
             let others: [usize; 2] = match sel {
                 0 => [1, 2],
                 1 => [0, 2],
@@ -84,8 +115,8 @@ fn match_mux2_lut(kind: &str, init: &str) -> Option<Mux2Match> {
                 }
                 if tt == expected {
                     return Some(Mux2Match {
-                        d0_port: PORTS[d0],
-                        d1_port: PORTS[d1],
+                        d0_port: active_ports[d0],
+                        d1_port: active_ports[d1],
                         sel_port,
                         inv_d0: inv0,
                         inv_d1: inv1,
@@ -228,95 +259,146 @@ pub(super) fn infer_gowin_wide_muxes(
             }
         }
     }
-    for (target_kind, child_lvl) in [
-        ("MUX2_LUT5", None),
-        ("MUX2_LUT6", Some(5u8)),
-        ("MUX2_LUT7", Some(6u8)),
-    ] {
-        let mut upgrades: Vec<(CellId, Mux2Match, CellId, CellId)> = Vec::new();
-        let mut promoted_this_pass: FxHashSet<CellId> = FxHashSet::default();
-        for ci in 0..nl.cells.len() {
-            let cid = CellId(ci as u32);
-            if claimed.contains(&cid) {
-                continue;
-            }
-            let cell = &nl.cells[ci];
-            let kind = nl.interner.resolve(cell.kind);
-            let Some(init) = cell.params.get("INIT").map(String::as_str) else {
-                continue;
-            };
-            let Some(m) = match_mux2_lut(kind, init) else {
-                continue;
-            };
-            let (Some(n0), Some(n1), Some(_ns), Some(nf)) = (
-                nl.port_net(cid, m.d0_port),
-                nl.port_net(cid, m.d1_port),
-                nl.port_net(cid, m.sel_port),
-                nl.port_net(cid, "F"),
-            ) else {
-                continue;
-            };
-            if !ff_d_from_sel && dff_d_nets.contains(&nf) {
-                continue;
-            }
-            if nl.nets[n0].users.len() != 1 || nl.nets[n1].users.len() != 1 {
-                continue;
-            }
-            let (Some(d0), Some(d1)) = (
-                nl.nets[n0].driver.as_ref().map(|d| d.cell),
-                nl.nets[n1].driver.as_ref().map(|d| d.cell),
-            ) else {
-                continue;
-            };
-            if d0 == d1
-                || claimed.contains(&d0)
-                || claimed.contains(&d1)
-                || promoted_this_pass.contains(&d0)
-                || promoted_this_pass.contains(&d1)
-            {
-                continue;
-            }
-            let child_ok = |c: CellId| {
-                let k = nl.cell_kind(c);
-                match child_lvl {
-                    None => is_gowin_lut(k),
-                    Some(lvl) => gowin_mux_level(k) == Some(lvl),
+    // Save locked cell names so we can rebuild locked CellIds after
+    // `infer_shannon_wide_muxes` compacts the netlist.
+    let locked_names: FxHashSet<String> = locked_cells
+        .iter()
+        .map(|&c| nl.cells[c].hier_name.clone())
+        .collect();
+    let promote_levels = |nl: &mut Netlist,
+                          claimed: &mut FxHashSet<CellId>,
+                          cur_locked: &FxHashSet<CellId>,
+                          levels: &[(&str, Option<u8>)]|
+     -> Result<(), PackError> {
+        for &(target_kind, child_lvl) in levels {
+            let mut upgrades: Vec<(CellId, Mux2Match, CellId, CellId)> = Vec::new();
+            let mut promoted_this_pass: FxHashSet<CellId> = FxHashSet::default();
+            for ci in 0..nl.cells.len() {
+                let cid = CellId(ci as u32);
+                if claimed.contains(&cid) {
+                    continue;
                 }
-            };
-            if child_ok(d0)
-                && child_ok(d1)
-                && (!m.inv_d0 || can_invert_mux_subtree(nl, d0, locked_cells, &top_port_nets))
-                && (!m.inv_d1 || can_invert_mux_subtree(nl, d1, locked_cells, &top_port_nets))
-            {
-                claimed.insert(d0);
-                claimed.insert(d1);
-                promoted_this_pass.insert(cid);
-                upgrades.push((cid, m, d0, d1));
+                let cell = &nl.cells[ci];
+                let kind = nl.interner.resolve(cell.kind);
+                let Some(init) = cell.params.get("INIT").map(String::as_str) else {
+                    continue;
+                };
+                let Some(m) = match_mux2_lut(kind, init) else {
+                    continue;
+                };
+                let (Some(n0), Some(n1), Some(_ns), Some(nf)) = (
+                    nl.port_net(cid, m.d0_port),
+                    nl.port_net(cid, m.d1_port),
+                    nl.port_net(cid, m.sel_port),
+                    nl.port_net(cid, "F"),
+                ) else {
+                    continue;
+                };
+                if !ff_d_from_sel && dff_d_nets.contains(&nf) {
+                    continue;
+                }
+                if nl.nets[n0].users.len() != 1 || nl.nets[n1].users.len() != 1 {
+                    continue;
+                }
+                let (Some(d0), Some(d1)) = (
+                    nl.nets[n0].driver.as_ref().map(|d| d.cell),
+                    nl.nets[n1].driver.as_ref().map(|d| d.cell),
+                ) else {
+                    continue;
+                };
+                if d0 == d1
+                    || claimed.contains(&d0)
+                    || claimed.contains(&d1)
+                    || promoted_this_pass.contains(&d0)
+                    || promoted_this_pass.contains(&d1)
+                {
+                    continue;
+                }
+                let child_ok = |c: CellId| {
+                    let k = nl.cell_kind(c);
+                    match child_lvl {
+                        None => is_gowin_lut(k),
+                        Some(lvl) => gowin_mux_level(k) == Some(lvl),
+                    }
+                };
+                if child_ok(d0)
+                    && child_ok(d1)
+                    && (!m.inv_d0 || can_invert_mux_subtree(nl, d0, cur_locked, &top_port_nets))
+                    && (!m.inv_d1 || can_invert_mux_subtree(nl, d1, cur_locked, &top_port_nets))
+                {
+                    claimed.insert(d0);
+                    claimed.insert(d1);
+                    promoted_this_pass.insert(cid);
+                    upgrades.push((cid, m, d0, d1));
+                }
+            }
+            for (cid, m, d0, d1) in upgrades {
+                if m.inv_d0 {
+                    invert_mux_subtree(nl, d0);
+                }
+                if m.inv_d1 {
+                    invert_mux_subtree(nl, d1);
+                }
+                let i0 = nl.port_net(cid, m.d0_port).unwrap();
+                let i1 = nl.port_net(cid, m.d1_port).unwrap();
+                let ns = nl.port_net(cid, m.sel_port).unwrap();
+                let nf = nl.port_net(cid, "F").unwrap();
+                for p in ["I0", "I1", "I2", "I3", "F"] {
+                    nl.disconnect_port(cid, p);
+                }
+                nl.cells[cid].kind = nl.interner.intern(target_kind);
+                nl.cells[cid].params.remove("INIT");
+                nl.connect(cid, "I0", PortDir::Input, i0)?;
+                nl.connect(cid, "I1", PortDir::Input, i1)?;
+                nl.connect(cid, "S0", PortDir::Input, ns)?;
+                nl.connect(cid, "O", PortDir::Output, nf)?;
             }
         }
-        for (cid, m, d0, d1) in upgrades {
-            if m.inv_d0 {
-                invert_mux_subtree(nl, d0);
+        Ok(())
+    };
+    promote_levels(
+        nl,
+        &mut claimed,
+        locked_cells,
+        &[
+            ("MUX2_LUT5", None),
+            ("MUX2_LUT6", Some(5u8)),
+            ("MUX2_LUT7", Some(6u8)),
+        ],
+    )?;
+    crate::shannon::infer_shannon_wide_muxes(nl, &mut claimed, ff_d_from_sel)?;
+    // Re-run MUX2_LUT6/7 promotion so newly created Shannon MUX2_LUT5/6 cells can merge upward.
+    // Rebuild `post_locked` and `post_claimed` after `remove_cells` compaction.
+    let post_locked: FxHashSet<CellId> = if locked_names.is_empty() {
+        FxHashSet::default()
+    } else {
+        nl.cells
+            .iter()
+            .filter(|c| locked_names.contains(&c.hier_name))
+            .map(|c| c.id)
+            .collect()
+    };
+    let mut post_claimed: FxHashSet<CellId> = post_locked.clone();
+    for cell in &nl.cells {
+        if matches!(
+            nl.interner.resolve(cell.kind),
+            "MUX2_LUT5" | "MUX2_LUT6" | "MUX2_LUT7" | "MUX2_LUT8"
+        ) {
+            for p in ["I0", "I1"] {
+                if let Some(n) = nl.port_net(cell.id, p)
+                    && let Some(drv) = nl.nets[n].driver.as_ref()
+                {
+                    post_claimed.insert(drv.cell);
+                }
             }
-            if m.inv_d1 {
-                invert_mux_subtree(nl, d1);
-            }
-            let i0 = nl.port_net(cid, m.d0_port).unwrap();
-            let i1 = nl.port_net(cid, m.d1_port).unwrap();
-            let ns = nl.port_net(cid, m.sel_port).unwrap();
-            let nf = nl.port_net(cid, "F").unwrap();
-            for p in ["I0", "I1", "I2", "I3", "F"] {
-                nl.disconnect_port(cid, p);
-            }
-            nl.cells[cid].kind = nl.interner.intern(target_kind);
-            nl.cells[cid].params.remove("INIT");
-            nl.connect(cid, "I0", PortDir::Input, i0)?;
-            nl.connect(cid, "I1", PortDir::Input, i1)?;
-            nl.connect(cid, "S0", PortDir::Input, ns)?;
-            nl.connect(cid, "O", PortDir::Output, nf)?;
         }
     }
-    crate::shannon::infer_shannon_wide_muxes(nl, &mut claimed, ff_d_from_sel)?;
+    promote_levels(
+        nl,
+        &mut post_claimed,
+        &post_locked,
+        &[("MUX2_LUT6", Some(5u8)), ("MUX2_LUT7", Some(6u8))],
+    )?;
     Ok(())
 }
 
