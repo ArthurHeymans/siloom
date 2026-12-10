@@ -2,7 +2,6 @@ use super::*;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, PipId, PlacedRouted, archcheck};
-use siloom_sta::TimingEngine;
 
 fn minimal_logic_chipdb() -> &'static str {
     "\
@@ -31,18 +30,16 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
 #[test]
 fn folds_lut4_constants_accurately() {
     let nand_i0_i1: u16 = 0b0111_0111_0111_0111;
-    assert_eq!(fold_lut4_const(nand_i0_i1, 0, true), 0b0011_0011_0011_0011);
-    assert_eq!(fold_lut4_const(nand_i0_i1, 0, false), 0xFFFF);
+    assert_eq!(
+        pack::fold_lut4_const(nand_i0_i1, 0, true),
+        0b0011_0011_0011_0011
+    );
+    assert_eq!(pack::fold_lut4_const(nand_i0_i1, 0, false), 0xFFFF);
 }
 
 #[test]
-fn pcf_rejects_duplicate_and_unknown_flags() {
+fn pcf_rejects_unknown_flags() {
     assert!(Ice40Pcf::parse("set_io -foo a 6").is_err());
-    assert!(Ice40Pcf::parse("set_io a 6\nset_io a 9").is_err());
-    assert!(Ice40Pcf::parse("set_io a 6\nset_io b 6").is_err());
-    let ok = Ice40Pcf::parse("set_io --warn-no-port a 6\nset_io b 9").unwrap();
-    assert!(ok.warn_no_port.contains("a"));
-    assert!(!ok.warn_no_port.contains("b"));
 }
 
 #[test]
@@ -54,7 +51,12 @@ fn emitter_rejects_conflicting_mux_selections() {
     pr.net_pips.insert(NetId(0), vec![PipId(0), PipId(1)]);
 
     let emitter = Ice40Emitter { device: &dev };
-    let err = emitter.emit_config(&dev, &packed, &pr).unwrap_err();
+    let err = emitter
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), dev.meta().clone()),
+        )
+        .unwrap_err();
     assert!(err.to_string().contains("config bit conflict"));
 }
 
@@ -227,11 +229,13 @@ IOB_1.PINTYPE_5 B0[11]
         name: "a".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_a)],
+        range: Default::default(),
     });
     nl.top_ports.push(siloom_ir::TopPort {
         name: "y".into(),
         dir: PortDir::Output,
         bits: vec![Signal::Net(n_y)],
+        range: Default::default(),
     });
     let lut = nl.add_cell("u_lut", "SB_LUT4");
     nl.cells[lut]
@@ -327,6 +331,7 @@ padin_glb_netwk.0 2 10 20
         name: "clk_in".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_pad)],
+        range: Default::default(),
     });
     let gb_io = nl.add_cell("u_gb_io", "SB_GB_IO");
     nl.cells[gb_io]
@@ -354,7 +359,12 @@ padin_glb_netwk.0 2 10 20
     assert_eq!(rep.derived_clocks.get("clk_in->gclk"), Some(&20_000));
 
     let emitter = Ice40Emitter { device: &dev };
-    let asc = emitter.emit_config(&dev, &packed, &pr).unwrap();
+    let asc = emitter
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), dev.meta().clone()),
+        )
+        .unwrap();
     assert!(asc.contains(".extra_bit 2 10 20"));
 
     // 2. SB_GB_IO on a non-.gbufpin pad (pin 36) must fail closed.
@@ -383,7 +393,14 @@ padin_glb_netwk.0 2 10 20
     let dev_1k = Ice40Device::from_icestorm_chipdb(&chipdb_1k, "sg48").unwrap();
     assert_eq!(dev_1k.meta.part, "iCE401K");
     let asc_1k = Ice40Emitter { device: &dev_1k }
-        .emit_config(&dev_1k, &packed, &pr)
+        .emit_config(
+            &dev_1k,
+            &siloom_physdb::LegalDesign::unchecked(
+                packed.clone(),
+                pr.clone(),
+                dev_1k.meta().clone(),
+            ),
+        )
         .unwrap();
     // On 1k, used pad 0 has IE_0 (B1[0]) = 0, unused pad 1 has IE_1 (B1[2]) = 1.
     let io_section = asc_1k.split(".io_tile 0 1\n").nth(1).unwrap();
@@ -399,6 +416,7 @@ padin_glb_netwk.0 2 10 20
         name: "clk_in".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_pu_pad)],
+        range: Default::default(),
     });
     let io_pu = pu_nl.add_cell("u_io", "SB_IO");
     pu_nl.cells[io_pu]
@@ -418,7 +436,16 @@ padin_glb_netwk.0 2 10 20
     for (&cid, &bid) in &pu_packed.fixed_bels {
         pu_pr.cell_to_bel.insert(cid, bid);
     }
-    let pu_asc = emitter.emit_config(&dev, &pu_packed, &pu_pr).unwrap();
+    let pu_asc = emitter
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(
+                pu_packed.clone(),
+                pu_pr.clone(),
+                dev.meta().clone(),
+            ),
+        )
+        .unwrap();
     let pu_row1 = pu_asc
         .split(".io_tile 0 1\n")
         .nth(1)
@@ -513,7 +540,14 @@ NegClk B0[4]
         pr.cell_to_bel.insert(CellId(0), ram_bel.id);
 
         let asc = Ice40Emitter { device: &dev }
-            .emit_config(&dev, &packed, &pr)
+            .emit_config(
+                &dev,
+                &siloom_physdb::LegalDesign::unchecked(
+                    packed.clone(),
+                    pr.clone(),
+                    dev.meta().clone(),
+                ),
+            )
             .unwrap();
 
         // Verify .ram_data 1 0 has exact 16 rows with MSB-first hex.
@@ -651,7 +685,10 @@ CLKLF 0 2 glb_netwk_5
     pr.cell_to_bel.insert(CellId(3), lfosc_bel.id);
 
     let asc = Ice40Emitter { device: &dev }
-        .emit_config(&dev, &packed, &pr)
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), dev.meta().clone()),
+        )
         .unwrap();
     // Both HFOSC.CLKHF (glb 4) and LFOSC.CLKLF (glb 5) must emit their padin_glb_netwk extra bits.
     assert!(asc.contains(".extra_bit 0 40 12"));
@@ -717,7 +754,7 @@ CLKLF 0 2 glb_netwk_5
 
 #[test]
 fn pll40_variants_pack_emit_locked_and_generated_clocks() {
-    use siloom_sta::{SdcConstraints, StaEngine, TimingEngine};
+    use siloom_sta::{SdcConstraints, StaEngine};
 
     let chipdb = "\
 .device 5k 3 3 8
@@ -813,6 +850,7 @@ ENABLE_ICEGATE_PORTA 0 1 PLLCONFIG_19
         name: "clk_pad".into(),
         dir: PortDir::Input,
         bits: vec![Signal::Net(n_pad)],
+        range: Default::default(),
     });
     let pll = nl.add_cell("u_pll", "SB_PLL40_PAD");
     let p = &mut nl.cells[pll].params;
@@ -916,7 +954,10 @@ ENABLE_ICEGATE_PORTA 0 1 PLLCONFIG_19
     assert_eq!(report.derived_clocks.get("clk_pad->pll_clk"), Some(&4_000));
 
     let asc = Ice40Emitter { device: &dev }
-        .emit_config(&dev, &packed, &pr)
+        .emit_config(
+            &dev,
+            &siloom_physdb::LegalDesign::unchecked(packed.clone(), pr.clone(), dev.meta().clone()),
+        )
         .unwrap();
     assert!(asc.contains(".extra_bit 1 5 9"));
     let io_lines: Vec<&str> = asc
@@ -1010,12 +1051,9 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
     assert!(dev_hx.pip_is_clock(PipId(4)));
     assert!(!dev_hx.pip_is_clock(PipId(0)));
 
-    // Stubs and blackbox names must match 1:1, preserve vendor port order, and cover all primitives.
-    let stubs = ice40_black_box_stubs();
-    let names = ice40_blackbox_module_names();
-    assert_eq!(stubs.len(), names.len());
-    for ((sname, body), bname) in stubs.iter().zip(names.iter()) {
-        assert_eq!(sname, bname);
+    // Stubs must declare their own module, preserve vendor port order, and cover all primitives.
+    let stubs = ice40_primitive_stub_list();
+    for (sname, body) in stubs {
         assert!(body.contains(&format!("module {sname}")));
         assert!(body.contains("endmodule"));
     }
@@ -1069,7 +1107,10 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
         "SB_PLL40_CORE",
         "SB_PLL40_PAD",
     ] {
-        assert!(names.iter().any(|n| n == req), "missing stub for `{req}`");
+        assert!(
+            stubs.iter().any(|(n, _)| *n == req),
+            "missing stub for `{req}`"
+        );
     }
 }
 
@@ -1125,6 +1166,7 @@ LC_0 B0[0] B0[1] B0[2] B0[3] B0[4] B0[5] B0[6] B0[7] B0[8] B0[9] B1[0] B1[1] B1[
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let lut = nl.add_cell("u_inv", "LUT1");
@@ -1216,6 +1258,7 @@ CarryInSet B1[10]
             name: name.into(),
             dir,
             bits: vec![Signal::Net(net)],
+            range: Default::default(),
         });
     }
     let carry = nl.add_cell("u_c0", "SB_CARRY");

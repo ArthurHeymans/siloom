@@ -31,16 +31,19 @@ license = "Apache-2.0 OR MIT"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+bytemuck = { version = "1", features = ["derive"] }
+rend = { version = "0.5", features = ["bytemuck-1"] }
 rkyv = "0.8"
 rayon = "1"
 lzma-rs = "0.3"
 rmpv = "1"
 svlang = "0.6.2"
 clap = { version = "4", features = ["derive"] }
-memmap2 = "0.9"
 rustc-hash = "2"
 syn = { version = "2", features = ["full", "visit"] }
 toml = "0.9"
+proptest = "1"
+varisat = "0.2"
 
 siloom-ir = { version = "0.1.0", path = "crates/siloom-ir" }
 siloom-board = { version = "0.1.0", path = "crates/siloom-board" }

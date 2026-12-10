@@ -16,7 +16,7 @@ pub mod standards;
 
 pub use constraints::{
     ParsedConstraints, PinDirection, PinRequest, ReaderDiagnostic, ReaderDiagnosticKind,
-    parse_gowin_cst, parse_ice40_pcf,
+    parse_gowin_cst,
 };
 pub use preflight::{
     DiagnosticCode, PreflightDiagnostic, PreflightOptions, PreflightReport, UncheckedItem,

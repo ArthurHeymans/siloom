@@ -117,6 +117,35 @@ pub enum SyncPriority {
     SrOverridesCe,
 }
 
+/// Set/reset of a flip-flop: `sig` high forces `Q` to `val`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reset {
+    None,
+    /// Takes effect on the active clock edge, ordered against `CE` by `priority`.
+    Sync {
+        sig: Signal,
+        val: bool,
+        priority: SyncPriority,
+    },
+    /// Takes effect immediately, independent of the clock and `CE`.
+    Async {
+        sig: Signal,
+        val: bool,
+    },
+}
+
+impl Reset {
+    /// Reset driven by `sig` (if connected) of a primitive whose set/reset is
+    /// asynchronous iff `is_async`.
+    pub fn new(sig: Option<Signal>, val: bool, is_async: bool, priority: SyncPriority) -> Self {
+        match sig {
+            None => Self::None,
+            Some(sig) if is_async => Self::Async { sig, val },
+            Some(sig) => Self::Sync { sig, val, priority },
+        }
+    }
+}
+
 /// Semantics of a single flip-flop to be lowered to [`CANON_DFF_KIND`].
 #[derive(Debug, Clone)]
 pub struct CanonDffSpec {
@@ -126,10 +155,7 @@ pub struct CanonDffSpec {
     pub clk: Signal,
     pub neg_clk: bool,
     pub ce: Option<Signal>,
-    pub sr: Option<Signal>,
-    pub sr_val: bool,
-    pub async_sr: bool,
-    pub sync_priority: SyncPriority,
+    pub reset: Reset,
     pub init_val: bool,
 }
 
@@ -165,6 +191,7 @@ impl CanonicalBuilder {
             name: name.into(),
             dir,
             bits,
+            range: Default::default(),
         });
     }
 
@@ -315,27 +342,37 @@ impl CanonicalBuilder {
     /// Lower a flip-flop specification into a canonical [`CANON_DFF_KIND`] cell.
     pub fn add_canon_dff(&mut self, spec: CanonDffSpec) -> Result<(), VerifyError> {
         let q_sig = Signal::Net(spec.q_net);
-        let sr_const = const_sig(spec.sr_val);
 
-        let eff_d = if spec.async_sr {
-            // Asynchronous set/reset does not enter the synchronous D cone; only CE does.
-            match spec.ce {
-                Some(ce) => self.add_mux2("ce", ce, q_sig, spec.d)?,
-                None => spec.d,
+        // Asynchronous set/reset does not enter the synchronous D cone; only CE does.
+        let eff_d = match (spec.ce, spec.reset) {
+            (None, Reset::None | Reset::Async { .. }) => spec.d,
+            (Some(ce), Reset::None | Reset::Async { .. }) => {
+                self.add_mux2("ce", ce, q_sig, spec.d)?
             }
-        } else {
-            match (spec.ce, spec.sr, spec.sync_priority) {
-                (None, None, _) => spec.d,
-                (Some(ce), None, _) => self.add_mux2("ce", ce, q_sig, spec.d)?,
-                (None, Some(sr), _) => self.add_mux2("sr", sr, spec.d, sr_const)?,
-                (Some(ce), Some(sr), SyncPriority::CeGatesSr) => {
-                    let sr_mux = self.add_mux2("sr", sr, spec.d, sr_const)?;
-                    self.add_mux2("ce", ce, q_sig, sr_mux)?
-                }
-                (Some(ce), Some(sr), SyncPriority::SrOverridesCe) => {
-                    let ce_mux = self.add_mux2("ce", ce, q_sig, spec.d)?;
-                    self.add_mux2("sr", sr, ce_mux, sr_const)?
-                }
+            (None, Reset::Sync { sig, val, .. }) => {
+                self.add_mux2("sr", sig, spec.d, const_sig(val))?
+            }
+            (
+                Some(ce),
+                Reset::Sync {
+                    sig,
+                    val,
+                    priority: SyncPriority::CeGatesSr,
+                },
+            ) => {
+                let sr_mux = self.add_mux2("sr", sig, spec.d, const_sig(val))?;
+                self.add_mux2("ce", ce, q_sig, sr_mux)?
+            }
+            (
+                Some(ce),
+                Reset::Sync {
+                    sig,
+                    val,
+                    priority: SyncPriority::SrOverridesCe,
+                },
+            ) => {
+                let ce_mux = self.add_mux2("ce", ce, q_sig, spec.d)?;
+                self.add_mux2("sr", sig, ce_mux, const_sig(val))?
             }
         };
 
@@ -345,9 +382,11 @@ impl CanonicalBuilder {
             spec.clk
         };
 
-        let (arst, arval) = match (spec.async_sr, spec.sr) {
-            (true, Some(sr)) => (sr, sr_const),
-            _ => (Signal::Const(ConstBit::Zero), Signal::Const(ConstBit::Zero)),
+        let (arst, arval) = match spec.reset {
+            Reset::Async { sig, val } => (sig, const_sig(val)),
+            Reset::None | Reset::Sync { .. } => {
+                (Signal::Const(ConstBit::Zero), Signal::Const(ConstBit::Zero))
+            }
         };
 
         let cid = self.nl.add_cell(spec.hier_name, CANON_DFF_KIND);
@@ -393,7 +432,7 @@ pub fn lut_depends_on(table: u64, arity: usize, input_idx: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siloom_synth::{ConeEquivOracle, EquivalenceOracle, EquivalenceResult};
+    use siloom_synth::{ConeEquivOracle, EquivalenceResult};
 
     /// A canonical netlist `y = table(x0..x{n-1})`.
     fn single_lut(n: usize, table: u64) -> Result<Netlist, VerifyError> {

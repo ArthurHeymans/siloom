@@ -1,29 +1,29 @@
 use super::*;
 use crate::rng::exp_neg_q8;
+use proptest::strategy::Strategy;
 use siloom_ir::{CellId, Netlist};
 use siloom_physdb::BelId;
 
 #[test]
 fn occupied_move_is_rejected_and_swap_rollback_is_exact() {
     let mut state = PhysState::new(2, 4);
-    state.place_cell(CellId(0), BelId(0), None).unwrap();
-    state.place_cell(CellId(1), BelId(1), None).unwrap();
+    state.place_cell_permanent(CellId(0), BelId(0)).unwrap();
+    state.place_cell_permanent(CellId(1), BelId(1)).unwrap();
 
-    let err = state.place_cell(CellId(0), BelId(1), None).unwrap_err();
+    let err = state.place_cell_permanent(CellId(0), BelId(1)).unwrap_err();
     assert!(matches!(err, PlaceError::BelOccupied { .. }));
 
-    let snap_c = state.cell_to_bel.clone();
-    let snap_b = state.bel_to_cell.clone();
+    let snap_c = state.cell_to_bel().to_vec();
+    let snap_b = state.bel_to_cell().to_vec();
 
     let mut j = UndoJournal::default();
-    state
-        .swap_cells(CellId(0), CellId(1), Some(&mut j))
-        .unwrap();
-    state.place_cell(CellId(0), BelId(3), Some(&mut j)).unwrap();
+    state.swap_cells(CellId(0), CellId(1), &mut j).unwrap();
+    state.place_cell(CellId(0), BelId(3), &mut j).unwrap();
     state.rollback(&mut j);
 
-    assert_eq!(state.cell_to_bel, snap_c);
-    assert_eq!(state.bel_to_cell, snap_b);
+    assert_eq!(state.cell_to_bel(), snap_c.as_slice());
+    assert_eq!(state.bel_to_cell(), snap_b.as_slice());
+    assert!(state.check_bijection());
 }
 
 #[test]
@@ -69,8 +69,8 @@ fn analytical_placer_reduces_hpwl_and_passes_archcheck() {
         analyt.hpwl(&db, &packed.netlist),
         base.hpwl(&db, &packed.netlist)
     );
-    assert_eq!(analyt.cell_to_bel[io_in.0 as usize], Some(iobs[0]));
-    assert_eq!(analyt.cell_to_bel[io_out.0 as usize], Some(iobs[1]));
+    assert_eq!(analyt.cell_to_bel()[io_in.0 as usize], Some(iobs[0]));
+    assert_eq!(analyt.cell_to_bel()[io_out.0 as usize], Some(iobs[1]));
     arch.check_placement_legality(&db, &packed, &analyt.to_placed_routed().cell_to_bel)
         .unwrap();
 }
@@ -136,8 +136,8 @@ fn cluster_placement_selects_locked_member_when_multiple_compatible_bels_share_l
     let state = AnalyticalPlacer::default()
         .place(&db, &arch, &packed, 1)
         .unwrap();
-    assert_eq!(state.cell_to_bel[root.0 as usize], Some(BelId(0)));
-    assert_eq!(state.cell_to_bel[member.0 as usize], Some(BelId(2)));
+    assert_eq!(state.bel_of(root), Some(BelId(0)));
+    assert_eq!(state.bel_of(member), Some(BelId(2)));
 }
 
 /// Two crossing chains of `LUT4 + DFF` clusters between four fixed IOBs on
@@ -208,7 +208,11 @@ fn unit_annealing_and_relocation_are_deterministic_legal_and_reduce_hpwl() {
     let b = AnalyticalPlacer::default()
         .place(&db, &arch, &packed, 1)
         .unwrap();
-    assert_eq!(a.cell_to_bel, b.cell_to_bel, "same seed must be bit-exact");
+    assert_eq!(
+        a.cell_to_bel(),
+        b.cell_to_bel(),
+        "same seed must be bit-exact"
+    );
 
     let (h0, h1) = (
         unrefined.hpwl(&db, &packed.netlist),
@@ -218,13 +222,13 @@ fn unit_annealing_and_relocation_are_deterministic_legal_and_reduce_hpwl() {
 
     // Fixed BELs stay put and every cluster keeps its exact relative geometry.
     for (&c, &bel) in &packed.fixed_bels {
-        assert_eq!(a.cell_to_bel[c.0 as usize], Some(bel));
+        assert_eq!(a.cell_to_bel()[c.0 as usize], Some(bel));
     }
     for cl in &packed.clusters {
-        let root = db.bels[a.cell_to_bel[cl.root.0 as usize].unwrap().0 as usize].clone();
+        let root = db.bels[a.cell_to_bel()[cl.root.0 as usize].unwrap().0 as usize].clone();
         assert_eq!(root.z, 0);
         for &(m, dx, dy, dz) in &cl.members {
-            let mb = &db.bels[a.cell_to_bel[m.0 as usize].unwrap().0 as usize];
+            let mb = &db.bels[a.cell_to_bel()[m.0 as usize].unwrap().0 as usize];
             assert_eq!(
                 i32::from(mb.coord.x),
                 i32::from(root.coord.x) + i32::from(dx)
@@ -237,7 +241,7 @@ fn unit_annealing_and_relocation_are_deterministic_legal_and_reduce_hpwl() {
         }
     }
     // No two cells share a BEL.
-    let mut bels: Vec<_> = a.cell_to_bel.iter().flatten().collect();
+    let mut bels: Vec<_> = a.cell_to_bel().iter().flatten().collect();
     let n = bels.len();
     bels.sort();
     bels.dedup();
@@ -319,9 +323,9 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         packed.clusters = clusters;
         let mut state = PhysState::new(packed.netlist.cells.len(), db.bels.len());
         for (c, b) in assignments {
-            state.place_cell(c, b, None).unwrap();
+            state.place_cell_permanent(c, b).unwrap();
         }
-        assert!(state.bel_to_cell.iter().all(Option::is_some));
+        assert!(state.bel_to_cell().iter().all(Option::is_some));
         assert_eq!(state.hpwl(&db, &packed.netlist), 4);
         let ctx = PlacementCtx::new(&db, &MockArch, &packed);
         let nets = SteeringNets::new(&MockArch, &packed.netlist, &BTreeMap::new());
@@ -334,17 +338,11 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
         .unwrap();
         assert_eq!(state.hpwl(&db, &packed.netlist), 2);
-        assert_eq!(state.cell_to_bel[a.0 as usize], Some(bel(1, 0)));
-        assert_eq!(state.cell_to_bel[b.0 as usize], Some(bel(2, 0)));
+        assert_eq!(state.bel_of(a), Some(bel(1, 0)));
+        assert_eq!(state.bel_of(b), Some(bel(2, 0)));
         for cl in &packed.clusters {
-            let x = db
-                .bel_coord(state.cell_to_bel[cl.root.0 as usize].unwrap())
-                .unwrap()
-                .x;
-            assert_eq!(
-                state.cell_to_bel[(cl.members[0].0).0 as usize],
-                Some(bel(x, 2))
-            );
+            let x = db.bel_coord(state.bel_of(cl.root).unwrap()).unwrap().x;
+            assert_eq!(state.bel_of(cl.members[0].0), Some(bel(x, 2)));
         }
     }
 }
@@ -449,7 +447,7 @@ fn global_and_refinement_favor_a_critical_net_deterministically() {
         );
     }
     let coords = |s: &PhysState| {
-        db.bel_coord(s.cell_to_bel[mov.0 as usize].unwrap())
+        db.bel_coord(s.cell_to_bel()[mov.0 as usize].unwrap())
             .unwrap()
             .x
     };
@@ -481,7 +479,7 @@ fn global_and_refinement_favor_a_critical_net_deterministically() {
             "critical HPWL {} should be less than ordinary HPWL {x}",
             8 - x
         );
-        assert_eq!(s.cell_to_bel, repeat.cell_to_bel);
+        assert_eq!(s.cell_to_bel(), repeat.cell_to_bel());
     }
 }
 
@@ -649,5 +647,60 @@ fn deterministic_fuzz_random_netlists_place_legal_and_deterministic() {
         );
         arch.check_placement_legality(&db, &packed, &pr_a.cell_to_bel)
             .expect("placement must be legal");
+    }
+}
+
+#[derive(Debug, Clone)]
+enum StateOp {
+    Place(u32, u32),
+    Swap(u32, u32),
+    Commit,
+    Rollback,
+}
+
+proptest::proptest! {
+    #[test]
+    fn phys_state_preserves_bijection_and_exact_rollback(
+        ops in proptest::collection::vec(
+            proptest::prop_oneof![
+                (0u32..8, 0u32..14).prop_map(|(c, b)| StateOp::Place(c, b)),
+                (0u32..8, 0u32..8).prop_map(|(a, b)| StateOp::Swap(a, b)),
+                proptest::strategy::Just(StateOp::Commit),
+                proptest::strategy::Just(StateOp::Rollback),
+            ],
+            1..64,
+        )
+    ) {
+        let mut state = PhysState::new(8, 12);
+        let mut journal = UndoJournal::default();
+        let mut committed_c = state.cell_to_bel().to_vec();
+        let mut committed_b = state.bel_to_cell().to_vec();
+
+        for op in ops {
+            match op {
+                StateOp::Place(c, b) => {
+                    let _ = state.place_cell(CellId(c), BelId(b), &mut journal);
+                }
+                StateOp::Swap(a, b) => {
+                    let _ = state.swap_cells(CellId(a), CellId(b), &mut journal);
+                }
+                StateOp::Commit => {
+                    journal.commit();
+                    committed_c = state.cell_to_bel().to_vec();
+                    committed_b = state.bel_to_cell().to_vec();
+                }
+                StateOp::Rollback => {
+                    state.rollback(&mut journal);
+                    proptest::prop_assert_eq!(state.cell_to_bel(), committed_c.as_slice());
+                    proptest::prop_assert_eq!(state.bel_to_cell(), committed_b.as_slice());
+                    proptest::prop_assert!(journal.is_empty());
+                }
+            }
+            proptest::prop_assert!(state.check_bijection());
+        }
+        state.rollback(&mut journal);
+        proptest::prop_assert_eq!(state.cell_to_bel(), committed_c.as_slice());
+        proptest::prop_assert_eq!(state.bel_to_cell(), committed_b.as_slice());
+        proptest::prop_assert!(state.check_bijection());
     }
 }

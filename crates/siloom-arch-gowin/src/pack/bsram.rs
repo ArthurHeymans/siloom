@@ -1,6 +1,7 @@
 //! Gowin BSRAM (`SP`/`SDP`/`DP`) and distributed RAM (`RAM16SDP4`) packing.
 
 use super::{ConstNets, copy_cell_port, rewire_port, strip_port_brackets};
+use crate::device::{GowinDb, GowinFamily};
 use siloom_ir::{CellId, Netlist, PortDir};
 use siloom_pack::PackError;
 
@@ -77,24 +78,57 @@ fn reject_nonzero_blksel_pins(
     Ok(())
 }
 
+/// Chip-specific BSRAM workarounds siloom does not implement yet.
+#[derive(Debug, Clone, Copy)]
+struct BsramQuirks {
+    /// `NEED_SP_FIX`: no BSRAM support at all.
+    needs_sp_fix: bool,
+    /// `NEED_BSRAM_OUTREG_FIX`: `READ_MODE=1` below 16 bits.
+    needs_outreg_fix: bool,
+    /// 32/36-bit single-port needs two-BSRAM splitting.
+    lacks_single_sp32: bool,
+}
+
+impl BsramQuirks {
+    /// One row per Apycula chip code; unlisted chips have no quirks.
+    fn for_chip(family_code: &str) -> Self {
+        let (needs_sp_fix, needs_outreg_fix, lacks_single_sp32) = match family_code {
+            "GW1N-1" | "GW1N-4" | "GW1N-9" | "GW2A-18" => (true, false, false),
+            "GW1N-9C" => (false, true, true),
+            "GW2A-18C" => (false, true, false),
+            "GW1NS-4" | "GW1NS-4C" => (false, false, true),
+            _ => (false, false, false),
+        };
+        Self {
+            needs_sp_fix,
+            needs_outreg_fix,
+            lacks_single_sp32,
+        }
+    }
+}
+
 /// Pack a Gowin `SP` / `SPX9` / `SDP` / `SDPB` / `SDPX9B` / `DP` / `DPB` / `DPX9B` cell onto the `BSRAM` BEL pinout.
 pub(super) fn pack_bsram_cell(
     nl: &mut Netlist,
     consts: &mut ConstNets,
     cell: CellId,
-    family_code: &str,
+    device: &dyn GowinDb,
 ) -> Result<(), PackError> {
+    let family_code = device.family_code();
+    let BsramQuirks {
+        needs_sp_fix,
+        needs_outreg_fix,
+        lacks_single_sp32,
+    } = BsramQuirks::for_chip(family_code);
+    let is_gw5a = device.family() == GowinFamily::Gw5a;
     let kind = nl.cell_kind(cell).to_owned();
     let cell_name = nl.cells[cell].hier_name.clone();
     // Fail closed on families requiring chip-specific BSRAM logic workarounds not yet implemented.
-    if matches!(family_code, "GW1N-1" | "GW1N-4" | "GW1N-9" | "GW2A-18") {
+    if needs_sp_fix {
         return Err(PackError::Failed(format!(
             "BSRAM `{cell_name}` ({kind}) is not yet supported on {family_code} (NEED_SP_FIX)"
         )));
     }
-    let needs_outreg_fix = matches!(family_code, "GW1N-9C" | "GW2A-18C");
-    let lacks_single_sp32 = matches!(family_code, "GW1N-9C" | "GW1NS-4" | "GW1NS-4C");
-    let is_gw5a = family_code.starts_with("GW5A");
 
     match kind.as_str() {
         "SP" | "SPX9" => {

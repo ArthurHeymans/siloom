@@ -13,9 +13,7 @@ use siloom_frontend::{
     FrontendOptions, TargetCapabilities, elaborate_sv_args, elaborate_sv_source,
 };
 use siloom_ir::Netlist;
-use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceOracle, EquivalenceResult, LogicPass, TechLibrary,
-};
+use siloom_synth::{AigLutMapper, ConeEquivOracle, EquivalenceResult, TechLibrary};
 use siloom_testkit::devices::repo_root;
 use siloom_testkit::netlist::{count_cells, count_kind};
 

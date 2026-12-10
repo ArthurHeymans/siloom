@@ -1,8 +1,7 @@
-//! Dense And-Inverter Graph (AIG), synthesis pass traits, and formal
-//! equivalence oracle contract.
+//! Dense And-Inverter Graph (AIG), synthesis passes, and the formal
+//! equivalence oracle result.
 
 use rustc_hash::FxHashMap;
-use siloom_ir::Netlist;
 use thiserror::Error;
 
 mod cone;
@@ -13,6 +12,7 @@ mod fraig;
 pub mod generic;
 mod lut_pack;
 mod mapper;
+mod netlist_query;
 mod npn4_lib;
 mod refactor;
 mod resub;
@@ -23,13 +23,13 @@ pub mod tech;
 
 pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};
 pub use dff_factor::{factor_dff_controls, verify_dff_factoring};
-pub use dff_opt::{optimize_dffs, optimize_dffs_with_protected, simplify_dff_d_dont_cares};
+pub use dff_opt::{optimize_dffs_with_protected, simplify_dff_d_dont_cares};
 pub use equiv::ConeEquivOracle;
 pub use lut_pack::pack_luts;
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;
 pub use scorr::scorr_dffs_with_protected;
-pub use tech::{CombCellSpec, FlopSchema, LutSpec, TechLibrary};
+pub use tech::{CombCellSpec, FlopSchema, HardMuxes, LutSpec, TechLibrary, WideMux};
 
 #[cfg(test)]
 mod tests;
@@ -277,6 +277,36 @@ impl Aig {
         Some(values[&output.node_index()] ^ if output.is_inverted() { mask } else { 0 })
     }
 
+    /// Nodes reachable from `pos`, and per-node fanout counted over reachable
+    /// ANDs plus POs only, so dead intermediates (e.g. left by `balance()`)
+    /// never inflate it.
+    pub(crate) fn reachable_fanout(&self) -> (Vec<bool>, Vec<u32>) {
+        let n = self.nodes.len();
+        let mut reachable = vec![false; n];
+        let mut stack: Vec<usize> = self.pos.iter().map(|po| po.node_index()).collect();
+        while let Some(u) = stack.pop() {
+            if !std::mem::replace(&mut reachable[u], true)
+                && let AigNode::And(a, b) = self.nodes[u]
+            {
+                stack.push(a.node_index());
+                stack.push(b.node_index());
+            }
+        }
+        let mut fanout = vec![0u32; n];
+        for (idx, node) in self.nodes.iter().enumerate().skip(1) {
+            if reachable[idx]
+                && let AigNode::And(a, b) = *node
+            {
+                fanout[a.node_index()] += 1;
+                fanout[b.node_index()] += 1;
+            }
+        }
+        for &po in &self.pos {
+            fanout[po.node_index()] += 1;
+        }
+        (reachable, fanout)
+    }
+
     /// Compact to nodes reachable from `pos` in topological order. Old literals
     /// must be translated through the returned (positive node) map, then have
     /// their phase reapplied.
@@ -444,11 +474,6 @@ pub enum SynthError {
     Failed(String),
 }
 
-pub trait LogicPass: Send + Sync {
-    fn name(&self) -> &str;
-    fn run(&self, netlist: &mut Netlist) -> Result<(), SynthError>;
-}
-
 /// Explicit formal verification outcome—timeouts and unsupported constructs
 /// must return `NotVerified`, never silently pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,8 +481,4 @@ pub enum EquivalenceResult {
     Verified,
     Counterexample(String),
     NotVerified(String),
-}
-
-pub trait EquivalenceOracle: Send + Sync {
-    fn check_combinational(&self, reference: &Netlist, candidate: &Netlist) -> EquivalenceResult;
 }

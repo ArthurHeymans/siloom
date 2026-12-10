@@ -10,7 +10,7 @@ use siloom_arch_gowin::GowinCst;
 use siloom_arch_ice40::Ice40Pcf;
 use siloom_archive::{ChipArchive, LoadedArchive};
 use siloom_ir::Netlist;
-use siloom_physdb::ChipDb;
+use siloom_physdb::{ChipDb, MockArch};
 use siloom_sta::SdcConstraints;
 use siloom_verify::AscFile;
 
@@ -31,7 +31,7 @@ impl Rng {
 #[test]
 fn fuzz_archive_from_bytes_never_panics_on_corrupted_or_truncated_inputs() {
     let db = ChipDb::mock_grid(2, 2);
-    let valid = ChipArchive::from_device_view(&db, 0x1234_5678)
+    let valid = ChipArchive::from_device_view(&db, &MockArch, 0x1234_5678)
         .to_bytes()
         .expect("serialize mock archive");
     assert!(LoadedArchive::from_bytes(&valid).is_ok());
