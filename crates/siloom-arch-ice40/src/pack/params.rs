@@ -228,14 +228,13 @@ pub(super) fn encode_pllout_select(raw: &str, name: &str) -> Result<u32, PackErr
 #[cfg(test)]
 mod tests {
     use super::classify_sb_dff;
-    use siloom_verify::ice40::{decode::LUT_PERM as VERIFY_LUT_PERM, prims};
+    use siloom_verify::ice40::prims;
 
-    /// `siloom-verify` keeps its own LC LUT permutation and `SB_DFF*` table so
-    /// it stays independent of this crate; both copies must agree.
+    /// `siloom-verify` keeps its own `SB_DFF*` table so it stays independent of
+    /// this crate; both copies must agree. (A `LUT_PERM` drift already fails
+    /// the real-chipdb counter12 verify in `real_device_e2e`.)
     #[test]
-    fn verifier_copies_of_lut_perm_and_sb_dff_table_agree() {
-        assert_eq!(crate::emit::LUT_PERM, VERIFY_LUT_PERM);
-
+    fn verifier_copy_of_sb_dff_table_agrees() {
         // Every `SB_DFF[N]` name with a suffix of up to three of `E`, `R`, `S`.
         let mut suffixes = vec![String::new()];
         for len in 1..=3 {
