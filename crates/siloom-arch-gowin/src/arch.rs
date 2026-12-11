@@ -436,11 +436,11 @@ impl Arch for GowinArch {
         }
     }
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
-        if is_gowin_dff(cell_kind) {
+        if let Some(ff) = siloom_synth::generic::GenericDff::parse(cell_kind) {
             match port {
                 "D" | "RESET" | "SET" => DelayPs(self.timing.dff_setup_ps),
-                // Apycula `ce_clksetpos` is ~43 ps on GW1N-9C C6/I5 (vs 400 ps for D).
-                "CE" => DelayPs(43),
+                "CE" if ff.negedge => DelayPs(self.timing.ce_setup_neg_ps),
+                "CE" => DelayPs(self.timing.ce_setup_pos_ps),
                 _ => DelayPs(0),
             }
         } else if (cell_kind == "RAM16SDP4"

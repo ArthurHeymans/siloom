@@ -4373,6 +4373,9 @@ fn gw5a_real_ff_d_from_sel_keeps_standalone_dffs_on_odd_slices() {
     );
 
     let arch = GowinArch::from_device(&db);
+    // C1/I0 must not inherit the 43 ps GW1N-9C fallback on either edge.
+    assert_eq!(arch.setup_time("DFFRE", "CE").0, 35);
+    assert_eq!(arch.setup_time("DFFNE", "CE").0, 35);
     let pr = AnalyticalPlacer::default()
         .place(&db, &arch, &packed, 1)
         .expect("place")
