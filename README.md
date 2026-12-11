@@ -37,6 +37,10 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 | `siloom-testkit` | Dev | Helpers shared by tests, benches and `xtask` (device-database discovery, netlist builders, bench timing) |
 | `xtask` | Tooling | Workspace hygiene (`check-workspace`), QoR/determinism benchmarks (`bench`), hardware self-test host (`hw-selftest`), full CI gate (`ci`) |
 
+## Reusing routing lookahead
+
+Set `SILOOM_LOOKAHEAD_CACHE` to a writable directory to reuse tile delay fields across runs on the same routing graph. This is separate from `--archive` and works with CPU or CUDA. Missing or damaged entries are recomputed. The first run pays for hashing and writing the fields. There is no eviction policy. Remove old graph directories to reclaim space. See [large-design benchmarks](benchmarks/README.md#large-gowin-designs).
+
 ## Optional CUDA routing lookahead
 
 Build with `cargo build --release -p siloom-cli --features gpu` and pass `--gpu` to `gowin` or `ice40`. Only the tile delay tables use CUDA. Missing driver or NVRTC libraries, or a failed GPU computation, cause a CPU fallback. To check parity on an NVIDIA machine without accepting fallback, run `SILOOM_REQUIRE_GPU=1 cargo test -p siloom-route --features gpu gpu_tile_lookahead`.

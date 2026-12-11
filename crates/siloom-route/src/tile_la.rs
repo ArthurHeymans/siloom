@@ -15,6 +15,10 @@ use crate::graph::{UphillGraph, WIRE_FLAG_HAS_DOWNHILL, WireState};
 use crate::heap::{HeapEntry, MinHeap4};
 use siloom_physdb::{FastRouterGraph, TileCoord, WireId};
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::{fs, io};
 
 const NO_CLASS: u16 = u16::MAX;
 const NO_SLOT: u32 = u32::MAX;
@@ -52,6 +56,90 @@ pub(crate) struct TileLookahead {
     /// Flat per-slot tables: `slot * (num_tiles * A) + (y * width + x) * A + a` delay in ps.
     tables: Vec<u16>,
     total_bytes: usize,
+}
+
+/// Each entry is one representative's little-endian delay field followed by a
+/// checksum bound to its key. Cache files are disposable, never required inputs.
+struct FieldCache {
+    dir: PathBuf,
+    graph: u64,
+}
+
+impl FieldCache {
+    fn open(
+        la: &TileLookahead,
+        uphill: &UphillGraph,
+        wires: &[WireState],
+        span: i64,
+    ) -> Option<Self> {
+        let root = std::env::var_os("SILOOM_LOOKAHEAD_CACHE").filter(|p| !p.is_empty())?;
+        // Fingerprint the actual graph rather than a part name or archive path.
+        // Congestion and design-specific state never enter compute_field_into.
+        let mut h = DefaultHasher::new();
+        (la.width, la.height, la.num_dense, span).hash(&mut h);
+        la.cls.hash(&mut h);
+        for (i, w) in wires.iter().enumerate() {
+            (w.coord.x, w.coord.y).hash(&mut h);
+            let edges = uphill.uphill(WireId(i as u32));
+            edges.len().hash(&mut h);
+            for e in edges {
+                (e.dst.0, e.delay_max, e.is_clock()).hash(&mut h);
+            }
+        }
+        let graph = h.finish();
+        let dir = PathBuf::from(root).join(format!("v1-{graph:016x}"));
+        fs::create_dir_all(&dir).ok()?;
+        Some(Self { dir, graph })
+    }
+
+    fn checksum(&self, rep: WireId, data: &[u8]) -> [u8; 8] {
+        let mut h = DefaultHasher::new();
+        (self.graph, rep.0).hash(&mut h);
+        h.write(data);
+        h.finish().to_le_bytes()
+    }
+
+    fn load(&self, rep: WireId, bytes: usize, tables: &mut Vec<u16>) -> io::Result<()> {
+        let mut f = fs::File::open(self.dir.join(rep.0.to_string()))?;
+        if f.metadata()?.len() != bytes as u64 + 8 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut data = vec![0; bytes];
+        f.read_exact(&mut data)?;
+        let mut checksum = [0; 8];
+        f.read_exact(&mut checksum)?;
+        if self.checksum(rep, &data) != checksum {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        tables.extend(
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes),
+        );
+        Ok(())
+    }
+
+    fn store(&self, rep: WireId, field: &[u16]) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let tmp = self.dir.join(format!(
+            ".{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = fs::File::create_new(&tmp)?;
+        let data: Vec<_> = field.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let result = file
+            .write_all(&data)
+            .and_then(|_| file.write_all(&self.checksum(rep, &data)))
+            .and_then(|_| fs::rename(&tmp, self.dir.join(rep.0.to_string())));
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
 }
 
 /// Backward Dijkstra from `rep` over non-clock edges within `max_fabric_span`,
@@ -362,6 +450,24 @@ impl TileLookahead {
         }
 
         let dims = (self.width as usize, self.num_tiles, self.num_dense);
+        let cache = FieldCache::open(self, uphill, wires, max_fabric_span);
+        let table_len = field_bytes / 2;
+        // Slot IDs are private. Append hits first, keeping the class mapping in
+        // lockstep, so the remaining misses still form one contiguous batch.
+        if let Some(cache) = &cache {
+            self.tables.reserve_exact(new_classes.len() * table_len);
+            new_classes.retain(|&(c, rep)| {
+                if cache.load(rep, field_bytes, &mut self.tables).is_err() {
+                    return true;
+                }
+                self.record_slot(c, wires[rep.0 as usize].coord);
+                false
+            });
+            if new_classes.is_empty() {
+                return;
+            }
+        }
+        let base = self.tables.len();
         let cls = &self.cls;
 
         #[cfg(feature = "gpu")]
@@ -391,8 +497,6 @@ impl TileLookahead {
                 self.tables.extend_from_slice(&flat);
             }
         } else {
-            let table_len = self.num_tiles * self.num_dense;
-            let base = self.tables.len();
             self.tables
                 .resize(base + new_classes.len() * table_len, UNREACHED);
             let dst = &mut self.tables[base..];
@@ -421,12 +525,18 @@ impl TileLookahead {
             }
         }
 
-        for (c, rep) in new_classes {
-            let slot = self.reps.len() as u32;
-            self.slot_of_class[c as usize] = slot;
-            let rc = wires[rep.0 as usize].coord;
-            self.reps.push((i32::from(rc.x), i32::from(rc.y)));
+        for (i, (c, rep)) in new_classes.into_iter().enumerate() {
+            if let Some(cache) = &cache {
+                let start = base + i * table_len;
+                let _ = cache.store(rep, &self.tables[start..start + table_len]);
+            }
+            self.record_slot(c, wires[rep.0 as usize].coord);
         }
+    }
+
+    fn record_slot(&mut self, class: u32, rc: TileCoord) {
+        self.slot_of_class[class as usize] = self.reps.len() as u32;
+        self.reps.push((i32::from(rc.x), i32::from(rc.y)));
     }
 
     /// Resolve a search target; `None` when its class has no field.

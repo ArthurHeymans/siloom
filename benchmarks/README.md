@@ -28,6 +28,35 @@ commands fail when a measured row differs from it (rows marked
 `SILOOM_REQUIRE_REAL_DB=1`, `bench --real` also fails when a design in the
 baseline was not measured. See [`xtask/src/qor.rs`](../xtask/src/qor.rs).
 
+## Large Gowin designs
+
+`compare_gowin.py` takes two release binaries and one pre-synthesized Yosys
+JSON. It warms a temporary device archive, times one cold lookahead fill, then
+alternates baseline and warm runs. Every Siloom run must emit byte-identical
+PNR JSON. The script also damages one real field and checks that the next run
+repairs it. Run outside CI with Python 3.9+ and several GiB of scratch space.
+
+For NORbert, use the baseline `build-oss` Yosys output from the sibling tree
+(`synth_gowin -family gw5a -nolutram -nowidelut -top top`):
+
+```sh
+python3 benchmarks/compare_gowin.py --before /tmp/siloom-before --after target/release/siloom \
+  --db ../apicula/apycula/GW5A-25A.msgpack.xz --part GW5A-LV25MG121NC1/I0 --gpio \
+  --json ../NORbert/impl/oss/top.json --cst ../NORbert/tangprimer25k.cst \
+  --sdc ../NORbert/tangprimer25k.oss.sdc
+```
+
+For VTR `stereovision1` use its Gowin synthesis JSON and matching wrapper CST,
+`GW5AST-138C.msgpack.xz` and `GW5AST-LV138PG484AC1/I0`. Omit `--gpio` and
+supply `--sdc` only if available. Unconstrained Fmax is an estimate, not timing
+closure. `--nextpnr nextpnr-himbaechel` adds a reference run with the same
+netlist and constraints. Pass `--chipdb PATH` for an uninstalled nextpnr build.
+`--gpu` requests CUDA on both Siloom binaries. Run the strict GPU test first.
+
+JSON lines report wall, place, route and PnR in ms, slack in ps and Fmax in
+MHz. Wall time includes loading and emission but excludes synthesis. Compare
+medians on an idle host. Different tools do not necessarily time the same paths.
+
 ## Device databases
 
 Real-device tests and `xtask bench --real` look for device databases as
