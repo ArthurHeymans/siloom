@@ -225,6 +225,20 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                         .ok_or_else(|| EmitError::Failed(format!("unknown PIP {pip_id:?}")))?;
                     let dst_name = self.device.wire_name(dst);
                     let pip_name = self.device.pip_name(pip_id);
+                    // `DI{i} -> XD{i}` is an internal pin-bridge PIP for GW1N/GW2A
+                    // `OF{i} -> DI{i}` direct mux-to-DFF routing; `gowin_pack` only skips
+                    // `XD*/F*` and fails with `KeyError: 'XD*'` if `XD*/DI*` is emitted.
+                    let is_di_to_xd = pip_name
+                        .rsplit_once('/')
+                        .and_then(|(prefix, src)| {
+                            prefix
+                                .rsplit_once('/')
+                                .map(|(_, d)| d.starts_with("XD") && src.starts_with("DI"))
+                        })
+                        .unwrap_or(false);
+                    if is_di_to_xd {
+                        continue;
+                    }
                     parts.push(format!("{dst_name};{pip_name};1"));
                 }
                 attrs.insert("ROUTING".into(), json!(parts.join(";")));
