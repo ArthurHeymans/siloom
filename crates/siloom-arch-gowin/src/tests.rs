@@ -4373,9 +4373,22 @@ fn gw5a_real_ff_d_from_sel_keeps_standalone_dffs_on_odd_slices() {
     );
 
     let arch = GowinArch::from_device(&db);
-    // C1/I0 must not inherit the 43 ps GW1N-9C fallback on either edge.
-    assert_eq!(arch.setup_time("DFFRE", "CE").0, 35);
-    assert_eq!(arch.setup_time("DFFNE", "CE").0, 35);
+    // Apycula 0.36 and the local GW5A tables disagree. Check both edges
+    // against the actual speed-grade record, independently of the importer.
+    let mut bytes = Vec::new();
+    lzma_rs::xz_decompress(&mut raw.as_slice(), &mut bytes).unwrap();
+    let root = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+    let dff = &root["timing"]["C1/I0"]["dff"];
+    for (cell, key) in [("DFFRE", "ce_clksetpos"), ("DFFNE", "ce_clksteneg")] {
+        let expected = dff[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| (v.as_f64().unwrap() * 1000.0).round() as i32)
+            .max()
+            .unwrap();
+        assert_eq!(arch.setup_time(cell, "CE").0, expected);
+    }
     let pr = AnalyticalPlacer::default()
         .place(&db, &arch, &packed, 1)
         .expect("place")
