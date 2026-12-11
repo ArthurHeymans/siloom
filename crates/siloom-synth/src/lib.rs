@@ -33,15 +33,24 @@ pub(crate) fn splitmix64(mut x: u64) -> u64 {
 }
 
 pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};
-pub use dff_factor::{factor_dff_controls, verify_dff_factoring};
-pub use dff_opt::{optimize_dffs_with_protected, simplify_dff_d_dont_cares};
+pub use dff_factor::{
+    factor_dff_controls, factor_dff_controls_with_protected, verify_dff_factoring,
+};
+pub use dff_opt::{
+    optimize_dffs_with_protected, simplify_dff_d_dont_cares,
+    simplify_dff_d_dont_cares_with_protected,
+};
 pub use equiv::ConeEquivOracle;
 pub use lut_pack::{pack_luts, pack_luts_with_protected};
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;
 pub use mfs2::{Mfs2Outcome, optimize_mfs2, optimize_mfs2_with_protected};
+pub use netlist_query::ProtectedCells;
 pub use scorr::scorr_dffs_with_protected;
-pub use tech::{CombCellSpec, FlopSchema, HardMuxes, LutSpec, TechLibrary, WideMux};
+pub use tech::{
+    CombCellSpec, DffControlFactoring, DffPowerUp, FfDRouting, FlopSchema, HardMuxes, LutSpec,
+    TechLibrary, WideMux,
+};
 
 #[cfg(test)]
 mod tests;

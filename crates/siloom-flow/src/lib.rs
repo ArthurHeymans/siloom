@@ -15,9 +15,10 @@ use siloom_physdb::{LegalDesign, PackedDesign, PlacedRouted};
 use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceResult, TechLibrary, factor_dff_controls,
-    optimize_dffs_with_protected, optimize_mfs2_with_protected, pack_luts_with_protected,
-    scorr_dffs_with_protected, simplify_dff_d_dont_cares, verify_dff_factoring,
+    AigLutMapper, ConeEquivOracle, EquivalenceResult, ProtectedCells, TechLibrary,
+    factor_dff_controls_with_protected, optimize_dffs_with_protected, optimize_mfs2_with_protected,
+    pack_luts_with_protected, scorr_dffs_with_protected, simplify_dff_d_dont_cares_with_protected,
+    verify_dff_factoring,
 };
 
 /// Failure of a flow stage.
@@ -285,15 +286,18 @@ impl OptFlags {
                 verdict,
             })
         };
-        let protected_set: std::collections::BTreeSet<&str> =
-            protected_instances.iter().map(String::as_str).collect();
+        let protected = ProtectedCells::new(protected_instances);
         let original = verify.then(|| netlist.clone());
         let run_map = |nl: &mut Netlist, map_lib: &TechLibrary| -> FlowResult<()> {
             let arrivals = estimate_boundary_arrivals_ps(nl, map_lib);
-            let mask: Option<Vec<bool>> = (!protected_set.is_empty()).then(|| {
+            let has_protected = nl
+                .cells
+                .iter()
+                .any(|c| protected.is_protected_cell(nl, c.id));
+            let mask: Option<Vec<bool>> = has_protected.then(|| {
                 nl.cells
                     .iter()
-                    .map(|c| !protected_set.contains(c.hier_name.as_str()))
+                    .map(|c| !protected.is_protected_cell(nl, c.id))
                     .collect()
             });
             let mapper = AigLutMapper::with_library(map_lib.clone());
@@ -307,13 +311,13 @@ impl OptFlags {
             {
                 *nl = mapped;
             }
-            let _ = pack_luts_with_protected(nl, map_lib, protected_instances);
+            let _ = pack_luts_with_protected(nl, map_lib, &protected);
             Ok(())
         };
         if !verify {
-            let _ = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
-            let _ = scorr_dffs_with_protected(&mut netlist, lib, protected_instances);
-            let _ = simplify_dff_d_dont_cares(&mut netlist, lib);
+            let _ = optimize_dffs_with_protected(&mut netlist, lib, &protected);
+            let _ = scorr_dffs_with_protected(&mut netlist, lib, &protected);
+            let _ = simplify_dff_d_dont_cares_with_protected(&mut netlist, lib, &protected);
         }
         // Keep Pass 1 in pure K=4 LUTs so DFF control factoring, care-set
         // simplification, and Pass 2 AIG optimization see an unfragmented graph,
@@ -325,10 +329,10 @@ impl OptFlags {
             verify_comb(&original, &netlist)?;
         }
         let pre_factor = verify.then(|| netlist.clone());
-        let factored = factor_dff_controls(&mut netlist, lib);
+        let factored = factor_dff_controls_with_protected(&mut netlist, lib, &protected);
         let seq_after = if !verify {
-            let (c, d) = optimize_dffs_with_protected(&mut netlist, lib, protected_instances);
-            let dc = simplify_dff_d_dont_cares(&mut netlist, lib);
+            let (c, d) = optimize_dffs_with_protected(&mut netlist, lib, &protected);
+            let dc = simplify_dff_d_dont_cares_with_protected(&mut netlist, lib, &protected);
             c + d + dc
         } else {
             0
@@ -356,17 +360,17 @@ impl OptFlags {
             // Final map: merge simplified D-LUTs and emit native wide muxes (if supported).
             let post_factor = verify.then(|| netlist.clone());
             run_map(&mut netlist, lib)?;
-            if optimize_mfs2_with_protected(&mut netlist, lib, protected_instances).removed > 0 {
-                let _ = pack_luts_with_protected(&mut netlist, lib, protected_instances);
+            if optimize_mfs2_with_protected(&mut netlist, lib, &protected).removed > 0 {
+                let _ = pack_luts_with_protected(&mut netlist, lib, &protected);
             }
             if let Some(post_factor) = post_factor {
                 verify_comb(&post_factor, &netlist)?;
             }
         } else {
             let pre_mfs2 = verify.then(|| netlist.clone());
-            let mfs2 = optimize_mfs2_with_protected(&mut netlist, lib, protected_instances);
+            let mfs2 = optimize_mfs2_with_protected(&mut netlist, lib, &protected);
             if mfs2.removed > 0 {
-                let _ = pack_luts_with_protected(&mut netlist, lib, protected_instances);
+                let _ = pack_luts_with_protected(&mut netlist, lib, &protected);
             }
             if mfs2.changed
                 && let Some(pre_mfs2) = pre_mfs2

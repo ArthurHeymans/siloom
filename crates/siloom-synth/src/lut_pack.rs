@@ -15,8 +15,7 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
 use crate::TechLibrary;
 use crate::cone::{INPUTS, parse_lut, parse_lut4};
-use crate::mapper::is_keep_attr;
-use crate::netlist_query::{has_inout_user, top_port_nets};
+use crate::netlist_query::{ProtectedCells, has_inout_user, top_port_nets};
 
 const MAX_COMPOSE_VARS: usize = 6;
 const MAX_COLLAPSE_FANOUT: usize = 8;
@@ -1155,21 +1154,18 @@ fn is_mux5_data_net(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>, n
 /// re-decompose 3-LUT MFFCs into 2 LUTs via Ashenhurst-Curtis decomposition,
 /// and merge exact duplicate LUTs. Returns total LUTs eliminated.
 pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
-    pack_luts_with_protected(nl, lib, &[])
+    pack_luts_with_protected(nl, lib, &ProtectedCells::default())
 }
 
-/// Same as [`pack_luts`], while leaving every cell whose `hier_name` is in
-/// `protected_instances` (in addition to `keep`-attributed cells) untouched.
+/// Same as [`pack_luts`], while leaving every cell matched by `protected`
+/// (including `keep`, `LOC`, `BEL`, `NEXTPNR_BEL`, and explicit instance names)
+/// untouched.
 pub fn pack_luts_with_protected(
     nl: &mut Netlist,
     lib: &TechLibrary,
-    protected_instances: &[String],
+    protected: &ProtectedCells,
 ) -> usize {
-    let protected_names: FxHashSet<&str> = protected_instances.iter().map(String::as_str).collect();
-    let is_protected = |nl: &Netlist, cid: CellId| -> bool {
-        let cell = &nl.cells[cid];
-        is_keep_attr(cell) || protected_names.contains(cell.hier_name.as_str())
-    };
+    let is_protected = |nl: &Netlist, cid: CellId| -> bool { protected.is_protected_cell(nl, cid) };
     let top_nets = top_port_nets(nl);
     let mut dead: FxHashSet<CellId> = FxHashSet::default();
     let mut total_removed = 0usize;

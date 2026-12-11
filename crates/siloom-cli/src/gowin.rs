@@ -144,7 +144,7 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     let protected_insts: Vec<String> = cst.ins_locs.keys().cloned().collect();
 
     let mut frontend = gowin_frontend_options(Some(view));
-    frontend.lib.ff_d_direct_from_routing = args.ff_d_from_sel;
+    frontend.lib.ff_d_routing.direct_from_routing = args.ff_d_from_sel;
     let lib = frontend.lib.clone();
     let mut netlist =
         run::load_design_with_protected(&args.source, &args.opt, frontend, &protected_insts)?;
