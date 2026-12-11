@@ -10,6 +10,13 @@ use std::{
 pub(crate) type Point = (i64, i64);
 pub(crate) type Assignment = Vec<(CellId, BelId)>;
 
+struct LegalizeScratch<'a> {
+    heap: &'a mut BinaryHeap<Reverse<(i64, BelId)>>,
+    assign: &'a mut Assignment,
+    moved: &'a mut Vec<CellId>,
+    journal: &'a mut UndoJournal,
+}
+
 /// A single cell or a rigid relative-placement cluster.
 pub(crate) struct Unit {
     pub root: CellId,
@@ -335,10 +342,12 @@ impl<'a> PlacementCtx<'a> {
                     state,
                     unit,
                     pos[root_idx],
-                    &mut heap,
-                    &mut assign,
-                    &mut moved,
-                    &mut journal,
+                    &mut LegalizeScratch {
+                        heap: &mut heap,
+                        assign: &mut assign,
+                        moved: &mut moved,
+                        journal: &mut journal,
+                    },
                 )?
             } else {
                 let mut found = false;
@@ -401,17 +410,19 @@ impl<'a> PlacementCtx<'a> {
     /// without sorting the device-wide BEL list once for each cell. Only
     /// unoccupied, root-compatible BELs enter the heap, preserving the exact
     /// `(d2, BelId)` tie-break order while avoiding ~98% of heap churn on dense chips.
-    #[allow(clippy::too_many_arguments)]
     fn try_nearest(
         &self,
         state: &mut PhysState,
         unit: &Unit,
         (px, py): Point,
-        heap: &mut BinaryHeap<Reverse<(i64, BelId)>>,
-        assign: &mut Assignment,
-        moved: &mut Vec<CellId>,
-        journal: &mut UndoJournal,
+        scratch: &mut LegalizeScratch<'_>,
     ) -> Result<bool, PlaceError> {
+        let LegalizeScratch {
+            heap,
+            assign,
+            moved,
+            journal,
+        } = scratch;
         let (w, h) = (
             i32::from(self.db.meta().width),
             i32::from(self.db.meta().height),

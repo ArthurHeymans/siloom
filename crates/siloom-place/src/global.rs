@@ -350,8 +350,10 @@ pub(crate) fn relax(
             pt,
             &pos,
             &cell_to_unit,
-            &cell_ox,
-            &cell_oy,
+            UnitOffsets {
+                ox: &cell_ox,
+                oy: &cell_oy,
+            },
             spring_gain,
             &mut unit_nets,
             &mut crit_springs,
@@ -477,12 +479,12 @@ pub(crate) fn relax(
         write_rigid_unit_positions(
             ctx,
             &unit_fixed,
-            &ux,
-            &uy,
-            &cell_ox,
-            &cell_oy,
-            max_x,
-            max_y,
+            (&ux, &uy),
+            UnitOffsets {
+                ox: &cell_ox,
+                oy: &cell_oy,
+            },
+            (max_x, max_y),
             &mut pos,
         );
         for (cut, cells) in &mut pools {
@@ -515,12 +517,12 @@ pub(crate) fn relax(
         write_rigid_unit_positions(
             ctx,
             &unit_fixed,
-            &ux,
-            &uy,
-            &cell_ox,
-            &cell_oy,
-            max_x,
-            max_y,
+            (&ux, &uy),
+            UnitOffsets {
+                ox: &cell_ox,
+                oy: &cell_oy,
+            },
+            (max_x, max_y),
             &mut pos,
         );
         // Timing-weighted B2B + per-edge critical springs: refresh from current
@@ -532,8 +534,10 @@ pub(crate) fn relax(
                 pt,
                 &pos,
                 &cell_to_unit,
-                &cell_ox,
-                &cell_oy,
+                UnitOffsets {
+                    ox: &cell_ox,
+                    oy: &cell_oy,
+                },
                 spring_gain,
                 &mut unit_nets,
                 &mut crit_springs,
@@ -543,18 +547,24 @@ pub(crate) fn relax(
     pos
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct UnitOffsets<'a> {
+    ox: &'a [i16],
+    oy: &'a [i16],
+}
+
 fn write_rigid_unit_positions(
     ctx: &PlacementCtx<'_>,
     unit_fixed: &[bool],
-    ux: &[f64],
-    uy: &[f64],
-    cell_ox: &[i16],
-    cell_oy: &[i16],
-    max_x: f64,
-    max_y: f64,
+    (ux, uy): (&[f64], &[f64]),
+    offsets: UnitOffsets<'_>,
+    (max_x, max_y): (f64, f64),
     pos: &mut [Point],
 ) {
+    let UnitOffsets {
+        ox: cell_ox,
+        oy: cell_oy,
+    } = offsets;
     for (ui, u) in ctx.units.iter().enumerate() {
         if unit_fixed[ui] {
             continue;
@@ -568,17 +578,19 @@ fn write_rigid_unit_positions(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_timing_weights(
     pt: &PlacementTiming,
     pos: &[Point],
     cell_to_unit: &[usize],
-    cell_ox: &[i16],
-    cell_oy: &[i16],
+    offsets: UnitOffsets<'_>,
     spring_gain: f64,
     unit_nets: &mut [UnitNet],
     crit_springs: &mut Vec<CritSpring>,
 ) {
+    let UnitOffsets {
+        ox: cell_ox,
+        oy: cell_oy,
+    } = offsets;
     let (crits, edges) = pt.point_critical_edges(pos, SCALE, 750);
     if !crits.is_empty() {
         for (nid, upins, base_w, eff_w) in unit_nets.iter_mut() {
