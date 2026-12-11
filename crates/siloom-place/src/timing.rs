@@ -291,7 +291,7 @@ impl PlacementTiming {
             },
             false,
         )
-        .0
+        .net_crits
     }
 
     /// Compute both per-net and per-sink criticalities (`0..=1000`) from the live
@@ -302,14 +302,14 @@ impl PlacementTiming {
         state: &PhysState,
         coords: &[Option<TileCoord>],
     ) -> (BTreeMap<NetId, u32>, SinkCritMap) {
-        let (net_crit, sink_crit, _, _) = self.compute_timing_with(
+        let res = self.compute_timing_with(
             |c| {
                 let bel = state.bel_of(c)?;
                 coords.get(bel.0 as usize).copied().flatten()
             },
             true,
         );
-        (net_crit, sink_crit)
+        (res.net_crits, res.sink_crits)
     }
 
     /// Compute per-net criticalities and per-edge `(drv_cell, sink_cell, crit)`
@@ -334,18 +334,19 @@ impl PlacementTiming {
         coords: &[Option<TileCoord>],
         min_edge_crit: u32,
     ) -> (BTreeMap<NetId, u32>, Vec<CritEdge>, TimingSnapshot) {
-        let (net_crit, _, edges, snap) = self.compute_timing_with(
+        let res = self.compute_timing_with(
             |c| {
                 let bel = state.bel_of(c)?;
                 coords.get(bel.0 as usize).copied().flatten()
             },
             true,
         );
-        let filtered = edges
+        let filtered = res
+            .edges
             .into_iter()
             .filter(|&(_, _, c)| c >= min_edge_crit)
             .collect();
-        (net_crit, filtered, snap)
+        (res.net_crits, filtered, res.snapshot)
     }
 
     /// Evaluate the exact 1-hop local `(worst_slack_ps, local_tns_ps)` for all
@@ -450,7 +451,7 @@ impl PlacementTiming {
         min_edge_crit: u32,
     ) -> (BTreeMap<NetId, u32>, Vec<CritEdge>) {
         let half = scale / 2;
-        let (net_crit, _, edges, _) = self.compute_timing_with(
+        let res = self.compute_timing_with(
             |c| {
                 let &(px, py) = pos.get(c.0 as usize)?;
                 Some(TileCoord {
@@ -460,24 +461,19 @@ impl PlacementTiming {
             },
             true,
         );
-        let filtered = edges
+        let filtered = res
+            .edges
             .into_iter()
             .filter(|&(_, _, c)| c >= min_edge_crit)
             .collect();
-        (net_crit, filtered)
+        (res.net_crits, filtered)
     }
 
-    #[allow(clippy::type_complexity)]
     fn compute_timing_with(
         &self,
         cell_coord: impl Fn(CellId) -> Option<TileCoord>,
         want_sinks: bool,
-    ) -> (
-        BTreeMap<NetId, u32>,
-        SinkCritMap,
-        Vec<(CellId, CellId, u32)>,
-        TimingSnapshot,
-    ) {
+    ) -> TimingResult {
         let empty_snap = || TimingSnapshot {
             arr: Vec::new(),
             req: Vec::new(),
@@ -485,7 +481,12 @@ impl PlacementTiming {
             min_constrained_slack: None,
         };
         if self.topo_nets.is_empty() {
-            return (BTreeMap::new(), BTreeMap::new(), Vec::new(), empty_snap());
+            return TimingResult {
+                net_crits: BTreeMap::new(),
+                sink_crits: BTreeMap::new(),
+                edges: Vec::new(),
+                snapshot: empty_snap(),
+            };
         }
 
         // Forward pass: register-launched arrival times (ps).
@@ -532,7 +533,12 @@ impl PlacementTiming {
             }
         }
         if worst_reg <= 0 {
-            return (BTreeMap::new(), BTreeMap::new(), Vec::new(), empty_snap());
+            return TimingResult {
+                net_crits: BTreeMap::new(),
+                sink_crits: BTreeMap::new(),
+                edges: Vec::new(),
+                snapshot: empty_snap(),
+            };
         }
 
         // Backward pass: required time at each net's driver pin.
@@ -636,17 +642,24 @@ impl PlacementTiming {
             }
         }
 
-        (
-            net_out,
-            sink_out,
-            edges_out,
-            TimingSnapshot {
+        TimingResult {
+            net_crits: net_out,
+            sink_crits: sink_out,
+            edges: edges_out,
+            snapshot: TimingSnapshot {
                 arr,
                 req,
                 worst_reg,
                 min_constrained_slack: (min_constrained_slack < i32::MAX)
                     .then_some(min_constrained_slack),
             },
-        )
+        }
     }
+}
+
+struct TimingResult {
+    net_crits: BTreeMap<NetId, u32>,
+    sink_crits: SinkCritMap,
+    edges: Vec<CritEdge>,
+    snapshot: TimingSnapshot,
 }

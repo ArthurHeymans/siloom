@@ -22,6 +22,25 @@ pub(crate) struct RelocCtx<'a, 'db> {
     hop_delay_ps: u64,
 }
 
+struct RefineBuffers<'a> {
+    weights: &'a mut [u64],
+    costs: &'a mut [u64],
+    crit_edges: &'a mut CritEdges,
+}
+
+#[derive(Clone, Copy)]
+enum CriticalGuidance<'a> {
+    Placer {
+        pt: &'a PlacementTiming,
+        ext_crits: &'a BTreeMap<NetId, u32>,
+    },
+    Routed {
+        pt: &'a PlacementTiming,
+        ext_crits: &'a BTreeMap<NetId, u32>,
+        ext_edges: &'a [(CellId, CellId, u32)],
+    },
+}
+
 /// Per-edge critical timing term (`weight * manhattan(drv, sink)`) evaluated
 /// alongside HPWL so moving a single critical sink closer to its driver on a
 /// multi-sink or high-fanout (> 64 pin) net produces a direct cost improvement.
@@ -239,9 +258,11 @@ impl RelocCtx<'_, '_> {
         let mut trial = Trial::default();
         self.anneal(
             state,
-            &mut weights,
-            &mut costs,
-            &mut crit_edges,
+            &mut RefineBuffers {
+                weights: &mut weights,
+                costs: &mut costs,
+                crit_edges: &mut crit_edges,
+            },
             moves_per_unit,
             seed,
             timing,
@@ -260,14 +281,13 @@ impl RelocCtx<'_, '_> {
         if let Some(pt) = timing {
             self.tighten_critical(
                 state,
-                &mut weights,
-                &mut costs,
-                &mut crit_edges,
+                &mut RefineBuffers {
+                    weights: &mut weights,
+                    costs: &mut costs,
+                    crit_edges: &mut crit_edges,
+                },
                 &mut trial,
-                pt,
-                ext_crits,
-                &[],
-                false,
+                CriticalGuidance::Placer { pt, ext_crits },
             )?;
         }
         Ok(())
@@ -277,7 +297,6 @@ impl RelocCtx<'_, '_> {
     /// already-placed `state`, guided by real routed STA criticalities and
     /// per-sink critical edges (`ext_edges`). Preserves global HPWL while
     /// pulling critical cones together.
-    #[allow(clippy::too_many_arguments)]
     pub fn run_incremental_timing(
         &self,
         state: &mut PhysState,
@@ -374,14 +393,17 @@ impl RelocCtx<'_, '_> {
         self.init_bboxes(state, &mut trial.bboxes);
         self.tighten_critical(
             state,
-            &mut weights,
-            &mut costs,
-            &mut crit_edges,
+            &mut RefineBuffers {
+                weights: &mut weights,
+                costs: &mut costs,
+                crit_edges: &mut crit_edges,
+            },
             &mut trial,
-            pt,
-            ext_crits,
-            ext_edges,
-            true,
+            CriticalGuidance::Routed {
+                pt,
+                ext_crits,
+                ext_edges,
+            },
         )?;
         Ok(())
     }
@@ -765,7 +787,6 @@ impl RelocCtx<'_, '_> {
     /// BELs `bels` (each either empty or occupied by a distinct movable
     /// single-cell partner outside `group`), populating `trial` for scoring and
     /// rollback.
-    #[allow(clippy::too_many_arguments)]
     fn try_group_relocate(
         &self,
         state: &mut PhysState,
@@ -1054,18 +1075,18 @@ impl RelocCtx<'_, '_> {
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn anneal(
         &self,
         state: &mut PhysState,
-        weights: &mut [u64],
-        costs: &mut [u64],
-        crit_edges: &mut CritEdges,
+        bufs: &mut RefineBuffers<'_>,
         moves_per_unit: usize,
         seed: u64,
         timing: Option<&PlacementTiming>,
         ext_crits: &BTreeMap<NetId, u32>,
     ) -> Result<(), PlaceError> {
+        let weights = &mut *bufs.weights;
+        let costs = &mut *bufs.costs;
+        let crit_edges = &mut *bufs.crit_edges;
         const STAGES: usize = 24;
         const MAX_MOVES: usize = 4_000_000;
         if self.netted.is_empty() || moves_per_unit == 0 {
@@ -1385,19 +1406,24 @@ impl RelocCtx<'_, '_> {
     /// nets or per-sink critical edges (`crit >= 750`, including >64-pin nets)
     /// directly into the neighborhood of their criticality-weighted median,
     /// refreshing in-placer timing between passes.
-    #[allow(clippy::too_many_arguments)]
     fn tighten_critical(
         &self,
         state: &mut PhysState,
-        weights: &mut [u64],
-        costs: &mut [u64],
-        crit_edges: &mut CritEdges,
+        bufs: &mut RefineBuffers<'_>,
         trial: &mut Trial,
-        pt: &PlacementTiming,
-        ext_crits: &BTreeMap<NetId, u32>,
-        ext_edges: &[(CellId, CellId, u32)],
-        allow_cluster_evict: bool,
+        guidance: CriticalGuidance<'_>,
     ) -> Result<(), PlaceError> {
+        let (pt, ext_crits, ext_edges, allow_cluster_evict) = match guidance {
+            CriticalGuidance::Placer { pt, ext_crits } => (pt, ext_crits, &[][..], false),
+            CriticalGuidance::Routed {
+                pt,
+                ext_crits,
+                ext_edges,
+            } => (pt, ext_crits, ext_edges, true),
+        };
+        let weights = &mut *bufs.weights;
+        let costs = &mut *bufs.costs;
+        let crit_edges = &mut *bufs.crit_edges;
         const CRIT_MIN: u32 = 750;
         const PASSES: usize = 6;
         const MAX_CRIT_UNITS: usize = 256;
@@ -1644,7 +1670,17 @@ impl RelocCtx<'_, '_> {
             // Coordinated chain moves: pull tightly-coupled critical unit chains
             // (2..=4 units with `dist <= 3`) together toward their external
             // critical-edge midpoint (or halfway) to escape local plateaus.
-            if self.tighten_critical_chains(state, weights, costs, crit_edges, trial, pt, &snap)? {
+            if self.tighten_critical_chains(
+                state,
+                &mut RefineBuffers {
+                    weights,
+                    costs,
+                    crit_edges,
+                },
+                trial,
+                pt,
+                &snap,
+            )? {
                 improved = true;
             }
             if !improved {
@@ -1654,17 +1690,17 @@ impl RelocCtx<'_, '_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn tighten_critical_chains(
         &self,
         state: &mut PhysState,
-        weights: &[u64],
-        costs: &mut [u64],
-        crit_edges: &mut CritEdges,
+        bufs: &mut RefineBuffers<'_>,
         trial: &mut Trial,
         pt: &PlacementTiming,
         snap: &crate::timing::TimingSnapshot,
     ) -> Result<bool, PlaceError> {
+        let weights = &*bufs.weights;
+        let costs = &mut *bufs.costs;
+        let crit_edges = &mut *bufs.crit_edges;
         const MIN_PAIR_EDGE_W: u64 = 3_500;
         const MAX_GROUPS: usize = 64;
         const MAX_TILES_PER_ORIGIN: usize = 12;

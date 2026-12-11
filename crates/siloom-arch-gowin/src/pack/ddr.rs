@@ -486,7 +486,6 @@ pub(super) fn disconnect_dqs_dedicated_ports(nl: &mut Netlist, cell: CellId) {
 ///   serving this pad's exact byte lane.
 /// - Remap `IDES8`/`IDES8_MEM` logical `Q0..Q7` to physical BEL pins `Q2..Q9`
 ///   (`Q8..Q15` on GW5A).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_iologic_cell(
     nl: &mut Netlist,
     consts: &mut ConstNets,

@@ -353,21 +353,33 @@ impl RoutePolicy for ClassAwarePolicy {
     }
 }
 
-/// Backward A* from `target` uphill to `drv` for single-sink fabric nets.
-/// Evaluates the exact same wire step cost (`cost.step(v, base, edge_crit)`) on
-/// the PIP destination wire `v` so path costs match forward A* identically.
-#[allow(clippy::too_many_arguments)]
-fn astar_backward_single_sink<P: RoutePolicy>(
-    uphill: &UphillGraph,
+#[derive(Clone, Copy)]
+struct BackwardSearch {
     drv: WireId,
     target: WireId,
-    cost: &CostModel<'_>,
-    s: &mut Scratch,
     edge_crit: i64,
     h_per_tile: i64,
     h_scale_q8: i64,
     bbox: Option<(i32, i32, i32, i32)>,
+}
+
+/// Backward A* from `target` uphill to `drv` for single-sink fabric nets.
+/// Evaluates the exact same wire step cost (`cost.step(v, base, edge_crit)`) on
+/// the PIP destination wire `v` so path costs match forward A* identically.
+fn astar_backward_single_sink<P: RoutePolicy>(
+    uphill: &UphillGraph,
+    cost: &CostModel<'_>,
+    s: &mut Scratch,
+    req: BackwardSearch,
 ) -> Option<Vec<PipId>> {
+    let BackwardSearch {
+        drv,
+        target,
+        edge_crit,
+        h_per_tile,
+        h_scale_q8,
+        bbox,
+    } = req;
     s.reset_dist();
     let dc = cost.wires[drv.0 as usize].coord;
     let (dx, dy) = (i32::from(dc.x), i32::from(dc.y));
@@ -479,17 +491,16 @@ struct AltPinRecord {
 }
 
 /// Collect routable nets in `NetId` order.
-#[allow(clippy::too_many_arguments)]
 fn collect_nets(
-    db: &dyn DeviceView,
-    arch: &dyn Arch,
+    target: RouteTarget<'_>,
     graph: &FastRouterGraph<'_>,
-    packed: &PackedDesign,
     pr: &PlacedRouted,
-    net_criticality: &BTreeMap<NetId, u32>,
-    sink_criticality: &BTreeMap<SinkCritKey, u32>,
+    crit: Criticality<'_>,
     free_pins: &FreePinAlts,
 ) -> Result<(Vec<NetSpec>, Vec<AltPinRecord>), RouteError> {
+    let RouteTarget { db, arch, packed } = target;
+    let net_criticality = crit.nets;
+    let sink_criticality = crit.sinks;
     let netlist = &packed.netlist;
     let has_sink_crit = !sink_criticality.is_empty();
     let has_free_pins = !free_pins.is_empty();
@@ -795,25 +806,62 @@ fn resolve_la_targets<'a>(
 /// `<= cost.max_fabric_span` are traversed, keeping `fabric_h_per_tile` strictly
 /// admissible on the searched subgraph. When `seed_all_tree` is `true`, every
 /// wire in `tree` is seeded so no tap can be missed on fallback.
-#[allow(clippy::too_many_arguments)]
-fn astar_to_target<P: RoutePolicy>(
-    graph: &FastRouterGraph<'_>,
-    spec: &NetSpec,
-    cost: &CostModel<'_>,
-    s: &mut Scratch,
-    tree: &[WireId],
+#[derive(Clone, Copy)]
+enum SearchMode<'a> {
+    Fabric {
+        seed_all_tree: bool,
+        local_tieoffs: &'a [FastEdge],
+    },
+    ClockOnly,
+}
+
+#[derive(Clone, Copy)]
+struct ForwardSearch<'a> {
+    tree: &'a [WireId],
     stamp: u32,
     target: WireId,
-    alt_targets: &[(WireId, i32)],
+    alt_targets: &'a [(WireId, i32)],
     sink_crit: i64,
     edge_crit: i64,
     h_per_tile: i64,
     h_scale_q8: i64,
     bbox: Option<(i32, i32, i32, i32)>,
-    seed_all_tree: bool,
-    clock_only: bool,
-    local_tieoffs: &[FastEdge],
+    mode: SearchMode<'a>,
+}
+
+/// Forward A* from `tree` to `target` (or any equivalent `alt_targets` pin).
+///
+/// Only fabric edges whose tile span is `<= cost.max_fabric_span` are
+/// traversed, keeping `fabric_h_per_tile` strictly admissible on the searched
+/// subgraph. Under [`SearchMode::Fabric`] with `seed_all_tree`, or under
+/// [`SearchMode::ClockOnly`], every wire in `tree` is seeded so no tap is
+/// missed.
+fn astar_to_target<P: RoutePolicy>(
+    graph: &FastRouterGraph<'_>,
+    spec: &NetSpec,
+    cost: &CostModel<'_>,
+    s: &mut Scratch,
+    req: ForwardSearch<'_>,
 ) -> Option<WireId> {
+    let ForwardSearch {
+        tree,
+        stamp,
+        target,
+        alt_targets,
+        sink_crit,
+        edge_crit,
+        h_per_tile,
+        h_scale_q8,
+        bbox,
+        mode,
+    } = req;
+    let (seed_all_tree, clock_only, local_tieoffs) = match mode {
+        SearchMode::Fabric {
+            seed_all_tree,
+            local_tieoffs,
+        } => (seed_all_tree, false, local_tieoffs),
+        SearchMode::ClockOnly => (true, true, &[][..]),
+    };
     s.reset_dist();
     let tc = cost.wires[target.0 as usize].coord;
     let (tx, ty) = (i32::from(tc.x), i32::from(tc.y));
@@ -1167,21 +1215,42 @@ fn compute_keep(graph: &FastRouterGraph<'_>, state: &RouteState, spec: &NetSpec)
     Some(out)
 }
 
+#[derive(Clone, Copy)]
+struct NetRouteConfig<'a> {
+    bb_margin: Option<i32>,
+    allow_clock_restricted: bool,
+    allow_sink_bb: bool,
+    keep: Option<&'a Keep>,
+}
+
+impl<'a> NetRouteConfig<'a> {
+    fn for_iter(iter: usize, max_iters: usize, keep: Option<&'a Keep>) -> Self {
+        Self {
+            bb_margin: bb_margin_for_iter(iter, max_iters),
+            allow_clock_restricted: allow_clock_restricted_for_iter(iter, max_iters),
+            allow_sink_bb: iter < 4,
+            keep,
+        }
+    }
+}
+
 /// Steiner router: routes single-sink fabric nets backward via `uphill` when
 /// no tile-class lookahead covers the sink, and multi-sink/clock/free-pin nets
 /// forward with tile-local tie-off seeding for high-fanout constant drivers.
-#[allow(clippy::too_many_arguments)]
 fn route_net<P: RoutePolicy>(
     graph: &FastRouterGraph<'_>,
     uphill: Option<&UphillGraph>,
     spec: &NetSpec,
     cost: &CostModel<'_>,
     s: &mut Scratch,
-    bb_margin: Option<i32>,
-    allow_clock_restricted: bool,
-    allow_sink_bb: bool,
-    keep: Option<&Keep>,
+    cfg: NetRouteConfig<'_>,
 ) -> Option<Vec<PipId>> {
+    let NetRouteConfig {
+        bb_margin,
+        allow_clock_restricted,
+        allow_sink_bb,
+        keep,
+    } = cfg;
     // Fast path: backward A* (`target -> drv`) for single-sink fabric nets without
     // free-pin alternatives when the tile-class lookahead does not cover `target`.
     if let Some(up) = uphill
@@ -1211,20 +1280,32 @@ fn route_net<P: RoutePolicy>(
                 )
             });
             let found = astar_backward_single_sink::<P>(
-                up, spec.drv, target, cost, s, edge_crit, h_per_tile, h_scale_q8, bbox,
+                up,
+                cost,
+                s,
+                BackwardSearch {
+                    drv: spec.drv,
+                    target,
+                    edge_crit,
+                    h_per_tile,
+                    h_scale_q8,
+                    bbox,
+                },
             )
             .or_else(|| {
                 if bbox.is_some() {
                     astar_backward_single_sink::<P>(
                         up,
-                        spec.drv,
-                        target,
                         cost,
                         s,
-                        edge_crit,
-                        cost.base_h_per_tile().saturating_mul(2),
-                        256,
-                        None,
+                        BackwardSearch {
+                            drv: spec.drv,
+                            target,
+                            edge_crit,
+                            h_per_tile: cost.base_h_per_tile().saturating_mul(2),
+                            h_scale_q8: 256,
+                            bbox: None,
+                        },
                     )
                 } else {
                     None
@@ -1352,6 +1433,21 @@ fn route_net<P: RoutePolicy>(
         // lost without full-chip Dijkstra floods.
         let alts = spec.alt_targets[idx].as_slice();
         let found = if spec.is_clock {
+            let base_req = ForwardSearch {
+                tree: &tree,
+                stamp,
+                target,
+                alt_targets: alts,
+                sink_crit: eff_sink_crit,
+                edge_crit,
+                h_per_tile: fallback_h,
+                h_scale_q8: fallback_h_scale_q8,
+                bbox: None,
+                mode: SearchMode::Fabric {
+                    seed_all_tree: false,
+                    local_tieoffs: &local_tieoffs,
+                },
+            };
             if allow_clock_restricted {
                 match (uphill, alts.is_empty()) {
                     // The backward tap search is complete for single-target clock
@@ -1362,43 +1458,18 @@ fn route_net<P: RoutePolicy>(
                         spec,
                         cost,
                         s,
-                        &tree,
-                        stamp,
-                        target,
-                        alts,
-                        eff_sink_crit,
-                        edge_crit,
-                        h_per_tile,
-                        h_scale_q8,
-                        None,
-                        true,
-                        true,
-                        &[],
+                        ForwardSearch {
+                            h_per_tile,
+                            h_scale_q8,
+                            mode: SearchMode::ClockOnly,
+                            ..base_req
+                        },
                     ),
                 }
             } else {
                 None
             }
-            .or_else(|| {
-                astar_to_target::<P>(
-                    graph,
-                    spec,
-                    cost,
-                    s,
-                    &tree,
-                    stamp,
-                    target,
-                    alts,
-                    eff_sink_crit,
-                    edge_crit,
-                    fallback_h,
-                    fallback_h_scale_q8,
-                    None,
-                    false,
-                    false,
-                    &local_tieoffs,
-                )
-            })
+            .or_else(|| astar_to_target::<P>(graph, spec, cost, s, base_req))
             .or_else(|| {
                 if tree.len() > MAX_ZERO_CRIT_SEEDS * 2 {
                     astar_to_target::<P>(
@@ -1406,18 +1477,13 @@ fn route_net<P: RoutePolicy>(
                         spec,
                         cost,
                         s,
-                        &tree,
-                        stamp,
-                        target,
-                        alts,
-                        eff_sink_crit,
-                        edge_crit,
-                        fallback_h,
-                        fallback_h_scale_q8,
-                        None,
-                        true,
-                        false,
-                        &local_tieoffs,
+                        ForwardSearch {
+                            mode: SearchMode::Fabric {
+                                seed_all_tree: true,
+                                local_tieoffs: &local_tieoffs,
+                            },
+                            ..base_req
+                        },
                     )
                 } else {
                     None
@@ -1442,71 +1508,56 @@ fn route_net<P: RoutePolicy>(
                 }
                 _ => None,
             };
-            let near = match sink_box {
-                Some(sb) => astar_to_target::<P>(
-                    graph,
-                    spec,
-                    cost,
-                    s,
-                    &tree,
-                    stamp,
-                    target,
-                    alts,
-                    eff_sink_crit,
-                    edge_crit,
-                    h_per_tile,
-                    h_scale_q8,
-                    Some(sb),
-                    false,
-                    false,
-                    &local_tieoffs,
-                ),
-                None => None,
+            let base_req = ForwardSearch {
+                tree: &tree,
+                stamp,
+                target,
+                alt_targets: alts,
+                sink_crit: eff_sink_crit,
+                edge_crit,
+                h_per_tile,
+                h_scale_q8,
+                bbox,
+                mode: SearchMode::Fabric {
+                    seed_all_tree: false,
+                    local_tieoffs: &local_tieoffs,
+                },
             };
-            near.or_else(|| {
+            let near = sink_box.and_then(|sb| {
                 astar_to_target::<P>(
                     graph,
                     spec,
                     cost,
                     s,
-                    &tree,
-                    stamp,
-                    target,
-                    alts,
-                    eff_sink_crit,
-                    edge_crit,
-                    h_per_tile,
-                    h_scale_q8,
-                    bbox,
-                    false,
-                    false,
-                    &local_tieoffs,
+                    ForwardSearch {
+                        bbox: Some(sb),
+                        ..base_req
+                    },
                 )
-            })
-            .or_else(|| {
-                if restricted {
-                    astar_to_target::<P>(
-                        graph,
-                        spec,
-                        cost,
-                        s,
-                        &tree,
-                        stamp,
-                        target,
-                        alts,
-                        eff_sink_crit,
-                        edge_crit,
-                        fallback_h,
-                        fallback_h_scale_q8,
-                        None,
-                        true,
-                        false,
-                        &local_tieoffs,
-                    )
-                } else {
-                    None
-                }
-            })
+            });
+            near.or_else(|| astar_to_target::<P>(graph, spec, cost, s, base_req))
+                .or_else(|| {
+                    if restricted {
+                        astar_to_target::<P>(
+                            graph,
+                            spec,
+                            cost,
+                            s,
+                            ForwardSearch {
+                                h_per_tile: fallback_h,
+                                h_scale_q8: fallback_h_scale_q8,
+                                bbox: None,
+                                mode: SearchMode::Fabric {
+                                    seed_all_tree: true,
+                                    local_tieoffs: &local_tieoffs,
+                                },
+                                ..base_req
+                            },
+                        )
+                    } else {
+                        None
+                    }
+                })
         };
         let hit_wire = found?;
 
@@ -1803,44 +1854,32 @@ impl RouteState {
     }
 
     /// Serially rip up and reroute `spec` against the live state.
-    #[allow(clippy::too_many_arguments)]
     fn reroute(
         &mut self,
-        graph: &FastRouterGraph<'_>,
-        uphill: Option<&UphillGraph>,
-        delay_table: &DelayTable,
-        class_lookahead: Option<&ClassLookahead>,
-        tile_la: Option<&tile_la::TileLookahead>,
+        env: &RouteEnv<'_>,
         spec: &NetSpec,
-        pres_fac_fp: i64,
-        crit_cap: i64,
+        step: IterStep,
         scratch: &mut Scratch,
-        iter: usize,
-        max_iters: usize,
     ) -> Result<(), RouteError> {
-        let keep = compute_keep(graph, self, spec);
+        let keep = compute_keep(env.graph, self, spec);
         self.rip_up(spec.id);
-        let bb_margin = bb_margin_for_iter(iter, max_iters);
         let pips = route_net::<ClassAwarePolicy>(
-            graph,
-            uphill,
+            env.graph,
+            env.uphill,
             spec,
             &self.cost(
-                graph,
-                delay_table,
-                class_lookahead,
-                tile_la,
-                pres_fac_fp,
-                crit_cap,
+                env.graph,
+                env.delay_table,
+                env.class_lookahead,
+                env.tile_la,
+                step.pres_fac_fp,
+                step.crit_cap,
             ),
             scratch,
-            bb_margin,
-            allow_clock_restricted_for_iter(iter, max_iters),
-            iter < 4,
-            keep.as_ref(),
+            NetRouteConfig::for_iter(step.iter, step.max_iters, keep.as_ref()),
         )
-        .ok_or(RouteError::Unroutable(spec.id, iter + 1))?;
-        self.commit(graph, spec, pips);
+        .ok_or(RouteError::Unroutable(spec.id, step.iter + 1))?;
+        self.commit(env.graph, spec, pips);
         Ok(())
     }
 
@@ -1905,6 +1944,23 @@ fn defer_stuck(streak: &[u32], order: &mut [usize]) {
         let s = streak[i];
         if s >= STUCK_LAST_STREAK { s } else { 0 }
     });
+}
+
+#[derive(Clone, Copy)]
+struct RouteEnv<'a> {
+    graph: &'a FastRouterGraph<'a>,
+    uphill: Option<&'a UphillGraph>,
+    delay_table: &'a DelayTable,
+    class_lookahead: Option<&'a ClassLookahead>,
+    tile_la: Option<&'a tile_la::TileLookahead>,
+}
+
+#[derive(Clone, Copy)]
+struct IterStep {
+    pres_fac_fp: i64,
+    crit_cap: i64,
+    iter: usize,
+    max_iters: usize,
 }
 
 /// Persistent router session owning reusable PathFinder buffers, A* scratch
@@ -2014,6 +2070,22 @@ impl RouterCtx {
         }
     }
 
+    fn reroute_net(
+        &mut self,
+        graph: &FastRouterGraph<'_>,
+        spec: &NetSpec,
+        step: IterStep,
+    ) -> Result<(), RouteError> {
+        let env = RouteEnv {
+            graph,
+            uphill: self.uphill_graph.as_ref(),
+            delay_table: &self.delay_table,
+            class_lookahead: self.class_lookahead.as_ref(),
+            tile_la: self.tile_la.as_ref(),
+        };
+        self.state.reroute(&env, spec, step, &mut self.scratch)
+    }
+
     pub fn last_stats(&self) -> RouteStats {
         self.last_stats
     }
@@ -2058,13 +2130,10 @@ impl RouterCtx {
         self.last_pin_moves.clear();
         let res = (|| {
             let (mut nets, alt_records) = collect_nets(
-                db,
-                arch,
+                RouteTarget::new(db, arch, packed),
                 &graph,
-                packed,
                 pr,
-                net_criticality,
-                sink_criticality,
+                Criticality::new(net_criticality, sink_criticality),
                 free_pins,
             )?;
             self.state.clear();
@@ -2156,18 +2225,15 @@ impl RouterCtx {
             if iter == 0 {
                 for spec in nets {
                     if self.state.needs_reroute(spec.id) {
-                        self.state.reroute(
+                        self.reroute_net(
                             graph,
-                            self.uphill_graph.as_ref(),
-                            &self.delay_table,
-                            self.class_lookahead.as_ref(),
-                            self.tile_la.as_ref(),
                             spec,
-                            pres_fac_fp,
-                            crit_cap,
-                            &mut self.scratch,
-                            iter,
-                            max_iters,
+                            IterStep {
+                                pres_fac_fp,
+                                crit_cap,
+                                iter,
+                                max_iters,
+                            },
                         )?;
                         routed_count += 1;
                     }
@@ -2184,18 +2250,15 @@ impl RouterCtx {
                 for i in order {
                     let spec = &nets[i];
                     if self.state.needs_reroute(spec.id) {
-                        self.state.reroute(
+                        self.reroute_net(
                             graph,
-                            self.uphill_graph.as_ref(),
-                            &self.delay_table,
-                            self.class_lookahead.as_ref(),
-                            self.tile_la.as_ref(),
                             spec,
-                            pres_fac_fp,
-                            crit_cap,
-                            &mut self.scratch,
-                            iter,
-                            max_iters,
+                            IterStep {
+                                pres_fac_fp,
+                                crit_cap,
+                                iter,
+                                max_iters,
+                            },
                         )?;
                         routed_count += 1;
                     }
@@ -2268,24 +2331,20 @@ impl RouterCtx {
         let mut in_conflict: Vec<bool> = vec![false; nets.len()];
 
         for iter in 0..max_iters {
-            let bb_margin = bb_margin_for_iter(iter, max_iters);
             let crit_cap = full_crit_cap(iter);
             // 1. Route any unrouted / conflicted clock nets serially first.
             for &ci in &clock_indices {
                 let spec = &nets[ci];
                 if self.state.needs_reroute(spec.id) {
-                    self.state.reroute(
+                    self.reroute_net(
                         graph,
-                        self.uphill_graph.as_ref(),
-                        &self.delay_table,
-                        self.class_lookahead.as_ref(),
-                        self.tile_la.as_ref(),
                         spec,
-                        pres_fac_fp,
-                        crit_cap,
-                        &mut self.scratch,
-                        iter,
-                        max_iters,
+                        IterStep {
+                            pres_fac_fp,
+                            crit_cap,
+                            iter,
+                            max_iters,
+                        },
                     )?;
                     routed_count += 1;
                 }
@@ -2357,18 +2416,15 @@ impl RouterCtx {
                     let idx = batch[0];
                     let spec = &nets[idx];
                     if self.state.needs_reroute(spec.id) {
-                        self.state.reroute(
+                        self.reroute_net(
                             graph,
-                            self.uphill_graph.as_ref(),
-                            &self.delay_table,
-                            self.class_lookahead.as_ref(),
-                            self.tile_la.as_ref(),
                             spec,
-                            pres_fac_fp,
-                            crit_cap,
-                            &mut self.scratch,
-                            iter,
-                            max_iters,
+                            IterStep {
+                                pres_fac_fp,
+                                crit_cap,
+                                iter,
+                                max_iters,
+                            },
                         )?;
                         routed_count += 1;
                     }
@@ -2403,7 +2459,6 @@ impl RouterCtx {
                 let nets_ref = &nets;
                 let uphill_ref = self.uphill_graph.as_ref();
                 let worker_scratches = &self.worker_scratches;
-                let allow_sink_bb = iter < 4;
                 let results: Vec<Result<Vec<PipId>, RouteError>> = if let Some(ref pool) = self.pool
                 {
                     let n_slots = worker_scratches.len();
@@ -2423,10 +2478,7 @@ impl RouterCtx {
                                     spec,
                                     &cost,
                                     local_scratch,
-                                    bb_margin,
-                                    allow_clock_restricted_for_iter(iter, max_iters),
-                                    allow_sink_bb,
-                                    keeps[bpos].as_ref(),
+                                    NetRouteConfig::for_iter(iter, max_iters, keeps[bpos].as_ref()),
                                 )
                                 .ok_or(RouteError::Unroutable(spec.id, iter + 1))
                             })
@@ -2444,10 +2496,7 @@ impl RouterCtx {
                                 spec,
                                 &cost,
                                 &mut self.scratch,
-                                bb_margin,
-                                allow_clock_restricted_for_iter(iter, max_iters),
-                                allow_sink_bb,
-                                keeps[bpos].as_ref(),
+                                NetRouteConfig::for_iter(iter, max_iters, keeps[bpos].as_ref()),
                             )
                             .ok_or(RouteError::Unroutable(spec.id, iter + 1))
                         })
@@ -2471,18 +2520,15 @@ impl RouterCtx {
                         .iter()
                         .any(|w| self.batch_wire_stamp[w.0 as usize] == stamp_now);
                     if collided_in_batch {
-                        self.state.reroute(
+                        self.reroute_net(
                             graph,
-                            self.uphill_graph.as_ref(),
-                            &self.delay_table,
-                            self.class_lookahead.as_ref(),
-                            self.tile_la.as_ref(),
                             spec,
-                            pres_fac_fp,
-                            crit_cap,
-                            &mut self.scratch,
-                            iter,
-                            max_iters,
+                            IterStep {
+                                pres_fac_fp,
+                                crit_cap,
+                                iter,
+                                max_iters,
+                            },
                         )?;
                         if let Some(ws) = self.state.net_wires(spec.id) {
                             for &w in ws {
@@ -2565,13 +2611,10 @@ impl RouterCtx {
         };
         let res = (|| {
             let (mut nets, _) = collect_nets(
-                db,
-                arch,
+                RouteTarget::new(db, arch, packed),
                 &graph,
-                packed,
                 pr,
-                net_criticality,
-                sink_criticality,
+                Criticality::new(net_criticality, sink_criticality),
                 &BTreeMap::new(),
             )?;
             nets.sort_by_key(route_order);
@@ -2613,18 +2656,15 @@ impl RouterCtx {
                     for spec in &nets {
                         if self.state.needs_reroute(spec.id) {
                             changed_nets.insert(spec.id);
-                            self.state.reroute(
+                            self.reroute_net(
                                 &graph,
-                                self.uphill_graph.as_ref(),
-                                &self.delay_table,
-                                self.class_lookahead.as_ref(),
-                                self.tile_la.as_ref(),
                                 spec,
-                                pres_fac_fp,
-                                crit_cap,
-                                &mut self.scratch,
-                                iter,
-                                max_iters,
+                                IterStep {
+                                    pres_fac_fp,
+                                    crit_cap,
+                                    iter,
+                                    max_iters,
+                                },
                             )?;
                             routed_count += 1;
                         }
@@ -2634,18 +2674,15 @@ impl RouterCtx {
                         let spec = &nets[idx];
                         if self.state.needs_reroute(spec.id) {
                             changed_nets.insert(spec.id);
-                            self.state.reroute(
+                            self.reroute_net(
                                 &graph,
-                                self.uphill_graph.as_ref(),
-                                &self.delay_table,
-                                self.class_lookahead.as_ref(),
-                                self.tile_la.as_ref(),
                                 spec,
-                                pres_fac_fp,
-                                crit_cap,
-                                &mut self.scratch,
-                                iter,
-                                max_iters,
+                                IterStep {
+                                    pres_fac_fp,
+                                    crit_cap,
+                                    iter,
+                                    max_iters,
+                                },
                             )?;
                             routed_count += 1;
                         }
@@ -2719,13 +2756,10 @@ impl RouterCtx {
         };
         let res = (|| {
             let (mut nets, _) = collect_nets(
-                db,
-                arch,
+                RouteTarget::new(db, arch, packed),
                 &graph,
-                packed,
                 pr,
-                net_criticality,
-                sink_criticality,
+                Criticality::new(net_criticality, sink_criticality),
                 &BTreeMap::new(),
             )?;
             nets.sort_by_key(route_order);
@@ -2847,18 +2881,21 @@ impl RouterCtx {
                 target_spec,
                 &cost,
                 &mut self.scratch,
-                &tree_wires,
-                stamp,
-                target_sink,
-                &[],
-                CRITICALITY_CAP,
-                CRITICALITY_CAP,
-                base_h,
-                256,
-                None,
-                true,
-                false,
-                &[],
+                ForwardSearch {
+                    tree: &tree_wires,
+                    stamp,
+                    target: target_sink,
+                    alt_targets: &[],
+                    sink_crit: CRITICALITY_CAP,
+                    edge_crit: CRITICALITY_CAP,
+                    h_per_tile: base_h,
+                    h_scale_q8: 256,
+                    bbox: None,
+                    mode: SearchMode::Fabric {
+                        seed_all_tree: true,
+                        local_tieoffs: &[],
+                    },
+                },
             );
             let Some(hit_wire) = found else {
                 return Err(RouteError::Unroutable(net_id, 1));
@@ -2902,18 +2939,15 @@ impl RouterCtx {
                     let spec = &nets[idx];
                     if self.state.needs_reroute(spec.id) {
                         changed_nets.insert(spec.id);
-                        self.state.reroute(
+                        self.reroute_net(
                             &graph,
-                            self.uphill_graph.as_ref(),
-                            &self.delay_table,
-                            self.class_lookahead.as_ref(),
-                            self.tile_la.as_ref(),
                             spec,
-                            pf,
-                            cc,
-                            &mut self.scratch,
-                            iter,
-                            max_iters,
+                            IterStep {
+                                pres_fac_fp: pf,
+                                crit_cap: cc,
+                                iter,
+                                max_iters,
+                            },
                         )?;
                     }
                 }
