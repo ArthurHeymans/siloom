@@ -88,22 +88,20 @@ extern "C" __global__ void tile_lookahead_sssp(
 
         for (unsigned int i = tid; i < f_len; i += bdim) {
             unsigned int v = f_in[i];
-            unsigned int dv = dist[v];
+            // Another frontier vertex can relax v in this round.
+            unsigned int dv = atomicAdd(&dist[v], 0u);
             unsigned int e_start = up_offsets[v];
             unsigned int e_end = up_offsets[v + 1u];
             for (unsigned int e = e_start; e < e_end; ++e) {
                 unsigned int u = up_dst[e];
                 unsigned int nd = dv + (unsigned int)up_delay[e];
-                if (nd < dist[u]) {
-                    unsigned int old = atomicMin(&dist[u], nd);
-                    if (nd < old) {
-                        unsigned int word = u >> 5;
-                        unsigned int bit = 1u << (u & 31u);
-                        unsigned int prev = atomicOr(&in_next[word], bit);
-                        if ((prev & bit) == 0u) {
-                            unsigned int pos = atomicAdd(&s_next_len, 1u);
-                            f_out[pos] = u;
-                        }
+                if (nd < atomicMin(&dist[u], nd)) {
+                    unsigned int word = u >> 5;
+                    unsigned int bit = 1u << (u & 31u);
+                    unsigned int prev = atomicOr(&in_next[word], bit);
+                    if ((prev & bit) == 0u) {
+                        unsigned int pos = atomicAdd(&s_next_len, 1u);
+                        f_out[pos] = u;
                     }
                 }
             }
@@ -137,9 +135,7 @@ extern "C" __global__ void tile_lookahead_sssp(
             unsigned int d = dist[w];
             if (d < 0x7FFFFFFFu) {
                 unsigned int clamped = d > 65534u ? 65534u : d;
-                if (clamped < tbl32[tidx]) {
-                    atomicMin(&tbl32[tidx], clamped);
-                }
+                atomicMin(&tbl32[tidx], clamped);
             }
         }
     }

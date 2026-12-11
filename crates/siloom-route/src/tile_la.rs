@@ -619,6 +619,8 @@ mod gpu_tests {
                 );
             }
             assert_eq!(gpu_flat, cpu_flat);
+        } else if std::env::var_os("SILOOM_REQUIRE_GPU").is_some() {
+            panic!("SILOOM_REQUIRE_GPU set but CUDA lookahead returned no fields");
         }
     }
 }
