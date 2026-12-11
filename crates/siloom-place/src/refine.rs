@@ -32,6 +32,97 @@ struct CritEdges {
     costs: Vec<u64>,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct NetBBox {
+    min_x: u16,
+    max_x: u16,
+    min_y: u16,
+    max_y: u16,
+    cnt_min_x: u16,
+    cnt_max_x: u16,
+    cnt_min_y: u16,
+    cnt_max_y: u16,
+}
+
+impl NetBBox {
+    /// O(1) HPWL (`dx + dy`) when a single pin on this net moves `old -> new`,
+    /// returning `None` only when `old` is the unique pin on a boundary edge.
+    #[inline]
+    fn fast_hpwl_after_move(&self, old: TileCoord, new: TileCoord) -> Option<u64> {
+        if (old.x == self.min_x && self.cnt_min_x == 1)
+            || (old.x == self.max_x && self.cnt_max_x == 1)
+            || (old.y == self.min_y && self.cnt_min_y == 1)
+            || (old.y == self.max_y && self.cnt_max_y == 1)
+        {
+            return None;
+        }
+        let nx0 = self.min_x.min(new.x);
+        let nx1 = self.max_x.max(new.x);
+        let ny0 = self.min_y.min(new.y);
+        let ny1 = self.max_y.max(new.y);
+        Some(u64::from(nx1 - nx0) + u64::from(ny1 - ny0))
+    }
+
+    /// O(1) in-place update when a single pin moves `old -> new`. Returns `false`
+    /// if `old` was the unique pin on a boundary edge (caller must recompute).
+    #[inline]
+    fn try_apply_move(&mut self, old: TileCoord, new: TileCoord) -> bool {
+        if old == new {
+            return true;
+        }
+        if (old.x == self.min_x && self.cnt_min_x == 1)
+            || (old.x == self.max_x && self.cnt_max_x == 1)
+            || (old.y == self.min_y && self.cnt_min_y == 1)
+            || (old.y == self.max_y && self.cnt_max_y == 1)
+        {
+            return false;
+        }
+        if old.x == self.min_x {
+            self.cnt_min_x -= 1;
+        }
+        if old.x == self.max_x {
+            self.cnt_max_x -= 1;
+        }
+        if old.y == self.min_y {
+            self.cnt_min_y -= 1;
+        }
+        if old.y == self.max_y {
+            self.cnt_max_y -= 1;
+        }
+        if new.x < self.min_x {
+            self.min_x = new.x;
+            self.cnt_min_x = 1;
+        } else if new.x == self.min_x {
+            self.cnt_min_x += 1;
+        }
+        if new.x > self.max_x {
+            self.max_x = new.x;
+            self.cnt_max_x = 1;
+        } else if new.x == self.max_x {
+            self.cnt_max_x += 1;
+        }
+        if new.y < self.min_y {
+            self.min_y = new.y;
+            self.cnt_min_y = 1;
+        } else if new.y == self.min_y {
+            self.cnt_min_y += 1;
+        }
+        if new.y > self.max_y {
+            self.max_y = new.y;
+            self.cnt_max_y = 1;
+        } else if new.y == self.max_y {
+            self.cnt_max_y += 1;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FastMove {
+    Single { old: TileCoord },
+    Swap { a: TileCoord, b: TileCoord },
+}
+
 #[derive(Default)]
 struct Trial {
     journal: UndoJournal,
@@ -40,9 +131,12 @@ struct Trial {
     moved: Vec<CellId>,
     sources: Vec<TileCoord>,
     touched: Vec<usize>,
+    touched_mask: Vec<u8>,
     costs: Vec<u64>,
     touched_edges: Vec<usize>,
     edge_costs: Vec<u64>,
+    bboxes: Vec<NetBBox>,
+    fast_move: Option<FastMove>,
 }
 
 /// Policy for [`RelocCtx::staged_anneal`].
@@ -153,6 +247,7 @@ impl RelocCtx<'_, '_> {
             timing,
             ext_crits,
         )?;
+        self.init_bboxes(state, &mut trial.bboxes);
         for _ in 0..passes {
             let relocated =
                 self.relocate(state, &weights, &mut costs, &mut crit_edges, &mut trial)?;
@@ -244,6 +339,7 @@ impl RelocCtx<'_, '_> {
 
         let meta = self.ctx.db.meta();
         let mut trial = Trial::default();
+        self.init_bboxes(state, &mut trial.bboxes);
         let per_stage = (pool.len().saturating_mul(120))
             .clamp(8_000, MAX_MOVES)
             .div_ceil(STAGES);
@@ -275,6 +371,7 @@ impl RelocCtx<'_, '_> {
                 true
             },
         )?;
+        self.init_bboxes(state, &mut trial.bboxes);
         self.tighten_critical(
             state,
             &mut weights,
@@ -342,6 +439,56 @@ impl RelocCtx<'_, '_> {
         }
     }
 
+    fn compute_bbox(&self, state: &PhysState, ni: usize) -> NetBBox {
+        let net = &self.nets.nets[ni];
+        let mut bb = NetBBox {
+            min_x: u16::MAX,
+            max_x: 0,
+            min_y: u16::MAX,
+            max_y: 0,
+            cnt_min_x: 0,
+            cnt_max_x: 0,
+            cnt_min_y: 0,
+            cnt_max_y: 0,
+        };
+        for c in net.pins.iter().filter_map(|&c| self.coord(state, c)) {
+            if c.x < bb.min_x {
+                bb.min_x = c.x;
+                bb.cnt_min_x = 1;
+            } else if c.x == bb.min_x {
+                bb.cnt_min_x += 1;
+            }
+            if c.x > bb.max_x {
+                bb.max_x = c.x;
+                bb.cnt_max_x = 1;
+            } else if c.x == bb.max_x {
+                bb.cnt_max_x += 1;
+            }
+            if c.y < bb.min_y {
+                bb.min_y = c.y;
+                bb.cnt_min_y = 1;
+            } else if c.y == bb.min_y {
+                bb.cnt_min_y += 1;
+            }
+            if c.y > bb.max_y {
+                bb.max_y = c.y;
+                bb.cnt_max_y = 1;
+            } else if c.y == bb.max_y {
+                bb.cnt_max_y += 1;
+            }
+        }
+        bb
+    }
+
+    fn init_bboxes(&self, state: &PhysState, bboxes: &mut Vec<NetBBox>) {
+        bboxes.resize(self.nets.nets.len(), NetBBox::default());
+        for (ni, net) in self.nets.nets.iter().enumerate() {
+            if net.pins.len() > 4 {
+                bboxes[ni] = self.compute_bbox(state, ni);
+            }
+        }
+    }
+
     fn net_cost(&self, state: &PhysState, ni: usize, weight: u64) -> u64 {
         let net = &self.nets.nets[ni];
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (u16::MAX, u16::MAX, 0, 0);
@@ -377,8 +524,8 @@ impl RelocCtx<'_, '_> {
         trial.moved.clear();
         trial.sources.clear();
         trial.touched.clear();
+        trial.touched_mask.clear();
         trial.touched_edges.clear();
-        trial.touched.extend_from_slice(&self.unit_nets[i]);
         trial.moved.extend(self.ctx.units[i].cells());
         if !crit_edges.edges.is_empty() {
             trial
@@ -386,9 +533,37 @@ impl RelocCtx<'_, '_> {
                 .extend_from_slice(&crit_edges.by_unit[i]);
         }
         if let Some(j) = j {
-            trial.touched.extend_from_slice(&self.unit_nets[j]);
-            trial.touched.sort_unstable();
-            trial.touched.dedup();
+            // Merge two already-sorted `unit_nets` lists in O(|i| + |j|), tagging
+            // whether each touched net belongs to unit `i` (1), unit `j` (2), or both (3).
+            let a = &self.unit_nets[i];
+            let b = &self.unit_nets[j];
+            let (mut ia, mut ib) = (0usize, 0usize);
+            while ia < a.len() && ib < b.len() {
+                if a[ia] == b[ib] {
+                    trial.touched.push(a[ia]);
+                    trial.touched_mask.push(3);
+                    ia += 1;
+                    ib += 1;
+                } else if a[ia] < b[ib] {
+                    trial.touched.push(a[ia]);
+                    trial.touched_mask.push(1);
+                    ia += 1;
+                } else {
+                    trial.touched.push(b[ib]);
+                    trial.touched_mask.push(2);
+                    ib += 1;
+                }
+            }
+            while ia < a.len() {
+                trial.touched.push(a[ia]);
+                trial.touched_mask.push(1);
+                ia += 1;
+            }
+            while ib < b.len() {
+                trial.touched.push(b[ib]);
+                trial.touched_mask.push(2);
+                ib += 1;
+            }
             trial.moved.extend(self.ctx.units[j].cells());
             if !crit_edges.edges.is_empty() {
                 trial
@@ -397,6 +572,26 @@ impl RelocCtx<'_, '_> {
                 trial.touched_edges.sort_unstable();
                 trial.touched_edges.dedup();
             }
+            trial.fast_move = if self.ctx.units[i].members.is_empty()
+                && self.ctx.units[j].members.is_empty()
+                && let (Some(ca), Some(cb)) = (
+                    self.coord(state, self.ctx.units[i].root),
+                    self.coord(state, self.ctx.units[j].root),
+                ) {
+                Some(FastMove::Swap { a: ca, b: cb })
+            } else {
+                None
+            };
+        } else {
+            trial.touched.extend_from_slice(&self.unit_nets[i]);
+            trial.touched_mask.resize(self.unit_nets[i].len(), 1);
+            trial.fast_move = if self.ctx.units[i].members.is_empty()
+                && let Some(old) = self.coord(state, self.ctx.units[i].root)
+            {
+                Some(FastMove::Single { old })
+            } else {
+                None
+            };
         }
         for &cell in &trial.moved {
             if let Some(c) = self.coord(state, cell)
@@ -523,7 +718,9 @@ impl RelocCtx<'_, '_> {
         trial.moved.clear();
         trial.sources.clear();
         trial.touched.clear();
+        trial.touched_mask.clear();
         trial.touched_edges.clear();
+        trial.fast_move = None;
         trial.touched.extend_from_slice(&self.unit_nets[i]);
         trial.moved.extend(unit.cells());
         if !crit_edges.edges.is_empty() {
@@ -615,7 +812,9 @@ impl RelocCtx<'_, '_> {
         trial.moved.clear();
         trial.sources.clear();
         trial.touched.clear();
+        trial.touched_mask.clear();
         trial.touched_edges.clear();
+        trial.fast_move = None;
         for idx in 0..k {
             for u in [Some(group[idx]), partners[idx]].into_iter().flatten() {
                 trial.touched.extend_from_slice(&self.unit_nets[u]);
@@ -681,10 +880,67 @@ impl RelocCtx<'_, '_> {
     ) -> i64 {
         trial.costs.clear();
         let mut delta = 0i64;
-        for &n in &trial.touched {
-            let cost = self.net_cost(state, n, weights[n]);
-            delta += cost as i64 - costs[n] as i64;
-            trial.costs.push(cost);
+        match trial.fast_move {
+            Some(FastMove::Single { old }) => {
+                if let Some(new) = self.coord(state, trial.moved[0]) {
+                    if old == new {
+                        for &n in &trial.touched {
+                            trial.costs.push(costs[n]);
+                        }
+                    } else {
+                        for &n in &trial.touched {
+                            let cost = if self.nets.nets[n].pins.len() > 4
+                                && let Some(hpwl) = trial.bboxes[n].fast_hpwl_after_move(old, new)
+                            {
+                                weights[n] * hpwl
+                            } else {
+                                self.net_cost(state, n, weights[n])
+                            };
+                            debug_assert_eq!(cost, self.net_cost(state, n, weights[n]));
+                            delta += cost as i64 - costs[n] as i64;
+                            trial.costs.push(cost);
+                        }
+                    }
+                } else {
+                    for &n in &trial.touched {
+                        let cost = self.net_cost(state, n, weights[n]);
+                        delta += cost as i64 - costs[n] as i64;
+                        trial.costs.push(cost);
+                    }
+                }
+            }
+            Some(FastMove::Swap { a, b }) => {
+                if a == b {
+                    for &n in &trial.touched {
+                        trial.costs.push(costs[n]);
+                    }
+                } else {
+                    for (&n, &mask) in trial.touched.iter().zip(&trial.touched_mask) {
+                        let cost = if mask == 3 {
+                            costs[n]
+                        } else if self.nets.nets[n].pins.len() > 4 {
+                            let (old, new) = if mask == 1 { (a, b) } else { (b, a) };
+                            if let Some(hpwl) = trial.bboxes[n].fast_hpwl_after_move(old, new) {
+                                weights[n] * hpwl
+                            } else {
+                                self.net_cost(state, n, weights[n])
+                            }
+                        } else {
+                            self.net_cost(state, n, weights[n])
+                        };
+                        debug_assert_eq!(cost, self.net_cost(state, n, weights[n]));
+                        delta += cost as i64 - costs[n] as i64;
+                        trial.costs.push(cost);
+                    }
+                }
+            }
+            None => {
+                for &n in &trial.touched {
+                    let cost = self.net_cost(state, n, weights[n]);
+                    delta += cost as i64 - costs[n] as i64;
+                    trial.costs.push(cost);
+                }
+            }
         }
         trial.edge_costs.clear();
         for &ei in &trial.touched_edges {
@@ -696,9 +952,55 @@ impl RelocCtx<'_, '_> {
         delta
     }
 
-    fn accept_trial(&self, trial: &mut Trial, costs: &mut [u64], crit_edges: &mut CritEdges) {
-        for (&n, &cost) in trial.touched.iter().zip(&trial.costs) {
-            costs[n] = cost;
+    fn accept_trial(
+        &self,
+        state: &PhysState,
+        trial: &mut Trial,
+        costs: &mut [u64],
+        crit_edges: &mut CritEdges,
+    ) {
+        match trial.fast_move {
+            Some(FastMove::Single { old }) => {
+                let new_opt = self.coord(state, trial.moved[0]);
+                for (&n, &cost) in trial.touched.iter().zip(&trial.costs) {
+                    costs[n] = cost;
+                    if self.nets.nets[n].pins.len() > 4 {
+                        if let Some(new) = new_opt {
+                            if !trial.bboxes[n].try_apply_move(old, new) {
+                                trial.bboxes[n] = self.compute_bbox(state, n);
+                            }
+                        } else {
+                            trial.bboxes[n] = self.compute_bbox(state, n);
+                        }
+                        debug_assert_eq!(trial.bboxes[n], self.compute_bbox(state, n));
+                    }
+                }
+            }
+            Some(FastMove::Swap { a, b }) => {
+                for ((&n, &mask), &cost) in trial
+                    .touched
+                    .iter()
+                    .zip(&trial.touched_mask)
+                    .zip(&trial.costs)
+                {
+                    costs[n] = cost;
+                    if mask != 3 && self.nets.nets[n].pins.len() > 4 {
+                        let (old, new) = if mask == 1 { (a, b) } else { (b, a) };
+                        if !trial.bboxes[n].try_apply_move(old, new) {
+                            trial.bboxes[n] = self.compute_bbox(state, n);
+                        }
+                        debug_assert_eq!(trial.bboxes[n], self.compute_bbox(state, n));
+                    }
+                }
+            }
+            None => {
+                for (&n, &cost) in trial.touched.iter().zip(&trial.costs) {
+                    costs[n] = cost;
+                    if self.nets.nets[n].pins.len() > 4 {
+                        trial.bboxes[n] = self.compute_bbox(state, n);
+                    }
+                }
+            }
         }
         for (&ei, &cost) in trial.touched_edges.iter().zip(&trial.edge_costs) {
             crit_edges.costs[ei] = cost;
@@ -835,6 +1137,7 @@ impl RelocCtx<'_, '_> {
         let (pool, mut radius) = (sched.pool, sched.radius);
         let rng = &mut XorShift64::new(sched.seed);
         let trial = &mut Trial::default();
+        self.init_bboxes(state, &mut trial.bboxes);
         let (mut sum, mut samples) = (0u64, 0u64);
         for _ in 0..sched.calibration_moves {
             if self.random_trial(pool, state, crit_edges, trial, rng, radius)? {
@@ -864,6 +1167,7 @@ impl RelocCtx<'_, '_> {
                 let restored = total_cost > best_cost;
                 if restored {
                     state.restore_from(&best_state);
+                    self.init_bboxes(state, &mut trial.bboxes);
                 }
                 if refresh(state, weights, costs, crit_edges) {
                     total_cost = placement_cost(costs, crit_edges);
@@ -889,7 +1193,7 @@ impl RelocCtx<'_, '_> {
                             u64::from(rng.next_u32()) < exp_neg_q8(ratio_q8)
                         }));
                 if accept && self.legal_trial(state, trial) {
-                    self.accept_trial(trial, costs, crit_edges);
+                    self.accept_trial(state, trial, costs, crit_edges);
                     total_cost += delta;
                     accepted += 1;
                 } else {
@@ -907,6 +1211,7 @@ impl RelocCtx<'_, '_> {
         }
         if best_cost < total_cost {
             state.restore_from(&best_state);
+            self.init_bboxes(state, &mut trial.bboxes);
             self.recompute_costs(state, weights, costs, crit_edges);
         }
         Ok(())
@@ -998,9 +1303,14 @@ impl RelocCtx<'_, '_> {
                 x: weighted_median(&mut px),
                 y: weighted_median(&mut py),
             };
+            let cur = self.coord(state, unit.root);
+            let is_single = unit.members.is_empty();
             let mut scanned = 0;
             let mut best = None;
             for bel in self.nearby_bels(target, 6) {
+                if is_single && self.ctx.coords[bel.0 as usize] == cur {
+                    continue;
+                }
                 if !self.try_move(state, crit_edges, trial, i, bel)? {
                     continue;
                 }
@@ -1021,7 +1331,7 @@ impl RelocCtx<'_, '_> {
                 let applied = self.try_move(state, crit_edges, trial, i, bel)?;
                 debug_assert!(applied);
                 self.score_trial(state, trial, weights, costs, crit_edges);
-                self.accept_trial(trial, costs, crit_edges);
+                self.accept_trial(state, trial, costs, crit_edges);
                 improved = true;
             }
         }
@@ -1042,8 +1352,12 @@ impl RelocCtx<'_, '_> {
             let Some(cur) = self.coord(state, self.ctx.units[i].root) else {
                 continue;
             };
+            let is_single = self.ctx.units[i].members.is_empty();
             let mut scanned = 0;
             for bel in self.nearby_bels(cur, 5) {
+                if is_single && self.ctx.coords[bel.0 as usize] == Some(cur) {
+                    continue;
+                }
                 let Some(j) = self.root_at(state, bel) else {
                     continue;
                 };
@@ -1054,7 +1368,7 @@ impl RelocCtx<'_, '_> {
                 if self.score_trial(state, trial, weights, costs, crit_edges) < 0
                     && self.legal_trial(state, trial)
                 {
-                    self.accept_trial(trial, costs, crit_edges);
+                    self.accept_trial(state, trial, costs, crit_edges);
                     improved = true;
                     break;
                 }
@@ -1322,7 +1636,7 @@ impl RelocCtx<'_, '_> {
                     };
                     debug_assert!(applied);
                     self.score_trial(state, trial, weights, costs, crit_edges);
-                    self.accept_trial(trial, costs, crit_edges);
+                    self.accept_trial(state, trial, costs, crit_edges);
                     improved = true;
                 }
             }
@@ -1604,7 +1918,7 @@ impl RelocCtx<'_, '_> {
                 let applied = self.try_group_relocate(state, crit_edges, trial, &group, &bels)?;
                 debug_assert!(applied);
                 self.score_trial(state, trial, weights, costs, crit_edges);
-                self.accept_trial(trial, costs, crit_edges);
+                self.accept_trial(state, trial, costs, crit_edges);
                 improved = true;
             }
         }
@@ -1662,4 +1976,102 @@ fn weighted_median(points: &mut [(u16, u64)]) -> u16 {
         }
     }
     unreachable!("median of an empty pin set")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recompute_bbox(pins: &[TileCoord]) -> NetBBox {
+        let mut min_x = u16::MAX;
+        let mut max_x = 0u16;
+        let mut min_y = u16::MAX;
+        let mut max_y = 0u16;
+        for &c in pins {
+            min_x = min_x.min(c.x);
+            max_x = max_x.max(c.x);
+            min_y = min_y.min(c.y);
+            max_y = max_y.max(c.y);
+        }
+        let mut cnt_min_x = 0u16;
+        let mut cnt_max_x = 0u16;
+        let mut cnt_min_y = 0u16;
+        let mut cnt_max_y = 0u16;
+        for &c in pins {
+            if c.x == min_x {
+                cnt_min_x += 1;
+            }
+            if c.x == max_x {
+                cnt_max_x += 1;
+            }
+            if c.y == min_y {
+                cnt_min_y += 1;
+            }
+            if c.y == max_y {
+                cnt_max_y += 1;
+            }
+        }
+        NetBBox {
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            cnt_min_x,
+            cnt_max_x,
+            cnt_min_y,
+            cnt_max_y,
+        }
+    }
+
+    #[test]
+    fn net_bbox_incremental_matches_full_recompute() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut fast_hits = 0usize;
+        let mut fallbacks = 0usize;
+        for _ in 0..20 {
+            let n_pins = 5 + (next() as usize % 12);
+            let mut pins: Vec<TileCoord> = (0..n_pins)
+                .map(|_| TileCoord {
+                    x: (next() % 10) as u16,
+                    y: (next() % 10) as u16,
+                })
+                .collect();
+            let mut bbox = recompute_bbox(&pins);
+
+            for _ in 0..200 {
+                let idx = next() as usize % n_pins;
+                let old = pins[idx];
+                let new = TileCoord {
+                    x: (next() % 12) as u16,
+                    y: (next() % 12) as u16,
+                };
+                let fast_hpwl = bbox.fast_hpwl_after_move(old, new);
+                pins[idx] = new;
+                let expected = recompute_bbox(&pins);
+                let expected_hpwl = u64::from(expected.max_x - expected.min_x)
+                    + u64::from(expected.max_y - expected.min_y);
+                if let Some(hpwl) = fast_hpwl {
+                    assert_eq!(
+                        hpwl, expected_hpwl,
+                        "fast_hpwl mismatch on {old:?} -> {new:?}"
+                    );
+                    fast_hits += 1;
+                } else {
+                    fallbacks += 1;
+                }
+                if !bbox.try_apply_move(old, new) {
+                    bbox = recompute_bbox(&pins);
+                }
+                assert_eq!(bbox, expected, "bbox drift after {old:?} -> {new:?}");
+            }
+        }
+        assert!(fast_hits > 1000 && fallbacks > 200);
+    }
 }
