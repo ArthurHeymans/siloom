@@ -25,14 +25,7 @@ const MAX_LOCAL_DIVISORS: usize = 24;
 const MAX_PAIR_DIVISORS: usize = 12;
 const MAX_DIVISOR_SCAN_FANOUT: usize = 256;
 
-const VAR_TT_6: [u64; 6] = [
-    0xAAAA_AAAA_AAAA_AAAA,
-    0xCCCC_CCCC_CCCC_CCCC,
-    0xF0F0_F0F0_F0F0_F0F0,
-    0xFF00_FF00_FF00_FF00,
-    0xFFFF_0000_FFFF_0000,
-    0xFFFF_FFFF_0000_0000,
-];
+use crate::truth_table::VAR_TT_6;
 
 /// Evaluate an `arity`-input truth table (`arity <= 4`) over 6-variable `u64`
 /// input truth tables.

@@ -13,7 +13,7 @@ use crate::{Aig, AigLit, AigNode};
 
 const MAX_REWRITE_CUTS: usize = 16;
 #[cfg(test)]
-const VAR_TTS: [u16; 4] = [0xAAAA, 0xCCCC, 0xF0F0, 0xFF00];
+use crate::truth_table::VAR_TT_4 as VAR_TTS;
 
 pub(crate) const PERMS: [[u8; 4]; 24] = [
     [0, 1, 2, 3],

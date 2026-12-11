@@ -13,61 +13,14 @@ use crate::rewrite::{
 };
 use crate::{Aig, AigLit, AigNode};
 
+use crate::truth_table::{
+    Tt8, VAR_TT_8 as VAR_TTS_8, cofactor0_u64 as cofactor0, cofactor1_u64 as cofactor1, tt8_and,
+    tt8_and_not, tt8_cofactor0, tt8_cofactor1, tt8_combine, tt8_not, tt8_or,
+};
+
 const MAX_REFACTOR_LEAVES: usize = 8;
 const MAX_MFFC_NODES: usize = 64;
 const TEMP_GATE_BASE: usize = MAX_REFACTOR_LEAVES + 1;
-
-const VAR_TTS_6: [u64; 6] = [
-    0xAAAA_AAAA_AAAA_AAAA,
-    0xCCCC_CCCC_CCCC_CCCC,
-    0xF0F0_F0F0_F0F0_F0F0,
-    0xFF00_FF00_FF00_FF00,
-    0xFFFF_0000_FFFF_0000,
-    0xFFFF_FFFF_0000_0000,
-];
-
-type Tt8 = [u64; 4];
-
-const VAR_TTS_8: [Tt8; 8] = [
-    [VAR_TTS_6[0]; 4],
-    [VAR_TTS_6[1]; 4],
-    [VAR_TTS_6[2]; 4],
-    [VAR_TTS_6[3]; 4],
-    [VAR_TTS_6[4]; 4],
-    [VAR_TTS_6[5]; 4],
-    [0, !0, 0, !0],
-    [0, 0, !0, !0],
-];
-
-#[inline]
-fn tt8_not(t: Tt8) -> Tt8 {
-    [!t[0], !t[1], !t[2], !t[3]]
-}
-
-#[inline]
-fn tt8_and(a: Tt8, b: Tt8) -> Tt8 {
-    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
-}
-
-#[inline]
-fn tt8_or(a: Tt8, b: Tt8) -> Tt8 {
-    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
-}
-
-fn tt8_and_not(a: Tt8, b: Tt8) -> Tt8 {
-    [a[0] & !b[0], a[1] & !b[1], a[2] & !b[2], a[3] & !b[3]]
-}
-
-/// Combine two cofactors `f0` (v=0) and `f1` (v=1) along variable `v in 0..8`.
-fn tt8_combine(v: usize, f0: Tt8, f1: Tt8) -> Tt8 {
-    let m = VAR_TTS_8[v];
-    [
-        (f0[0] & !m[0]) | (f1[0] & m[0]),
-        (f0[1] & !m[1]) | (f1[1] & m[1]),
-        (f0[2] & !m[2]) | (f1[2] & m[2]),
-        (f0[3] & !m[3]) | (f1[3] & m[3]),
-    ]
-}
 
 const MAX_ISOP_CUBES: usize = 32;
 
@@ -279,35 +232,6 @@ fn synth_isop_factored_tt8(
     Some(lit ^ u16::from(invert_out))
 }
 
-fn tt8_cofactor0(t: Tt8, v: usize) -> Tt8 {
-    match v {
-        0..=5 => [
-            cofactor0(t[0], v),
-            cofactor0(t[1], v),
-            cofactor0(t[2], v),
-            cofactor0(t[3], v),
-        ],
-        6 => [t[0], t[0], t[2], t[2]],
-        7 => [t[0], t[1], t[0], t[1]],
-        _ => unreachable!(),
-    }
-}
-
-#[inline]
-fn tt8_cofactor1(t: Tt8, v: usize) -> Tt8 {
-    match v {
-        0..=5 => [
-            cofactor1(t[0], v),
-            cofactor1(t[1], v),
-            cofactor1(t[2], v),
-            cofactor1(t[3], v),
-        ],
-        6 => [t[1], t[1], t[3], t[3]],
-        7 => [t[2], t[3], t[2], t[3]],
-        _ => unreachable!(),
-    }
-}
-
 #[inline]
 fn tt8_support_mask(t: Tt8) -> u8 {
     let mut mask = 0u8;
@@ -488,20 +412,6 @@ impl TempAig {
         let e = self.add_and(sel ^ 1, lo);
         self.add_and(t ^ 1, e ^ 1) ^ 1
     }
-}
-
-#[inline]
-fn cofactor0(tt: u64, v: usize) -> u64 {
-    let m = VAR_TTS_6[v];
-    let lo = tt & !m;
-    lo | (lo << (1u32 << v))
-}
-
-#[inline]
-fn cofactor1(tt: u64, v: usize) -> u64 {
-    let m = VAR_TTS_6[v];
-    let hi = tt & m;
-    hi | (hi >> (1u32 << v))
 }
 
 /// Active support bitmask of a tiled 6-variable truth table.

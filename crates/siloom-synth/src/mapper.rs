@@ -722,14 +722,7 @@ struct Cut {
 
 const MAX_STORED_CUTS: usize = 32;
 
-const VAR6: [u64; 6] = [
-    0xAAAA_AAAA_AAAA_AAAA,
-    0xCCCC_CCCC_CCCC_CCCC,
-    0xF0F0_F0F0_F0F0_F0F0,
-    0xFF00_FF00_FF00_FF00,
-    0xFFFF_0000_FFFF_0000,
-    0xFFFF_FFFF_0000_0000,
-];
+use crate::truth_table::VAR_TT_6 as VAR6;
 
 const MASK6: [u64; 6] = [
     0x5555_5555_5555_5555,

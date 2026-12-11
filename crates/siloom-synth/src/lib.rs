@@ -21,6 +21,16 @@ mod rewrite;
 mod sat;
 mod scorr;
 pub mod tech;
+mod truth_table;
+
+/// Deterministic `splitmix64` PRNG for repeatable 64-bit simulation patterns.
+#[inline]
+pub(crate) fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
 
 pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};
 pub use dff_factor::{factor_dff_controls, verify_dff_factoring};
