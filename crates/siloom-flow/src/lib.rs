@@ -16,8 +16,8 @@ use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
     AigLutMapper, ConeEquivOracle, EquivalenceResult, TechLibrary, factor_dff_controls,
-    optimize_dffs_with_protected, pack_luts_with_protected, scorr_dffs_with_protected,
-    simplify_dff_d_dont_cares, verify_dff_factoring,
+    optimize_dffs_with_protected, optimize_mfs2_with_protected, pack_luts_with_protected,
+    scorr_dffs_with_protected, simplify_dff_d_dont_cares, verify_dff_factoring,
 };
 
 /// Failure of a flow stage.
@@ -353,11 +353,25 @@ impl OptFlags {
                     });
                 }
             }
-            // Final map: merge simplified D-LUTs and emit native K=5 wide muxes (if supported).
+            // Final map: merge simplified D-LUTs and emit native wide muxes (if supported).
             let post_factor = verify.then(|| netlist.clone());
             run_map(&mut netlist, lib)?;
+            if optimize_mfs2_with_protected(&mut netlist, lib, protected_instances).removed > 0 {
+                let _ = pack_luts_with_protected(&mut netlist, lib, protected_instances);
+            }
             if let Some(post_factor) = post_factor {
                 verify_comb(&post_factor, &netlist)?;
+            }
+        } else {
+            let pre_mfs2 = verify.then(|| netlist.clone());
+            let mfs2 = optimize_mfs2_with_protected(&mut netlist, lib, protected_instances);
+            if mfs2.removed > 0 {
+                let _ = pack_luts_with_protected(&mut netlist, lib, protected_instances);
+            }
+            if mfs2.changed
+                && let Some(pre_mfs2) = pre_mfs2
+            {
+                verify_comb(&pre_mfs2, &netlist)?;
             }
         }
         let after_luts = lut_count(&netlist);
