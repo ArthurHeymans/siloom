@@ -589,7 +589,7 @@ impl GowinDb for GowinDevice {
     }
 }
 
-pub(crate) const GOWIN_NAMES_SCHEMA_VERSION: u32 = 3;
+pub(crate) const GOWIN_NAMES_SCHEMA_VERSION: u32 = 4;
 
 /// Compact `rkyv` side-archive of Gowin vendor names (interned tile-local
 /// strings) and speed-grade timing, paired with a

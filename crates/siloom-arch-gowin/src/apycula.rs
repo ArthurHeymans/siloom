@@ -672,6 +672,15 @@ impl GowinDevice {
             if let Some((_, max_ps)) = read_pair("dff", "di_clksetpos") {
                 cell_timing.dff_setup_ps = max_ps;
             }
+            if let Some((_, max_ps)) = read_pair("dff", "ce_clksetpos") {
+                cell_timing.ce_setup_pos_ps = max_ps;
+            }
+            // Apycula spells the falling-edge key `steneg` in current databases.
+            if let Some((_, max_ps)) =
+                read_pair("dff", "ce_clksteneg").or_else(|| read_pair("dff", "ce_clksetneg"))
+            {
+                cell_timing.ce_setup_neg_ps = max_ps;
+            }
             if let Some((_, max_ps)) = read_pair("dff", "di_clkholdpos") {
                 cell_timing.dff_hold_ps = max_ps;
             }

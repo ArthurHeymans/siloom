@@ -22,6 +22,10 @@ pub struct GowinTiming {
     pub dff_clk_q: (i32, i32),
     /// `DFF` `D` setup time (`di_clksetpos`, max corner, ps).
     pub dff_setup_ps: i32,
+    /// Clock-enable setup at the rising edge, in ps.
+    pub ce_setup_pos_ps: i32,
+    /// Clock-enable setup at the falling edge, in ps.
+    pub ce_setup_neg_ps: i32,
     /// `DFF` `D` hold time (`di_clkholdpos`, max corner, ps).
     pub dff_hold_ps: i32,
     /// Wide-LUT mux `S0 -> OF` (`m0_ofx0`).
@@ -61,6 +65,8 @@ impl GowinTiming {
             alu_i_sum: [(702, 994), (517, 728), (394, 701)],
             dff_clk_q: (333, 458),
             dff_setup_ps: 400,
+            ce_setup_pos_ps: 43,
+            ce_setup_neg_ps: 43,
             dff_hold_ps: 0,
             mux_sel: (220, 330),
             mux_in: (100, 150),
