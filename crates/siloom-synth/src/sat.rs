@@ -43,6 +43,15 @@ fn lit_value(value: &[i8], c: u32) -> i8 {
     if c & 1 == 1 { -v } else { v }
 }
 
+/// Outcome of [`Solver::solve_loop`] distinguishing an assumption-specific
+/// UNSAT from a level-0 conflict proving the base clauses themselves UNSAT.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopOutcome {
+    Sat,
+    Unsat,
+    UnsatBase,
+}
+
 impl Solver {
     fn new(num_vars: usize) -> Self {
         let n = num_vars + 1;
@@ -111,7 +120,12 @@ impl Solver {
             let mut watchers = std::mem::take(&mut self.watches[false_lit as usize]);
             let mut i = 0;
             while i < watchers.len() {
-                *budget = budget.checked_sub(1).ok_or(())?;
+                let Some(next_b) = budget.checked_sub(1) else {
+                    self.watches[false_lit as usize] = watchers;
+                    self.qhead -= 1;
+                    return Err(());
+                };
+                *budget = next_b;
                 let ci = watchers[i];
                 let value = &self.value;
                 let clause = &mut self.clauses[ci];
@@ -232,6 +246,71 @@ impl Solver {
         }
         best
     }
+    /// Core CDCL loop with optional unit `assumptions` enforced at decision
+    /// levels `1..=assumptions.len()`.
+    ///
+    /// On `Ok(LoopOutcome::Sat)` the satisfying assignment remains in `self.value`.
+    /// On `Err(())` the budget ran out with watch lists and `qhead` intact.
+    fn solve_loop(&mut self, assumptions: &[i32], budget: &mut u64) -> Result<LoopOutcome, ()> {
+        let mut restarts = 0u64;
+        let mut conflicts_left = 100 * luby(0);
+        loop {
+            if let Some(conflict) = self.propagate(budget)? {
+                if self.trail_lim.is_empty() {
+                    return Ok(LoopOutcome::UnsatBase);
+                }
+                let (learnt, back) = self.analyze(conflict);
+                self.backtrack(back);
+                let asserting = learnt[0];
+                if learnt.len() == 1 {
+                    self.assign(asserting, NO_REASON);
+                } else {
+                    let idx = self.clauses.len();
+                    self.watches[learnt[0] as usize].push(idx);
+                    self.watches[learnt[1] as usize].push(idx);
+                    self.clauses.push(learnt);
+                    self.assign(asserting, idx);
+                }
+                conflicts_left = conflicts_left.saturating_sub(1);
+                continue;
+            }
+            if conflicts_left == 0 {
+                restarts += 1;
+                conflicts_left = 100 * luby(restarts);
+                self.backtrack(0);
+                continue;
+            }
+            // Enforce assumptions at decision levels `1..=assumptions.len()`.
+            let mut decided_assumption = false;
+            while self.trail_lim.len() < assumptions.len() {
+                let a = code(assumptions[self.trail_lim.len()]);
+                match self.lit_value(a) {
+                    1 => {
+                        self.trail_lim.push(self.trail.len());
+                    }
+                    -1 => {
+                        return Ok(LoopOutcome::Unsat);
+                    }
+                    _ => {
+                        self.trail_lim.push(self.trail.len());
+                        self.assign(a, NO_REASON);
+                        decided_assumption = true;
+                        break;
+                    }
+                }
+            }
+            if decided_assumption {
+                continue;
+            }
+            *budget = budget.checked_sub(1).ok_or(())?;
+            let Some(v) = self.pick() else {
+                return Ok(LoopOutcome::Sat);
+            };
+            self.trail_lim.push(self.trail.len());
+            let c = ((v as u32) << 1) | u32::from(!self.phase[v]);
+            self.assign(c, NO_REASON);
+        }
+    }
 }
 
 /// Luby sequence (1, 1, 2, 1, 1, 2, 4, ...), 0-based.
@@ -257,41 +336,59 @@ pub(crate) fn solve(num_vars: usize, clauses: &[&[i32]], budget: &mut u64) -> Sa
             return Ok(None);
         }
     }
-    let mut restarts = 0u64;
-    let mut conflicts_left = 100 * luby(0);
-    loop {
-        if let Some(conflict) = s.propagate(budget)? {
-            if s.trail_lim.is_empty() {
-                return Ok(None);
+    match s.solve_loop(&[], budget)? {
+        LoopOutcome::Sat => Ok(Some(s.value)),
+        LoopOutcome::Unsat | LoopOutcome::UnsatBase => Ok(None),
+    }
+}
+
+/// Reusable CDCL SAT solver supporting incremental unit-assumption queries
+/// while retaining learned clauses across calls (no clause deletion; intended
+/// for short-lived window queries).
+#[allow(dead_code)]
+pub(crate) struct IncrementalSolver {
+    inner: Solver,
+    unsat_base: bool,
+}
+
+#[allow(dead_code)]
+impl IncrementalSolver {
+    pub(crate) fn new(num_vars: usize, clauses: &[Vec<i32>]) -> Self {
+        let mut inner = Solver::new(num_vars);
+        let mut unsat_base = false;
+        for c in clauses {
+            if !inner.add_clause(c) {
+                unsat_base = true;
+                break;
             }
-            let (learnt, back) = s.analyze(conflict);
-            s.backtrack(back);
-            let asserting = learnt[0];
-            if learnt.len() == 1 {
-                s.assign(asserting, NO_REASON);
-            } else {
-                let idx = s.clauses.len();
-                s.watches[learnt[0] as usize].push(idx);
-                s.watches[learnt[1] as usize].push(idx);
-                s.clauses.push(learnt);
-                s.assign(asserting, idx);
+        }
+        Self { inner, unsat_base }
+    }
+
+    /// Check satisfiability of base clauses conjoined with unit `assumptions`.
+    /// Returns `Ok(true)` if SAT, `Ok(false)` if UNSAT, or `Err(())` if `budget` ran out.
+    ///
+    /// Safe to reuse after `Err(())`: interrupted propagation restores both
+    /// watch lists and the propagation cursor before backtracking to level 0.
+    pub(crate) fn solve_assumptions(
+        &mut self,
+        assumptions: &[i32],
+        budget: &mut u64,
+    ) -> Result<bool, ()> {
+        if self.unsat_base {
+            return Ok(false);
+        }
+        self.inner.backtrack(0);
+        let res = self.inner.solve_loop(assumptions, budget);
+        self.inner.backtrack(0);
+        match res? {
+            LoopOutcome::Sat => Ok(true),
+            LoopOutcome::Unsat => Ok(false),
+            LoopOutcome::UnsatBase => {
+                self.unsat_base = true;
+                Ok(false)
             }
-            conflicts_left = conflicts_left.saturating_sub(1);
-            continue;
         }
-        if conflicts_left == 0 {
-            restarts += 1;
-            conflicts_left = 100 * luby(restarts);
-            s.backtrack(0);
-            continue;
-        }
-        *budget = budget.checked_sub(1).ok_or(())?;
-        let Some(v) = s.pick() else {
-            return Ok(Some(s.value));
-        };
-        s.trail_lim.push(s.trail.len());
-        let c = ((v as u32) << 1) | u32::from(!s.phase[v]);
-        s.assign(c, NO_REASON);
     }
 }
 
@@ -510,5 +607,123 @@ mod tests {
             sat_count > 20 && unsat_count > 20,
             "weak mix: {sat_count}/{unsat_count}"
         );
+    }
+
+    #[test]
+    fn incremental_solver_matches_bruteforce_under_assumptions() {
+        let mut rng = Lcg(0x51a7_1234_abcd_0001);
+        let mut sat_q = 0usize;
+        let mut unsat_q = 0usize;
+        for case in 0..60 {
+            let num_vars = 6 + rng.range(6); // 6..=11
+            let num_clauses = 4 + rng.range(num_vars * 4);
+            let clauses = gen_random_cnf(&mut rng, num_vars, num_clauses, 3);
+            let mut inc = IncrementalSolver::new(num_vars, &clauses);
+            for q in 0..16 {
+                let k = 1 + rng.range(4);
+                let mut assumps = Vec::with_capacity(k);
+                for _ in 0..k {
+                    let v = 1 + rng.range(num_vars) as i32;
+                    let lit = if rng.range(2) == 0 { v } else { -v };
+                    if !assumps.iter().any(|&a: &i32| a.abs() == v) {
+                        assumps.push(lit);
+                    }
+                }
+                let mut budget = 1_000_000;
+                let got = inc
+                    .solve_assumptions(&assumps, &mut budget)
+                    .expect("within budget");
+                let mut full = clauses.clone();
+                for &a in &assumps {
+                    full.push(vec![a]);
+                }
+                let expected = bruteforce_sat(num_vars, &full);
+                assert_eq!(
+                    got, expected,
+                    "case {case} q {q}: inc={got} expected={expected} assumps={assumps:?}"
+                );
+                if expected {
+                    sat_q += 1;
+                } else {
+                    unsat_q += 1;
+                }
+            }
+        }
+        assert!(sat_q > 100 && unsat_q > 100, "weak mix: {sat_q}/{unsat_q}");
+    }
+
+    #[test]
+    fn incremental_solver_timeout_preserves_watches_and_soundness() {
+        // Minimal watch-loss reproducer: base clause (a | b).
+        // Interrupt propagation on [-a] and [-b] with budget=0, then query [-a, -b].
+        let mut inc = IncrementalSolver::new(2, &[vec![1, 2]]);
+        let mut b0 = 0;
+        assert_eq!(inc.solve_assumptions(&[-1], &mut b0), Err(()));
+        let mut b1 = 0;
+        assert_eq!(inc.solve_assumptions(&[-2], &mut b1), Err(()));
+        let mut b2 = 1_000;
+        assert_eq!(
+            inc.solve_assumptions(&[-1, -2], &mut b2),
+            Ok(false),
+            "timed-out queries must not drop watches and cause false SAT"
+        );
+
+        // Interruption during level-0 unit propagation must resume cleanly.
+        // Order binary clauses before unit `[1]` so they remain watched until propagate().
+        let mut lvl0 = IncrementalSolver::new(3, &[vec![-2, 3], vec![-1, 2], vec![1]]);
+        let mut b = 0;
+        assert_eq!(lvl0.solve_assumptions(&[-3], &mut b), Err(()));
+        let mut b_full = 1_000;
+        assert_eq!(lvl0.solve_assumptions(&[-3], &mut b_full), Ok(false));
+        let mut b_sat = 1_000;
+        assert_eq!(lvl0.solve_assumptions(&[3], &mut b_sat), Ok(true));
+
+        // Randomized alternating tight-budget timeouts and full-budget queries
+        // on the same solver instance.
+        let mut rng = Lcg(0xdead_beef_cafe_0002);
+        let mut timeouts = 0usize;
+        let mut verified = 0usize;
+        for case in 0..40 {
+            let num_vars = 6 + rng.range(5);
+            let num_clauses = 6 + rng.range(num_vars * 4);
+            let clauses = gen_random_cnf(&mut rng, num_vars, num_clauses, 3);
+            let mut inc = IncrementalSolver::new(num_vars, &clauses);
+            for q in 0..20 {
+                let k = 1 + rng.range(4);
+                let mut assumps = Vec::with_capacity(k);
+                for _ in 0..k {
+                    let v = 1 + rng.range(num_vars) as i32;
+                    let lit = if rng.range(2) == 0 { v } else { -v };
+                    if !assumps.iter().any(|&a: &i32| a.abs() == v) {
+                        assumps.push(lit);
+                    }
+                }
+                // Alternate tiny budgets (0..=5) with full budgets.
+                let mut budget = if q % 2 == 0 {
+                    rng.range(6) as u64
+                } else {
+                    1_000_000
+                };
+                match inc.solve_assumptions(&assumps, &mut budget) {
+                    Err(()) => {
+                        timeouts += 1;
+                    }
+                    Ok(got) => {
+                        let mut full = clauses.clone();
+                        for &a in &assumps {
+                            full.push(vec![a]);
+                        }
+                        let expected = bruteforce_sat(num_vars, &full);
+                        assert_eq!(
+                            got, expected,
+                            "case {case} q {q}: inc={got} expected={expected} assumps={assumps:?}"
+                        );
+                        verified += 1;
+                    }
+                }
+            }
+        }
+        assert!(timeouts > 50, "expected timeouts, got {timeouts}");
+        assert!(verified > 300, "expected verified queries, got {verified}");
     }
 }

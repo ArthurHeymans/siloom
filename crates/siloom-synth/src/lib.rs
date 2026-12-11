@@ -25,7 +25,7 @@ pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};
 pub use dff_factor::{factor_dff_controls, verify_dff_factoring};
 pub use dff_opt::{optimize_dffs_with_protected, simplify_dff_d_dont_cares};
 pub use equiv::ConeEquivOracle;
-pub use lut_pack::pack_luts;
+pub use lut_pack::{pack_luts, pack_luts_with_protected};
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;
 pub use scorr::scorr_dffs_with_protected;

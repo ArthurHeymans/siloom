@@ -744,6 +744,21 @@ fn is_mux5_data_net(nl: &Netlist, lib: &TechLibrary, dead: &FxHashSet<CellId>, n
 /// re-decompose 3-LUT MFFCs into 2 LUTs via Ashenhurst-Curtis decomposition,
 /// and merge exact duplicate LUTs. Returns total LUTs eliminated.
 pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
+    pack_luts_with_protected(nl, lib, &[])
+}
+
+/// Same as [`pack_luts`], while leaving every cell whose `hier_name` is in
+/// `protected_instances` (in addition to `keep`-attributed cells) untouched.
+pub fn pack_luts_with_protected(
+    nl: &mut Netlist,
+    lib: &TechLibrary,
+    protected_instances: &[String],
+) -> usize {
+    let protected_names: FxHashSet<&str> = protected_instances.iter().map(String::as_str).collect();
+    let is_protected = |nl: &Netlist, cid: CellId| -> bool {
+        let cell = &nl.cells[cid];
+        is_keep_attr(cell) || protected_names.contains(cell.hier_name.as_str())
+    };
     let top_nets = top_port_nets(nl);
     let mut dead: FxHashSet<CellId> = FxHashSet::default();
     let mut total_removed = 0usize;
@@ -756,7 +771,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         let cell_count = nl.cells.len();
         for ci in 0..cell_count {
             let cid = CellId(ci as u32);
-            if dead.contains(&cid) || is_keep_attr(&nl.cells[cid]) {
+            if dead.contains(&cid) || is_protected(nl, cid) {
                 continue;
             }
             let Ok(Some((spec_idx, gate))) = parse_lut4(nl, &nl.cells[cid], lib) else {
@@ -810,7 +825,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         //    essential composed support <= 4).
         for ci in 0..cell_count {
             let child_id = CellId(ci as u32);
-            if dead.contains(&child_id) || is_keep_attr(&nl.cells[child_id]) {
+            if dead.contains(&child_id) || is_protected(nl, child_id) {
                 continue;
             }
             let Ok(Some((child_spec, child_gate))) = parse_lut4(nl, &nl.cells[child_id], lib)
@@ -844,7 +859,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
             let mut all_fit = true;
 
             for &par_id in &parents {
-                if is_keep_attr(&nl.cells[par_id]) {
+                if is_protected(nl, par_id) {
                     all_fit = false;
                     break;
                 }
@@ -953,7 +968,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         //    divisor LUTs over the same <= 6 combined support variables.
         for ci in 0..cell_count {
             let child_id = CellId(ci as u32);
-            if dead.contains(&child_id) || is_keep_attr(&nl.cells[child_id]) {
+            if dead.contains(&child_id) || is_protected(nl, child_id) {
                 continue;
             }
             let Ok(Some((child_spec, child_gate))) = parse_lut4(nl, &nl.cells[child_id], lib)
@@ -976,7 +991,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 continue;
             }
             let par_id = parents[0];
-            if par_id == child_id || is_keep_attr(&nl.cells[par_id]) {
+            if par_id == child_id || is_protected(nl, par_id) {
                 continue;
             }
             let Ok(Some((par_spec, par_gate))) = parse_lut4(nl, &nl.cells[par_id], lib) else {
@@ -1185,7 +1200,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         // 4. Exact 3-LUT -> 2-LUT (or 1-LUT) Ashenhurst-Curtis MFFC decomposition.
         for ci in 0..cell_count {
             let par_id = CellId(ci as u32);
-            if dead.contains(&par_id) || is_keep_attr(&nl.cells[par_id]) {
+            if dead.contains(&par_id) || is_protected(nl, par_id) {
                 continue;
             }
             let Ok(Some((par_spec, par_gate))) = parse_lut4(nl, &nl.cells[par_id], lib) else {
@@ -1207,10 +1222,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                 }
                 let drv = nl.nets[net].driver.as_ref()?;
                 let cid = drv.cell;
-                if dead.contains(&cid)
-                    || allowed_users.contains(&cid)
-                    || is_keep_attr(&nl.cells[cid])
-                {
+                if dead.contains(&cid) || allowed_users.contains(&cid) || is_protected(nl, cid) {
                     return None;
                 }
                 let Ok(Some((cspec, cgate))) = parse_lut4(nl, &nl.cells[cid], lib) else {
@@ -1508,7 +1520,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         let mut odc_changed = 0usize;
         for cid_idx in 0..nl.cells.len() {
             let u_id = CellId(cid_idx as u32);
-            if dead.contains(&u_id) || is_keep_attr(&nl.cells[u_id]) {
+            if dead.contains(&u_id) || is_protected(nl, u_id) {
                 continue;
             }
             let Ok(Some((u_spec, u_gate))) = parse_lut4(nl, &nl.cells[u_id], lib) else {
@@ -1797,7 +1809,7 @@ pub fn pack_luts(nl: &mut Netlist, lib: &TechLibrary) -> usize {
                     continue;
                 };
                 let c_id = drv.cell;
-                if dead.contains(&c_id) || c_id == u_id || is_keep_attr(&nl.cells[c_id]) {
+                if dead.contains(&c_id) || c_id == u_id || is_protected(nl, c_id) {
                     continue;
                 }
                 if nl.nets[c_out]
@@ -2253,5 +2265,60 @@ mod tests {
             total_removed > 0,
             "expected fuzz suite to exercise pack_luts"
         );
+    }
+
+    #[test]
+    fn pack_luts_with_protected_preserves_named_instances() {
+        let lib = TechLibrary::generic();
+        let build = || {
+            let mut nl = Netlist::new("prot");
+            let a = nl.add_net("a");
+            let b = nl.add_net("b");
+            let c = nl.add_net("c");
+            let mid = nl.add_net("mid");
+            let y = nl.add_net("y");
+            for (name, net) in [("a", a), ("b", b), ("c", c)] {
+                nl.top_ports.push(TopPort {
+                    name: name.into(),
+                    dir: PortDir::Input,
+                    bits: vec![Signal::Net(net)],
+                    range: Default::default(),
+                });
+            }
+            nl.top_ports.push(TopPort {
+                name: "y".into(),
+                dir: PortDir::Output,
+                bits: vec![Signal::Net(y)],
+                range: Default::default(),
+            });
+            // Child LUT2 (a & b) feeding parent LUT2 (mid | c): trivially collapsible
+            // into a single LUT3 unless protected.
+            let c0 = nl.add_cell("u_child", "LUT2");
+            nl.cells[c0].params.insert("INIT".into(), "1000".into());
+            nl.connect(c0, "I0", PortDir::Input, a).unwrap();
+            nl.connect(c0, "I1", PortDir::Input, b).unwrap();
+            nl.connect(c0, "F", PortDir::Output, mid).unwrap();
+
+            let c1 = nl.add_cell("u_parent", "LUT2");
+            nl.cells[c1].params.insert("INIT".into(), "1110".into());
+            nl.connect(c1, "I0", PortDir::Input, mid).unwrap();
+            nl.connect(c1, "I1", PortDir::Input, c).unwrap();
+            nl.connect(c1, "F", PortDir::Output, y).unwrap();
+            nl
+        };
+
+        // Unprotected: collapses 2 LUTs -> 1 LUT.
+        let mut nl_unprot = build();
+        assert_eq!(pack_luts(&mut nl_unprot, &lib), 1);
+        assert_eq!(nl_unprot.cells.len(), 1);
+
+        // Protected child: neither deleted nor absorbed.
+        let mut nl_prot = build();
+        assert_eq!(
+            pack_luts_with_protected(&mut nl_prot, &lib, &["u_child".to_string()]),
+            0
+        );
+        assert!(nl_prot.cells.iter().any(|c| c.hier_name == "u_child"));
+        assert_eq!(nl_prot.cells.len(), 2);
     }
 }
