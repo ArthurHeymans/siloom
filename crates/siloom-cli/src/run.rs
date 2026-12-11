@@ -3,7 +3,7 @@
 
 use crate::CliResult;
 use crate::args::{OptArgs, SourceArgs};
-use siloom_flow::{LutOpt, PnrOutcome, maybe_phys_remap, place_route_and_refine};
+use siloom_flow::{LutOpt, PnrOutcome, maybe_phys_remap, place_route_and_refine_with_gpu};
 use siloom_frontend::FrontendOptions;
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
@@ -120,8 +120,16 @@ pub(crate) fn implement(
     } = *target;
     let packed = packer.pack(netlist, view)?;
     let effort = opt.effort.into();
-    let mut outcome =
-        place_route_and_refine(view, arch, packed, lib.clone(), sdc, effort, opt.threads)?;
+    let mut outcome = place_route_and_refine_with_gpu(
+        view,
+        arch,
+        packed,
+        lib.clone(),
+        sdc,
+        effort,
+        opt.threads,
+        opt.gpu,
+    )?;
     let flags = opt.opt_flags();
     let accepted = maybe_phys_remap(
         view,

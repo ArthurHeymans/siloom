@@ -130,6 +130,9 @@ impl GowinArgs {
 
 pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     args.source.validate()?;
+    if args.opt.gpu {
+        siloom_route::gpu_warmup_async();
+    }
 
     let t0 = Instant::now();
     let (loaded, archive_use) = args.load_device()?;

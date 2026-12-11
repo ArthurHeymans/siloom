@@ -22,7 +22,7 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 | `siloom-ir` | Leaf IR | Typed netlist IR, string interning, hierarchical IDs, HDL source provenance, Yosys JSON import |
 | `siloom-board` | Core | Board-aware electrical & PCB preflight checker (Tang Nano 9K, MCH2022, custom TOML profiles, explicit `unchecked` reporting) |
 | `siloom-physdb` | Core | Storage-neutral `DeviceView` & `Arch` traits, `ChipDb`, `TileBelIndex`, independent `archcheck` legality validator |
-| `siloom-archive` | Core | Zero-copy `rkyv` `.slmar` binary device archive (sole crate allowed `unsafe_code`) |
+| `siloom-archive` | Core | Zero-copy `rkyv` `.slmar` binary device archive |
 | `siloom-sta` | Core | Incremental setup + hold STA, expanded SDC subset (`create_clock`, `create_generated_clock`, `set_input/output_delay`, `set_clock_groups`, `set_false_path`, `set_multicycle_path`), and HDL `file:line:col` provenance |
 | `siloom-synth` | Core | `TechLibrary`, AIG LUT mapper, combinational equivalence oracle, and the generic primitive cell set (`siloom_synth::generic`); depends only on `siloom-ir` |
 | `siloom-frontend` | Core | Pure-Rust SystemVerilog/Verilog frontend (`svlang`) lowering to generic cells; optional block-RAM/DSP inference emits generic `$siloom_sdp_ram`, `$siloom_dist_ram` and `$siloom_mul` macro cells, which the Gowin packer lowers |
@@ -36,6 +36,10 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 | `siloom-cli` | App | `siloom` binary, plus a small library (`siloom_cli::targets`) with the per-architecture frontend presets shared by tests and `xtask` |
 | `siloom-testkit` | Dev | Helpers shared by tests, benches and `xtask` (device-database discovery, netlist builders, bench timing) |
 | `xtask` | Tooling | Workspace hygiene (`check-workspace`), QoR/determinism benchmarks (`bench`), hardware self-test host (`hw-selftest`), full CI gate (`ci`) |
+
+## Optional CUDA routing lookahead
+
+Build with `cargo build --release -p siloom-cli --features gpu` and pass `--gpu` to `gowin` or `ice40`. Only the tile delay tables use CUDA. Missing driver or NVRTC libraries, or a failed GPU computation, cause a CPU fallback. To check parity on an NVIDIA machine without accepting fallback, run `SILOOM_REQUIRE_GPU=1 cargo test -p siloom-route --features gpu gpu_tile_lookahead`.
 
 ## Quickstart
 
@@ -118,7 +122,7 @@ nix-shell --run 'SILOOM_REQUIRE_REAL_DB=1 cargo test --workspace --release'
 
 - **Determinism**: `std::collections::HashMap` and `HashSet` are denied via `clippy.toml`; use `BTreeMap`/`BTreeSet` or `rustc_hash::FxHashMap`/`FxHashSet`.
 - **Layering**: Core crates (everything except `siloom-cli`, `xtask`, and `siloom-arch-*`) must never depend on `siloom-arch-*`; architecture crates must not depend on each other or on the frontend; `siloom-physdb`, `siloom-synth` and `siloom-testkit` depend only on `siloom-ir`.
-- **Safety**: `unsafe_code = "deny"` workspace-wide; only `crates/siloom-archive/src/lib.rs` is permitted to allow `unsafe_code`.
+- **Safety**: `unsafe_code = "deny"` workspace-wide; exceptions are confined to `siloom-archive` and `siloom-gpu`.
 - **Library cleanliness**: `print_stdout`, `print_stderr`, and `dbg_macro` are denied workspace-wide.
 
 ## License

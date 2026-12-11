@@ -11,6 +11,9 @@ path = "src/lib.rs"
 name = "siloom"
 path = "src/main.rs"
 
+[features]
+gpu = ["siloom-route/gpu"]
+
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true

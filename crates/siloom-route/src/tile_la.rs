@@ -49,23 +49,24 @@ pub(crate) struct TileLookahead {
     slot_of_class: Vec<u32>,
     /// Representative pin coordinate per slot.
     reps: Vec<(i32, i32)>,
-    /// Per slot: `[(y * width + x) * A + a]` delay in ps.
-    tables: Vec<Vec<u16>>,
+    /// Flat per-slot tables: `slot * (num_tiles * A) + (y * width + x) * A + a` delay in ps.
+    tables: Vec<u16>,
     total_bytes: usize,
 }
 
 /// Backward Dijkstra from `rep` over non-clock edges within `max_fabric_span`,
-/// recording the minimum delay (ps) to reach `rep` from each `(x, y, dense_cls)`.
-fn compute_field(
+/// recording the minimum delay (ps) to reach `rep` from each `(x, y, dense_cls)`
+/// directly into `table` (pre-filled with [`UNREACHED`]).
+fn compute_field_into(
     uphill: &UphillGraph,
     wires: &[WireState],
     cls: &[u16],
     rep: WireId,
     dims: (usize, usize, usize),
     max_fabric_span: i64,
-) -> Vec<u16> {
-    let (width, num_tiles, num_dense) = dims;
-    let mut table = vec![UNREACHED; num_tiles * num_dense];
+    table: &mut [u16],
+) {
+    let (width, _num_tiles, num_dense) = dims;
     let mut dist = vec![i32::MAX; wires.len()];
     let mut heap = MinHeap4::new();
     dist[rep.0 as usize] = 0;
@@ -113,7 +114,109 @@ fn compute_field(
             }
         }
     }
-    table
+}
+
+#[cfg(feature = "gpu")]
+fn build_fields_gpu(
+    uphill: &UphillGraph,
+    wires: &[WireState],
+    cls: &[u16],
+    new_classes: &[(u32, WireId)],
+    dims: (usize, usize, usize),
+    max_fabric_span: i64,
+    pool: Option<&rayon::ThreadPool>,
+) -> Option<Vec<u16>> {
+    use rayon::prelude::*;
+    let (width, num_tiles, num_dense) = dims;
+    let num_wires = wires.len();
+    let table_len = num_tiles * num_dense;
+
+    // Parallel chunked edge filter into flat CSR.
+    const CHUNK_WIRES: usize = 16_384;
+    let num_chunks = num_wires.div_ceil(CHUNK_WIRES);
+    let build_chunk = |ci: usize| -> Option<(Vec<u32>, Vec<u32>, Vec<u16>)> {
+        let start = ci * CHUNK_WIRES;
+        let end = (start + CHUNK_WIRES).min(num_wires);
+        let mut counts = Vec::with_capacity(end - start);
+        let mut dsts = Vec::with_capacity((end - start) * 12);
+        let mut delays = Vec::with_capacity((end - start) * 12);
+        for (v, v_ws) in wires[start..end].iter().enumerate() {
+            let wid = WireId((start + v) as u32);
+            let mut c = 0u32;
+            for &edge in uphill.uphill(wid) {
+                if edge.is_clock() {
+                    continue;
+                }
+                let u = edge.dst;
+                let uc = wires[u.0 as usize].coord;
+                let span = i64::from(
+                    (i32::from(uc.x) - i32::from(v_ws.coord.x)).unsigned_abs()
+                        + (i32::from(uc.y) - i32::from(v_ws.coord.y)).unsigned_abs(),
+                );
+                if span <= max_fabric_span {
+                    if edge.delay_max > i32::from(u16::MAX) {
+                        return None;
+                    }
+                    dsts.push(u.0);
+                    delays.push(edge.delay_max.max(0) as u16);
+                    c = c.checked_add(1)?;
+                }
+            }
+            counts.push(c);
+        }
+        Some((counts, dsts, delays))
+    };
+    let chunks: Vec<(Vec<u32>, Vec<u32>, Vec<u16>)> = if let Some(p) = pool {
+        p.install(|| {
+            (0..num_chunks)
+                .into_par_iter()
+                .map(build_chunk)
+                .collect::<Option<Vec<_>>>()
+        })?
+    } else {
+        (0..num_chunks)
+            .map(build_chunk)
+            .collect::<Option<Vec<_>>>()?
+    };
+
+    let total_edges: usize = chunks.iter().map(|(_, d, _)| d.len()).sum();
+    let mut up_offsets = Vec::with_capacity(num_wires + 1);
+    let mut up_dst = Vec::with_capacity(total_edges);
+    let mut up_delay = Vec::with_capacity(total_edges);
+    let mut running = 0u32;
+    up_offsets.push(0u32);
+    for (counts, dsts, delays) in chunks {
+        for c in counts {
+            running = running.checked_add(c)?;
+            up_offsets.push(running);
+        }
+        up_dst.extend_from_slice(&dsts);
+        up_delay.extend_from_slice(&delays);
+    }
+
+    let wire_table_idx: Vec<u32> = wires
+        .iter()
+        .zip(cls.iter())
+        .map(|(ws, &a)| {
+            if a == NO_CLASS {
+                u32::MAX
+            } else {
+                ((usize::from(ws.coord.y) * width + usize::from(ws.coord.x)) * num_dense
+                    + usize::from(a)) as u32
+            }
+        })
+        .collect();
+
+    let reps: Vec<u32> = new_classes.iter().map(|&(_, rep)| rep.0).collect();
+    let gpu = siloom_gpu::GpuStaticGraph::new(
+        &up_offsets,
+        &up_dst,
+        &up_delay,
+        &wire_table_idx,
+        table_len,
+    )
+    .ok()?;
+    gpu.compute_tile_lookahead_fields(&reps).ok()
 }
 
 impl TileLookahead {
@@ -203,6 +306,7 @@ impl TileLookahead {
         target_wires: &[WireId],
         max_fabric_span: i64,
         pool: Option<&rayon::ThreadPool>,
+        use_gpu: bool,
     ) {
         use rayon::prelude::*;
         let (cx, cy) = (self.width / 2, self.height / 2);
@@ -259,26 +363,69 @@ impl TileLookahead {
 
         let dims = (self.width as usize, self.num_tiles, self.num_dense);
         let cls = &self.cls;
-        let built: Vec<Vec<u16>> = if let Some(p) = pool {
-            p.install(|| {
-                new_classes
-                    .par_iter()
-                    .map(|&(_, rep)| compute_field(uphill, wires, cls, rep, dims, max_fabric_span))
-                    .collect()
-            })
+
+        #[cfg(feature = "gpu")]
+        let gpu_built: Option<Vec<u16>> = if use_gpu {
+            build_fields_gpu(
+                uphill,
+                wires,
+                cls,
+                &new_classes,
+                dims,
+                max_fabric_span,
+                pool,
+            )
         } else {
-            new_classes
-                .iter()
-                .map(|&(_, rep)| compute_field(uphill, wires, cls, rep, dims, max_fabric_span))
-                .collect()
+            None
+        };
+        #[cfg(not(feature = "gpu"))]
+        let gpu_built: Option<Vec<u16>> = {
+            let _ = use_gpu;
+            None
         };
 
-        for ((c, rep), table) in new_classes.into_iter().zip(built) {
-            let slot = self.tables.len() as u32;
+        if let Some(flat) = gpu_built {
+            if self.tables.is_empty() {
+                self.tables = flat;
+            } else {
+                self.tables.extend_from_slice(&flat);
+            }
+        } else {
+            let table_len = self.num_tiles * self.num_dense;
+            let base = self.tables.len();
+            self.tables
+                .resize(base + new_classes.len() * table_len, UNREACHED);
+            let dst = &mut self.tables[base..];
+            if let Some(p) = pool {
+                p.install(|| {
+                    dst.par_chunks_mut(table_len)
+                        .zip(new_classes.par_iter())
+                        .for_each(|(table, &(_, rep))| {
+                            compute_field_into(
+                                uphill,
+                                wires,
+                                cls,
+                                rep,
+                                dims,
+                                max_fabric_span,
+                                table,
+                            );
+                        });
+                });
+            } else {
+                dst.chunks_mut(table_len)
+                    .zip(new_classes.iter())
+                    .for_each(|(table, &(_, rep))| {
+                        compute_field_into(uphill, wires, cls, rep, dims, max_fabric_span, table);
+                    });
+            }
+        }
+
+        for (c, rep) in new_classes {
+            let slot = self.reps.len() as u32;
             self.slot_of_class[c as usize] = slot;
             let rc = wires[rep.0 as usize].coord;
             self.reps.push((i32::from(rc.x), i32::from(rc.y)));
-            self.tables.push(table);
         }
     }
 
@@ -311,6 +458,7 @@ impl TileLookahead {
         if a == NO_CLASS {
             return None;
         }
+        let table_len = self.num_tiles * self.num_dense;
         let mut best = i64::MAX;
         for t in targets {
             let x = i32::from(c.x) + t.ox;
@@ -318,14 +466,161 @@ impl TileLookahead {
             if x < 0 || x >= self.width || y < 0 || y >= self.height {
                 return None;
             }
-            let idx =
-                (y as usize * self.width as usize + x as usize) * self.num_dense + usize::from(a);
-            let e = self.tables[t.slot as usize][idx];
+            let idx = (t.slot as usize) * table_len
+                + (y as usize * self.width as usize + x as usize) * self.num_dense
+                + usize::from(a);
+            let e = self.tables[idx];
             if e == UNREACHED {
                 return None;
             }
             best = best.min(i64::from(e).saturating_add(t.extra));
         }
         Some(best)
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod gpu_tests {
+    use super::*;
+    use siloom_physdb::{FAST_EDGE_CLOCK, FastEdge, PipId};
+
+    #[test]
+    fn gpu_tile_lookahead_matches_cpu_bit_exact_or_falls_back_cleanly() {
+        let width: u16 = 4;
+        let height: u16 = 4;
+        let num_tiles = usize::from(width) * usize::from(height);
+        // 3 wires per tile: class 0 (fabric A), class 1 (fabric B), class 2 (sink pin).
+        // Plus 1 isolated unreachable wire at (0, 0) of class 0.
+        let mut wire_coords = Vec::with_capacity(num_tiles * 3 + 1);
+        let mut raw_classes = Vec::with_capacity(num_tiles * 3 + 1);
+        for y in 0..height {
+            for x in 0..width {
+                for c in 0..3u32 {
+                    wire_coords.push(TileCoord { x, y });
+                    raw_classes.push(c);
+                }
+            }
+        }
+        wire_coords.push(TileCoord { x: 0, y: 0 });
+        raw_classes.push(0);
+
+        let num_wires = wire_coords.len();
+        let wid = |x: u16, y: u16, c: u16| -> u32 {
+            (usize::from(y) * usize::from(width) + usize::from(x)) as u32 * 3 + u32::from(c)
+        };
+
+        let mut adj: Vec<Vec<FastEdge>> = vec![Vec::new(); num_wires];
+        let mut pip_src = Vec::new();
+        let mut pip_dst = Vec::new();
+        let mut pip_delay_max = Vec::new();
+        let mut add_edge = |src: u32, dst: u32, delay: i32, flags: u32| {
+            let pid = PipId(pip_src.len() as u32);
+            pip_src.push(WireId(src));
+            pip_dst.push(WireId(dst));
+            pip_delay_max.push(delay);
+            adj[src as usize].push(FastEdge {
+                dst: WireId(dst),
+                pip: pid,
+                delay_max: delay,
+                flags,
+            });
+        };
+
+        for y in 0..height {
+            for x in 0..width {
+                let w0 = wid(x, y, 0);
+                let w1 = wid(x, y, 1);
+                let wsink = wid(x, y, 2);
+                add_edge(w0, w1, 130, 0);
+                add_edge(w1, wsink, 85, 0);
+                if x + 1 < width {
+                    add_edge(w0, wid(x + 1, y, 0), 210, 0);
+                    add_edge(wid(x + 1, y, 0), w0, 215, 0);
+                    add_edge(w1, wid(x + 1, y, 1), 190, 0);
+                }
+                if y + 1 < height {
+                    add_edge(w0, wid(x, y + 1, 0), 240, 0);
+                    add_edge(wid(x, y + 1, 0), w0, 245, 0);
+                    add_edge(w1, wid(x, y + 1, 1), 205, 0);
+                }
+            }
+        }
+        // Add a clock edge and an over-span edge to ensure both are filtered identically.
+        add_edge(wid(0, 0, 0), wid(2, 2, 2), 10, FAST_EDGE_CLOCK);
+        add_edge(wid(0, 0, 0), wid(3, 3, 2), 15, 0);
+
+        let mut downhill_offsets = Vec::with_capacity(num_wires + 1);
+        let mut downhill_edges = Vec::new();
+        downhill_offsets.push(0u32);
+        for edges in adj {
+            downhill_edges.extend(edges);
+            downhill_offsets.push(downhill_edges.len() as u32);
+        }
+        let fast = FastRouterGraph {
+            width,
+            height,
+            wire_coords: &wire_coords,
+            downhill_offsets: &downhill_offsets,
+            downhill_edges: &downhill_edges,
+            pip_src: &pip_src,
+            pip_dst: &pip_dst,
+            pip_delay_max: &pip_delay_max,
+            fabric_h_per_tile: 0,
+            global_h_per_tile: 0,
+        };
+        let uphill = UphillGraph::build(&fast);
+        let wires: Vec<WireState> = (0..num_wires)
+            .map(|w| {
+                let has_down = downhill_offsets[w] < downhill_offsets[w + 1];
+                WireState {
+                    coord: wire_coords[w],
+                    flags: if has_down { WIRE_FLAG_HAS_DOWNHILL } else { 0 },
+                    ..WireState::EMPTY
+                }
+            })
+            .collect();
+
+        let targets = [WireId(wid(2, 2, 2)), WireId(wid(1, 1, 1))];
+        let max_fabric_span = 2;
+
+        let mut cpu_la = TileLookahead::new(&fast, &wires, &raw_classes).expect("tile la");
+        cpu_la.ensure_targets(&uphill, &wires, &targets, max_fabric_span, None, false);
+
+        let mut gpu_la = TileLookahead::new(&fast, &wires, &raw_classes).expect("tile la");
+        gpu_la.ensure_targets(&uphill, &wires, &targets, max_fabric_span, None, true);
+
+        assert_eq!(gpu_la.reps, cpu_la.reps);
+        assert_eq!(gpu_la.tables, cpu_la.tables);
+
+        // Also exercise `build_fields_gpu` directly; if a CUDA device is present,
+        // verify it produces the exact same tables as CPU.
+        let new_classes = vec![(2u32, WireId(wid(2, 2, 2))), (1u32, WireId(wid(2, 2, 1)))];
+        let dims = (usize::from(width), num_tiles, cpu_la.num_dense);
+        if let Some(gpu_flat) = build_fields_gpu(
+            &uphill,
+            &wires,
+            &cpu_la.cls,
+            &new_classes,
+            dims,
+            max_fabric_span,
+            None,
+        ) {
+            let table_len = num_tiles * cpu_la.num_dense;
+            let mut cpu_flat = vec![UNREACHED; new_classes.len() * table_len];
+            for (slot, &(_, rep)) in new_classes.iter().enumerate() {
+                compute_field_into(
+                    &uphill,
+                    &wires,
+                    &cpu_la.cls,
+                    rep,
+                    dims,
+                    max_fabric_span,
+                    &mut cpu_flat[slot * table_len..(slot + 1) * table_len],
+                );
+            }
+            assert_eq!(gpu_flat, cpu_flat);
+        } else if std::env::var_os("SILOOM_REQUIRE_GPU").is_some() {
+            panic!("SILOOM_REQUIRE_GPU set but CUDA lookahead returned no fields");
+        }
     }
 }

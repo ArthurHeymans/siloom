@@ -904,10 +904,28 @@ pub fn place_route_and_refine(
     effort: Effort,
     threads: usize,
 ) -> FlowResult<PnrOutcome> {
+    place_route_and_refine_with_gpu(view, arch, packed_base, lib, sdc, effort, threads, false)
+}
+
+/// Like [`place_route_and_refine`], with optional CUDA GPU acceleration for
+/// tile lookahead precomputation when `use_gpu` is `true` and built with
+/// `--features gpu`.
+#[allow(clippy::too_many_arguments)]
+pub fn place_route_and_refine_with_gpu(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed_base: PackedDesign,
+    lib: TechLibrary,
+    sdc: &SdcConstraints,
+    effort: Effort,
+    threads: usize,
+    use_gpu: bool,
+) -> FlowResult<PnrOutcome> {
     let placer = AnalyticalPlacer::default();
     let parallel = threads > 1;
     let delay_table = DelayTable::build(view, arch);
     let mut router_ctx = RouterCtx::with_delay_table(view, arch, delay_table.clone(), threads);
+    router_ctx.set_gpu(use_gpu);
     let mut sta = StaEngine::default();
     let mut timings = StageTimings::default();
 
