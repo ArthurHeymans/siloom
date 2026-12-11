@@ -17,7 +17,7 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use crate::TechLibrary;
 use crate::cone::{INPUTS, parse_lut4, truth_mask16};
 use crate::generic::GenericDff;
-use crate::lut_pack::{Tt10, eval_lut_on_10vars, fit_lut_under_care, var_tt10};
+use crate::lut_opt::tt::{Tt10, eval_lut_on_10vars, fit_lut_under_care, var_tt10};
 use crate::netlist_query::{
     ProtectedCells, cell_port_signal, dff_init_value, has_inout_user, top_port_nets,
 };

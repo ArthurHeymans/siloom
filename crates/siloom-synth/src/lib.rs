@@ -10,9 +10,8 @@ mod dff_opt;
 mod equiv;
 mod fraig;
 pub mod generic;
-mod lut_pack;
+mod lut_opt;
 mod mapper;
-mod mfs2;
 mod netlist_query;
 mod npn4_lib;
 mod refactor;
@@ -41,10 +40,11 @@ pub use dff_opt::{
     simplify_dff_d_dont_cares_with_protected,
 };
 pub use equiv::ConeEquivOracle;
-pub use lut_pack::{pack_luts, pack_luts_with_protected};
+pub use lut_opt::{
+    Mfs2Outcome, optimize_mfs2, optimize_mfs2_with_protected, pack_luts, pack_luts_with_protected,
+};
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;
-pub use mfs2::{Mfs2Outcome, optimize_mfs2, optimize_mfs2_with_protected};
 pub use netlist_query::ProtectedCells;
 pub use scorr::scorr_dffs_with_protected;
 pub use tech::{
