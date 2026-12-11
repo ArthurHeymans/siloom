@@ -11,7 +11,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::rewrite::{add_and_strash, compute_req_levels, deref_iter, ref_iter, resolve_lit};
 use crate::{Aig, AigLit, AigNode};
 
-const MAX_DIVISORS: usize = 48;
+const MAX_DIVISORS: usize = 96;
+const MAX_BINATE_DIVISORS: usize = 40;
+const MAX_BINATE_CUBES: usize = 48;
 const MAX_MFFC_NODES: usize = 32;
 const MAX_VERIFY_LEAVES: usize = 8;
 
@@ -31,6 +33,11 @@ const VAR_TTS_8: [Tt8; 8] = [
 #[inline]
 fn tt8_not(t: Tt8) -> Tt8 {
     [!t[0], !t[1], !t[2], !t[3]]
+}
+
+#[inline]
+fn tt8_or(a: Tt8, b: Tt8) -> Tt8 {
+    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
 }
 
 #[inline]
@@ -662,6 +669,246 @@ impl Aig {
                                                             replacement = Some(lit.inv());
                                                             break 'tri_neg;
                                                         }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Binate 2-resub (`(l1 & l2) | l3` or `!((l1 & l2) | l3)` when MFFC >= 3)
+                                // and 3-resub (`(l1 & l2) | (l3 & l4)` / MUX / XOR when MFFC >= 4).
+                                if replacement.is_none() && mffc.len() >= 3 && max_lvl >= 2 {
+                                    let max_inner_lvl = max_lvl - 2;
+                                    // Collect binate candidate literals (level <= max_inner_lvl).
+                                    let mut blits: Vec<(usize, bool, u64)> =
+                                        Vec::with_capacity(MAX_BINATE_DIVISORS * 2);
+                                    for &d in divs.iter().take(MAX_BINATE_DIVISORS) {
+                                        if levels[d] <= max_inner_lvl {
+                                            let sd = sim[d];
+                                            if sd != 0 && sd != !0 {
+                                                blits.push((d, false, sd));
+                                                blits.push((d, true, !sd));
+                                            }
+                                        }
+                                    }
+                                    // Helper to emit an AND gate safely (avoiding dead strash hits).
+                                    let emit_and_safe =
+                                        |aig: &mut Aig,
+                                         fanout: &mut Vec<u32>,
+                                         remap: &mut Vec<AigLit>,
+                                         levels: &mut Vec<u32>,
+                                         sim: &mut Vec<u64>,
+                                         fanout_list: &mut Vec<Vec<usize>>,
+                                         la: AigLit,
+                                         lb: AigLit,
+                                         s_ab: u64|
+                                         -> Option<AigLit> {
+                                            let (ka, kb) =
+                                                if la <= lb { (la, lb) } else { (lb, la) };
+                                            if let Some(&hit) = aig.strash.get(&(ka, kb))
+                                                && fanout[hit as usize] == 0
+                                            {
+                                                return None;
+                                            }
+                                            let prev = aig.nodes.len();
+                                            let lit = add_and_strash(aig, la, lb);
+                                            if aig.nodes.len() > prev {
+                                                let nid = prev;
+                                                fanout.push(0);
+                                                remap.push(lit);
+                                                levels.push(
+                                                    levels[la.node_index()]
+                                                        .max(levels[lb.node_index()])
+                                                        + 1,
+                                                );
+                                                sim.push(s_ab);
+                                                fanout_list.push(Vec::new());
+                                                fanout_list[la.node_index()].push(nid);
+                                                fanout_list[lb.node_index()].push(nid);
+                                            }
+                                            Some(lit)
+                                        };
+
+                                    // Collect 2-literal implicants of `i` (`(s1 & s2) => si`) and `!i` (`(s1 & s2) => !si`).
+                                    let mut pos_cubes: Vec<(usize, bool, usize, bool, u64)> =
+                                        Vec::new();
+                                    let mut neg_cubes: Vec<(usize, bool, usize, bool, u64)> =
+                                        Vec::new();
+                                    for a_i in 0..blits.len() {
+                                        let (d1, inv1, s1) = blits[a_i];
+                                        for &(d2, inv2, s2) in &blits[(a_i + 1)..] {
+                                            if d1 == d2 {
+                                                continue;
+                                            }
+                                            let s12 = s1 & s2;
+                                            if s12 == 0 || s12 == s1 || s12 == s2 {
+                                                continue;
+                                            }
+                                            if pos_cubes.len() < MAX_BINATE_CUBES
+                                                && (s12 & !si) == 0
+                                            {
+                                                pos_cubes.push((d1, inv1, d2, inv2, s12));
+                                            }
+                                            if neg_cubes.len() < MAX_BINATE_CUBES && (s12 & si) == 0
+                                            {
+                                                neg_cubes.push((d1, inv1, d2, inv2, s12));
+                                            }
+                                        }
+                                    }
+
+                                    // 2-resub (both polarities):
+                                    //   pos: `(l1 & l2) | !d3 == i`  (d3 in neg_unate, !d3 => i)
+                                    //   neg: `(l1 & l2) | !d3 == !i` (d3 in pos_unate, !d3 => !i)
+                                    'bin2: for (cubes, unate, target_sim, neg_root) in [
+                                        (&pos_cubes, &neg_unate, si, false),
+                                        (&neg_cubes, &pos_unate, !si, true),
+                                    ] {
+                                        for &(d1, inv1, d2, inv2, s12) in cubes {
+                                            for &(d3, inv3, s3) in unate {
+                                                if (s12 | !s3) != target_sim {
+                                                    continue;
+                                                }
+                                                let (root_tt, t1r) =
+                                                    get_tt(&self.nodes, d1, &mut tt_cache);
+                                                let (_, t2r) =
+                                                    get_tt(&self.nodes, d2, &mut tt_cache);
+                                                let (_, t3r) =
+                                                    get_tt(&self.nodes, d3, &mut tt_cache);
+                                                let t1 = if inv1 { tt8_not(t1r) } else { t1r };
+                                                let t2 = if inv2 { tt8_not(t2r) } else { t2r };
+                                                let t3 = if inv3 { t3r } else { tt8_not(t3r) };
+                                                let want_tt = if neg_root {
+                                                    tt8_not(root_tt)
+                                                } else {
+                                                    root_tt
+                                                };
+                                                if tt8_or(tt8_and(t1, t2), t3) != want_tt {
+                                                    continue;
+                                                }
+                                                let l1 =
+                                                    AigLit(((d1 as u32) << 1) | u32::from(inv1));
+                                                let l2 =
+                                                    AigLit(((d2 as u32) << 1) | u32::from(inv2));
+                                                let l3 =
+                                                    AigLit(((d3 as u32) << 1) | u32::from(inv3));
+                                                if let Some(l12) = emit_and_safe(
+                                                    self,
+                                                    &mut fanout,
+                                                    &mut remap,
+                                                    &mut levels,
+                                                    &mut sim,
+                                                    &mut fanout_list,
+                                                    l1,
+                                                    l2,
+                                                    s12,
+                                                ) && let Some(or_inv) = emit_and_safe(
+                                                    self,
+                                                    &mut fanout,
+                                                    &mut remap,
+                                                    &mut levels,
+                                                    &mut sim,
+                                                    &mut fanout_list,
+                                                    l12.inv(),
+                                                    l3,
+                                                    !target_sim,
+                                                ) {
+                                                    replacement = Some(if neg_root {
+                                                        or_inv
+                                                    } else {
+                                                        or_inv.inv()
+                                                    });
+                                                    break 'bin2;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 3-resub (MFFC >= 4, both polarities):
+                                    //   pos: `(l1 & l2) | (l3 & l4) == i`  (covers MUX & XOR)
+                                    //   neg: `(l1 & l2) | (l3 & l4) == !i`
+                                    if replacement.is_none() && mffc.len() >= 4 {
+                                        'bin3: for (cubes, target_sim, neg_root) in
+                                            [(&pos_cubes, si, false), (&neg_cubes, !si, true)]
+                                        {
+                                            for ci in 0..cubes.len() {
+                                                let (d1, inv1, d2, inv2, s12) = cubes[ci];
+                                                for &(d3, inv3, d4, inv4, s34) in &cubes[(ci + 1)..]
+                                                {
+                                                    if (s12 | s34) != target_sim {
+                                                        continue;
+                                                    }
+                                                    let (root_tt, t1r) =
+                                                        get_tt(&self.nodes, d1, &mut tt_cache);
+                                                    let (_, t2r) =
+                                                        get_tt(&self.nodes, d2, &mut tt_cache);
+                                                    let (_, t3r) =
+                                                        get_tt(&self.nodes, d3, &mut tt_cache);
+                                                    let (_, t4r) =
+                                                        get_tt(&self.nodes, d4, &mut tt_cache);
+                                                    let t1 = if inv1 { tt8_not(t1r) } else { t1r };
+                                                    let t2 = if inv2 { tt8_not(t2r) } else { t2r };
+                                                    let t3 = if inv3 { tt8_not(t3r) } else { t3r };
+                                                    let t4 = if inv4 { tt8_not(t4r) } else { t4r };
+                                                    let want_tt = if neg_root {
+                                                        tt8_not(root_tt)
+                                                    } else {
+                                                        root_tt
+                                                    };
+                                                    if tt8_or(tt8_and(t1, t2), tt8_and(t3, t4))
+                                                        != want_tt
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let l1 = AigLit(
+                                                        ((d1 as u32) << 1) | u32::from(inv1),
+                                                    );
+                                                    let l2 = AigLit(
+                                                        ((d2 as u32) << 1) | u32::from(inv2),
+                                                    );
+                                                    let l3 = AigLit(
+                                                        ((d3 as u32) << 1) | u32::from(inv3),
+                                                    );
+                                                    let l4 = AigLit(
+                                                        ((d4 as u32) << 1) | u32::from(inv4),
+                                                    );
+                                                    if let Some(l12) = emit_and_safe(
+                                                        self,
+                                                        &mut fanout,
+                                                        &mut remap,
+                                                        &mut levels,
+                                                        &mut sim,
+                                                        &mut fanout_list,
+                                                        l1,
+                                                        l2,
+                                                        s12,
+                                                    ) && let Some(l34) = emit_and_safe(
+                                                        self,
+                                                        &mut fanout,
+                                                        &mut remap,
+                                                        &mut levels,
+                                                        &mut sim,
+                                                        &mut fanout_list,
+                                                        l3,
+                                                        l4,
+                                                        s34,
+                                                    ) && let Some(or_inv) = emit_and_safe(
+                                                        self,
+                                                        &mut fanout,
+                                                        &mut remap,
+                                                        &mut levels,
+                                                        &mut sim,
+                                                        &mut fanout_list,
+                                                        l12.inv(),
+                                                        l34.inv(),
+                                                        !target_sim,
+                                                    ) {
+                                                        replacement = Some(if neg_root {
+                                                            or_inv
+                                                        } else {
+                                                            or_inv.inv()
+                                                        });
+                                                        break 'bin3;
                                                     }
                                                 }
                                             }

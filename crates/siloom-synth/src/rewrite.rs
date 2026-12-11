@@ -5,7 +5,6 @@
 //! cuts whose MFFC has strictly more AND gates than the net new/revived gates
 //! required by an equivalent subgraph (accounting for live `strash` sharing).
 
-use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use rustc_hash::FxHashSet;
@@ -191,57 +190,181 @@ pub(crate) fn tile_truth_table(tt: u16, arity: usize) -> u16 {
     }
 }
 
-fn merge_cut4(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
-    let (mut ai, mut bi) = (0usize, 0usize);
-    let mut out = Vec::with_capacity(4);
-    while ai < a.len() || bi < b.len() {
-        if out.len() == 4 {
-            return None;
-        }
-        let next = match (a.get(ai), b.get(bi)) {
-            (Some(&x), Some(&y)) if x == y => {
-                ai += 1;
-                bi += 1;
-                x
-            }
-            (Some(&x), Some(&y)) if x < y => {
-                ai += 1;
-                x
-            }
-            (_, Some(&y)) => {
-                bi += 1;
-                y
-            }
-            (Some(&x), None) => {
-                ai += 1;
-                x
-            }
-            (None, None) => unreachable!(),
-        };
-        out.push(next);
-    }
-    Some(out)
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cut4 {
+    len: u8,
+    leaves: [u32; 4],
+    table: u16,
 }
 
-fn compute_node_cuts(
-    node_id: usize,
-    a: usize,
-    b: usize,
-    cuts: &[Vec<Vec<usize>>],
-) -> Vec<Vec<usize>> {
-    let mut merged: BTreeSet<Vec<usize>> = BTreeSet::new();
-    for ca in &cuts[a] {
-        for cb in &cuts[b] {
-            if let Some(c) = merge_cut4(ca, cb) {
-                merged.insert(c);
+impl Cut4 {
+    #[inline]
+    fn empty(table: u16) -> Self {
+        Self {
+            len: 0,
+            leaves: [0; 4],
+            table: table & 1,
+        }
+    }
+
+    #[inline]
+    fn unit(node: usize) -> Self {
+        Self {
+            len: 1,
+            leaves: [node as u32, 0, 0, 0],
+            table: 0b10,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        &self.leaves[..self.len as usize]
+    }
+
+    #[inline]
+    fn is_subset_of(&self, other: &Self) -> bool {
+        if self.len > other.len {
+            return false;
+        }
+        let sa = self.as_slice();
+        let sb = other.as_slice();
+        let (mut ia, mut ib) = (0usize, 0usize);
+        while ia < sa.len() && ib < sb.len() {
+            if sa[ia] == sb[ib] {
+                ia += 1;
+                ib += 1;
+            } else if sa[ia] > sb[ib] {
+                ib += 1;
+            } else {
+                return false;
+            }
+        }
+        ia == sa.len()
+    }
+}
+
+#[inline]
+fn merge_cut4(a: Cut4, inv_a: bool, b: Cut4, inv_b: bool) -> Option<Cut4> {
+    let sa = a.as_slice();
+    let sb = b.as_slice();
+    let (mut ia, mut ib) = (0usize, 0usize);
+    let mut leaves = [0u32; 4];
+    let mut pos_a = [0u8; 4];
+    let mut pos_b = [0u8; 4];
+    let mut len = 0usize;
+    while ia < sa.len() || ib < sb.len() {
+        if len == 4 {
+            return None;
+        }
+        let next = if ia < sa.len() && ib < sb.len() {
+            if sa[ia] == sb[ib] {
+                pos_a[ia] = len as u8;
+                pos_b[ib] = len as u8;
+                let v = sa[ia];
+                ia += 1;
+                ib += 1;
+                v
+            } else if sa[ia] < sb[ib] {
+                pos_a[ia] = len as u8;
+                let v = sa[ia];
+                ia += 1;
+                v
+            } else {
+                pos_b[ib] = len as u8;
+                let v = sb[ib];
+                ib += 1;
+                v
+            }
+        } else if ia < sa.len() {
+            pos_a[ia] = len as u8;
+            let v = sa[ia];
+            ia += 1;
+            v
+        } else {
+            pos_b[ib] = len as u8;
+            let v = sb[ib];
+            ib += 1;
+            v
+        };
+        leaves[len] = next;
+        len += 1;
+    }
+    let ka = sa.len();
+    let kb = sb.len();
+    let inv_a_bit = u16::from(inv_a);
+    let inv_b_bit = u16::from(inv_b);
+    let mut table = 0u16;
+    for m in 0..(1usize << len) {
+        let mut ma = 0usize;
+        for (j, &p) in pos_a[..ka].iter().enumerate() {
+            ma |= ((m >> p) & 1) << j;
+        }
+        let mut mb = 0usize;
+        for (j, &p) in pos_b[..kb].iter().enumerate() {
+            mb |= ((m >> p) & 1) << j;
+        }
+        let va = ((a.table >> ma) & 1) ^ inv_a_bit;
+        let vb = ((b.table >> mb) & 1) ^ inv_b_bit;
+        table |= (va & vb) << m;
+    }
+    // Inline redundant-support reduction so collapsed constants/wires/subcuts surface immediately.
+    for bit in (0..len).rev() {
+        let stride = 1usize << bit;
+        let mut compact = 0u16;
+        let mut redundant = true;
+        for i in 0..(1usize << (len - 1)) {
+            let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
+            let v = (table >> low) & 1;
+            if ((table >> (low | stride)) & 1) != v {
+                redundant = false;
+                break;
+            }
+            compact |= v << i;
+        }
+        if redundant {
+            for k in bit..(len - 1) {
+                leaves[k] = leaves[k + 1];
+            }
+            len -= 1;
+            leaves[len] = 0;
+            table = compact;
+        }
+    }
+    Some(Cut4 {
+        len: len as u8,
+        leaves,
+        table,
+    })
+}
+
+fn compute_node_cuts(node_id: usize, a: AigLit, b: AigLit, cuts: &[Vec<Cut4>]) -> Vec<Cut4> {
+    let ia = a.node_index();
+    let ib = b.node_index();
+    let inv_a = a.is_inverted();
+    let inv_b = b.is_inverted();
+    let mut merged: Vec<Cut4> = Vec::with_capacity(cuts[ia].len() * cuts[ib].len());
+    for &ca in &cuts[ia] {
+        for &cb in &cuts[ib] {
+            if let Some(c) = merge_cut4(ca, inv_a, cb, inv_b) {
+                merged.push(c);
             }
         }
     }
-    let mut list: Vec<Vec<usize>> = merged.into_iter().collect();
-    list.sort_by_key(|c| std::cmp::Reverse(c.len()));
-    list.truncate(MAX_REWRITE_CUTS);
-    list.push(vec![node_id]);
-    list
+    // Sort ascending for dominance pruning so smaller cuts eliminate redundant supersets,
+    // then prioritize larger (4-leaf) cuts when truncating to `MAX_REWRITE_CUTS` while
+    // always keeping trivial `len <= 1` constant/wire collapses.
+    merged.sort_unstable_by_key(|c| (c.len, c.leaves, c.table));
+    merged.dedup_by(|x, y| x.len == y.len && x.leaves == y.leaves && x.table == y.table);
+    let mut undominated: Vec<Cut4> = Vec::with_capacity(merged.len());
+    for c in merged {
+        if !undominated.iter().any(|u| u.is_subset_of(&c)) {
+            undominated.push(c);
+        }
+    }
+    undominated.sort_unstable_by_key(|c| (c.len > 1, std::cmp::Reverse(c.len), c.leaves));
+    undominated.truncate(MAX_REWRITE_CUTS);
+    undominated.push(Cut4::unit(node_id));
+    undominated
 }
 
 pub(crate) fn resolve_lit(remap: &[AigLit], mut lit: AigLit) -> AigLit {
@@ -501,7 +624,7 @@ fn instantiate_subgraph(
     fanout: &mut Vec<u32>,
     remap: &mut Vec<AigLit>,
     levels: &mut Vec<u32>,
-    cuts: &mut Vec<Vec<Vec<usize>>>,
+    cuts: &mut Vec<Vec<Cut4>>,
     sg: &Subgraph,
     e: NpnEntry,
     cut_lits: &[AigLit],
@@ -543,11 +666,11 @@ fn instantiate_subgraph(
             if let AigNode::And(ca, cb) = node {
                 let lvl = levels[ca.node_index()].max(levels[cb.node_index()]) + 1;
                 levels.push(lvl);
-                let c = compute_node_cuts(new_id, ca.node_index(), cb.node_index(), cuts);
+                let c = compute_node_cuts(new_id, ca, cb, cuts);
                 cuts.push(c);
             } else {
                 levels.push(0);
-                cuts.push(vec![vec![new_id]]);
+                cuts.push(vec![Cut4::unit(new_id)]);
             }
         }
         vals[5 + idx] = lit;
@@ -577,8 +700,8 @@ impl Aig {
         let mut remap: Vec<AigLit> = (0..orig_n).map(|i| AigLit((i as u32) << 1)).collect();
         let req_levels = compute_req_levels(&self.nodes, &self.pos, &reachable);
         let mut levels: Vec<u32> = vec![0; orig_n];
-        let mut cuts: Vec<Vec<Vec<usize>>> = vec![Vec::new(); orig_n];
-        cuts[0] = vec![vec![]];
+        let mut cuts: Vec<Vec<Cut4>> = vec![Vec::new(); orig_n];
+        cuts[0] = vec![Cut4::empty(0)];
         let mut undo: Vec<usize> = Vec::with_capacity(64);
 
         // Clear and rebuild `strash` incrementally as nodes are visited with their
@@ -592,7 +715,7 @@ impl Aig {
             match self.nodes[i] {
                 AigNode::Const0 => {}
                 AigNode::Pi(_) => {
-                    cuts[i] = vec![vec![i]];
+                    cuts[i] = vec![Cut4::unit(i)];
                 }
                 AigNode::And(old_a, old_b) => {
                     let mut a = resolve_lit(&remap, old_a);
@@ -632,34 +755,77 @@ impl Aig {
                         continue;
                     }
 
-                    cuts[i] = compute_node_cuts(i, a.node_index(), b.node_index(), &cuts);
+                    cuts[i] = compute_node_cuts(i, a, b, &cuts);
+
+                    // Immediate constant / single-wire collapse discovered by inline cut TT reduction.
+                    let mut trivial_lit: Option<AigLit> = None;
+                    for &c in &cuts[i] {
+                        if c.len == 0 {
+                            trivial_lit = Some(if (c.table & 1) != 0 {
+                                AigLit::TRUE
+                            } else {
+                                AigLit::FALSE
+                            });
+                            break;
+                        }
+                        if c.len == 1 && (c.leaves[0] as usize) != i {
+                            let lit = AigLit(c.leaves[0] << 1);
+                            trivial_lit = Some(if c.table == 0b01 { lit.inv() } else { lit });
+                            break;
+                        }
+                    }
+                    if let Some(new_lit) = trivial_lit {
+                        let f = fanout[i];
+                        fanout[i] = 0;
+                        deref_iter(&self.nodes, &mut fanout, a);
+                        deref_iter(&self.nodes, &mut fanout, b);
+                        if new_lit.node_index() != 0 {
+                            ref_iter(&self.nodes, &mut fanout, new_lit);
+                            fanout[new_lit.node_index()] += f - 1;
+                        }
+                        remap[i] = new_lit;
+                        continue;
+                    }
 
                     let max_lvl = req_levels[i].max(old_lvl);
                     // `(gain, out_level, cut_idx, sg_idx, e, raw_tt)`
                     let mut best: Option<(usize, u32, usize, usize, NpnEntry, u16)> = None;
-                    for (cut_idx, cut) in cuts[i].iter().enumerate() {
-                        if cut.len() < 2 || cut.len() > 4 {
+                    for (cut_idx, &cut) in cuts[i].iter().enumerate() {
+                        let clen = cut.len as usize;
+                        if !(2..=4).contains(&clen) {
                             continue;
                         }
-                        let leaf_lits: Vec<AigLit> =
-                            cut.iter().map(|&l| AigLit((l as u32) << 1)).collect();
-                        // At most four leaves, so the table fits in 16 bits.
-                        let Some(raw_tt) = self
-                            .truth_table(AigLit((i as u32) << 1), &leaf_lits)
-                            .and_then(|tt| u16::try_from(tt).ok())
-                        else {
-                            continue;
-                        };
-                        let tt16 = tile_truth_table(raw_tt, cut.len());
+                        let raw_tt = cut.table;
+                        let tt16 = tile_truth_table(raw_tt, clen);
                         let e = lib.npn[tt16 as usize];
                         let sgs = &lib.subgraphs[e.class as usize];
                         if sgs.is_empty() {
                             continue;
                         }
-                        let mffc = deref_cut_mffc(&self.nodes, &mut fanout, a, b, cut, &mut undo);
+                        let mut cut_usize = [0usize; 4];
+                        let mut leaf_lits = [AigLit::FALSE; 4];
+                        for (k, &l) in cut.as_slice().iter().enumerate() {
+                            cut_usize[k] = l as usize;
+                            leaf_lits[k] = AigLit(l << 1);
+                        }
+                        let mffc = deref_cut_mffc(
+                            &self.nodes,
+                            &mut fanout,
+                            a,
+                            b,
+                            &cut_usize[..clen],
+                            &mut undo,
+                        );
                         for (sg_idx, sg) in sgs.iter().enumerate() {
-                            let (added, out_lvl) =
-                                dry_run_added(self, &fanout, &levels, sg, e, &leaf_lits, cut);
+                            let (added, out_lvl) = dry_run_added(
+                                self,
+                                &fanout,
+                                &levels,
+                                sg,
+                                e,
+                                &leaf_lits[..clen],
+                                &cut_usize[..clen],
+                            );
                             if preserve_level && out_lvl > max_lvl {
                                 continue;
                             }
@@ -677,9 +843,14 @@ impl Aig {
                     }
 
                     if let Some((_gain, _out_lvl, cut_idx, sg_idx, e, orig_tt)) = best {
-                        let cut = cuts[i][cut_idx].clone();
-                        let leaf_lits: Vec<AigLit> =
-                            cut.iter().map(|&l| AigLit((l as u32) << 1)).collect();
+                        let cut = cuts[i][cut_idx];
+                        let clen = cut.len as usize;
+                        let mut cut_usize = [0usize; 4];
+                        let mut leaf_lits = [AigLit::FALSE; 4];
+                        for (k, &l) in cut.as_slice().iter().enumerate() {
+                            cut_usize[k] = l as usize;
+                            leaf_lits[k] = AigLit(l << 1);
+                        }
                         let sg = &lib.subgraphs[e.class as usize][sg_idx];
                         let (new_lit, hit_cut_leaf) = instantiate_subgraph(
                             self,
@@ -689,14 +860,14 @@ impl Aig {
                             &mut cuts,
                             sg,
                             e,
-                            &leaf_lits,
-                            &cut,
+                            &leaf_lits[..clen],
+                            &cut_usize[..clen],
                         );
                         // When no gate strashed onto an overlapping cut leaf, `new_lit`
                         // must match `orig_tt` even treating cut leaves as independent.
                         if !hit_cut_leaf {
                             debug_assert_eq!(
-                                self.truth_table(new_lit, &leaf_lits),
+                                self.truth_table(new_lit, &leaf_lits[..clen]),
                                 Some(u64::from(orig_tt))
                             );
                         }

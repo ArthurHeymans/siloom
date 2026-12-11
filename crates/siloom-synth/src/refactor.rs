@@ -50,6 +50,235 @@ fn tt8_and(a: Tt8, b: Tt8) -> Tt8 {
 }
 
 #[inline]
+fn tt8_or(a: Tt8, b: Tt8) -> Tt8 {
+    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+}
+
+fn tt8_and_not(a: Tt8, b: Tt8) -> Tt8 {
+    [a[0] & !b[0], a[1] & !b[1], a[2] & !b[2], a[3] & !b[3]]
+}
+
+/// Combine two cofactors `f0` (v=0) and `f1` (v=1) along variable `v in 0..8`.
+fn tt8_combine(v: usize, f0: Tt8, f1: Tt8) -> Tt8 {
+    let m = VAR_TTS_8[v];
+    [
+        (f0[0] & !m[0]) | (f1[0] & m[0]),
+        (f0[1] & !m[1]) | (f1[1] & m[1]),
+        (f0[2] & !m[2]) | (f1[2] & m[2]),
+        (f0[3] & !m[3]) | (f1[3] & m[3]),
+    ]
+}
+
+const MAX_ISOP_CUBES: usize = 32;
+
+/// Minato-Morreale Irredundant Sum-Of-Products (ISOP) over up to 8 variables.
+///
+/// Computes a cover `cubes` (each `(pos_mask, neg_mask)`) whose Boolean sum `f`
+/// satisfies `lower <= f <= upper` and returns `Some(f)`, or `None` if the cover
+/// exceeds `MAX_ISOP_CUBES`.
+fn isop8(lower: Tt8, upper: Tt8, vars_left: u8, cubes: &mut Vec<(u8, u8)>) -> Option<Tt8> {
+    if lower == [0; 4] {
+        return Some([0; 4]);
+    }
+    if upper == [!0; 4] {
+        if cubes.len() >= MAX_ISOP_CUBES {
+            return None;
+        }
+        cubes.push((0, 0));
+        return Some([!0; 4]);
+    }
+    let dep = (tt8_support_mask(lower) | tt8_support_mask(upper)) & vars_left;
+    if dep == 0 {
+        return None;
+    }
+    let v = dep.trailing_zeros() as usize;
+    let next_vars = vars_left & !(1u8 << v);
+    let l0 = tt8_cofactor0(lower, v);
+    let l1 = tt8_cofactor1(lower, v);
+    let u0 = tt8_cofactor0(upper, v);
+    let u1 = tt8_cofactor1(upper, v);
+
+    let start0 = cubes.len();
+    let f0 = isop8(tt8_and_not(l0, u1), u0, next_vars, cubes)?;
+    for c in &mut cubes[start0..] {
+        c.1 |= 1u8 << v;
+    }
+
+    let start1 = cubes.len();
+    let f1 = isop8(tt8_and_not(l1, u0), u1, next_vars, cubes)?;
+    for c in &mut cubes[start1..] {
+        c.0 |= 1u8 << v;
+    }
+
+    let l_both = tt8_or(tt8_and_not(l0, f0), tt8_and_not(l1, f1));
+    let u_both = tt8_and(u0, u1);
+    let f_both = isop8(l_both, u_both, next_vars, cubes)?;
+
+    Some(tt8_combine(v, tt8_or(f0, f_both), tt8_or(f1, f_both)))
+}
+
+/// Emit the AND of all literals in a single cube `(pos_mask, neg_mask)` into `temp`,
+/// combining earliest-arriving literals first.
+fn emit_cube_into_temp(
+    temp: &mut TempAig,
+    pos_mask: u8,
+    neg_mask: u8,
+    leaf_levels: &[u32],
+    budget: usize,
+) -> Option<u16> {
+    let mut lits: [(u32, u16); 8] = [(0, 0); 8];
+    let mut n = 0usize;
+    for v in 0..8usize {
+        let bit = 1u8 << v;
+        if (pos_mask & bit) != 0 {
+            lits[n] = (
+                leaf_levels.get(v).copied().unwrap_or(0),
+                ((v as u16) + 1) << 1,
+            );
+            n += 1;
+        } else if (neg_mask & bit) != 0 {
+            lits[n] = (
+                leaf_levels.get(v).copied().unwrap_or(0),
+                (((v as u16) + 1) << 1) ^ 1,
+            );
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return Some(1);
+    }
+    lits[..n].sort_unstable_by_key(|&(lvl, lit)| (lvl, lit));
+    let mut acc = lits[0].1;
+    for &(_, lit) in &lits[1..n] {
+        acc = temp.add_and(acc, lit);
+        if temp.gates.len() > budget {
+            return None;
+        }
+    }
+    Some(acc)
+}
+
+/// Recursively factor an SOP `cubes` using common-cube extraction and
+/// most-frequent-literal algebraic division, emitting directly into `temp`.
+fn factor_sop_into_temp(
+    temp: &mut TempAig,
+    cubes: &[(u8, u8)],
+    leaf_levels: &[u32],
+    budget: usize,
+) -> Option<u16> {
+    if temp.gates.len() > budget {
+        return None;
+    }
+    if cubes.is_empty() {
+        return Some(0);
+    }
+    if cubes.len() == 1 {
+        return emit_cube_into_temp(temp, cubes[0].0, cubes[0].1, leaf_levels, budget);
+    }
+    // If any cube is tautology `(0, 0)`, the whole SOP is constant 1.
+    if cubes.iter().any(|&(p, n)| p == 0 && n == 0) {
+        return Some(1);
+    }
+    // Extract literals common to every cube.
+    let (mut common_pos, mut common_neg) = (0xFFu8, 0xFFu8);
+    for &(p, n) in cubes {
+        common_pos &= p;
+        common_neg &= n;
+    }
+    if common_pos != 0 || common_neg != 0 {
+        let stripped: Vec<(u8, u8)> = cubes
+            .iter()
+            .map(|&(p, n)| (p & !common_pos, n & !common_neg))
+            .collect();
+        let sub = factor_sop_into_temp(temp, &stripped, leaf_levels, budget)?;
+        let common = emit_cube_into_temp(temp, common_pos, common_neg, leaf_levels, budget)?;
+        let res = temp.add_and(common, sub);
+        return (temp.gates.len() <= budget).then_some(res);
+    }
+    // Count occurrences of each of the 16 literals (`0..8` pos, `8..16` neg).
+    let mut counts = [0u16; 16];
+    for &(p, n) in cubes {
+        for v in 0..8usize {
+            let bit = 1u8 << v;
+            if (p & bit) != 0 {
+                counts[v] += 1;
+            }
+            if (n & bit) != 0 {
+                counts[8 + v] += 1;
+            }
+        }
+    }
+    let mut best_lit: Option<(u16, u32, usize)> = None;
+    for (idx, &cnt) in counts.iter().enumerate() {
+        if cnt >= 2 {
+            let v = idx & 7;
+            let lvl = leaf_levels.get(v).copied().unwrap_or(0);
+            if best_lit.is_none_or(|(bc, bl, _)| cnt > bc || (cnt == bc && lvl > bl)) {
+                best_lit = Some((cnt, lvl, idx));
+            }
+        }
+    }
+    if let Some((_, _, idx)) = best_lit {
+        let v = idx & 7;
+        let is_neg = idx >= 8;
+        let bit = 1u8 << v;
+        let mut q_cubes = Vec::with_capacity(cubes.len());
+        let mut r_cubes = Vec::with_capacity(cubes.len());
+        for &(p, n) in cubes {
+            if (!is_neg && (p & bit) != 0) || (is_neg && (n & bit) != 0) {
+                if is_neg {
+                    q_cubes.push((p, n & !bit));
+                } else {
+                    q_cubes.push((p & !bit, n));
+                }
+            } else {
+                r_cubes.push((p, n));
+            }
+        }
+        let lit_aig = (((v as u16) + 1) << 1) ^ u16::from(is_neg);
+        let q = factor_sop_into_temp(temp, &q_cubes, leaf_levels, budget)?;
+        let lq = temp.add_and(lit_aig, q);
+        if temp.gates.len() > budget {
+            return None;
+        }
+        if r_cubes.is_empty() {
+            return Some(lq);
+        }
+        let r = factor_sop_into_temp(temp, &r_cubes, leaf_levels, budget)?;
+        let res = temp.add_and(lq ^ 1, r ^ 1) ^ 1;
+        return (temp.gates.len() <= budget).then_some(res);
+    }
+    // Literal-disjoint cubes: OR them all together.
+    let mut terms: Vec<u16> = Vec::with_capacity(cubes.len());
+    for &(p, n) in cubes {
+        terms.push(emit_cube_into_temp(temp, p, n, leaf_levels, budget)?);
+    }
+    let mut acc = terms[0];
+    for &t in &terms[1..] {
+        acc = temp.add_and(acc ^ 1, t ^ 1) ^ 1;
+        if temp.gates.len() > budget {
+            return None;
+        }
+    }
+    Some(acc)
+}
+
+/// Synthesize `tt` (or `!tt` when `invert_out`) via Minato-Morreale ISOP +
+/// algebraic factored form into `temp`.
+fn synth_isop_factored_tt8(
+    temp: &mut TempAig,
+    tt: Tt8,
+    invert_out: bool,
+    leaf_levels: &[u32],
+    budget: usize,
+) -> Option<u16> {
+    let target = if invert_out { tt8_not(tt) } else { tt };
+    let mut cubes = Vec::with_capacity(16);
+    isop8(target, target, 0xFF, &mut cubes)?;
+    let lit = factor_sop_into_temp(temp, &cubes, leaf_levels, budget)?;
+    Some(lit ^ u16::from(invert_out))
+}
+
 fn tt8_cofactor0(t: Tt8, v: usize) -> Tt8 {
     match v {
         0..=5 => [
@@ -744,30 +973,52 @@ impl Aig {
                     for (idx, &leaf) in leaves.iter().enumerate() {
                         leaf_lvls[idx] = levels[leaf];
                     }
-                    let mut temp = TempAig::new();
-                    let accepted = if let Some(out_lit) =
-                        synth_tt8(&mut temp, tt, &leaf_lvls, mffc_size + 2)
-                    {
+                    let max_lvl = req_levels[i].max(old_lvl);
+                    let budget = mffc_size + 2;
+                    let mut best_cand: Option<(usize, u32, TempAig, u16)> = None;
+                    let mut try_cand = |temp: TempAig, out_lit: u16| {
                         let (added, out_lvl) =
                             dry_run_temp(self, &fanout, &levels, &temp, out_lit, &leaves);
-                        let max_lvl = req_levels[i].max(old_lvl);
                         let gain_ok = added < mffc_size || (zero_gain && added <= mffc_size);
                         let lvl_ok = !preserve_level || out_lvl <= max_lvl;
-                        if gain_ok && lvl_ok {
-                            Some(out_lit)
-                        } else {
-                            None
+                        if gain_ok
+                            && lvl_ok
+                            && best_cand
+                                .as_ref()
+                                .is_none_or(|(ba, bl, _, _)| (added, out_lvl) < (*ba, *bl))
+                        {
+                            best_cand = Some((added, out_lvl, temp, out_lit));
                         }
-                    } else {
-                        None
                     };
+                    {
+                        let mut temp = TempAig::new();
+                        if let Some(out_lit) = synth_tt8(&mut temp, tt, &leaf_lvls, budget) {
+                            try_cand(temp, out_lit);
+                        }
+                    }
+                    {
+                        let mut temp = TempAig::new();
+                        if let Some(out_lit) =
+                            synth_isop_factored_tt8(&mut temp, tt, false, &leaf_lvls, budget)
+                        {
+                            try_cand(temp, out_lit);
+                        }
+                    }
+                    {
+                        let mut temp = TempAig::new();
+                        if let Some(out_lit) =
+                            synth_isop_factored_tt8(&mut temp, tt, true, &leaf_lvls, budget)
+                        {
+                            try_cand(temp, out_lit);
+                        }
+                    }
 
                     // Restore temporary MFFC dereference before mutating.
                     for idx in undo.drain(..) {
                         fanout[idx] += 1;
                     }
 
-                    if let Some(out_lit) = accepted {
+                    if let Some((_, _, temp, out_lit)) = best_cand {
                         let new_lit = instantiate_temp(
                             self,
                             &mut fanout,

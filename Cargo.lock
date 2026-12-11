@@ -1078,6 +1078,7 @@ dependencies = [
 name = "siloom-synth"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "rustc-hash 2.1.3",
  "siloom-ir",
  "siloom-testkit",
