@@ -2551,3 +2551,452 @@ fn sv_black_box_modules_and_undriven_signals_follow_the_options() {
         "{kinds:?}"
     );
 }
+
+/// Fold `DFFE`/`DFFR`/`DFFRE` control pins (`CE`, `RESET`) into combinational
+/// muxes on a plain `DFF` so `ConeEquivOracle` can prove sequential equivalence
+/// across differing flop primitive decompositions.
+fn fold_extended_dffs_to_plain(nl: &siloom_ir::Netlist) -> siloom_ir::Netlist {
+    use siloom_ir::{ConstBit, PortDir, Signal};
+    let mut out = nl.clone();
+    let mut next_id = 0usize;
+    let dff_ids: Vec<siloom_ir::CellId> = out
+        .cells
+        .iter()
+        .filter(|c| matches!(out.interner.resolve(c.kind), "DFFE" | "DFFR" | "DFFRE"))
+        .map(|c| c.id)
+        .collect();
+    for cid in dff_ids {
+        let kind = out.interner.resolve(out.cells[cid].kind).to_owned();
+        let port_sig = |nl: &siloom_ir::Netlist, name: &str| -> Option<Signal> {
+            nl.cells[cid]
+                .ports
+                .iter()
+                .find(|p| nl.interner.resolve(p.port) == name)
+                .map(|p| p.signal)
+        };
+        let mut d = port_sig(&out, "D").expect("DFF D");
+        let q = port_sig(&out, "Q").expect("DFF Q");
+        if matches!(kind.as_str(), "DFFE" | "DFFRE") {
+            let ce = port_sig(&out, "CE").expect("DFF CE");
+            let mux_net = out.add_net(format!("$fold_ce_{next_id}"));
+            let mux_cell = out.add_cell(format!("$fold_ce_lut_{next_id}"), "LUT3");
+            next_id += 1;
+            out.cells[mux_cell]
+                .params
+                .insert("INIT".into(), "11001010".into()); // I2 ? I1 : I0
+            out.connect_signal(mux_cell, "I0", PortDir::Input, q)
+                .unwrap();
+            out.connect_signal(mux_cell, "I1", PortDir::Input, d)
+                .unwrap();
+            out.connect_signal(mux_cell, "I2", PortDir::Input, ce)
+                .unwrap();
+            out.connect_signal(mux_cell, "F", PortDir::Output, Signal::Net(mux_net))
+                .unwrap();
+            d = Signal::Net(mux_net);
+            out.disconnect_port(cid, "CE");
+        }
+        if matches!(kind.as_str(), "DFFR" | "DFFRE") {
+            let rst = port_sig(&out, "RESET").expect("DFF RESET");
+            let mux_net = out.add_net(format!("$fold_rst_{next_id}"));
+            let mux_cell = out.add_cell(format!("$fold_rst_lut_{next_id}"), "LUT2");
+            next_id += 1;
+            out.cells[mux_cell]
+                .params
+                .insert("INIT".into(), "0010".into()); // !I1 & I0
+            out.connect_signal(mux_cell, "I0", PortDir::Input, d)
+                .unwrap();
+            out.connect_signal(mux_cell, "I1", PortDir::Input, rst)
+                .unwrap();
+            out.connect_signal(mux_cell, "F", PortDir::Output, Signal::Net(mux_net))
+                .unwrap();
+            d = Signal::Net(mux_net);
+            out.disconnect_port(cid, "RESET");
+        }
+        out.disconnect_port(cid, "D");
+        out.connect_signal(cid, "D", PortDir::Input, d).unwrap();
+        out.cells[cid].kind = out.interner.intern("DFF");
+        let _ = ConstBit::Zero;
+    }
+    out
+}
+
+#[test]
+fn dag_guarded_update_flattening_and_nested_clear_verify_with_oracle() {
+    let sv = r#"
+        module dag_reg (
+            input  logic        clk,
+            input  logic [1:0]  st,
+            input  logic        go,
+            input  logic        clr,
+            input  logic [15:0] a,
+            input  logic [15:0] b,
+            output logic [15:0] q
+        );
+            always_ff @(posedge clk) begin
+                case (st)
+                    2'd1: q <= a + b;
+                    2'd2: q <= a ^ b;
+                    default: ;
+                endcase
+                if (go) begin
+                    q <= a;
+                end
+                if (clr) begin
+                    q <= 16'd0;
+                end
+            end
+        endmodule
+    "#;
+    let ext_opts = FrontendOptions {
+        target: TargetCapabilities {
+            extended_dffs: true,
+            ..TargetCapabilities::default()
+        },
+        ..FrontendOptions::default()
+    };
+    let base_opts = FrontendOptions {
+        target: TargetCapabilities {
+            extended_dffs: false,
+            ..TargetCapabilities::default()
+        },
+        ..FrontendOptions::default()
+    };
+    let ext = elaborate_sv_source("dag_reg.sv", sv, &ext_opts).expect("elaborate extended");
+    let base = elaborate_sv_source("dag_reg.sv", sv, &base_opts).expect("elaborate base");
+    let dffre_count = ext.cells_of_kind("DFFRE").count();
+    assert_eq!(
+        dffre_count, 16,
+        "expected 16 DFFREs from DAG flatten + clear"
+    );
+    let folded = fold_extended_dffs_to_plain(&ext);
+    assert_eq!(
+        ConeEquivOracle::default().check_combinational(&base, &folded),
+        EquivalenceResult::Verified
+    );
+}
+
+#[test]
+fn lane_ce_peel_indexed_partial_write_verifies_with_oracle() {
+    let sv = r#"
+        module part_write (
+            input  logic        clk,
+            input  logic        we,
+            input  logic [1:0]  idx,
+            input  logic [7:0]  wd,
+            output logic [31:0] q
+        );
+            always_ff @(posedge clk) begin
+                if (we) begin
+                    q[idx * 8 +: 8] <= wd;
+                end
+            end
+        endmodule
+    "#;
+    let ext_opts = FrontendOptions {
+        target: TargetCapabilities {
+            extended_dffs: true,
+            ..TargetCapabilities::default()
+        },
+        ..FrontendOptions::default()
+    };
+    let base_opts = FrontendOptions {
+        target: TargetCapabilities {
+            extended_dffs: false,
+            ..TargetCapabilities::default()
+        },
+        ..FrontendOptions::default()
+    };
+    let ext = elaborate_sv_source("part_write.sv", sv, &ext_opts).expect("elaborate extended");
+    let base = elaborate_sv_source("part_write.sv", sv, &base_opts).expect("elaborate base");
+    let dffe_count = ext.cells_of_kind("DFFE").count();
+    assert_eq!(dffe_count, 32, "expected 32 DFFEs from AND-OR lane CE peel");
+    let folded = fold_extended_dffs_to_plain(&ext);
+    assert_eq!(
+        ConeEquivOracle::default().check_combinational(&base, &folded),
+        EquivalenceResult::Verified
+    );
+}
+
+#[test]
+fn dense_affine_shift_and_sparse_case_verify_with_oracle() {
+    let sv = r#"
+        module mux_opts (
+            input  logic [127:0] data,
+            input  logic [3:0]   idx,
+            input  logic [7:0]   cmd,
+            input  logic [7:0]   a, b, c, d, e, f,
+            output logic [7:0]   slice_out,
+            output logic [7:0]   case_out
+        );
+            assign slice_out = data[idx * 8 +: 8];
+            always_comb begin
+                case (cmd)
+                    8'h03: case_out = a;
+                    8'h17: case_out = b;
+                    8'h42: case_out = c;
+                    8'h89: case_out = d;
+                    8'hC5: case_out = e;
+                    8'hF1: case_out = f;
+                    default: case_out = 8'h00;
+                endcase
+            end
+        endmodule
+    "#;
+    let ref_sv = r#"
+        module mux_opts (
+            input  logic [127:0] data,
+            input  logic [3:0]   idx,
+            input  logic [7:0]   cmd,
+            input  logic [7:0]   a, b, c, d, e, f,
+            output logic [7:0]   slice_out,
+            output logic [7:0]   case_out
+        );
+            always_comb begin
+                case (idx)
+                    4'd0:  slice_out = data[7:0];
+                    4'd1:  slice_out = data[15:8];
+                    4'd2:  slice_out = data[23:16];
+                    4'd3:  slice_out = data[31:24];
+                    4'd4:  slice_out = data[39:32];
+                    4'd5:  slice_out = data[47:40];
+                    4'd6:  slice_out = data[55:48];
+                    4'd7:  slice_out = data[63:56];
+                    4'd8:  slice_out = data[71:64];
+                    4'd9:  slice_out = data[79:72];
+                    4'd10: slice_out = data[87:80];
+                    4'd11: slice_out = data[95:88];
+                    4'd12: slice_out = data[103:96];
+                    4'd13: slice_out = data[111:104];
+                    4'd14: slice_out = data[119:112];
+                    default: slice_out = data[127:120];
+                endcase
+                if (cmd == 8'h03)      case_out = a;
+                else if (cmd == 8'h17) case_out = b;
+                else if (cmd == 8'h42) case_out = c;
+                else if (cmd == 8'h89) case_out = d;
+                else if (cmd == 8'hC5) case_out = e;
+                else if (cmd == 8'hF1) case_out = f;
+                else                   case_out = 8'h00;
+            end
+        endmodule
+    "#;
+    let got = elaborate_sv_source("mux_opts.sv", sv, &FrontendOptions::default()).unwrap();
+    let exp = elaborate_sv_source("ref.sv", ref_sv, &FrontendOptions::default()).unwrap();
+    assert_eq!(
+        ConeEquivOracle::default().check_combinational(&got, &exp),
+        EquivalenceResult::Verified
+    );
+}
+
+#[test]
+fn bidirectional_shifter_sharing_verifies_with_oracle() {
+    let sv = r#"
+        module alu_shift (
+            input  logic [2:0]  funct3,
+            input  logic        is_sra,
+            input  logic [15:0] rs1,
+            input  logic [3:0]  shamt,
+            output logic [15:0] y
+        );
+            wire signed [15:0] sra = $signed(rs1) >>> shamt;
+            always_comb begin
+                case (funct3)
+                    3'b001: y = rs1 << shamt;
+                    3'b101: y = is_sra ? sra : (rs1 >> shamt);
+                    3'b100: y = ~rs1;
+                    default: y = rs1;
+                endcase
+            end
+        endmodule
+    "#;
+    let ref_sv = r#"
+        module alu_shift (
+            input  logic [2:0]  funct3,
+            input  logic        is_sra,
+            input  logic [15:0] rs1,
+            input  logic [3:0]  shamt,
+            output logic [15:0] y
+        );
+            wire [15:0] sll = rs1 << shamt;
+            wire [15:0] srl = rs1 >> shamt;
+            wire signed [15:0] sra = $signed(rs1) >>> shamt;
+            assign y = (funct3 == 3'b001) ? sll :
+                       (funct3 == 3'b101) ? (is_sra ? sra : srl) :
+                       (funct3 == 3'b100) ? ~rs1 : rs1;
+        endmodule
+    "#;
+    let got = elaborate_sv_source("alu_shift.sv", sv, &FrontendOptions::default()).unwrap();
+    let exp = elaborate_sv_source("ref.sv", ref_sv, &FrontendOptions::default()).unwrap();
+    assert_eq!(
+        ConeEquivOracle::default().check_combinational(&got, &exp),
+        EquivalenceResult::Verified
+    );
+}
+
+#[test]
+fn shared_right_shift_with_affine_amount_matches_reference() {
+    // Regression test: `sh = 2 * idx` has a dead raw shift amount under affine
+    // shift lowering. Shared right-shift lowering must not read an empty
+    // `val_bits` and fold the shift amount to zero.
+    let sv = r#"
+        module affine_rshift (
+            input  logic        is_sra,
+            input  logic [15:0] data,
+            input  logic [2:0]  idx,
+            output logic [15:0] y
+        );
+            wire [3:0] sh = {idx, 1'b0};
+            wire [15:0] lshr = data >> sh;
+            wire signed [15:0] ashr = $signed(data) >>> sh;
+            assign y = is_sra ? ashr : lshr;
+        endmodule
+    "#;
+    let ref_sv = r#"
+        module affine_rshift (
+            input  logic        is_sra,
+            input  logic [15:0] data,
+            input  logic [2:0]  idx,
+            output logic [15:0] y
+        );
+            always_comb begin
+                case ({is_sra, idx})
+                    4'b0_000: y = data;
+                    4'b0_001: y = {2'b0, data[15:2]};
+                    4'b0_010: y = {4'b0, data[15:4]};
+                    4'b0_011: y = {6'b0, data[15:6]};
+                    4'b0_100: y = {8'b0, data[15:8]};
+                    4'b0_101: y = {10'b0, data[15:10]};
+                    4'b0_110: y = {12'b0, data[15:12]};
+                    4'b0_111: y = {14'b0, data[15:14]};
+                    4'b1_000: y = data;
+                    4'b1_001: y = {{2{data[15]}}, data[15:2]};
+                    4'b1_010: y = {{4{data[15]}}, data[15:4]};
+                    4'b1_011: y = {{6{data[15]}}, data[15:6]};
+                    4'b1_100: y = {{8{data[15]}}, data[15:8]};
+                    4'b1_101: y = {{10{data[15]}}, data[15:10]};
+                    4'b1_110: y = {{12{data[15]}}, data[15:12]};
+                    4'b1_111: y = {{14{data[15]}}, data[15:14]};
+                endcase
+            end
+        endmodule
+    "#;
+    let got = elaborate_sv_source("affine_rshift.sv", sv, &FrontendOptions::default()).unwrap();
+    let exp = elaborate_sv_source("ref.sv", ref_sv, &FrontendOptions::default()).unwrap();
+    assert_eq!(
+        ConeEquivOracle::default().check_combinational(&got, &exp),
+        EquivalenceResult::Verified
+    );
+}
+
+#[test]
+fn shared_shifters_preserve_absorbed_affine_amount_and_nested_casts() {
+    // 1. Affine shift amount also used in a shared-add mux (`z = p ? (base+1) : (base+2)`):
+    //    shared shift lowering must decline affine amounts so `sh` is never read as empty.
+    let sv_affine = r#"
+        module affine_arith_shift (
+            input  logic        p,
+            input  logic        c0,
+            input  logic        c1,
+            input  logic [15:0] d,
+            input  logic [2:0]  idx,
+            output logic [15:0] y,
+            output logic [4:0]  z
+        );
+            wire [4:0] base = {2'b0, idx};
+            wire [4:0] sh = base + 5'd1;
+            assign z = p ? sh : (base + 5'd2);
+            assign y = c0 ? (d << sh) : c1 ? (d >> sh) : d;
+        endmodule
+    "#;
+    let ref_affine = r#"
+        module affine_arith_shift (
+            input  logic        p,
+            input  logic        c0,
+            input  logic        c1,
+            input  logic [15:0] d,
+            input  logic [2:0]  idx,
+            output logic [15:0] y,
+            output logic [4:0]  z
+        );
+            wire [4:0] sh = {2'b0, idx} + 5'd1;
+            assign z = p ? sh : ({2'b0, idx} + 5'd2);
+            always_comb begin
+                if (c0) begin
+                    case (idx)
+                        3'd0: y = d << 1;
+                        3'd1: y = d << 2;
+                        3'd2: y = d << 3;
+                        3'd3: y = d << 4;
+                        3'd4: y = d << 5;
+                        3'd5: y = d << 6;
+                        3'd6: y = d << 7;
+                        3'd7: y = d << 8;
+                    endcase
+                end else if (c1) begin
+                    case (idx)
+                        3'd0: y = d >> 1;
+                        3'd1: y = d >> 2;
+                        3'd2: y = d >> 3;
+                        3'd3: y = d >> 4;
+                        3'd4: y = d >> 5;
+                        3'd5: y = d >> 6;
+                        3'd6: y = d >> 7;
+                        3'd7: y = d >> 8;
+                    endcase
+                end else begin
+                    y = d;
+                end
+            end
+        endmodule
+    "#;
+    let opts_alu = FrontendOptions {
+        target: TargetCapabilities {
+            alu_carry_chains: std::num::NonZeroUsize::new(4),
+            ..TargetCapabilities::default()
+        },
+        ..FrontendOptions::default()
+    };
+    let got_a = elaborate_sv_source("affine_arith.sv", sv_affine, &opts_alu).unwrap();
+    let exp_a =
+        elaborate_sv_source("ref_affine.sv", ref_affine, &FrontendOptions::default()).unwrap();
+    assert_eq!(
+        ConeEquivOracle::default().check_combinational(&got_a, &exp_a),
+        EquivalenceResult::Verified
+    );
+
+    // 2. Nested `$signed` / `$unsigned` casts on a bidirectional shift arm must not panic.
+    let sv_casts = r#"
+        module nested_cast_bidir (
+            input  logic        c0,
+            input  logic        c1,
+            input  logic [15:0] d,
+            input  logic [3:0]  idx,
+            output logic [15:0] y
+        );
+            wire [15:0] l0 = d << idx;
+            wire signed [15:0] l1 = $signed(l0);
+            wire [15:0] l2 = $unsigned(l1);
+            assign y = c0 ? l2 : c1 ? (d >> idx) : d;
+        endmodule
+    "#;
+    let ref_casts = r#"
+        module nested_cast_bidir (
+            input  logic        c0,
+            input  logic        c1,
+            input  logic [15:0] d,
+            input  logic [3:0]  idx,
+            output logic [15:0] y
+        );
+            wire [15:0] l = d << idx;
+            wire [15:0] r = d >> idx;
+            assign y = c0 ? l : c1 ? r : d;
+        endmodule
+    "#;
+    let got_c =
+        elaborate_sv_source("nested_cast.sv", sv_casts, &FrontendOptions::default()).unwrap();
+    let exp_c = elaborate_sv_source("ref_cast.sv", ref_casts, &FrontendOptions::default()).unwrap();
+    assert_eq!(
+        ConeEquivOracle::default().check_combinational(&got_c, &exp_c),
+        EquivalenceResult::Verified
+    );
+}
