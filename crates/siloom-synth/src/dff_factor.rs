@@ -96,31 +96,7 @@ fn port_net(nl: &Netlist, cid: CellId, port: &str) -> Option<NetId> {
     })
 }
 
-/// Evaluate cofactor of an `arity`-variable truth table `tt` with input `var`
-/// fixed to `val` (`false` = 0, `true` = 1), returning the `(arity - 1)`-var
-/// truth table over the remaining inputs in order.
-fn cofactor(tt: u16, arity: usize, var: usize, val: bool) -> u16 {
-    let rem = arity - 1;
-    let mut out = 0u16;
-    for m in 0..(1usize << rem) {
-        let low = m & ((1 << var) - 1);
-        let high = (m >> var) << (var + 1);
-        let idx = high | (usize::from(val) << var) | low;
-        out |= ((tt >> idx) & 1) << m;
-    }
-    out
-}
-
-/// Truth table of variable `var` in an `arity`-variable table.
-fn var_tt(arity: usize, var: usize) -> u16 {
-    let mut out = 0u16;
-    for m in 0..(1usize << arity) {
-        if ((m >> var) & 1) != 0 {
-            out |= 1 << m;
-        }
-    }
-    out
-}
+use crate::truth_table::{cofactor_u16 as cofactor, var_tt_u16 as var_tt};
 
 /// Strip redundant support variables from `(inputs, table)`.
 fn reduce_inputs(mut inputs: Vec<Signal>, mut table: u16) -> (Vec<Signal>, u16) {

@@ -9,50 +9,14 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::rewrite::{add_and_strash, compute_req_levels, deref_iter, ref_iter, resolve_lit};
-use crate::{Aig, AigLit, AigNode};
+use crate::truth_table::{Tt8, VAR_TT_8 as VAR_TTS_8, tt8_and, tt8_not, tt8_or};
+use crate::{Aig, AigLit, AigNode, splitmix64};
 
 const MAX_DIVISORS: usize = 96;
 const MAX_BINATE_DIVISORS: usize = 40;
 const MAX_BINATE_CUBES: usize = 48;
 const MAX_MFFC_NODES: usize = 32;
 const MAX_VERIFY_LEAVES: usize = 8;
-
-type Tt8 = [u64; 4];
-
-const VAR_TTS_8: [Tt8; 8] = [
-    [0xAAAA_AAAA_AAAA_AAAA; 4],
-    [0xCCCC_CCCC_CCCC_CCCC; 4],
-    [0xF0F0_F0F0_F0F0_F0F0; 4],
-    [0xFF00_FF00_FF00_FF00; 4],
-    [0xFFFF_0000_FFFF_0000; 4],
-    [0xFFFF_FFFF_0000_0000; 4],
-    [0, !0, 0, !0],
-    [0, 0, !0, !0],
-];
-
-#[inline]
-fn tt8_not(t: Tt8) -> Tt8 {
-    [!t[0], !t[1], !t[2], !t[3]]
-}
-
-#[inline]
-fn tt8_or(a: Tt8, b: Tt8) -> Tt8 {
-    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
-}
-
-#[inline]
-fn tt8_and(a: Tt8, b: Tt8) -> Tt8 {
-    [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]]
-}
-
-/// Deterministic splitmix64 PRNG for repeatable 64-bit simulation patterns.
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
 
 /// Collect a reconvergence-driven MFFC cut of `root` (starting from `a`, `b`)
 /// up to `MAX_VERIFY_LEAVES` (8) leaves and return `(mffc_set, boundary_leaves)`.

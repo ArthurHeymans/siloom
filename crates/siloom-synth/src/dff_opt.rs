@@ -66,20 +66,7 @@ fn signal_const_value(nl: &Netlist, lib: &TechLibrary, sig: Signal) -> Option<bo
     }
 }
 
-/// Cofactor an `arity`-variable truth table with variable `var` fixed to `val`.
-fn cofactor_tt(tt: u16, arity: usize, var: usize, val: bool) -> u16 {
-    let new_arity = arity - 1;
-    let mut out = 0u16;
-    for new_row in 0..(1usize << new_arity) {
-        let low = new_row & ((1 << var) - 1);
-        let high = new_row >> var;
-        let old_row = low | (usize::from(val) << var) | (high << (var + 1));
-        if ((tt >> old_row) & 1) != 0 {
-            out |= 1 << new_row;
-        }
-    }
-    out
-}
+use crate::truth_table::cofactor_u16 as cofactor_tt;
 
 const MAX_SEQ_DC_LEAVES: usize = 10;
 
