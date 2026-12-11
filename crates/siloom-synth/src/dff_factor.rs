@@ -15,9 +15,8 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
 use crate::cone::{INPUTS, parse_lut4};
 use crate::generic::{DffReset, GenericDff};
-use crate::mapper::is_keep_attr;
-use crate::netlist_query::{cell_port_signal, top_port_nets};
-use crate::{EquivalenceResult, TechLibrary};
+use crate::netlist_query::{ProtectedCells, cell_port_signal, dff_init_value, top_port_nets};
+use crate::{DffPowerUp, EquivalenceResult, TechLibrary};
 
 const MIN_GROUP_SIZE: usize = 4;
 /// Maximum LUT depth permitted for a factored `CE` or `RESET`/`SET` control net
@@ -259,31 +258,46 @@ fn bypasses_to_non_pairable(
 /// Factor shared synchronous `RESET`/`SET` and nested `CE` controls out of
 /// single-fanout `D`-input LUTs across groups of `>= 4` matching flip-flops.
 ///
-/// Only runs when [`TechLibrary::supports_dff_control_factoring`] is set (e.g.
-/// Gowin, where combined `CE` + reset primitives exist and synchronous reset
-/// overrides `CE`).
+/// Only runs when [`TechLibrary::dff_control_factoring`] is
+/// [`crate::DffControlFactoring::Supported`] (e.g. Gowin, where combined
+/// `CE` + reset primitives exist and synchronous reset overrides `CE`).
 ///
 /// Returns the number of flip-flops whose `D`-input LUT was simplified or
 /// eliminated.
 pub fn factor_dff_controls(nl: &mut Netlist, lib: &TechLibrary) -> usize {
-    if !lib.supports_dff_control_factoring {
+    factor_dff_controls_with_protected(nl, lib, &ProtectedCells::default())
+}
+
+/// Same as [`factor_dff_controls`], while leaving every cell matched by
+/// `protected` untouched.
+pub fn factor_dff_controls_with_protected(
+    nl: &mut Netlist,
+    lib: &TechLibrary,
+    protected: &ProtectedCells,
+) -> usize {
+    if !lib.dff_control_factoring.is_supported() {
         return 0;
     }
     let mut total_factored = 0usize;
     let mut counter = 0usize;
     for _ in 0..4 {
-        let n = factor_nested_ce(nl, lib, &mut counter);
+        let n = factor_nested_ce(nl, lib, protected, &mut counter);
         total_factored += n;
         if n == 0 {
             break;
         }
     }
-    total_factored += factor_sync_reset_set(nl, lib, &mut counter);
+    total_factored += factor_sync_reset_set(nl, lib, protected, &mut counter);
     total_factored
 }
 
 /// Pass 1: Factor shared nested hold enables (`f|_{e=hold_pol} == Q`) into `CE`.
-fn factor_nested_ce(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) -> usize {
+fn factor_nested_ce(
+    nl: &mut Netlist,
+    lib: &TechLibrary,
+    protected: &ProtectedCells,
+    counter: &mut usize,
+) -> usize {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     struct CeGroupKey {
         clk: NetId,
@@ -307,7 +321,7 @@ fn factor_nested_ce(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) ->
     let top_nets = top_port_nets(nl);
     let mut groups: BTreeMap<CeGroupKey, Vec<CeCand>> = BTreeMap::new();
     for cell in &nl.cells {
-        if is_keep_attr(cell) {
+        if protected.is_protected_dff(nl, cell.id) {
             continue;
         }
         let Some(dff_desc) = GenericDff::parse(nl.interner.resolve(cell.kind)) else {
@@ -328,7 +342,7 @@ fn factor_nested_ce(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) ->
             continue;
         };
         let lut_cid = drv.cell;
-        if is_keep_attr(&nl.cells[lut_cid]) {
+        if protected.is_protected_cell(nl, lut_cid) {
             continue;
         }
         let Ok(Some((spec_idx, gate))) = parse_lut4(nl, &nl.cells[lut_cid], lib) else {
@@ -382,7 +396,7 @@ fn factor_nested_ce(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) ->
                 if hold_tt == q_tt {
                     let mut rem_inputs = gate.inputs.clone();
                     rem_inputs.remove(k);
-                    if !lib.ff_d_direct_from_routing
+                    if !lib.ff_d_routing.direct_from_routing
                         && bypasses_to_non_pairable(nl, lib, &rem_inputs, active_tt)
                     {
                         continue;
@@ -481,7 +495,12 @@ fn factor_nested_ce(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) ->
 }
 
 /// Pass 2: Factor shared synchronous reset/set (`f|_{c=active_hi} == 0/1`) into `RESET`/`SET`.
-fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usize) -> usize {
+fn factor_sync_reset_set(
+    nl: &mut Netlist,
+    lib: &TechLibrary,
+    protected: &ProtectedCells,
+    counter: &mut usize,
+) -> usize {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     struct RstGroupKey {
         clk: NetId,
@@ -505,7 +524,7 @@ fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usiz
     let top_nets = top_port_nets(nl);
     let mut groups: BTreeMap<RstGroupKey, Vec<RstCand>> = BTreeMap::new();
     for cell in &nl.cells {
-        if is_keep_attr(cell) {
+        if protected.is_protected_dff(nl, cell.id) {
             continue;
         }
         let Some(dff_desc) = GenericDff::parse(nl.interner.resolve(cell.kind)) else {
@@ -526,7 +545,7 @@ fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usiz
             continue;
         };
         let lut_cid = drv.cell;
-        if is_keep_attr(&nl.cells[lut_cid]) {
+        if protected.is_protected_cell(nl, lut_cid) {
             continue;
         }
         let Ok(Some((spec_idx, gate))) = parse_lut4(nl, &nl.cells[lut_cid], lib) else {
@@ -569,18 +588,21 @@ fn factor_sync_reset_set(nl: &mut Netlist, lib: &TechLibrary, counter: &mut usiz
                 } else {
                     continue;
                 };
-                // Must preserve hardware power-up init state: on Gowin, `DFF`/`DFFE`/`DFFR`/`DFFRE`
-                // power up at 0 while `DFFS`/`DFFSE` power up at 1, so only factor a sync SET
-                // into a flip-flop that is already a `SyncSet` variant.
-                match (dff_desc.reset, target_one) {
-                    (DffReset::None, true)
-                    | (DffReset::SyncReset, true)
-                    | (DffReset::SyncSet, false) => continue,
-                    _ => {}
+                // Must preserve hardware power-up init state: under
+                // `MatchesResetValue` (e.g. Gowin), `DFF`/`DFFE`/`DFFR`/`DFFRE`
+                // power up at 0 while `DFFS`/`DFFSE` power up at 1, so only
+                // factor a sync SET into a flip-flop that is already `SyncSet`.
+                if lib.dff_power_up == DffPowerUp::MatchesResetValue {
+                    match (dff_desc.reset, target_one) {
+                        (DffReset::None, true)
+                        | (DffReset::SyncReset, true)
+                        | (DffReset::SyncSet, false) => continue,
+                        _ => {}
+                    }
                 }
                 let mut rem_inputs = gate.inputs.clone();
                 rem_inputs.remove(k);
-                if !lib.ff_d_direct_from_routing
+                if !lib.ff_d_routing.direct_from_routing
                     && bypasses_to_non_pairable(nl, lib, &rem_inputs, rem_tt)
                 {
                     continue;
@@ -786,10 +808,6 @@ fn check_dff_factoring(
     let before_net_names: FxHashSet<&str> =
         before.nets.iter().map(|n| n.hier_name.as_str()).collect();
 
-    fn dff_init_is_one(desc: GenericDff) -> bool {
-        matches!(desc.reset, DffReset::SyncSet | DffReset::AsyncPreset)
-    }
-
     fn is_async_reset(r: DffReset) -> bool {
         matches!(r, DffReset::AsyncClear | DffReset::AsyncPreset)
     }
@@ -989,7 +1007,17 @@ fn check_dff_factoring(
                 "DFF `{name}` clock polarity changed"
             )));
         }
-        if dff_init_is_one(b_desc) != dff_init_is_one(a_desc) {
+        let Some(b_init) = dff_init_value(before, b_cid, b_desc, lib) else {
+            return Err(DffCheckFailure::Inconclusive(format!(
+                "DFF `{name}` has ambiguous power-up init state before factoring"
+            )));
+        };
+        let Some(a_init) = dff_init_value(after, a_cid, a_desc, lib) else {
+            return Err(DffCheckFailure::Inconclusive(format!(
+                "DFF `{name}` has ambiguous power-up init state after factoring"
+            )));
+        };
+        if b_init != a_init {
             return Err(DffCheckFailure::Mismatch(format!(
                 "DFF `{name}` power-up init state changed"
             )));
@@ -1140,9 +1168,12 @@ mod tests {
 
     fn gowin_like_lib() -> TechLibrary {
         let mut lib = TechLibrary::generic();
-        lib.supports_dff_control_factoring = true;
-        lib.ff_d_direct_from_routing = true;
-        lib.ff_d_pairable_drivers = vec![("ALU", "SUM")];
+        lib.dff_control_factoring = crate::DffControlFactoring::Supported;
+        lib.dff_power_up = DffPowerUp::MatchesResetValue;
+        lib.ff_d_routing = crate::FfDRouting {
+            direct_from_routing: true,
+            pairable_drivers: vec![("ALU", "SUM")],
+        };
         lib
     }
 
@@ -1509,14 +1540,14 @@ mod tests {
         // non-pairable driver is skipped, while positive control (`ff_d_direct_from_routing = true`)
         // factors all 4, and pairable LUT / declared pairable drivers still factor when `false`.
         let mut gowin_no_sel = gowin.clone();
-        gowin_no_sel.ff_d_direct_from_routing = false;
+        gowin_no_sel.ff_d_routing.direct_from_routing = false;
         let mut nl_no_sel = nl.clone();
         assert_eq!(factor_dff_controls(&mut nl_no_sel, &gowin_no_sel), 0);
         let mut nl_with_sel = nl.clone();
         assert_eq!(factor_dff_controls(&mut nl_with_sel, &gowin), 4);
 
         // Pairable `ALU.SUM` driver (enabled counter `cnt <= en ? sum : q`) must still
-        // factor its shared CE even when `has_ff_d_from_sel = false`.
+        // factor its shared CE even when `ff_d_routing.direct_from_routing == false`.
         let mut nl_alu = Netlist::new("alu_ce");
         let clk = nl_alu.add_net("clk");
         let en = nl_alu.add_net("en");

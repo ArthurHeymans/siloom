@@ -84,8 +84,12 @@ pub(crate) fn gowin_mux_level(kind: &str) -> Option<u8> {
 /// architecture-agnostic.
 pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
     let mut lib = siloom_synth::TechLibrary::generic();
-    lib.supports_dff_control_factoring = true;
-    lib.ff_d_pairable_drivers = vec![("ALU", "SUM")];
+    lib.dff_control_factoring = siloom_synth::DffControlFactoring::Supported;
+    lib.dff_power_up = siloom_synth::DffPowerUp::MatchesResetValue;
+    lib.ff_d_routing = siloom_synth::FfDRouting {
+        direct_from_routing: false,
+        pairable_drivers: vec![("ALU", "SUM")],
+    };
     lib.wide_mux = siloom_synth::WideMux::Enabled(siloom_synth::HardMuxes {
         mux5: "MUX2_LUT5",
         wider: &["MUX2_LUT6", "MUX2_LUT7", "MUX2_LUT8"],

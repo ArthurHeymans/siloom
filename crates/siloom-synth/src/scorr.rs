@@ -17,7 +17,7 @@ use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
 use crate::generic::{DffReset, GenericDff};
 use crate::netlist_query::{
-    cell_port_signal, dff_init_value, has_inout_user, is_protected_dff, top_port_nets,
+    ProtectedCells, cell_port_signal, dff_init_value, has_inout_user, top_port_nets,
 };
 use crate::sat;
 use crate::{Aig, AigLit, AigNode, TechLibrary};
@@ -195,7 +195,7 @@ fn fresh_name(used: &mut FxHashSet<String>, counter: &mut usize, prefix: &str) -
 pub fn scorr_dffs_with_protected(
     nl: &mut Netlist,
     lib: &TechLibrary,
-    protected_instances: &[String],
+    protected: &ProtectedCells,
 ) -> (usize, usize) {
     let top_nets = top_port_nets(nl);
 
@@ -242,7 +242,7 @@ pub fn scorr_dffs_with_protected(
     // 2. Collect eligible DFFs partitioned by `(clk_net, negedge)`.
     let mut by_domain: FxHashMap<(NetId, bool), Vec<EligibleDff>> = FxHashMap::default();
     for cell in &nl.cells {
-        if is_protected_dff(nl, cell.id, protected_instances) {
+        if protected.is_protected_dff(nl, cell.id) {
             continue;
         }
         let Some(dff) = GenericDff::parse(nl.interner.resolve(cell.kind)) else {
@@ -250,7 +250,7 @@ pub fn scorr_dffs_with_protected(
         };
         // Fail closed on combined CE + reset flops when the target library does not
         // support Gowin-style reset-overrides-CE semantics (e.g. iCE40).
-        if !lib.supports_dff_control_factoring && dff.enable && dff.reset != DffReset::None {
+        if !lib.dff_control_factoring.is_supported() && dff.enable && dff.reset != DffReset::None {
             continue;
         }
         let Some(init) = dff_init_value(nl, cell.id, dff, lib) else {
@@ -800,8 +800,10 @@ mod tests {
         });
 
         let mut lib = TechLibrary::generic();
-        lib.supports_dff_control_factoring = true;
-        let (const_rem, equiv_merged) = scorr_dffs_with_protected(&mut nl, &lib, &[]);
+        lib.dff_control_factoring = crate::DffControlFactoring::Supported;
+        lib.dff_power_up = crate::DffPowerUp::MatchesResetValue;
+        let (const_rem, equiv_merged) =
+            scorr_dffs_with_protected(&mut nl, &lib, &ProtectedCells::default());
         assert_eq!(const_rem, 1, "ff_c must fold to constant 0");
         assert_eq!(equiv_merged, 2, "ff_b and ff_inv must merge into ff_a");
         // Only ff_a and ff_bad should remain.
@@ -901,8 +903,10 @@ mod tests {
         });
 
         let mut lib = TechLibrary::generic();
-        lib.supports_dff_control_factoring = true;
-        let (const_rem, equiv_merged) = scorr_dffs_with_protected(&mut nl, &lib, &[]);
+        lib.dff_control_factoring = crate::DffControlFactoring::Supported;
+        lib.dff_power_up = crate::DffPowerUp::MatchesResetValue;
+        let (const_rem, equiv_merged) =
+            scorr_dffs_with_protected(&mut nl, &lib, &ProtectedCells::default());
         assert_eq!(const_rem, 0, "OBUF and CLK sinks must not fold to Const");
         assert_eq!(
             equiv_merged, 1,
@@ -934,11 +938,18 @@ mod tests {
         });
 
         let mut lib_ice = TechLibrary::generic();
-        lib_ice.supports_dff_control_factoring = false;
-        assert_eq!(scorr_dffs_with_protected(&mut nl, &lib_ice, &[]), (0, 0));
+        lib_ice.dff_control_factoring = crate::DffControlFactoring::Unsupported;
+        assert_eq!(
+            scorr_dffs_with_protected(&mut nl, &lib_ice, &ProtectedCells::default()),
+            (0, 0)
+        );
 
         let mut lib_gowin = TechLibrary::generic();
-        lib_gowin.supports_dff_control_factoring = true;
-        assert_eq!(scorr_dffs_with_protected(&mut nl, &lib_gowin, &[]), (1, 0));
+        lib_gowin.dff_control_factoring = crate::DffControlFactoring::Supported;
+        lib_gowin.dff_power_up = crate::DffPowerUp::MatchesResetValue;
+        assert_eq!(
+            scorr_dffs_with_protected(&mut nl, &lib_gowin, &ProtectedCells::default()),
+            (1, 0)
+        );
     }
 }

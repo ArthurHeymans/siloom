@@ -775,7 +775,8 @@ fn six_input_luts_parse_map_and_verify() {
 #[test]
 fn four_input_passes_leave_wider_luts_alone() {
     let lib = TechLibrary {
-        supports_dff_control_factoring: true,
+        dff_control_factoring: crate::DffControlFactoring::Supported,
+        dff_power_up: crate::DffPowerUp::MatchesResetValue,
         ..lut6_library()
     };
     let (mut nl, x) = input_design(8);
@@ -812,7 +813,7 @@ fn four_input_passes_leave_wider_luts_alone() {
     let before = [nl.cells[wide].clone(), nl.cells[wide_d].clone()];
     assert!(pack_luts(&mut nl, &lib) > 0, "the small LUTs still merge");
     factor_dff_controls(&mut nl, &lib);
-    optimize_dffs_with_protected(&mut nl, &lib, &[]);
+    optimize_dffs_with_protected(&mut nl, &lib, &crate::ProtectedCells::default());
     simplify_dff_d_dont_cares(&mut nl, &lib);
     // The passes may renumber cells, so find the wide LUTs by name.
     for before in &before {

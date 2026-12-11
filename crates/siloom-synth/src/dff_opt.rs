@@ -18,9 +18,8 @@ use crate::TechLibrary;
 use crate::cone::{INPUTS, parse_lut4, truth_mask16};
 use crate::generic::GenericDff;
 use crate::lut_pack::{Tt10, eval_lut_on_10vars, fit_lut_under_care, var_tt10};
-use crate::mapper::is_keep_attr;
 use crate::netlist_query::{
-    cell_port_signal, dff_init_value, has_inout_user, is_protected_dff, top_port_nets,
+    ProtectedCells, cell_port_signal, dff_init_value, has_inout_user, top_port_nets,
 };
 
 const MAX_MERGED_FANOUT: usize = 32;
@@ -245,7 +244,17 @@ fn try_windowed_seq_dc(
 /// Simplify single-fanout `D`-input LUTs using active-high `CE` and synchronous
 /// `RESET`/`SET` don't-cares (`CE == 1`, `RESET/SET == 0`).
 pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
-    if !lib.supports_dff_control_factoring {
+    simplify_dff_d_dont_cares_with_protected(nl, lib, &ProtectedCells::default())
+}
+
+/// Same as [`simplify_dff_d_dont_cares`], leaving cells matched by `protected`
+/// untouched.
+pub fn simplify_dff_d_dont_cares_with_protected(
+    nl: &mut Netlist,
+    lib: &TechLibrary,
+    protected: &ProtectedCells,
+) -> usize {
+    if !lib.dff_control_factoring.is_supported() {
         return 0;
     }
     let top_nets = top_port_nets(nl);
@@ -257,7 +266,7 @@ pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         let Some(dff) = GenericDff::parse(nl.interner.resolve(nl.cells[cid].kind)) else {
             continue;
         };
-        if is_protected_dff(nl, cid, &[]) {
+        if protected.is_protected_dff(nl, cid) {
             continue;
         }
         let ce_net = dff.enable_port().and_then(|p| cell_port_net(nl, cid, p));
@@ -278,7 +287,7 @@ pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
         let Some(drv_cell) = nl.nets[d_net].driver.as_ref().map(|d| d.cell) else {
             continue;
         };
-        if is_keep_attr(&nl.cells[drv_cell]) {
+        if protected.is_protected_cell(nl, drv_cell) {
             continue;
         }
         let Ok(Some((spec_idx, gate))) = parse_lut4(nl, &nl.cells[drv_cell], lib) else {
@@ -403,13 +412,12 @@ pub fn simplify_dff_d_dont_cares(nl: &mut Netlist, lib: &TechLibrary) -> usize {
 }
 
 /// Remove constant-driven flip-flops and merge structurally identical flip-flops,
-/// leaving alone any cell whose `hier_name` matches an entry in
-/// `protected_instances` (e.g. Gowin `INS_LOC` constraints).
+/// leaving alone any cell matched by `protected` (e.g. Gowin `INS_LOC` constraints).
 /// Returns `(const_removed, dups_merged)`.
 pub fn optimize_dffs_with_protected(
     nl: &mut Netlist,
     lib: &TechLibrary,
-    protected_instances: &[String],
+    protected: &ProtectedCells,
 ) -> (usize, usize) {
     let top_nets = top_port_nets(nl);
     let mut dead: FxHashSet<CellId> = FxHashSet::default();
@@ -424,7 +432,7 @@ pub fn optimize_dffs_with_protected(
         let cell_count = nl.cells.len();
         for ci in 0..cell_count {
             let cid = CellId(ci as u32);
-            if dead.contains(&cid) || is_protected_dff(nl, cid, protected_instances) {
+            if dead.contains(&cid) || protected.is_protected_dff(nl, cid) {
                 continue;
             }
             let Some(dff) = GenericDff::parse(nl.interner.resolve(nl.cells[cid].kind)) else {
@@ -508,7 +516,7 @@ pub fn optimize_dffs_with_protected(
         let mut groups: Vec<Vec<(CellId, NetId)>> = Vec::new();
         for ci in 0..cell_count {
             let cid = CellId(ci as u32);
-            if dead.contains(&cid) || is_protected_dff(nl, cid, protected_instances) {
+            if dead.contains(&cid) || protected.is_protected_dff(nl, cid) {
                 continue;
             }
             let Some(dff) = GenericDff::parse(nl.interner.resolve(nl.cells[cid].kind)) else {
@@ -636,7 +644,7 @@ mod tests {
         nl.connect(ff, "Q", PortDir::Output, q).unwrap();
 
         let mut lib = TechLibrary::generic();
-        lib.supports_dff_control_factoring = true;
+        lib.dff_control_factoring = crate::DffControlFactoring::Supported;
         let n = simplify_dff_d_dont_cares(&mut nl, &lib);
         assert_eq!(n, 1);
         assert_eq!(nl.interner.resolve(nl.cells[lut].kind), "LUT1");
@@ -684,7 +692,8 @@ mod tests {
         nl.connect(sink, "F", PortDir::Output, out).unwrap();
 
         let lib = TechLibrary::generic();
-        let (const_rem, dups) = optimize_dffs_with_protected(&mut nl, &lib, &[]);
+        let (const_rem, dups) =
+            optimize_dffs_with_protected(&mut nl, &lib, &ProtectedCells::default());
         assert_eq!(const_rem, 1);
         assert_eq!(dups, 1);
         // Only 1 DFF + 1 LUT3 should remain.
@@ -762,17 +771,16 @@ mod tests {
         nl.connect(sink, "F", PortDir::Output, out).unwrap();
 
         let mut lib = TechLibrary::generic();
-        lib.supports_dff_control_factoring = false;
-        let (const_rem, dups) =
-            optimize_dffs_with_protected(&mut nl, &lib, &["sub/u_prot".to_string()]);
+        lib.dff_power_up = crate::DffPowerUp::AlwaysZero;
+        let prot = ProtectedCells::new(&["sub/u_prot".to_string()]);
+        let (const_rem, dups) = optimize_dffs_with_protected(&mut nl, &lib, &prot);
         assert_eq!(const_rem, 0);
         assert_eq!(dups, 0);
 
-        // On Gowin (supports_dff_control_factoring = true), u_dffs powers up at 1
+        // Under MatchesResetValue (e.g. Gowin), u_dffs powers up at 1
         // so it folds to constant 1, while u_bad_init, u_latch, u_prot, u_io_ff stay.
-        lib.supports_dff_control_factoring = true;
-        let (const_rem2, dups2) =
-            optimize_dffs_with_protected(&mut nl, &lib, &["sub/u_prot".to_string()]);
+        lib.dff_power_up = crate::DffPowerUp::MatchesResetValue;
+        let (const_rem2, dups2) = optimize_dffs_with_protected(&mut nl, &lib, &prot);
         assert_eq!(const_rem2, 1);
         assert_eq!(dups2, 0);
     }

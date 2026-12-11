@@ -109,6 +109,55 @@ impl WideMux {
     }
 }
 
+/// Hardware power-up initial state of generic flip-flops (`DFF*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DffPowerUp {
+    /// Every flip-flop powers up at `0` regardless of `SET`/`PRESET` kind (e.g. iCE40).
+    #[default]
+    AlwaysZero,
+    /// `DFFS`/`DFFSE`/`DFFP`/`DFFPE` power up at `1`; all others power up at `0` (e.g. Gowin).
+    MatchesResetValue,
+}
+
+/// How unpaired flip-flop `D` pins can be routed on the target fabric.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FfDRouting {
+    /// Whether unpaired flip-flops can route `D` directly from general routing
+    /// without a passthrough LUT. When `false`, bypassing a D-LUT into a
+    /// non-pairable driver would re-spawn a passthrough LUT during packing.
+    pub direct_from_routing: bool,
+    /// Non-LUT `(cell_kind, output_port)` drivers that can pair directly with a
+    /// flip-flop's `D` input in the same slice without a passthrough LUT.
+    pub pairable_drivers: Vec<(&'static str, &'static str)>,
+}
+
+impl FfDRouting {
+    /// Whether `(kind, port)` is a non-LUT driver that pairs directly into a
+    /// flip-flop's slice without requiring a passthrough LUT.
+    pub fn is_pairable_driver(&self, kind: &str, port: &str) -> bool {
+        self.pairable_drivers
+            .iter()
+            .any(|&(k, p)| k == kind && p == port)
+    }
+}
+
+/// Whether the target fabric supports combined `CE` + sync/async reset
+/// flip-flop variants (`DFFRE`/`DFFSE`/`DFFCE`/`DFFPE`) where reset overrides `CE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DffControlFactoring {
+    /// Combined `CE` + reset variants are unsupported or `CE` gates sync reset (e.g. iCE40).
+    #[default]
+    Unsupported,
+    /// Combined `CE` + reset variants are supported with reset overriding `CE` (e.g. Gowin).
+    Supported,
+}
+
+impl DffControlFactoring {
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+}
+
 /// Architecture-supplied primitive library for `siloom-synth`.
 #[derive(Clone, Debug)]
 pub struct TechLibrary {
@@ -119,20 +168,12 @@ pub struct TechLibrary {
     /// oracle treats like flip-flops: matched by name and configuration, with
     /// every output a free input and every input an observed sink.
     pub boxes: Vec<&'static str>,
-    /// Whether the target fabric supports combined `CE` + sync/async reset
-    /// flip-flop variants (`DFFRE`/`DFFSE`/`DFFCE`/`DFFPE`) with reset
-    /// overriding `CE` (e.g. Gowin). Must remain `false` for targets like iCE40
-    /// where `CE` gates synchronous reset or combined variants are unsupported.
-    pub supports_dff_control_factoring: bool,
-    /// Whether unpaired flip-flops can route `D` directly from general routing
-    /// without a passthrough LUT. Only consulted when
-    /// [`Self::supports_dff_control_factoring`] is set: when `false`, bypassing
-    /// a D-LUT into a non-pairable driver would re-spawn a passthrough LUT
-    /// during packing, so `dff_factor` avoids it.
-    pub ff_d_direct_from_routing: bool,
-    /// Non-LUT `(cell_kind, output_port)` drivers that can pair directly with a
-    /// flip-flop's `D` input in the same slice without a passthrough LUT.
-    pub ff_d_pairable_drivers: Vec<(&'static str, &'static str)>,
+    /// Combined `CE` + reset flip-flop factoring support (reset-overrides-CE semantics).
+    pub dff_control_factoring: DffControlFactoring,
+    /// Hardware power-up initial value semantics for generic flip-flops.
+    pub dff_power_up: DffPowerUp,
+    /// Flip-flop `D`-pin routing and slice-pairing rules.
+    pub ff_d_routing: FfDRouting,
     /// Representative single-LUT delay (ps) for arrival-guided technology mapping.
     pub lut_delay_ps: i32,
     /// Estimated clock-to-output arrival times (ps) for slow synchronous hard
@@ -247,9 +288,9 @@ impl TechLibrary {
                 },
             ],
             boxes: Vec::new(),
-            supports_dff_control_factoring: false,
-            ff_d_direct_from_routing: false,
-            ff_d_pairable_drivers: Vec::new(),
+            dff_control_factoring: DffControlFactoring::Unsupported,
+            dff_power_up: DffPowerUp::AlwaysZero,
+            ff_d_routing: FfDRouting::default(),
             lut_delay_ps: 600,
             boundary_output_arrivals_ps: Vec::new(),
             carry_chain_timing: None,
@@ -260,9 +301,7 @@ impl TechLibrary {
     /// Whether `(kind, port)` is a non-LUT driver that pairs directly into a
     /// flip-flop's slice without requiring a passthrough LUT.
     pub fn is_ff_d_pairable_driver(&self, kind: &str, port: &str) -> bool {
-        self.ff_d_pairable_drivers
-            .iter()
-            .any(|&(k, p)| k == kind && p == port)
+        self.ff_d_routing.is_pairable_driver(kind, port)
     }
 
     /// Find the index of the [`LutSpec`] matching a cell's kind and output port.
