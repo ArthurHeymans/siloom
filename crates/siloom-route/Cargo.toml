@@ -4,11 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+gpu = ["dep:siloom-gpu"]
+
 [dependencies]
 rayon.workspace = true
 thiserror.workspace = true
 siloom-ir.workspace = true
 siloom-physdb.workspace = true
+siloom-gpu = { workspace = true, optional = true }
 
 [lints]
 workspace = true

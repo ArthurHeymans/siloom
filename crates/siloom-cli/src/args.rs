@@ -84,6 +84,10 @@ pub(crate) struct OptArgs {
     /// Number of router worker threads.
     #[arg(long, default_value_t = 4)]
     pub(crate) threads: usize,
+    /// Enable optional CUDA GPU acceleration for tile lookahead precomputation
+    /// (requires building with `--features gpu`; falls back to CPU if unavailable).
+    #[arg(long)]
+    pub(crate) gpu: bool,
 }
 
 impl OptArgs {

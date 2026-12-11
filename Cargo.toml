@@ -8,6 +8,7 @@ members = [
     "crates/siloom-sta",
     "crates/siloom-pack",
     "crates/siloom-place",
+    "crates/siloom-gpu",
     "crates/siloom-route",
     "crates/siloom-synth",
     "crates/siloom-verify",
@@ -52,6 +53,7 @@ siloom-archive = { version = "0.1.0", path = "crates/siloom-archive" }
 siloom-sta = { version = "0.1.0", path = "crates/siloom-sta" }
 siloom-pack = { version = "0.1.0", path = "crates/siloom-pack" }
 siloom-place = { version = "0.1.0", path = "crates/siloom-place" }
+siloom-gpu = { version = "0.1.0", path = "crates/siloom-gpu" }
 siloom-route = { version = "0.1.0", path = "crates/siloom-route" }
 siloom-synth = { version = "0.1.0", path = "crates/siloom-synth" }
 siloom-verify = { version = "0.1.0", path = "crates/siloom-verify" }

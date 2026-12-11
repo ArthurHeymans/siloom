@@ -1442,11 +1442,25 @@ fn tile_lookahead_sparse_ids_empty_targets_and_reuse() {
     };
     let pin_i0 = db.bel_pin_wire(lut(4, 4), "I0").unwrap();
     let pin_i1 = db.bel_pin_wire(lut(4, 4), "I1").unwrap();
-    la.ensure_targets(&uphill, &state.wires, &[pin_i0], FABRIC_PIP_MAX_SPAN, None);
+    la.ensure_targets(
+        &uphill,
+        &state.wires,
+        &[pin_i0],
+        FABRIC_PIP_MAX_SPAN,
+        None,
+        false,
+    );
     assert!(la.target(pin_i0, TileCoord { x: 4, y: 4 }, 0).is_some());
     assert!(la.target(pin_i1, TileCoord { x: 4, y: 4 }, 0).is_none());
     // Extending for a second sink class preserves the first and adds the second.
-    la.ensure_targets(&uphill, &state.wires, &[pin_i1], FABRIC_PIP_MAX_SPAN, None);
+    la.ensure_targets(
+        &uphill,
+        &state.wires,
+        &[pin_i1],
+        FABRIC_PIP_MAX_SPAN,
+        None,
+        false,
+    );
     assert!(la.target(pin_i0, TileCoord { x: 4, y: 4 }, 0).is_some());
     assert!(la.target(pin_i1, TileCoord { x: 4, y: 4 }, 0).is_some());
 

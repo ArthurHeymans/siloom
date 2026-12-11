@@ -7,7 +7,7 @@ mod refine;
 mod remap;
 
 pub use physopt::{PhysicalLutRemapper, PhysicalPinSwapper};
-pub use refine::place_route_and_refine;
+pub use refine::{place_route_and_refine, place_route_and_refine_with_gpu};
 pub use remap::maybe_phys_remap;
 
 use siloom_ir::Netlist;

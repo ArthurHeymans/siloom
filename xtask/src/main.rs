@@ -317,9 +317,11 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
     for file in &all_rs {
         let rel = file.strip_prefix(&root).unwrap_or(file);
         let body = fs::read_to_string(file)?;
-        if has_unsafe_code_allow(&body) && rel != Path::new("crates/siloom-archive/src/lib.rs") {
+        let unsafe_ok = rel == Path::new("crates/siloom-archive/src/lib.rs")
+            || rel == Path::new("crates/siloom-gpu/src/lib.rs");
+        if has_unsafe_code_allow(&body) && !unsafe_ok {
             violations.push(format!(
-                "`allow(unsafe_code)` is only permitted in crates/siloom-archive/src/lib.rs, found in {}",
+                "`allow(unsafe_code)` is only permitted in crates/siloom-archive/src/lib.rs or crates/siloom-gpu/src/lib.rs, found in {}",
                 rel.display()
             ));
         }
@@ -552,6 +554,26 @@ fn run_ci() -> Result<(), Box<dyn std::error::Error>> {
         &[
             "clippy",
             "--workspace",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &[],
+    )?;
+    run_cmd(
+        "cargo",
+        &[
+            "clippy",
+            "-p",
+            "siloom-gpu",
+            "-p",
+            "siloom-route",
+            "-p",
+            "siloom-cli",
+            "--features",
+            "siloom-cli/gpu",
             "--all-targets",
             "--locked",
             "--",

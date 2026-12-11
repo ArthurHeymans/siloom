@@ -1963,6 +1963,15 @@ struct IterStep {
     max_iters: usize,
 }
 
+/// Pre-warm the CUDA context and PTX module on a background thread so GPU
+/// initialisation overlaps with earlier flow stages (packing, placement).
+///
+/// No-op when built without the `gpu` feature or when no CUDA device is present.
+pub fn gpu_warmup_async() {
+    #[cfg(feature = "gpu")]
+    siloom_gpu::warmup_async();
+}
+
 /// Persistent router session owning reusable PathFinder buffers, A* scratch
 /// arrays, an optional Rayon thread pool, and a fallback [`PreparedGraph`] when
 /// `db` does not expose a zero-copy [`FastRouterGraph`].
@@ -1984,6 +1993,7 @@ pub struct RouterCtx {
     batch_wire_stamp: Vec<u32>,
     cur_batch_stamp: u32,
     pool: Option<rayon::ThreadPool>,
+    use_gpu: bool,
     last_stats: RouteStats,
     last_pin_moves: BTreeMap<SinkCritKey, String>,
 }
@@ -2047,9 +2057,17 @@ impl RouterCtx {
             batch_wire_stamp: vec![0u32; num_wires],
             cur_batch_stamp: 0,
             pool,
+            use_gpu: false,
             last_stats: RouteStats::default(),
             last_pin_moves: BTreeMap::new(),
         }
+    }
+
+    /// Enable or disable optional CUDA GPU acceleration for tile lookahead
+    /// precomputation. When built without the `gpu` feature or when no CUDA
+    /// device is available, routing falls back to the CPU transparently.
+    pub fn set_gpu(&mut self, enabled: bool) {
+        self.use_gpu = enabled;
     }
 
     /// Lazily build `uphill_graph`, static per-wire topology flags/classes, and
@@ -2198,6 +2216,7 @@ impl RouterCtx {
             &targets,
             self.max_fabric_span,
             self.pool.as_ref(),
+            self.use_gpu,
         );
     }
 
