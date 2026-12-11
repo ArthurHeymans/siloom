@@ -40,13 +40,18 @@ pub(crate) struct PlacementCtx<'a> {
     pub bel_kinds: Vec<Option<&'a str>>,
     pub cell_kinds: Vec<&'a str>,
     pub units: Vec<Unit>,
+    // Dense kind IDs keep compatibility checks out of the string-based arch API
+    // during annealing. Only the kind pairs, not all cell/BEL pairs, are stored.
+    cell_row: Vec<usize>,
+    bel_column: Vec<usize>,
+    accepts: Vec<Vec<bool>>,
     bels_by_loc: FxHashMap<(u16, u16, u16), Vec<BelId>>,
 }
 
 impl<'a> PlacementCtx<'a> {
     pub fn new(db: &'a dyn DeviceView, arch: &'a dyn Arch, packed: &'a PackedDesign) -> Self {
         let nl = &packed.netlist;
-        let cell_kinds = nl
+        let cell_kinds: Vec<_> = nl
             .cells
             .iter()
             .map(|c| nl.interner.resolve(c.kind))
@@ -65,6 +70,29 @@ impl<'a> PlacementCtx<'a> {
                 bels_by_loc.entry((c.x, c.y, z)).or_default().push(b);
             }
         }
+        let mut columns = FxHashMap::default();
+        let bel_column = bel_kinds
+            .iter()
+            .map(|&kind| {
+                let next = columns.len();
+                *columns.entry(kind).or_insert(next)
+            })
+            .collect();
+        let mut rows = FxHashMap::default();
+        let mut accepts = Vec::new();
+        let cell_row = cell_kinds
+            .iter()
+            .map(|&cell| {
+                *rows.entry(cell).or_insert_with(|| {
+                    let mut row = vec![false; columns.len()];
+                    for (&bel, &column) in &columns {
+                        row[column] = bel.is_some_and(|kind| arch.bel_accepts_cell(kind, cell));
+                    }
+                    accepts.push(row);
+                    accepts.len() - 1
+                })
+            })
+            .collect();
         let mut clustered = vec![false; nl.cells.len()];
         let mut units = Vec::new();
         for c in &packed.clusters {
@@ -107,15 +135,15 @@ impl<'a> PlacementCtx<'a> {
             bel_kinds,
             cell_kinds,
             units,
+            cell_row,
+            bel_column,
+            accepts,
             bels_by_loc,
         }
     }
 
     pub fn fits(&self, cell: CellId, bel: BelId) -> bool {
-        self.bel_kinds[bel.0 as usize].is_some_and(|k| {
-            self.arch
-                .bel_accepts_cell(k, self.cell_kinds[cell.0 as usize])
-        })
+        self.accepts[self.cell_row[cell.0 as usize]][self.bel_column[bel.0 as usize]]
     }
 
     pub fn root_fits(&self, unit: &Unit, bel: BelId) -> bool {
@@ -291,11 +319,11 @@ impl<'a> PlacementCtx<'a> {
 
     fn compatible_bel_counts(&self) -> BTreeMap<&'a str, usize> {
         let mut counts = BTreeMap::new();
-        for &kind in &self.cell_kinds {
+        for (&kind, &row) in self.cell_kinds.iter().zip(&self.cell_row) {
             counts.entry(kind).or_insert_with(|| {
-                self.bel_kinds
+                self.bel_column
                     .iter()
-                    .filter(|k| k.is_some_and(|bk| self.arch.bel_accepts_cell(bk, kind)))
+                    .filter(|&&col| self.accepts[row][col])
                     .count()
             });
         }
@@ -325,13 +353,11 @@ impl<'a> PlacementCtx<'a> {
             }
             let kind = self.cell_kinds[root_idx];
             let candidates = compatible.entry(kind).or_insert_with(|| {
-                self.bel_kinds
+                let row = &self.accepts[self.cell_row[root_idx]];
+                self.bel_column
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, k)| {
-                        k.is_some_and(|k| self.arch.bel_accepts_cell(k, kind))
-                            .then_some(BelId(i as u32))
-                    })
+                    .filter_map(|(i, &col)| row[col].then_some(BelId(i as u32)))
                     .collect::<Vec<_>>()
             });
             let fixed = state.cell_to_bel()[root_idx];
