@@ -891,6 +891,24 @@ impl RelocCtx<'_, '_> {
         self.ctx.is_legal(state, &trial.moved)
     }
 
+    /// Rigid moves and evictions can move several pins of one net. If every
+    /// source and destination is strictly inside its box, even the boundary
+    /// counts are unchanged. Checking the whole move avoids a pin membership
+    /// lookup and is conservative for cells on unrelated nets.
+    fn interior_move(&self, state: &PhysState, trial: &Trial, n: usize) -> bool {
+        if self.nets.nets[n].pins.len() <= 4 {
+            return false;
+        }
+        let b = &trial.bboxes[n];
+        let inside =
+            |c: TileCoord| b.min_x < c.x && c.x < b.max_x && b.min_y < c.y && c.y < b.max_y;
+        trial.sources.iter().copied().all(inside)
+            && trial
+                .moved
+                .iter()
+                .all(|&id| self.coord(state, id).is_some_and(inside))
+    }
+
     fn score_trial(
         &self,
         state: &PhysState,
@@ -957,7 +975,12 @@ impl RelocCtx<'_, '_> {
             }
             None => {
                 for &n in &trial.touched {
-                    let cost = self.net_cost(state, n, weights[n]);
+                    let cost = if self.interior_move(state, trial, n) {
+                        costs[n]
+                    } else {
+                        self.net_cost(state, n, weights[n])
+                    };
+                    debug_assert_eq!(cost, self.net_cost(state, n, weights[n]));
                     delta += cost as i64 - costs[n] as i64;
                     trial.costs.push(cost);
                 }
@@ -1018,7 +1041,10 @@ impl RelocCtx<'_, '_> {
                 for (&n, &cost) in trial.touched.iter().zip(&trial.costs) {
                     costs[n] = cost;
                     if self.nets.nets[n].pins.len() > 4 {
-                        trial.bboxes[n] = self.compute_bbox(state, n);
+                        if !self.interior_move(state, trial, n) {
+                            trial.bboxes[n] = self.compute_bbox(state, n);
+                        }
+                        debug_assert_eq!(trial.bboxes[n], self.compute_bbox(state, n));
                     }
                 }
             }
@@ -1064,6 +1090,11 @@ impl RelocCtx<'_, '_> {
         let bels = self.ctx.tiles.tile_bels(x as u16, y as u16);
         let offset = rng.below(bels.len() as u64) as usize;
         for &bel in bels[offset..].iter().chain(&bels[..offset]) {
+            // Moves and swaps both require the proposed root to fit. Skip
+            // impossible anchors without changing the random offset or order.
+            if !self.ctx.fits(self.ctx.units[i].root, bel) {
+                continue;
+            }
             if let Some(j) = self.root_at(state, bel) {
                 if self.try_swap(state, crit_edges, trial, i, j)? {
                     return Ok(true);
