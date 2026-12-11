@@ -872,7 +872,36 @@ fn reconstruct_from_routing(
                     "wire resolver has no wire for BEL `{bel}` port `{port}`"
                 )));
             };
-            let sig = trace_physical(&start_wire)?;
+            // On GW1N/GW2A, direct `OF{i} -> DI{i}` mux-to-DFF routing drives
+            // `DFF{i}.D` via `{tile}/DI{i}` (`REG{i%2}_SD = 0`), while the
+            // emitter omits the fuse-less `DI{i} -> XD{i}` pin bridge because
+            // upstream `gowin_pack` only skips `XD*/F*`.
+            let trace_wire = if port == "D"
+                && classify_gowin_dff(&cell.kind).is_some()
+                && let Some((tile, idx)) = start_wire.rsplit_once("/XD")
+                && idx.len() == 1
+                && idx.as_bytes()[0].is_ascii_digit()
+            {
+                let di_wire = format!("{tile}/DI{idx}");
+                let xd_driven =
+                    wire_source.contains_key(&start_wire) || rev_edge.contains_key(&start_wire);
+                let di_driven =
+                    wire_source.contains_key(&di_wire) || rev_edge.contains_key(&di_wire);
+                if xd_driven && di_driven {
+                    return Err(VerifyError::Decode(format!(
+                        "DFF `{}` D input has both `{start_wire}` and `{di_wire}` driven in ROUTING",
+                        cell.name
+                    )));
+                }
+                if !xd_driven && di_driven {
+                    di_wire
+                } else {
+                    start_wire
+                }
+            } else {
+                start_wire
+            };
+            let sig = trace_physical(&trace_wire)?;
             resolved.insert((cell.name.clone(), port.clone()), sig);
         }
     }
