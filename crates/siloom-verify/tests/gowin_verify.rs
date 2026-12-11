@@ -884,3 +884,179 @@ fn gowin_block_ram_is_checked_as_an_opaque_box() {
         }
     }
 }
+
+#[test]
+fn gowin_dff_di_bridge_verifies_and_rejects_dual_xd_di_driver() {
+    // Reference: MUX2_LUT5(LUT1(a), LUT1(b), s) -> DFF -> OBUF.
+    let mut ref_nl = Netlist::new("top");
+    let clk = ref_nl.add_net("clk");
+    let a = ref_nl.add_net("a");
+    let b = ref_nl.add_net("b");
+    let s = ref_nl.add_net("s");
+    let q = ref_nl.add_net("q");
+    for (name, dir, net) in [
+        ("clk", PortDir::Input, clk),
+        ("a", PortDir::Input, a),
+        ("b", PortDir::Input, b),
+        ("s", PortDir::Input, s),
+        ("q", PortDir::Output, q),
+    ] {
+        ref_nl.top_ports.push(TopPort {
+            name: name.into(),
+            dir,
+            bits: vec![Signal::Net(net)],
+            range: Default::default(),
+        });
+    }
+    let n_f0 = ref_nl.add_net("n_f0");
+    let n_f1 = ref_nl.add_net("n_f1");
+    let n_of0 = ref_nl.add_net("n_of0");
+
+    let l0 = ref_nl.add_cell("l0", "LUT1");
+    ref_nl.cells[l0]
+        .params
+        .insert("INIT".into(), "2'b10".into());
+    ref_nl.connect(l0, "I0", PortDir::Input, a).unwrap();
+    ref_nl.connect(l0, "F", PortDir::Output, n_f0).unwrap();
+
+    let l1 = ref_nl.add_cell("l1", "LUT1");
+    ref_nl.cells[l1]
+        .params
+        .insert("INIT".into(), "2'b10".into());
+    ref_nl.connect(l1, "I0", PortDir::Input, b).unwrap();
+    ref_nl.connect(l1, "F", PortDir::Output, n_f1).unwrap();
+
+    let m0 = ref_nl.add_cell("m0", "MUX2_LUT5");
+    ref_nl.connect(m0, "I0", PortDir::Input, n_f0).unwrap();
+    ref_nl.connect(m0, "I1", PortDir::Input, n_f1).unwrap();
+    ref_nl.connect(m0, "S0", PortDir::Input, s).unwrap();
+    ref_nl.connect(m0, "O", PortDir::Output, n_of0).unwrap();
+
+    let ff = ref_nl.add_cell("u_ff", "DFF");
+    ref_nl.connect(ff, "CLK", PortDir::Input, clk).unwrap();
+    ref_nl.connect(ff, "D", PortDir::Input, n_of0).unwrap();
+    ref_nl.connect(ff, "Q", PortDir::Output, q).unwrap();
+
+    // PNR JSON omits the fuse-less `X1Y1/XD0/DI0` bridge (for upstream `gowin_pack`),
+    // driving `X1Y1/DI0` via `X1Y1/DI0/OF0` instead.
+    let base_json = r#"{
+      "modules": {
+        "top": {
+          "ports": {
+            "clk": { "direction": "input", "bits": [2] },
+            "a":   { "direction": "input", "bits": [3] },
+            "b":   { "direction": "input", "bits": [4] },
+            "s":   { "direction": "input", "bits": [5] },
+            "q":   { "direction": "output", "bits": [6] }
+          },
+          "cells": {
+            "clk_ib": {
+              "type": "IBUF",
+              "attributes": { "NEXTPNR_BEL": "X0Y1/IOBA" },
+              "port_directions": { "I": "input", "O": "output" },
+              "connections": { "I": [2], "O": [10] }
+            },
+            "a_ib": {
+              "type": "IBUF",
+              "attributes": { "NEXTPNR_BEL": "X0Y2/IOBA" },
+              "port_directions": { "I": "input", "O": "output" },
+              "connections": { "I": [3], "O": [11] }
+            },
+            "b_ib": {
+              "type": "IBUF",
+              "attributes": { "NEXTPNR_BEL": "X0Y3/IOBA" },
+              "port_directions": { "I": "input", "O": "output" },
+              "connections": { "I": [4], "O": [12] }
+            },
+            "s_ib": {
+              "type": "IBUF",
+              "attributes": { "NEXTPNR_BEL": "X0Y4/IOBA" },
+              "port_directions": { "I": "input", "O": "output" },
+              "connections": { "I": [5], "O": [13] }
+            },
+            "l0": {
+              "type": "LUT1",
+              "parameters": { "INIT": "10" },
+              "attributes": { "NEXTPNR_BEL": "X1Y1/LUT0" },
+              "port_directions": { "I0": "input", "F": "output" },
+              "connections": { "I0": [11], "F": [14] }
+            },
+            "l1": {
+              "type": "LUT1",
+              "parameters": { "INIT": "10" },
+              "attributes": { "NEXTPNR_BEL": "X1Y1/LUT1" },
+              "port_directions": { "I0": "input", "F": "output" },
+              "connections": { "I0": [12], "F": [15] }
+            },
+            "m0": {
+              "type": "MUX2_LUT5",
+              "attributes": { "NEXTPNR_BEL": "X1Y1/MUX0" },
+              "port_directions": { "I0": "input", "I1": "input", "S0": "input", "O": "output" },
+              "connections": { "I0": [14], "I1": [15], "S0": [13], "O": [16] }
+            },
+            "u_ff": {
+              "type": "DFF",
+              "attributes": { "NEXTPNR_BEL": "X1Y1/DFF0" },
+              "port_directions": { "CLK": "input", "D": "input", "Q": "output" },
+              "connections": { "CLK": [10], "D": [16], "Q": [17] }
+            },
+            "q_ob": {
+              "type": "OBUF",
+              "attributes": { "NEXTPNR_BEL": "X0Y5/IOBA" },
+              "port_directions": { "I": "input", "O": "output" },
+              "connections": { "I": [17], "O": [6] }
+            }
+          },
+          "netnames": {
+            "n_clk": { "bits": [10], "attributes": { "ROUTING": "X0Y1/O;;1;X1Y1/CLK0;P_CLK;1" } },
+            "n_a":   { "bits": [11], "attributes": { "ROUTING": "X0Y2/O;;1;X1Y1/A0;P_A;1" } },
+            "n_b":   { "bits": [12], "attributes": { "ROUTING": "X0Y3/O;;1;X1Y1/A1;P_B;1" } },
+            "n_s":   { "bits": [13], "attributes": { "ROUTING": "X0Y4/O;;1;X1Y1/SEL0;P_S;1" } },
+            "n_f0":  { "bits": [14], "attributes": { "ROUTING": "X1Y1/F0;;1" } },
+            "n_f1":  { "bits": [15], "attributes": { "ROUTING": "X1Y1/F1;;1" } },
+            "n_of0": { "bits": [16], "attributes": { "ROUTING": "X1Y1/OF0;;1;X1Y1/DI0;X1Y1/DI0/OF0;1" } },
+            "n_q":   { "bits": [17], "attributes": { "ROUTING": "X1Y1/Q0;;1;X0Y5/I;P_Q;1" } }
+          }
+        }
+      }
+    }"#;
+
+    let mut resolver = MapWireResolver::default();
+    resolver.add_bel_pin("X0Y1/IOBA", "O", "X0Y1/O");
+    resolver.add_bel_pin("X0Y2/IOBA", "O", "X0Y2/O");
+    resolver.add_bel_pin("X0Y3/IOBA", "O", "X0Y3/O");
+    resolver.add_bel_pin("X0Y4/IOBA", "O", "X0Y4/O");
+    resolver.add_bel_pin("X1Y1/LUT0", "I0", "X1Y1/A0");
+    resolver.add_bel_pin("X1Y1/LUT0", "F", "X1Y1/F0");
+    resolver.add_bel_pin("X1Y1/LUT1", "I0", "X1Y1/A1");
+    resolver.add_bel_pin("X1Y1/LUT1", "F", "X1Y1/F1");
+    resolver.add_bel_pin("X1Y1/MUX0", "I0", "X1Y1/F0");
+    resolver.add_bel_pin("X1Y1/MUX0", "I1", "X1Y1/F1");
+    resolver.add_bel_pin("X1Y1/MUX0", "S0", "X1Y1/SEL0");
+    resolver.add_bel_pin("X1Y1/MUX0", "O", "X1Y1/OF0");
+    resolver.add_bel_pin("X1Y1/DFF0", "CLK", "X1Y1/CLK0");
+    resolver.add_bel_pin("X1Y1/DFF0", "D", "X1Y1/XD0");
+    resolver.add_bel_pin("X1Y1/DFF0", "Q", "X1Y1/Q0");
+    resolver.add_bel_pin("X0Y5/IOBA", "I", "X0Y5/I");
+    resolver.add_pip("P_CLK", "X0Y1/O", "X1Y1/CLK0");
+    resolver.add_pip("P_A", "X0Y2/O", "X1Y1/A0");
+    resolver.add_pip("P_B", "X0Y3/O", "X1Y1/A1");
+    resolver.add_pip("P_S", "X0Y4/O", "X1Y1/SEL0");
+    resolver.add_pip("X1Y1/DI0/OF0", "X1Y1/OF0", "X1Y1/DI0");
+    resolver.add_pip("X1Y1/XD0/F0", "X1Y1/F0", "X1Y1/XD0");
+    resolver.add_pip("P_Q", "X1Y1/Q0", "X0Y5/I");
+
+    assert!(
+        verify_gowin_pnr_json(&ref_nl, base_json, None, Some(&resolver)).is_fully_verified(),
+        "expected full ROUTING verification via OF0 -> DI0 bridge"
+    );
+
+    // Dual-driver mutation: driving both `X1Y1/XD0` and `X1Y1/DI0` must fail closed.
+    let dual_json = base_json.replace("\"X1Y1/F0;;1\"", "\"X1Y1/F0;;1;X1Y1/XD0;X1Y1/XD0/F0;1\"");
+    let dual_verdict = verify_gowin_pnr_json(&ref_nl, &dual_json, None, Some(&resolver));
+    assert!(
+        matches!(dual_verdict.outcome, VerdictOutcome::Inconclusive(ref msg)
+            if msg.contains("X1Y1/XD0") && msg.contains("X1Y1/DI0")),
+        "expected dual-driver rejection on XD0 + DI0, got: {dual_verdict:?}"
+    );
+}
