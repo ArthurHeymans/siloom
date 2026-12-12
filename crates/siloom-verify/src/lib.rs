@@ -2,7 +2,7 @@
 //!
 //! `siloom-verify` is a core crate with **no dependency on any `siloom-arch-*`
 //! crate**. It independently decodes emitted configuration artifacts—Lattice
-//! iCE40 `.asc` bitstreams and Gowin `gowin_pack`-compatible PNR JSON—into a
+//! iCE40 `.asc` and `.bin` bitstreams and Gowin `gowin_pack`-compatible PNR JSON—into a
 //! canonical [`siloom_ir::Netlist`] (`LUT1..4` + `CANON_DFF`, plus `CANON_BOX`
 //! for Gowin and iCE40 block RAM, whose configuration, initial contents, and
 //! pins are checked but whose memory array is not modeled), aligns primary
@@ -194,20 +194,37 @@ pub fn verify_ice40_asc(
     package: &str,
     boundary_map: Option<&BoundaryMap>,
 ) -> Verdict {
+    let asc = match AscFile::parse(asc_text) {
+        Ok(a) => a,
+        Err(err) => {
+            return Verdict::inconclusive(
+                format!("asc parse: {err}"),
+                VerificationContract::default(),
+            );
+        }
+    };
+    verify_ice40_config(reference, &asc, db, pcf_text, package, boundary_map)
+}
+
+/// Verify an independently unpacked SPI image or parsed ASC file.
+pub fn verify_ice40_config(
+    reference: &Netlist,
+    asc: &AscFile,
+    db: &Ice40BitDb,
+    pcf_text: &str,
+    package: &str,
+    boundary_map: Option<&BoundaryMap>,
+) -> Verdict {
     let contract = VerificationContract::default();
     let ref_canon = match lower_ice40_reference(reference) {
         Ok(nl) => nl,
         Err(err) => return Verdict::inconclusive(format!("reference: {err}"), contract),
     };
-    let asc = match AscFile::parse(asc_text) {
-        Ok(a) => a,
-        Err(err) => return Verdict::inconclusive(format!("asc parse: {err}"), contract),
-    };
     let pcf = match Ice40Pcf::parse(pcf_text, &reference.top_ports) {
         Ok(p) => p,
         Err(err) => return Verdict::inconclusive(format!("pcf parse: {err}"), contract),
     };
-    let mut decoded = match decode_asc(&asc, db, &pcf, package, &reference.top_module) {
+    let mut decoded = match decode_asc(asc, db, &pcf, package, &reference.top_module) {
         Ok(d) => d,
         Err(err) => return Verdict::inconclusive(format!("asc decode: {err}"), contract),
     };

@@ -11,7 +11,7 @@ use siloom_arch_ice40::{
 use siloom_archive::{LoadedArchive, fnv1a_bytes};
 use siloom_cli::targets::{ice40_boundary_map, ice40_frontend_options};
 use siloom_physdb::DeviceView;
-use siloom_verify::{Ice40BitDb, verify_ice40_asc};
+use siloom_verify::{AscFile, Ice40BitDb, verify_ice40_config};
 use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
@@ -170,22 +170,21 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, |legal| {
         let config = Ice40Emitter { device: &device }.configure(view, legal)?;
         let bin = args.bin.as_ref().map(|_| config.bin()).transpose()?;
-        if args.asc.is_some() || args.run.verify {
-            let asc = config.asc();
-            if let Some(path) = &args.asc {
-                fs::write(path, &asc)?;
-            }
-            if args.run.verify {
-                let bit_db = Ice40BitDb::parse(chipdb_txt)?;
-                let bmap = ice40_boundary_map(&netlist, legal.packed(), legal.pr(), view);
-                let bmap = (!bmap.is_empty()).then_some(&bmap);
-                let verdict =
-                    verify_ice40_asc(&netlist, &asc, &bit_db, &pcf_txt, &args.package, bmap);
-                if bin.is_some() {
-                    eprintln!("siloom: verifying ASC configuration before SPI encoding output");
-                }
-                crate::verify::report_verdict("ice40", &verdict)?;
-            }
+        let asc = args.asc.as_ref().map(|_| config.asc());
+        if let (Some(path), Some(text)) = (&args.asc, &asc) {
+            fs::write(path, text)?;
+        }
+        if args.run.verify {
+            let bit_db = Ice40BitDb::parse(chipdb_txt)?;
+            let bmap = ice40_boundary_map(&netlist, legal.packed(), legal.pr(), view);
+            let bmap = (!bmap.is_empty()).then_some(&bmap);
+            let parsed = match &bin {
+                Some(bytes) => AscFile::from_bin(bytes, &bit_db)?,
+                None => AscFile::parse(asc.as_deref().ok_or("missing ASC output")?)?,
+            };
+            let verdict =
+                verify_ice40_config(&netlist, &parsed, &bit_db, &pcf_txt, &args.package, bmap);
+            crate::verify::report_verdict("ice40", &verdict)?;
         }
         if let (Some(path), Some(bytes)) = (&args.bin, bin) {
             fs::write(path, bytes)?;

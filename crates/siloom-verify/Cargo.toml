@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+crc.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true

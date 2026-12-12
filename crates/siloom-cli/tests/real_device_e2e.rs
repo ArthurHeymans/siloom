@@ -354,17 +354,24 @@ fn ice40_real_bram_verify_and_mutations() {
             let out =
                 place_route_and_refine(&device, &arch, packed, lib.clone(), &sdc, Effort::Fast, 1)
                     .expect(&what);
-            let asc = Ice40Emitter { device: &device }
-                .emit_config(&device, &out.legal)
-                .expect(&what);
-            let image = Ice40Emitter { device: &device }
+            let config = Ice40Emitter { device: &device }
                 .configure(&device, &out.legal)
-                .unwrap()
-                .bin()
-                .unwrap();
+                .expect(&what);
+            let asc = config.asc();
+            let image = config.bin().unwrap();
             check_icepack(&asc, &image);
             let bmap = ice40_boundary_map(&nl, out.packed(), out.pr(), &device);
             assert_eq!(bmap.ref_ram_to_site.len(), rams, "{what}: {bmap:?}");
+            let spi = siloom_verify::AscFile::from_bin(&image, &bit_db).unwrap();
+            let verdict = siloom_verify::verify_ice40_config(
+                &nl,
+                &spi,
+                &bit_db,
+                &pcf_txt,
+                package,
+                Some(&bmap),
+            );
+            assert!(verdict.is_fully_verified(), "{what} SPI: {verdict:?}");
             let verify =
                 |asc: &str| verify_ice40_asc(&nl, asc, &bit_db, &pcf_txt, package, Some(&bmap));
 
@@ -449,15 +456,23 @@ fn ice40_real_lp384_inv_and_verify() {
         1,
     )
     .expect("PnR inv_and");
-    let asc = Ice40Emitter { device: &device }
-        .emit_config(&device, &out.legal)
-        .expect("emit inv_and");
-    let image = Ice40Emitter { device: &device }
+    let config = Ice40Emitter { device: &device }
         .configure(&device, &out.legal)
-        .unwrap()
-        .bin()
-        .unwrap();
+        .expect("emit inv_and");
+    let asc = config.asc();
+    let mut image = config.bin().unwrap();
     check_icepack(&asc, &image);
+    let spi = siloom_verify::AscFile::from_bin(&image, &bit_db).unwrap();
+    assert!(spi.tiles == siloom_verify::AscFile::parse(&asc).unwrap().tiles);
+    assert!(siloom_verify::AscFile::from_bin(&image[..image.len() - 1], &bit_db).is_err());
+    let middle = image.len() / 2;
+    image[middle] ^= 1;
+    assert!(
+        siloom_verify::AscFile::from_bin(&image, &bit_db)
+            .unwrap_err()
+            .to_string()
+            .contains("CRC")
+    );
     let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "qn32", None);
     assert!(verdict.is_fully_verified(), "LP384 inv_and: {verdict:?}");
 }

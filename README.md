@@ -17,7 +17,7 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 
 ### Native configuration output
 
-`ice40 --bin` writes a single warmboot-enabled image at the low SPI clock rate. `gowin --fs` writes uncompressed GW1N-9C frames. Both flags work alone or with the existing text output. Neither invokes an external packer. `gowin --verify` checks the routed JSON, not the FS frames.
+`ice40 --bin` writes a single warmboot-enabled image at the low SPI clock rate. With `--verify`, Siloom independently decodes that image and checks the CRC, routing, tile configuration and RAM contents. `verify ice40 --bin` accepts the same format. `gowin --fs` writes uncompressed GW1N-9C frames. Both flags work alone or with the existing text output. Neither invokes an external packer. `gowin --verify` checks the routed JSON, not the FS frames.
 
 The experimental FS writer accepts the GW1N-9C database shipped by Apycula 0.36 and the matching development layout from commit `925206b`. It handles LUTs, wide muxes, registers, carry chains, BUFG, GSR, basic LVCMOS input/output pads and unregistered narrow SDP RAM. Unsupported resources and database revisions return errors. Use `--pnr-json` without `--fs` for other targets. The native writer sets the direct register input select for `OF -> DI` routes, which stock 0.36 omits. The real-device tests compare complete images and check that correction against the device tables. No hardware validation is implied by a matching image.
 

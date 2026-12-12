@@ -39,7 +39,7 @@ enum Command {
     Gowin(gowin::GowinArgs),
     /// Run board-aware electrical & PCB preflight checks on `.cst` or `.pcf` constraints.
     Preflight(preflight::PreflightArgs),
-    /// Independently decode emitted `.asc` or Gowin PNR JSON and prove functional equivalence.
+    /// Independently decode emitted `.asc`, `.bin` or Gowin PNR JSON and prove functional equivalence.
     Verify(verify::VerifyArgs),
 }
 

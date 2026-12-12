@@ -7,6 +7,7 @@ pub mod chipdb;
 pub mod decode;
 pub mod pcf;
 pub mod prims;
+mod spi;
 
 pub use asc::{AscFile, AscTile};
 pub use chipdb::{CBit, Ice40BitDb, Switch, SwitchKind, TileKind};
