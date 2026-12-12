@@ -1,5 +1,5 @@
 //! GW1N-9C rPLL with static dividers and internal feedback.
-use super::{Grid, Image, Result, Site, err, lookup, map};
+use super::{Grid, Image, Layout, Result, Site, err, lookup, map};
 use siloom_ir::Cell;
 
 // Apycula PLL attribute IDs; values are translated through logicinfo, not
@@ -19,19 +19,40 @@ enum Field {
 }
 
 /// Pick the smallest eligible loop resistance with a pump current <= 280 uA.
-fn pump(reference: f64, vco: f64) -> Result<(u64, u64)> {
-    let k = (497.5 - (247506.25 - (2675.4 - vco) * 78.46).sqrt()) / 39.23;
-    let gain = 1e6 * (4.8714 * k * k + 6.5257 * k + 142.67);
-    let choices = [
-        (206.34, 820.),
-        (114.41, 1480.),
-        (57.01, 2970.),
-        (28.51, 5940.),
-        (14.35, 11800.),
-        (7.53, 22250.),
-        (3.87, 43800.),
-        (2.6, 65100.),
-    ];
+fn pump(layout: Layout, reference: f64, vco: f64) -> Result<(u64, u64)> {
+    let (gain, choices) = match layout {
+        Layout::Gw2a18c => {
+            let k = (-28.938 + (837.407844 - (385.07 - vco) * 0.9892).sqrt()) / 0.4846;
+            (
+                1e6 * (0.1942 * k * k - 13.173 * k + 518.86),
+                [
+                    (187.13, 890.),
+                    (102.81, 1620.),
+                    (51.4, 3240.),
+                    (25.7, 6480.),
+                    (12.93, 12880.),
+                    (6.82, 24430.),
+                    (3.53, 47150.),
+                    (2.4, 69410.),
+                ],
+            )
+        }
+        Layout::Gw1n9c => {
+            let k = (497.5 - (247506.25 - (2675.4 - vco) * 78.46).sqrt()) / 39.23;
+            let gain = 1e6 * (4.8714 * k * k + 6.5257 * k + 142.67);
+            let choices = [
+                (206.34, 820.),
+                (114.41, 1480.),
+                (57.01, 2970.),
+                (28.51, 5940.),
+                (14.35, 11800.),
+                (7.53, 22250.),
+                (3.87, 43800.),
+                (2.6, 65100.),
+            ];
+            (gain, choices)
+        }
+    };
     for (index, (threshold, r)) in choices.into_iter().enumerate() {
         let amps = 1.8769 / (r * r * gain * 6.69244e-11) * 4.0 * (vco / reference);
         if reference > threshold && amps <= 0.00028 {
@@ -84,29 +105,38 @@ impl Grid<'_> {
         let reference = input / idiv as f64;
         let output = input * fdiv as f64 / idiv as f64;
         let vco = odiv as f64 * fdiv as f64 * input / idiv as f64;
-        if !(3.0..=400.0).contains(&input)
+        let (max_in, min_out, max_out, vco_range) = match self.layout {
+            Layout::Gw1n9c => (400., 3.125, 600., 400.0..=1200.0),
+            Layout::Gw2a18c => (500., 3.90625, 625., 500.0..=1250.0),
+        };
+        if !(3.0..=max_in).contains(&input)
             || reference < 3.0
-            || output <= 3.125
-            || output > 600.0
-            || !(400.0..=1200.0).contains(&vco)
+            || output <= min_out
+            || output > max_out
+            || !vco_range.contains(&vco)
             || phase > 15
             || duty > 15
             || idiv > 64
             || fdiv > 64
         {
-            return Err(err(
-                "rPLL divider, phase or frequency outside GW1N-9C range",
-            ));
+            return Err(err("rPLL divider, phase or frequency outside device range"));
         }
-        let (resistance, current) = pump(reference, vco)?;
+        let (resistance, current) = pump(self.layout, reference, vco)?;
         let mut band = ((reference - 1.) / 30.).floor() as u64;
-        if band == 13 && reference <= 395. {
+        if (band == 13 && reference <= 395.)
+            || (band == 14 && reference <= 430.)
+            || (band == 15 && reference <= 465.)
+            || band == 16
+        {
             band -= 1;
         }
         // Static clock outputs, internal CLKFB3, lock detection, reset and bias.
         let mut features = vec![
             5, 8, 11, 34, 117, 119, 141, 242, 246, 281, 287, 304, 306, 308, 377,
         ];
+        if self.layout == Layout::Gw2a18c {
+            features.extend([382, 383]);
+        } // VCO bias up and down
         let table = map(&self.db["logicinfo"]["PLL"])?;
         for (field, value) in [
             (Field::InputDiv, idiv),

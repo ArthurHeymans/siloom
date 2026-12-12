@@ -10,16 +10,16 @@ Siloom is designed for deterministic, parallel, architecture-neutral FPGA place-
 |---|---|---|---|
 | Synthetic Mock Grid | `siloom-physdb` | Synthetic test device | Synthetic netlist -> `archcheck` + STA |
 | Lattice iCE40 (HX/LP/UP5K) | `siloom-arch-ice40` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + IceStorm `chipdb-*.txt` (optional `.slmar` cache) + `.pcf` + `.sdc` -> `.asc` and/or native SPI `.bin` (hard primitives: `SB_GB*`, `SB_RAM40_4K*`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_PLL40_*`, `SB_HFOSC`/`LFOSC`) |
-| Gowin (GW1N / GW2A / GW5A) | `siloom-arch-gowin` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + Apycula `.msgpack.xz` / `.gwdb` + `.cst` + `.sdc` -> `gowin_pack` PNR JSON or native `.fs` for a subset of GW1N-9C |
+| Gowin (GW1N / GW2A / GW5A) | `siloom-arch-gowin` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + Apycula `.msgpack.xz` / `.gwdb` + `.cst` + `.sdc` -> `gowin_pack` PNR JSON or native `.fs` for supported Gowin configurations |
 | FPGA Interchange (Xilinx) | `siloom-arch-interchange` | Experimental (library only, synthetic devices; not in the CLI) | Siloom-specific Cap'n Proto device layout + `.xdc` -> PhysicalNetlist JSON. The layout is not the upstream `DeviceResources` schema. |
 
 Long-term goals and the original design rationale are in [docs/vision.md](docs/vision.md).
 
 ### Native configuration output
 
-`ice40 --bin` writes a single warmboot-enabled image at the low SPI clock rate. With `--verify`, Siloom independently decodes that image and checks the CRC, routing, tile configuration and RAM contents. `verify ice40 --bin` accepts the same format. `gowin --fs` writes uncompressed GW1N-9C frames. Both flags work alone or with the existing text output. Neither invokes an external packer. `gowin --verify` checks the routed JSON, not the FS frames.
+`ice40 --bin` writes a single warmboot-enabled image at the low SPI clock rate. With `--verify`, Siloom independently decodes that image and checks the CRC, routing, tile configuration and RAM contents. `verify ice40 --bin` accepts the same format. `gowin --fs` writes uncompressed frames. Both flags work alone or with the existing text output. Neither invokes an external packer. `gowin --verify` checks the routed JSON, not the FS frames.
 
-The experimental FS writer accepts the GW1N-9C database shipped by Apycula 0.36 and the matching development layout from commit `925206b`. It handles LUTs, wide muxes, registers, carry chains, BUFG, GSR, basic LVCMOS input/output pads and unregistered narrow SDP RAM. Unsupported resources and database revisions return errors. Use `--pnr-json` without `--fs` for other targets. The native writer sets the direct register input select for `OF -> DI` routes, which stock 0.36 omits. The real-device tests compare complete images and check that correction against the device tables. No hardware validation is implied by a matching image.
+The experimental FS writer accepts GW1N-9C from Apycula 0.36 and GW1N-9C and GW2A-18C from the development checkout at `925206b`. It handles LUTs, wide muxes, registers, carry chains, BUFG, GSR, basic LVCMOS pads, RAM16SDP4, initialized narrow SDP RAM and static rPLL. The GW2A-18C development database also supports the DDR3 PHY regression with DLL, X4 DQS, paired serializers and SSTL15 pads. Unsupported resources and database revisions return errors. Use `--pnr-json` without `--fs` for other targets. The native writer sets the direct register input select for `OF -> DI` routes, which stock 0.36 omits. The real-device tests compare complete images and check that correction against the device tables. No hardware validation is implied by a matching image.
 
 ## Architecture & Crate Map
 

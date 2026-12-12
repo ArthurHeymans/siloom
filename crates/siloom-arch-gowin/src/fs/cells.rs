@@ -1,6 +1,6 @@
 //! GW1N-9C feature selections. Numbers index the pinned database's logicinfo
 //! tables, not fuse coordinates. The tile tables resolve them to physical bits.
-use super::{Grid, Image, Result, Site, err, lookup, map, number};
+use super::{Grid, Image, Layout, Result, Site, err, lookup, map, number, pads::Bank};
 use crate::GowinDb;
 use siloom_ir::Cell;
 use siloom_physdb::LegalDesign;
@@ -161,24 +161,25 @@ impl Grid<'_> {
                 "GSR" => {
                     for (y, row) in self.tiles.iter().enumerate() {
                         for (x, t) in row.iter().enumerate() {
-                            if matches!(t.kind, 50 | 83) {
+                            let Some(tables) = lookup(&self.db["shortval"], t.kind) else {
+                                continue;
+                            };
+                            if !tables["GSR"].is_nil() {
                                 self.apply(image, (x, y), "GSR", &[1], None)?;
                             }
-                            if matches!(t.kind, 50 | 51) {
+                            if !tables["CFG"].is_nil() {
                                 self.apply(image, (x, y), "CFG", &[2, 5, 8, 9, 12], None)?;
                             }
                         }
                     }
                 }
-                "IBUF" | "OBUF" => {
-                    if !cell.params.is_empty() {
-                        return Err(err(format!(
-                            "unsupported {kind} mode at {site:?}: {:?}",
-                            cell.params.keys()
-                        )));
-                    }
+                "IBUF" | "OBUF" | "IOBUF" => {
                     ios.insert((site, name), (kind, cell));
                 }
+                "DLL" if self.layout == Layout::Gw2a18c => self.dll(image, site, cell)?,
+                "DQS" if self.layout == Layout::Gw2a18c => self.dqs(image, site, cell)?,
+                "OSER8" | "OSER8_MEM" | "IDES8_MEM" | "IOLOGIC_DUMMY"
+                    if self.layout == Layout::Gw2a18c => {}
                 "rPLL" => self.pll(image, site, cell)?,
                 "SDP" => self.sdp(image, site, cell)?,
                 _ => {
@@ -197,6 +198,9 @@ impl Grid<'_> {
         }
         for ((site, idx), slice) in slices {
             self.apply(image, site, &format!("CLS{idx}"), &slice.features(), None)?;
+        }
+        if self.layout == Layout::Gw2a18c {
+            self.serializers(image, dev, design)?;
         }
         self.io(image, ios)
     }
@@ -245,16 +249,31 @@ impl Grid<'_> {
     }
 
     fn io(&self, image: &mut Image, mut used: BTreeMap<(Site, &str), (&str, &Cell)>) -> Result<()> {
-        let mut banks = [None; 4];
+        let mut banks = BTreeMap::<usize, Bank>::new();
+        let mut sites = BTreeMap::new();
+        for (y, row) in self.tiles.iter().enumerate() {
+            for (x, tile) in row.iter().enumerate() {
+                for (bel, _) in map(&tile.data["bels"])? {
+                    if let Some(bank) = bel
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("BANK"))
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        sites.insert(bank, (x, y));
+                        banks.insert(bank, Bank::default());
+                    }
+                }
+            }
+        }
         let mut pads = Vec::new();
         for (key, _) in map(&self.db["io_cfg"])? {
             let loc = key.as_str().ok_or_else(|| err("bad IO name"))?;
             let pos = loc[3..loc.len() - 1].parse::<usize>().map_err(err)? - 1;
             let site = match &loc[2..3] {
                 "T" => (pos, 0),
-                "B" => (pos, 28),
+                "B" => (pos, self.tiles.len() - 1),
                 "L" => (0, pos),
-                "R" => (46, pos),
+                "R" => (self.tiles[0].len() - 1, pos),
                 _ => return Err(err(loc)),
             };
             let name = match loc.as_bytes().last() {
@@ -265,59 +284,25 @@ impl Grid<'_> {
             let bank = number(&self.db["pin_bank"][loc])?;
             let pad = used.remove(&(site, name));
             if let Some((kind, cell)) = pad {
-                let voltage = match cell.attrs.get("IO_TYPE").map(String::as_str) {
-                    None => None,
-                    Some("LVCMOS12") => Some(7),
-                    Some("LVCMOS15") => Some(8),
-                    Some("LVCMOS18") => Some(9),
-                    Some("LVCMOS25") => Some(10),
-                    Some("LVCMOS33") => Some(11),
-                    Some(other) => return Err(err(other)),
-                };
-                let (v, outputs) = banks[bank].get_or_insert((None, false));
-                if voltage.is_some() && v.is_some() && voltage != *v {
-                    return Err(err("conflicting IO_TYPE"));
-                }
-                *v = voltage.or(*v);
-                *outputs |= kind == "OBUF";
+                banks
+                    .get_mut(&bank)
+                    .ok_or_else(|| err("missing IO bank"))?
+                    .add(self.layout, kind, cell)?;
             }
             pads.push((site, name, bank, pad));
         }
         if !used.is_empty() {
             return Err(err("unmapped IO site"));
         }
-        let features = banks.map(|bank| {
-            let (standard, outputs) = bank.unwrap_or((Some(9), true));
-            let standard = standard.unwrap_or(7);
-            [standard, if outputs { standard + 57 } else { 64 }]
-        });
-        for (bank, site) in [(0, 0), (46, 0), (46, 28), (0, 28)].into_iter().enumerate() {
-            self.apply(image, site, "BANK", &features[bank], Some(bank))?;
+        for (bank, site) in sites {
+            self.apply(image, site, "BANK", &banks[&bank].features(), Some(bank))?;
         }
         for (site, name, bank, pad) in pads {
-            let mut ids = features[bank].to_vec();
-            if let Some((kind, cell)) = pad {
-                if kind == "IBUF" {
-                    ids.extend([46, 56, 60, 63, 88]);
-                } else {
-                    ids.extend([42, 56, 73, 87]);
-                }
-                for (key, value) in &cell.attrs {
-                    match (key.as_str(), value.as_str()) {
-                        (
-                            "IO_TYPE" | "BEL" | "LOC" | "src" | "module_not_derived" | "hdlname"
-                            | "keep",
-                            _,
-                        )
-                        | ("PULL_MODE", "UP") => {}
-                        ("PULL_MODE", "NONE") => ids.push(45),
-                        ("PULL_MODE", "DOWN") => ids.push(43),
-                        ("PULL_MODE", "KEEPER") => ids.push(44),
-                        ("DRIVE", "8") if kind == "OBUF" => ids.push(50),
-                        _ => return Err(err(format!("unsupported {kind} {key}={value}"))),
-                    }
-                }
-            }
+            let state = banks.get(&bank).ok_or_else(|| err("missing bank"))?;
+            let ids = match pad {
+                Some((kind, cell)) => state.pad(self.layout, kind, name, cell)?,
+                None => state.base().to_vec(),
+            };
             self.apply(image, site, name, &ids, None)?;
         }
         Ok(())

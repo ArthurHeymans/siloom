@@ -1,6 +1,9 @@
-//! Native GW1N-9C configuration. Only load fuse tables when FS is requested.
+//! Native Gowin configuration. Only load fuse tables when FS is requested.
 mod cells;
+mod ddr;
 mod frames;
+mod pads;
+mod parking;
 mod pll;
 mod ram;
 use crate::GowinEmitter;
@@ -12,7 +15,7 @@ use std::io::Cursor;
 type Result<T> = std::result::Result<T, EmitError>;
 type Site = (usize, usize);
 fn err(reason: impl std::fmt::Display) -> EmitError {
-    EmitError::Failed(format!("GW1N-9C FS: {reason}"))
+    EmitError::Failed(format!("Gowin FS: {reason}"))
 }
 fn array(v: &Value) -> Result<&[Value]> {
     v.as_array()
@@ -41,7 +44,21 @@ struct Tile<'a> {
     data: &'a Value,
     origin: Site,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Gw1n9c,
+    Gw2a18c,
+}
+impl Layout {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gw1n9c => "GW1N-9C",
+            Self::Gw2a18c => "GW2A-18C",
+        }
+    }
+}
 struct Grid<'a> {
+    layout: Layout,
     db: &'a Value,
     tiles: Vec<Vec<Tile<'a>>>,
 }
@@ -52,7 +69,11 @@ struct Image {
 }
 
 impl<'a> Grid<'a> {
-    fn new(db: &'a Value) -> Result<(Self, Image)> {
+    fn new(db: &'a Value, layout: Layout) -> Result<(Self, Image)> {
+        let (cols, rows, width, height) = match layout {
+            Layout::Gw1n9c => (47, 29, 2836, 712),
+            Layout::Gw2a18c => (56, 55, 3376, 1342),
+        };
         let mut tiles = Vec::new();
         let mut y = 0;
         for row in array(&db["grid"])? {
@@ -68,19 +89,19 @@ impl<'a> Grid<'a> {
                 });
                 x += number(&data["width"])?;
             }
-            if x != 2836 || line.len() != 47 {
+            if x != width || line.len() != cols {
                 return Err(err("unexpected row width"));
             }
             y += number(&line[0].data["height"])?;
             tiles.push(line);
         }
-        if y != 712 || tiles.len() != 29 {
+        if y != height || tiles.len() != rows {
             return Err(err("unexpected frame count"));
         }
         Ok((
-            Self { db, tiles },
+            Self { layout, db, tiles },
             Image {
-                rows: vec![vec![false; 2836]; y],
+                rows: vec![vec![false; width]; y],
                 init: Vec::new(),
                 direct: Default::default(),
             },
@@ -114,7 +135,9 @@ impl<'a> Grid<'a> {
         features: &[i64],
         bank: Option<usize>,
     ) -> Result<()> {
-        let section = if name.starts_with("IOB") || name == "BANK" {
+        let section = if name == "DQS" {
+            "longfuses"
+        } else if name.starts_with("IOB") || name == "BANK" {
             "longval"
         } else {
             "shortval"
@@ -144,14 +167,14 @@ impl<'a> Grid<'a> {
         }
         Ok(())
     }
-    fn route(&self, image: &mut Image, pip: &str) -> Result<()> {
+    fn route(&self, image: &mut Image, pip: &str) -> Result<Option<(Site, String)>> {
         let bad = || err(format!("unsupported PIP {pip}"));
         let (xy, wires) = pip.split_once('/').ok_or_else(bad)?;
         let (dest, src) = wires.split_once('/').ok_or_else(bad)?;
         if (dest.starts_with("XD") && (src.starts_with('F') || src.starts_with("DI")))
             || pip.contains("DUMMY")
         {
-            return Ok(());
+            return Ok(None);
         }
         let (x, y) = xy
             .strip_prefix('X')
@@ -163,13 +186,17 @@ impl<'a> Grid<'a> {
             k[0].as_u64() == Some(site.1 as u64) && k[1].as_u64() == Some(site.0 as u64)
         }) && !hclk[dest][src].is_nil()
         {
-            return Err(bad());
+            if dest.starts_with("HCLK_BANK_OUT") || dest.starts_with("HCLK_TO_IHCLK") {
+                return Err(bad());
+            }
+            self.set(image, site, &hclk[dest][src])?;
+            return Ok(Some((site, dest.to_owned())));
         }
         // LWSPINE destinations can have both regular and clock sources.
         if !tile["clock_pips"][dest][src].is_nil() {
-            return self
-                .set(image, site, &tile["clock_pips"][dest][src])
-                .map_err(|_| bad());
+            self.set(image, site, &tile["clock_pips"][dest][src])
+                .map_err(|_| bad())?;
+            return Ok(Some((site, dest.to_owned())));
         }
         self.set(image, site, &tile["pips"][dest][src])
             .map_err(|_| bad())?;
@@ -188,32 +215,31 @@ impl<'a> Grid<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(Some((site, dest.to_owned())))
     }
 }
 
 /// Fuse data is optional and separate from the routing archive. Open it once
 /// before synthesis and reuse it across implementations of the same device.
-pub struct GowinFuseDb(Value);
+pub struct GowinFuseDb(Value, Layout);
 
 impl GowinFuseDb {
     pub fn open(family: &str, raw: &[u8]) -> Result<Self> {
         // Feature numbers are local to a database revision. Never interpret a
         // different revision as this layout, even if its family name matches.
-        if family != "GW1N-9C"
-            || !matches!(
-                siloom_archive::fnv1a_bytes(raw),
-                0x59a6474f68db9f8c | 0xeffaf006732ef15f
-            )
-        {
-            return Err(err(
-                "unsupported fuse database; use Apycula 0.36 GW1N-9C.msgpack.xz or --pnr-json",
-            ));
-        }
+        let layout = match (family, siloom_archive::fnv1a_bytes(raw)) {
+            ("GW1N-9C", 0x59a6474f68db9f8c | 0xeffaf006732ef15f) => Layout::Gw1n9c,
+            ("GW2A-18C", 0x9d683c52f3e7cce6) => Layout::Gw2a18c,
+            _ => {
+                return Err(err(
+                    "unsupported fuse database; use --pnr-json for this device or database revision",
+                ));
+            }
+        };
         let mut payload = Vec::new();
         lzma_rs::xz_decompress(&mut Cursor::new(raw), &mut payload).map_err(err)?;
         let db = rmpv::decode::read_value(&mut payload.as_slice()).map_err(err)?;
-        Ok(Self(db))
+        Ok(Self(db, layout))
     }
 }
 
@@ -226,11 +252,11 @@ impl GowinEmitter<'_> {
         fuses: &GowinFuseDb,
     ) -> Result<String> {
         self.validate(view, design)?;
-        if self.device.family_code() != "GW1N-9C" {
+        if self.device.family_code() != fuses.1.name() {
             return Err(err("fuse database does not match design"));
         }
         let db = &fuses.0;
-        let (grid, mut image) = Grid::new(db)?;
+        let (grid, mut image) = Grid::new(db, fuses.1)?;
         for (y, row) in grid.tiles.iter().enumerate() {
             for (x, tile) in row.iter().enumerate() {
                 if let Some(bits) = lookup(&db["const"], tile.kind) {
@@ -238,8 +264,17 @@ impl GowinEmitter<'_> {
                 }
             }
         }
+        let mut driven =
+            std::collections::BTreeMap::<Site, std::collections::BTreeSet<String>>::new();
         for &id in design.pr().net_pips.values().flatten() {
-            grid.route(&mut image, &self.device.pip_name(id))?;
+            if let Some((site, dest)) = grid.route(&mut image, &self.device.pip_name(id))?
+                && grid.layout == Layout::Gw2a18c
+            {
+                driven.entry(site).or_default().insert(dest);
+            }
+        }
+        if grid.layout == Layout::Gw2a18c {
+            grid.park(&mut image, &driven)?;
         }
         grid.place(&mut image, self.device, design)?;
         frames::encode(db, image)

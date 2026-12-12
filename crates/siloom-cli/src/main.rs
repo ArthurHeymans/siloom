@@ -35,7 +35,7 @@ enum Command {
     Mock,
     /// Synthesize (optional `--sv`), place, route, and emit `.asc` or `.bin` for Lattice iCE40.
     Ice40(ice40::Ice40Args),
-    /// Synthesize (optional `--sv`), place, route, and emit PNR JSON or GW1N-9C `.fs`.
+    /// Synthesize (optional `--sv`), place, route, and emit Gowin PNR JSON or `.fs`.
     Gowin(gowin::GowinArgs),
     /// Run board-aware electrical & PCB preflight checks on `.cst` or `.pcf` constraints.
     Preflight(preflight::PreflightArgs),

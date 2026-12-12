@@ -2365,6 +2365,14 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
                 .unwrap_or(false),
             "gowin_pack produced empty GW2A-18C bitstream"
         );
+        let db = siloom_arch_gowin::GowinFuseDb::open("GW2A-18C", &raw).unwrap();
+        let native = GowinEmitter { device: &device }
+            .emit_fs(&device, &out.legal, &db)
+            .expect("native DDR3 frames");
+        assert!(
+            fs::read(&fs_path).unwrap() == native.as_bytes(),
+            "GW2A-18C DDR3 image differs from gowin_pack"
+        );
     } else {
         skip_or_fail(
             require_ddr3_db() || require_real_db(),

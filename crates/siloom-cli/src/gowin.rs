@@ -39,7 +39,7 @@ pub(crate) struct GowinArgs {
     /// Output `gowin_pack`-compatible PNR JSON path.
     #[arg(long)]
     pnr_json: Option<String>,
-    /// Native uncompressed GW1N-9C configuration image (supported cells only).
+    /// Native uncompressed Gowin configuration image (supported databases and cells only).
     #[arg(long)]
     fs: Option<String>,
     /// Auto-promote high-fanout clock nets onto dedicated `BUFG` global spines.

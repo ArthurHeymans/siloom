@@ -53,7 +53,9 @@ pub(super) fn encode(db: &Value, image: Image) -> Result<String> {
     for row in image.rows.iter().chain(&image.init) {
         let len = row.len().div_ceil(8);
         let mut frame = vec![0u8; len];
-        frame[0] = 0xf0; // 2,836 data bits, four leading ones
+        if !row.len().is_multiple_of(8) {
+            frame[0] = 0xff << (row.len() % 8);
+        }
         for (i, &set) in row.iter().enumerate() {
             if set {
                 frame[len - 1 - i / 8] |= 1 << (i % 8);
