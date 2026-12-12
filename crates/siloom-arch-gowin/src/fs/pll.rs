@@ -21,6 +21,7 @@ enum Field {
 /// Pick the smallest eligible loop resistance with a pump current <= 280 uA.
 fn pump(layout: Layout, reference: f64, vco: f64) -> Result<(u64, u64)> {
     let (gain, choices) = match layout {
+        Layout::Gw5a25a(_) => return Err(err("GW5A requires PLL slots")),
         Layout::Gw2a18c => {
             let k = (-28.938 + (837.407844 - (385.07 - vco) * 0.9892).sqrt()) / 0.4846;
             (
@@ -106,6 +107,7 @@ impl Grid<'_> {
         let output = input * fdiv as f64 / idiv as f64;
         let vco = odiv as f64 * fdiv as f64 * input / idiv as f64;
         let (max_in, min_out, max_out, vco_range) = match self.layout {
+            Layout::Gw5a25a(_) => return Err(err("GW5A requires PLL slots")),
             Layout::Gw1n9c => (400., 3.125, 600., 400.0..=1200.0),
             Layout::Gw2a18c => (500., 3.90625, 625., 500.0..=1250.0),
         };

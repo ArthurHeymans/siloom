@@ -8,15 +8,13 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct Slice {
-    alu: bool,
+    alu: [bool; 2],
+    carry: Option<i64>,
     regs: [Option<Vec<i64>>; 2],
 }
 impl Slice {
-    fn features(self) -> Vec<i64> {
+    fn features(self, layout: Layout, idx: usize) -> Vec<i64> {
         let mut ids = Vec::new();
-        if self.alu {
-            ids.push(1);
-        }
         if self.regs.iter().all(Option::is_none) {
             ids.push(11);
         } // clock tied high
@@ -26,6 +24,22 @@ impl Slice {
             } else {
                 ids.push(20 + i as i64);
             }
+        }
+        if layout.is_5a() {
+            // GW5A removes the shared MODE=ALU field and assigns a mode per lane.
+            for id in &mut ids {
+                *id -= 1;
+            }
+            for (i, alu) in self.alu.iter().enumerate() {
+                if *alu {
+                    ids.push(25 + i as i64);
+                }
+            }
+            if idx == 0 {
+                ids.push(self.carry.unwrap_or(24));
+            }
+        } else if self.alu.contains(&true) {
+            ids.push(1);
         }
         ids
     }
@@ -94,8 +108,16 @@ impl Grid<'_> {
             match kind {
                 "LUT1" | "LUT2" | "LUT3" | "LUT4" | "ALU" => {
                     let i = index(name)?;
-                    if i < 6 {
-                        slices.entry((site, i / 2)).or_default().alu |= kind == "ALU";
+                    if i < 6 || self.layout.is_5a() {
+                        let slice = slices.entry((site, i / 2)).or_default();
+                        slice.alu[i % 2] = kind == "ALU";
+                        if i == 0 && kind == "ALU" {
+                            slice.carry = Some(match param(cell, "CIN_NETTYPE", "") {
+                                "VCC" => 21,
+                                "GND" => 22,
+                                _ => 24,
+                            });
+                        }
                     }
                     let raw = cell
                         .attrs
@@ -122,7 +144,7 @@ impl Grid<'_> {
                         self.lut(image, site, i, init)?;
                     }
                 }
-                "RAM16SDP4" => {
+                "RAM16SDP4" if !self.layout.is_5a() => {
                     for i in 0..4 {
                         self.lut(image, site, i, param(cell, &format!("INIT_{i}"), "0"))?;
                         // CLS2 controls the shared write clock and active-low enable.
@@ -168,7 +190,19 @@ impl Grid<'_> {
                                 self.apply(image, (x, y), "GSR", &[1], None)?;
                             }
                             if !tables["CFG"].is_nil() {
-                                self.apply(image, (x, y), "CFG", &[2, 5, 8, 9, 12], None)?;
+                                if self.layout.is_5a() {
+                                    self.apply(image, (x, y), "CFG", &[3, 6, 8, 10, 15], None)?;
+                                    let mut cfg = vec![21];
+                                    if nl
+                                        .cells_of_kind("PINCFG")
+                                        .any(|c| c.params.contains_key("I2C"))
+                                    {
+                                        cfg.push(24);
+                                    }
+                                    self.apply(image, (x, y), "CFG", &cfg, None)?;
+                                } else {
+                                    self.apply(image, (x, y), "CFG", &[2, 5, 8, 9, 12], None)?;
+                                }
                             }
                         }
                     }
@@ -181,7 +215,8 @@ impl Grid<'_> {
                 "OSER8" | "OSER8_MEM" | "IDES8_MEM" | "IOLOGIC_DUMMY"
                     if self.layout == Layout::Gw2a18c => {}
                 "rPLL" => self.pll(image, site, cell)?,
-                "SDP" => self.sdp(image, site, cell)?,
+                "PINCFG" if self.layout.is_5a() => {}
+                "SDP" if !self.layout.is_5a() => self.sdp(image, site, cell)?,
                 _ => {
                     return Err(err(format!(
                         "unsupported {kind} at {site:?}; use --pnr-json"
@@ -197,7 +232,13 @@ impl Grid<'_> {
             reg.push(if lane.is_multiple_of(2) { 16 } else { 18 }); // REG0_SD / REG1_SD = 0
         }
         for ((site, idx), slice) in slices {
-            self.apply(image, site, &format!("CLS{idx}"), &slice.features(), None)?;
+            self.apply(
+                image,
+                site,
+                &format!("CLS{idx}"),
+                &slice.features(self.layout, idx),
+                None,
+            )?;
         }
         if self.layout == Layout::Gw2a18c {
             self.serializers(image, dev, design)?;
@@ -266,7 +307,7 @@ impl Grid<'_> {
             }
         }
         let mut pads = Vec::new();
-        for (key, _) in map(&self.db["io_cfg"])? {
+        for (key, cfg) in map(&self.db["io_cfg"])? {
             let loc = key.as_str().ok_or_else(|| err("bad IO name"))?;
             let pos = loc[3..loc.len() - 1].parse::<usize>().map_err(err)? - 1;
             let site = match &loc[2..3] {
@@ -281,7 +322,11 @@ impl Grid<'_> {
                 Some(b'B') => "IOBB",
                 _ => return Err(err(loc)),
             };
-            let bank = number(&self.db["pin_bank"][loc])?;
+            let pin = &self.db["pin_bank"][loc];
+            if pin.is_nil() && self.layout.is_5a() {
+                continue;
+            }
+            let bank = number(pin)?;
             let pad = used.remove(&(site, name));
             if let Some((kind, cell)) = pad {
                 banks
@@ -289,16 +334,39 @@ impl Grid<'_> {
                     .ok_or_else(|| err("missing IO bank"))?
                     .add(self.layout, kind, cell)?;
             }
-            pads.push((site, name, bank, pad));
+            pads.push((site, name, bank, pad, cfg));
         }
         if !used.is_empty() {
             return Err(err("unmapped IO site"));
         }
         for (bank, site) in sites {
-            self.apply(image, site, "BANK", &banks[&bank].features(), Some(bank))?;
+            let ids = banks[&bank].features(self.layout);
+            self.apply(image, site, "BANK", &ids, Some(bank))?;
+            if self.layout.is_5a()
+                && let Some(tables) = lookup(&self.db["longval"], self.tile(site)?.kind)
+                && let Some(name) = ["IOBA", "IOBB"].into_iter().find(|&n| !tables[n].is_nil())
+            {
+                self.apply(image, site, name, &ids, None)?;
+            }
         }
-        for (site, name, bank, pad) in pads {
+        for (site, name, bank, pad, cfg) in pads {
             let state = banks.get(&bank).ok_or_else(|| err("missing bank"))?;
+            if let Layout::Gw5a25a(defaults) = self.layout {
+                let ids = state.gw5_pad(defaults, pad, cfg)?;
+                let offset = &self.tile(site)?.data["bels"][name]["fuse_cell_offset"];
+                let site = if offset.is_nil() {
+                    site
+                } else {
+                    (site.0 + number(&offset[1])?, site.1 + number(&offset[0])?)
+                };
+                let name = if site == (91, 2) && name == "IOBB" {
+                    "IOBA"
+                } else {
+                    name
+                };
+                self.apply(image, site, name, &ids, None)?;
+                continue;
+            }
             let ids = match pad {
                 Some((kind, cell)) => state.pad(self.layout, kind, name, cell)?,
                 None => state.base().to_vec(),

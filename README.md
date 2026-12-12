@@ -19,7 +19,15 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 
 `ice40 --bin` writes a single warmboot-enabled image at the low SPI clock rate. With `--verify`, Siloom independently decodes that image and checks the CRC, routing, tile configuration and RAM contents. `verify ice40 --bin` accepts the same format. `gowin --fs` writes uncompressed frames. Both flags work alone or with the existing text output. Neither invokes an external packer. `gowin --verify` checks the routed JSON, not the FS frames.
 
-The experimental FS writer accepts GW1N-9C from Apycula 0.36 and GW1N-9C and GW2A-18C from the development checkout at `925206b`. It handles LUTs, wide muxes, registers, carry chains, BUFG, GSR, basic LVCMOS pads, RAM16SDP4, initialized narrow SDP RAM and static rPLL. The GW2A-18C development database also supports the DDR3 PHY regression with DLL, X4 DQS, paired serializers and SSTL15 pads. Unsupported resources and database revisions return errors. Use `--pnr-json` without `--fs` for other targets. The native writer sets the direct register input select for `OF -> DI` routes, which stock 0.36 omits. The real-device tests compare complete images and check that correction against the device tables. No hardware validation is implied by a matching image.
+The experimental FS writer accepts the following Apycula `.msgpack.xz` files. It checks the revision before synthesis because fuse numbers vary across database versions.
+
+| Device | Database | Native coverage |
+|---|---|---|
+| GW1N-9C | 0.36 or development `925206b` | Logic, carry chains, LVCMOS pads, RAM16SDP4, initialized narrow SDP RAM, static rPLL |
+| GW2A-18C | Development `925206b` | Includes the DDR3 PHY regression with DLL, X4 DQS, paired serializers and SSTL15 pads |
+| GW5A-25A | 0.36 or development `925206b` | Logic, register input selection, LVCMOS pads, transposed frames. No PLL slots or BSRAM |
+
+ Unsupported resources and database revisions return errors. Use `--pnr-json` without `--fs` for other targets. The native writer sets the direct register input select for `OF -> DI` routes, which stock 0.36 omits. The real-device tests compare complete images and check that correction against the device tables. No hardware validation is implied by a matching image.
 
 ## Architecture & Crate Map
 
@@ -36,7 +44,7 @@ The experimental FS writer accepts GW1N-9C from Apycula 0.36 and GW1N-9C and GW2
 | `siloom-place` | Core | Dense `PhysState`, transactional moves, analytical + timing-driven placement |
 | `siloom-route` | Core | Deterministic negotiated-congestion A* router (`RouterCtx`), parallel disjoint-batch routing |
 | `siloom-flow` | Core | Reusable PnR + STA orchestration (`Effort::Fast` / `Default` / `High`), physical synthesis (LUT pin swapping, critical-cone remapping), and the arch conformance harness (`conformance` feature, for tests) |
-| `siloom-verify` | Core | Independent post-emit functional equivalence verifier (decodes iCE40 `.asc` & Gowin PNR JSON back to canonical netlists and checks with `ConeEquivOracle`) |
+| `siloom-verify` | Core | Independent post-emit functional equivalence verifier (decodes iCE40 `.asc` / `.bin` & Gowin PNR JSON back to canonical netlists and checks with `ConeEquivOracle`) |
 | `siloom-report` | Core | Offline single-file HTML report with design summary, timing paths, and congestion |
 | `siloom-arch-*` | Arch | Family-specific device DB, timing/legality `Arch`, packer, and emitter (`ice40`, `gowin`, experimental `interchange`) |
 | `siloom-cli` | App | `siloom` binary, plus a small library (`siloom_cli::targets`) with the per-architecture frontend presets shared by tests and `xtask` |

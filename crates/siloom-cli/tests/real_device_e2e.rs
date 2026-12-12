@@ -2130,6 +2130,64 @@ fn require_ddr3_db() -> bool {
 }
 
 #[test]
+fn gowin_gw5a25a_native_shift_register() {
+    let Some(db) = find_apycula_db("GW5A-25A", "SILOOM_GOWIN_DB_GW5A25A") else {
+        skip_or_fail(require_real_db(), "GW5A-25A database unavailable");
+        return;
+    };
+    if !tool_in_path("gowin_pack") {
+        skip_or_fail(require_real_db(), "gowin_pack unavailable");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("siloom_gw5_spi_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("shift.sv"), "module top(input clk, input d, output q); reg [7:0] s; always @(posedge clk) s <= {s[6:0],d}; assign q = s[7]; endmodule\n").unwrap();
+    fs::write(
+        dir.join("shift.cst"),
+        "IO_LOC \"clk\" A1;\nIO_LOC \"d\" A10;\nIO_LOC \"q\" A11;\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_siloom"))
+        .current_dir(&dir)
+        .args(["gowin", "--db"])
+        .arg(db.canonicalize().unwrap())
+        .args([
+            "--part",
+            "GW5A-LV25MG121NC1/I0",
+            "--sv",
+            "shift.sv",
+            "--top",
+            "top",
+            "--cst",
+            "shift.cst",
+            "--fs",
+            "native.fs",
+            "--pnr-json",
+            "shift.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let status = Command::new("gowin_pack")
+        .current_dir(&dir)
+        .args(["-d", "GW5A-25A", "-o", "reference.fs", "shift.json"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let native = fs::read(dir.join("native.fs")).unwrap();
+    assert!(
+        native.len() > 1024 && native == fs::read(dir.join("reference.fs")).unwrap(),
+        "GW5A image mismatch: {}",
+        dir.display()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let Some(db_path) = find_apycula_db("GW2A-18C", "SILOOM_GOWIN_DB_2A18C") else {
         skip_or_fail(require_ddr3_db(), "GW2A-18C.msgpack.xz not found");

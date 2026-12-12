@@ -21,7 +21,16 @@ fn line(out: &mut String, bytes: &[u8]) {
     out.push('\n');
 }
 
-pub(super) fn encode(db: &Value, image: Image) -> Result<String> {
+pub(super) fn encode(db: &Value, mut image: Image, layout: super::Layout) -> Result<String> {
+    if layout.is_5a() {
+        let mut columns = vec![vec![false; image.rows.len()]; image.rows[0].len()];
+        for (r, row) in image.rows.iter().enumerate() {
+            for (c, &bit) in row.iter().enumerate() {
+                columns[c][r] = bit;
+            }
+        }
+        image.rows = columns;
+    }
     let mut header = commands(&db["cmd_hdr"])?;
     let mut footer = commands(&db["cmd_ftr"])?;
     let count = (image.rows.len() + image.init.len()) as u16;
@@ -41,6 +50,9 @@ pub(super) fn encode(db: &Value, image: Image) -> Result<String> {
         }
     }
     footer[1][6..].copy_from_slice(&checksum.to_be_bytes());
+    if layout.is_5a() {
+        footer.insert(1, vec![0x68, 0, 0, 0, 0, 0, 0, 0]);
+    }
     let mut out = format!("//CheckSum: 0x{checksum:04X}\n//UserCode: 0x{checksum:08X}\n");
     let crc = Crc::<u16>::new(&CRC_16_ARC);
     let mut digest = crc.digest();

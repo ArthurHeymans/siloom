@@ -48,12 +48,22 @@ struct Tile<'a> {
 enum Layout {
     Gw1n9c,
     Gw2a18c,
+    Gw5a25a(PadDefaults),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PadDefaults {
+    Apycula036,
+    Vendor33,
 }
 impl Layout {
+    fn is_5a(self) -> bool {
+        matches!(self, Self::Gw5a25a(_))
+    }
     fn name(self) -> &'static str {
         match self {
             Self::Gw1n9c => "GW1N-9C",
             Self::Gw2a18c => "GW2A-18C",
+            Self::Gw5a25a(_) => "GW5A-25A",
         }
     }
 }
@@ -73,6 +83,7 @@ impl<'a> Grid<'a> {
         let (cols, rows, width, height) = match layout {
             Layout::Gw1n9c => (47, 29, 2836, 712),
             Layout::Gw2a18c => (56, 55, 3376, 1342),
+            Layout::Gw5a25a(_) => (92, 37, 11072, 469),
         };
         let mut tiles = Vec::new();
         let mut y = 0;
@@ -182,11 +193,27 @@ impl<'a> Grid<'a> {
             .ok_or_else(bad)?;
         let site = (x.parse().map_err(|_| bad())?, y.parse().map_err(|_| bad())?);
         let tile = self.tile(site)?.data;
+        if self.layout.is_5a()
+            && let Some(lane) = dest.strip_prefix("XD")
+        {
+            if src.strip_prefix("SEL") != Some(lane) {
+                return Err(bad());
+            }
+            let index = lane.parse::<usize>().map_err(|_| bad())?;
+            if index > 7 {
+                return Err(bad());
+            }
+            image.direct.insert((site, index));
+            return Ok(None);
+        }
         if let Some((_, hclk)) = map(&self.db["hclk_pips"])?.iter().find(|(k, _)| {
             k[0].as_u64() == Some(site.1 as u64) && k[1].as_u64() == Some(site.0 as u64)
         }) && !hclk[dest][src].is_nil()
         {
-            if dest.starts_with("HCLK_BANK_OUT") || dest.starts_with("HCLK_TO_IHCLK") {
+            if self.layout.is_5a()
+                || dest.starts_with("HCLK_BANK_OUT")
+                || dest.starts_with("HCLK_TO_IHCLK")
+            {
                 return Err(bad());
             }
             self.set(image, site, &hclk[dest][src])?;
@@ -194,6 +221,28 @@ impl<'a> Grid<'a> {
         }
         // LWSPINE destinations can have both regular and clock sources.
         if !tile["clock_pips"][dest][src].is_nil() {
+            if self.layout.is_5a() && !matches!(dest, "GT00" | "GT10") {
+                // GW5A clock muxes can span multiple tiles.
+                let enable = dest
+                    .strip_prefix("SPINE")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .map(|n| format!("5A_PCLK_ENABLE_{n:02}"));
+                for (y, row) in self.tiles.iter().enumerate() {
+                    for (x, t) in row.iter().enumerate() {
+                        let bits = &t.data["clock_pips"][dest][src];
+                        if !bits.is_nil() {
+                            self.set(image, (x, y), bits)?;
+                        }
+                        if let Some(ref name) = enable
+                            && let Some(tables) = lookup(&self.db["shortval"], t.kind)
+                            && !tables[name.as_str()].is_nil()
+                        {
+                            self.apply(image, (x, y), name, &[1], None)?;
+                        }
+                    }
+                }
+                return Ok(None);
+            }
             self.set(image, site, &tile["clock_pips"][dest][src])
                 .map_err(|_| bad())?;
             return Ok(Some((site, dest.to_owned())));
@@ -230,6 +279,8 @@ impl GowinFuseDb {
         let layout = match (family, siloom_archive::fnv1a_bytes(raw)) {
             ("GW1N-9C", 0x59a6474f68db9f8c | 0xeffaf006732ef15f) => Layout::Gw1n9c,
             ("GW2A-18C", 0x9d683c52f3e7cce6) => Layout::Gw2a18c,
+            ("GW5A-25A", 0x699fd30841333526) => Layout::Gw5a25a(PadDefaults::Vendor33),
+            ("GW5A-25A", 0xb981e2ab5ceb39ff) => Layout::Gw5a25a(PadDefaults::Apycula036),
             _ => {
                 return Err(err(
                     "unsupported fuse database; use --pnr-json for this device or database revision",
@@ -277,6 +328,6 @@ impl GowinEmitter<'_> {
             grid.park(&mut image, &driven)?;
         }
         grid.place(&mut image, self.device, design)?;
-        frames::encode(db, image)
+        frames::encode(db, image, grid.layout)
     }
 }

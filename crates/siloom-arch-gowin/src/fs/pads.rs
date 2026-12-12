@@ -76,7 +76,98 @@ impl Bank {
         }
         fields
     }
-    pub(super) fn features(&self) -> Vec<i64> {
+    fn gw5_base(&self) -> Vec<i64> {
+        if self.inputs + self.outputs == 0 {
+            return vec![28, 127];
+        }
+        let [standard, vccio] = self.base();
+        vec![standard + 17, vccio + 59]
+    }
+    pub(super) fn gw5_pad(
+        &self,
+        defaults: super::PadDefaults,
+        pad: Option<(&str, &Cell)>,
+        cfg: &super::Value,
+    ) -> Result<Vec<i64>> {
+        let mut ids = self.gw5_base();
+        if let Some((kind, cell)) = pad {
+            let vendor = defaults == super::PadDefaults::Vendor33
+                && cell.attrs.get("IO_TYPE").is_none_or(|v| v == "LVCMOS33");
+            ids.extend([134, 145]);
+            if kind == "IBUF" {
+                ids.extend([113, 138]);
+                ids.push(if vendor { 109 } else { 108 });
+                if self.standard == Some(Standard::Cmos33) {
+                    ids.push(190);
+                }
+            } else {
+                ids.extend([103, 108, 137, 147]);
+                if !vendor {
+                    ids.push(96);
+                }
+            }
+            for k in cell.attrs.keys() {
+                if !matches!(
+                    k.as_str(),
+                    "IO_TYPE"
+                        | "PULL_MODE"
+                        | "BEL"
+                        | "LOC"
+                        | "src"
+                        | "hdlname"
+                        | "keep"
+                        | "module_not_derived"
+                ) {
+                    return Err(err(format!("unsupported GW5A pad field {k}")));
+                }
+            }
+            match cell
+                .attrs
+                .get("PULL_MODE")
+                .map(String::as_str)
+                .unwrap_or(if vendor { "NONE" } else { "UP" })
+            {
+                "UP" => {}
+                "DOWN" => ids.push(97),
+                "KEEPER" => ids.push(98),
+                "NONE" => ids.push(99),
+                other => return Err(err(other)),
+            }
+        } else {
+            ids.extend([103, 108]);
+            let names = super::array(cfg)?
+                .iter()
+                .filter_map(super::Value::as_str)
+                .collect::<Vec<_>>();
+            if names.iter().any(|s| matches!(*s, "TDO" | "DOUT")) {
+                ids.push(137);
+            } else {
+                ids.push(138);
+                if names
+                    .iter()
+                    .any(|s| matches!(*s, "RDWR" | "RDWR_B" | "PUDC_B"))
+                {
+                    ids.push(97);
+                } else if names.iter().any(|s| {
+                    matches!(*s, "INITDLY0" | "INITDLY1")
+                        || s.strip_prefix('D')
+                            .and_then(|v| v.parse::<u8>().ok())
+                            .is_some_and(|v| (8..32).contains(&v))
+                }) {
+                    ids.push(99);
+                }
+            }
+        }
+        Ok(ids)
+    }
+    pub(super) fn features(&self, layout: Layout) -> Vec<i64> {
+        if layout.is_5a() {
+            let mut ids = self.gw5_base();
+            if self.inputs + self.outputs != 0 {
+                ids.extend([134, 145]);
+            }
+            return ids;
+        }
         let mut ids = self.base().to_vec();
         if self.differential {
             ids.extend([79, 83]);
@@ -116,6 +207,7 @@ impl Bank {
             ids.push(match layout {
                 Layout::Gw1n9c => 73,
                 Layout::Gw2a18c => 50,
+                Layout::Gw5a25a(_) => return Err(err("expected GW5A pad configuration")),
             });
         }
         for (key, value) in &cell.attrs {
