@@ -130,6 +130,8 @@ impl GowinArgs {
 
 pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     args.source.validate()?;
+    args.run
+        .validate_timing_output(&args.source, &[&args.pnr_json, &args.db, &args.cst])?;
     if args.opt.gpu {
         siloom_route::gpu_warmup_async();
     }
@@ -168,27 +170,36 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         packer: &GowinPacker { device, cst: &cst },
         emitter: &GowinEmitter { device },
     };
-    let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.pnr_json)?;
+    let done = run::implement(
+        &target,
+        &netlist,
+        &sdc,
+        &args.opt,
+        &args.run,
+        &args.pnr_json,
+    )?;
     let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
-    // Verify before printing OK. The PNR JSON is already written, so a failed
-    // verdict leaves it on disk for debugging.
-    if args.run.verify {
-        let resolver = gowin_wire_resolver(device, pr);
-        let verdict = verify_gowin_pnr_json(&netlist, &done.config, None, Some(&resolver));
-        crate::verify::report_verdict("gowin", &verdict)?;
+    if let Ok(config) = &done.config {
+        // Verify before printing OK. The PNR JSON is already written, so a failed
+        // verdict leaves it on disk for debugging.
+        if args.run.verify {
+            let resolver = gowin_wire_resolver(device, pr);
+            let verdict = verify_gowin_pnr_json(&netlist, config, None, Some(&resolver));
+            crate::verify::report_verdict("gowin", &verdict)?;
+        }
+        let meta = view.meta();
+        run::print_summary(
+            "gowin",
+            &format!(
+                "part={} pkg={} speed={}",
+                meta.part, meta.package, meta.speed_grade
+            ),
+            &format!("db_load={}ms", t_db.as_millis()),
+            &done,
+            archive_use,
+            t0,
+        );
     }
-    let meta = view.meta();
-    run::print_summary(
-        "gowin",
-        &format!(
-            "part={} pkg={} speed={}",
-            meta.part, meta.package, meta.speed_grade
-        ),
-        &format!("db_load={}ms", t_db.as_millis()),
-        &done,
-        archive_use,
-        t0,
-    );
     if args.run.report_timing > 0 {
         crate::report::print_timing_paths(
             "gowin",
@@ -210,5 +221,5 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
             &sdc,
         )?;
     }
-    Ok(())
+    done.config.map(drop)
 }

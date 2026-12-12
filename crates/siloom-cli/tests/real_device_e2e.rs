@@ -632,6 +632,104 @@ fn run_with_board(args: &[&str], tmp_dir: &Path, constraints: &str) -> (bool, St
     (out.status.success(), stderr)
 }
 
+#[test]
+fn ice40_timing_policy_reports_before_rejecting_emission() {
+    let Some(db) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let smoke = repo_root().join("benchmarks/ice40_smoke");
+    let dir = std::env::temp_dir().join(format!(
+        "siloom_timing_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let run = |policy: &str, sdc: &str, name: &str| {
+        fs::write(dir.join("test.sdc"), sdc).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_siloom"))
+            .current_dir(&dir)
+            .args(["ice40", "--chipdb"])
+            .arg(&db)
+            .arg("--sv")
+            .arg(smoke.join("counter12.v"))
+            .arg("--pcf")
+            .arg(smoke.join("counter12.pcf"))
+            .args([
+                "--sdc",
+                "test.sdc",
+                "--timing-policy",
+                policy,
+                "--timing-json",
+                name,
+                "--report-timing",
+                "1",
+                "--html-report",
+                "timing.html",
+                "--asc",
+                "out.asc",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("timing details:"), "{stdout} {stderr}");
+        assert_eq!(stdout.contains("ice40 OK:"), output.status.success());
+        fs::remove_file(dir.join("timing.html")).expect("HTML report even for rejected designs");
+        let json: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{e}: {stderr}")),
+        )
+        .unwrap();
+        assert_eq!(
+            output.status.success(),
+            dir.join("out.asc").exists(),
+            "{stderr}"
+        );
+        if output.status.success() {
+            fs::remove_file(dir.join("out.asc")).unwrap();
+        }
+        (output.status.success(), json)
+    };
+    let mut complete = fs::read_to_string(smoke.join("counter12.sdc")).unwrap();
+    let (ok, incomplete) = run("strict", &complete, "incomplete.json");
+    assert!(
+        !ok && incomplete["unconstrained_endpoints"] == 12,
+        "{incomplete}"
+    );
+    for i in 0..12 {
+        complete.push_str(&format!(
+            "\nset_output_delay -clock clk -max 1.0 [get_ports {{cnt[{i}]}}]"
+        ));
+    }
+    let (ok, met) = run("strict", &complete, "met.json");
+    assert!(ok, "{met}");
+    let tight = complete.replace("83.333", "0.1");
+    let (ok, strict) = run("strict", &tight, "strict.json");
+    assert!(!ok && strict["wns_ps"].as_i64().unwrap() < 0, "{strict}");
+    let (ok, report) = run("report", &tight, "report.json");
+    assert!(ok);
+    assert_eq!(strict, report);
+    let (ok, missing) = run(
+        "strict",
+        &format!("{complete}\ncreate_clock -period 80 typo"),
+        "missing.json",
+    );
+    assert!(
+        !ok && missing["unmatched_clocks"] == serde_json::json!(["typo"]),
+        "{missing}"
+    );
+    let (ok, hold) = run(
+        "strict",
+        &format!("{complete}\nset_output_delay -clock clk -min -100 [get_ports {{cnt[0]}}]"),
+        "hold.json",
+    );
+    assert!(!ok && hold["whs_ps"].as_i64().unwrap() < 0, "{hold}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// `siloom ice40 --board` checks each pin with its port's direction: output
 /// `y` on MCH2022 pin 6, which the RP2040 drives, fails preflight, while the
 /// checked-in PCF, with input `a` there, passes.
