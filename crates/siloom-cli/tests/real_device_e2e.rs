@@ -1665,7 +1665,7 @@ fn gowin_real_archive_and_text_device_emit_identical_attosoc_pnr_json() {
         ));
     }
     let cst = GowinCst::parse(&cst_txt).expect("parse attosoc CST");
-    let pnr_json = |device: &dyn GowinDb| -> String {
+    let pnr_json = |device: &dyn GowinDb, threads| {
         let arch = GowinArch::from_device(device);
         let packed = GowinPacker { device, cst: &cst }
             .pack(&nl, device)
@@ -1677,22 +1677,30 @@ fn gowin_real_archive_and_text_device_emit_identical_attosoc_pnr_json() {
             gowin_tech_library(),
             &SdcConstraints::default(),
             Effort::Default,
-            4,
+            threads,
         )
         .expect("PnR attosoc");
-        GowinEmitter { device }
+        let json = GowinEmitter { device }
             .emit_config(device, &out.legal)
-            .expect("emit attosoc PNR JSON")
+            .expect("emit attosoc PNR JSON");
+        (json, out.report)
     };
-    let text_json = pnr_json(&text);
+    let (text_json, timing) = pnr_json(&text, 4);
     assert!(
         text_json.contains("\"MUX2_LUT5\""),
         "attosoc must map onto MUX2_LUT5 wide muxes"
     );
-    assert!(
-        text_json == pnr_json(&archived),
-        "archive-backed GW1N-9C attosoc PNR JSON differs from the text-backed run"
-    );
+    for threads in [4, 1, 2, 8] {
+        let (json, report) = pnr_json(&archived, threads);
+        assert_eq!(
+            timing, report,
+            "GW1N-9C attosoc timing at {threads} threads"
+        );
+        assert!(
+            text_json == json,
+            "GW1N-9C attosoc JSON differs at {threads} threads"
+        );
+    }
 }
 
 #[test]
@@ -1768,9 +1776,8 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
     }
     .pack(&nl, &device)
     .expect("pack attosoc");
-    // Serial routing is covered too: with one thread there is a single
-    // placement seed, so a congested placement used to fail outright.
-    for threads in [4, 1] {
+    let mut reference = None;
+    for threads in [4, 1, 2, 8] {
         let outcome = place_route_and_refine(
             &device,
             &arch,
@@ -1791,16 +1798,19 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
         let asc = Ice40Emitter { device: &device }
             .emit_config(&device, &outcome.legal)
             .expect("emit attosoc.asc");
+        if let Some((expected, timing)) = &reference {
+            assert_eq!(timing, &outcome.report, "HX8K timing at {threads} threads");
+            assert!(expected == &asc, "HX8K ASC differs at {threads} threads");
+            // Identical configurations need only one SAT run and simulation.
+            continue;
+        }
+        reference = Some((asc.clone(), outcome.report));
         let asc_path = tmp_dir.join(format!("attosoc_t{threads}.asc"));
         fs::write(&asc_path, &asc).unwrap();
         // Without a map, as `siloom verify ice40` runs: every flop and RAM
         // pairs by function (`instr_xor` and `instr_xori` are the hardest).
-        // The 1-thread placement exhausts the SAT budget at `reg_next_pc`,
-        // with or without a map.
-        if threads == 4 {
-            let verdict = verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "ct256", None);
-            assert!(verdict.is_fully_verified(), "attosoc: {verdict:?}");
-        }
+        let verdict = verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "ct256", None);
+        assert!(verdict.is_fully_verified(), "attosoc: {verdict:?}");
 
         // 3. Decompile with icebox_vlog, simulate in iverilog/vvp, and diff against golden.txt.
         let vlog = Command::new("icebox_vlog")
