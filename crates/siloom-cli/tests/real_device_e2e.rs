@@ -1669,7 +1669,33 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
         .emit_config(&device, &pll_out.legal)
         .unwrap();
 
-    // 3. Tang Nano 9K UART + BSRAM hardware self-test: preflight -> SV -> PnR -> archcheck -> gowin_pack!
+    let rom_nl = elaborate_for_gowin(&device, &smoke_dir.join("init_rom.sv"));
+    let rom_cst = GowinCst::parse(
+        &fs::read_to_string(repo_root().join("benchmarks/gowin_attosoc/tangnano9k.cst")).unwrap(),
+    )
+    .unwrap();
+    let rom_packed = GowinPacker {
+        device: &device,
+        cst: &rom_cst,
+    }
+    .pack(&rom_nl, &device)
+    .unwrap();
+    let rom_out = place_route_and_refine(
+        &device,
+        &arch,
+        rom_packed,
+        lib.clone(),
+        &SdcConstraints::default(),
+        Effort::Default,
+        1,
+    )
+    .expect("PnR initialized ROM");
+    let rom_json = GowinEmitter { device: &device }
+        .emit_config(&device, &rom_out.legal)
+        .unwrap();
+    assert!(rom_json.contains("INIT_RAM_3F"));
+
+    // Tang Nano 9K UART + BSRAM hardware self-test.
     let hw_dir = repo_root().join("benchmarks/hw_selftest");
     let cst_txt = fs::read_to_string(hw_dir.join("tangnano9k_selftest.cst")).unwrap();
     let profile = BoardProfile::builtin("tangnano9k").expect("builtin tangnano9k profile");
@@ -1730,6 +1756,7 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
         for (name, legal, json) in [
             ("inv_and", &inv_out.legal, &inv_pnr_json),
             ("rpll_blink", &pll_out.legal, &pll_json),
+            ("init_rom", &rom_out.legal, &rom_json),
             ("selftest", &st_out.legal, &st_pnr_json),
         ] {
             let pnr_path = tmp_dir.join(format!("{name}_pnr.json"));

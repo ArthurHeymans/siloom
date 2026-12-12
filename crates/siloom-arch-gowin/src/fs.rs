@@ -2,6 +2,7 @@
 mod cells;
 mod frames;
 mod pll;
+mod ram;
 use crate::GowinEmitter;
 use rmpv::Value;
 use siloom_pack::EmitError;

@@ -232,10 +232,11 @@ impl Grid<'_> {
             "ASYNC" => features.push(17),
             _ => return Err(err("unsupported RESET_MODE")),
         }
-        if param(cell, "READ_MODE", "0") != "0"
-            || cell.params.keys().any(|k| k.starts_with("INIT_RAM_"))
-        {
-            return Err(err("registered or initialized SDP not supported"));
+        if param(cell, "READ_MODE", "0") != "0" {
+            return Err(err("registered SDP not supported"));
+        }
+        if cell.params.keys().any(|k| k.starts_with("INIT_RAM_")) {
+            self.ram_init(image, (x, y), cell)?;
         }
         for col in x..x + 3 {
             self.apply(image, (col, y), "BSRAM_SDP", &features, None)?;
