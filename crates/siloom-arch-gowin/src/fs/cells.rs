@@ -155,6 +155,7 @@ impl Grid<'_> {
                 "IBUF" | "OBUF" => {
                     ios.insert((site, name), (kind, cell));
                 }
+                "rPLL" => self.pll(image, site, cell)?,
                 "SDP" => self.sdp(image, site, cell)?,
                 _ => {
                     return Err(err(format!(

@@ -1,6 +1,7 @@
 //! Native GW1N-9C configuration. Only load fuse tables when FS is requested.
 mod cells;
 mod frames;
+mod pll;
 use crate::GowinEmitter;
 use rmpv::Value;
 use siloom_pack::EmitError;

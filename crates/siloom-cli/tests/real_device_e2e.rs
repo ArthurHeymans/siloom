@@ -1649,12 +1649,25 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let pll_nl = elaborate_for_gowin(&device, &smoke_dir.join("rpll_blink.sv"));
     let pll_cst = GowinCst::parse(&fs::read_to_string(smoke_dir.join("rpll_blink.cst")).unwrap())
         .expect("parse rpll_blink.cst");
-    GowinPacker {
+    let pll_packed = GowinPacker {
         device: &device,
         cst: &pll_cst,
     }
     .pack(&pll_nl, &device)
     .expect("pack gowin rpll_blink");
+    let pll_out = place_route_and_refine(
+        &device,
+        &GowinArch::from_device(&device),
+        pll_packed,
+        lib.clone(),
+        &SdcConstraints::default(),
+        Effort::Fast,
+        1,
+    )
+    .expect("PnR rPLL");
+    let pll_json = GowinEmitter { device: &device }
+        .emit_config(&device, &pll_out.legal)
+        .unwrap();
 
     // 3. Tang Nano 9K UART + BSRAM hardware self-test: preflight -> SV -> PnR -> archcheck -> gowin_pack!
     let hw_dir = repo_root().join("benchmarks/hw_selftest");
@@ -1715,6 +1728,7 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
         let _ = fs::create_dir_all(&tmp_dir);
         for (name, legal, json) in [
             ("inv_and", &inv_out.legal, &inv_pnr_json),
+            ("rpll_blink", &pll_out.legal, &pll_json),
             ("selftest", &st_out.legal, &st_pnr_json),
         ] {
             let pnr_path = tmp_dir.join(format!("{name}_pnr.json"));
@@ -1746,7 +1760,7 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
                     .unwrap_or(false),
                 "gowin_pack produced empty bitstream"
             );
-            if name == "inv_and" {
+            if name != "selftest" {
                 assert!(
                     fs::read(&fs_path).unwrap() == native.as_bytes(),
                     "{name}: FS mismatch"
