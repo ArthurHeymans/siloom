@@ -1698,30 +1698,64 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     if tool_in_path("gowin_pack") {
         let tmp_dir = std::env::temp_dir().join(format!("siloom_gowin_e2e_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
-        let pnr_path = tmp_dir.join("selftest_pnr.json");
-        let fs_path = tmp_dir.join("selftest.fs");
-        fs::write(&pnr_path, &st_pnr_json).unwrap();
-        let pack_out = Command::new("gowin_pack")
-            .args([
-                "-d",
-                "GW1N-9C",
-                "-o",
-                &fs_path.to_string_lossy(),
-                &pnr_path.to_string_lossy(),
-            ])
-            .output()
-            .expect("run gowin_pack");
-        assert!(
-            pack_out.status.success(),
-            "gowin_pack failed: {}",
-            String::from_utf8_lossy(&pack_out.stderr)
-        );
-        assert!(
-            fs::metadata(&fs_path)
-                .map(|m| m.len() > 1024)
-                .unwrap_or(false),
-            "gowin_pack produced empty bitstream"
-        );
+        for (name, legal, json) in [
+            ("inv_and", &inv_out.legal, &inv_pnr_json),
+            ("selftest", &st_out.legal, &st_pnr_json),
+        ] {
+            let pnr_path = tmp_dir.join(format!("{name}_pnr.json"));
+            let fs_path = tmp_dir.join(format!("{name}.fs"));
+            let native_path = tmp_dir.join(format!("{name}.native.fs"));
+            let native = GowinEmitter { device: &device }
+                .emit_fs(&device, legal, &raw)
+                .expect("native FS");
+            fs::write(&native_path, &native).unwrap();
+            fs::write(&pnr_path, json).unwrap();
+            let pack_out = Command::new("gowin_pack")
+                .args([
+                    "-d",
+                    "GW1N-9C",
+                    "-o",
+                    &fs_path.to_string_lossy(),
+                    &pnr_path.to_string_lossy(),
+                ])
+                .output()
+                .expect("run gowin_pack");
+            assert!(
+                pack_out.status.success(),
+                "gowin_pack failed: {}",
+                String::from_utf8_lossy(&pack_out.stderr)
+            );
+            assert!(
+                fs::metadata(&fs_path)
+                    .map(|m| m.len() > 1024)
+                    .unwrap_or(false),
+                "gowin_pack produced empty bitstream"
+            );
+            if name == "inv_and" {
+                assert!(
+                    fs::read(&fs_path).unwrap() == native.as_bytes(),
+                    "{name}: FS mismatch"
+                );
+            } else {
+                // The stock 0.36 tool lacks the OF->DI register input select.
+                let check = Command::new("python3")
+                    .arg(repo_root().join("crates/siloom-cli/tests/gw1n_reference.py"))
+                    .args([
+                        &db_path,
+                        &pnr_path,
+                        &fs_path,
+                        &native_path,
+                        &tmp_dir.join("expected.fs"),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    check.status.success(),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&tmp_dir);
     } else {
         skip_or_fail(

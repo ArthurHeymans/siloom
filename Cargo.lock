@@ -882,6 +882,7 @@ dependencies = [
 name = "siloom-arch-gowin"
 version = "0.1.0"
 dependencies = [
+ "crc",
  "lzma-rs",
  "rkyv",
  "rmpv",

@@ -10,10 +10,16 @@ Siloom is designed for deterministic, parallel, architecture-neutral FPGA place-
 |---|---|---|---|
 | Synthetic Mock Grid | `siloom-physdb` | Synthetic test device | Synthetic netlist -> `archcheck` + STA |
 | Lattice iCE40 (HX/LP/UP5K) | `siloom-arch-ice40` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + IceStorm `chipdb-*.txt` (optional `.slmar` cache) + `.pcf` + `.sdc` -> `.asc` and/or native SPI `.bin` (hard primitives: `SB_GB*`, `SB_RAM40_4K*`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_PLL40_*`, `SB_HFOSC`/`LFOSC`) |
-| Gowin (GW1N / GW2A / GW5A) | `siloom-arch-gowin` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + Apycula `.msgpack.xz` / `.gwdb` + `.cst` + `.sdc` -> `gowin_pack` PNR JSON |
+| Gowin (GW1N / GW2A / GW5A) | `siloom-arch-gowin` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + Apycula `.msgpack.xz` / `.gwdb` + `.cst` + `.sdc` -> `gowin_pack` PNR JSON or native `.fs` for a subset of GW1N-9C |
 | FPGA Interchange (Xilinx) | `siloom-arch-interchange` | Experimental (library only, synthetic devices; not in the CLI) | Siloom-specific Cap'n Proto device layout + `.xdc` -> PhysicalNetlist JSON. The layout is not the upstream `DeviceResources` schema. |
 
 Long-term goals and the original design rationale are in [docs/vision.md](docs/vision.md).
+
+### Native configuration output
+
+`ice40 --bin` writes a single warmboot-enabled image at the low SPI clock rate. `gowin --fs` writes uncompressed GW1N-9C frames. Both flags work alone or with the existing text output. Neither invokes an external packer. `gowin --verify` checks the routed JSON, not the FS frames.
+
+The experimental FS writer accepts the GW1N-9C database shipped by Apycula 0.36 and the matching development layout from commit `925206b`. It handles LUTs, wide muxes, registers, carry chains, BUFG, GSR, basic LVCMOS input/output pads and unregistered narrow SDP RAM. Unsupported resources and database revisions return errors. Use `--pnr-json` without `--fs` for other targets. The native writer sets the direct register input select for `OF -> DI` routes, which stock 0.36 omits. The real-device tests compare complete images and check that correction against the device tables. No hardware validation is implied by a matching image.
 
 ## Architecture & Crate Map
 
@@ -75,7 +81,7 @@ cargo run -p siloom-cli -- gowin \
   --board tangnano9k \
   --report-timing 5 \
   --html-report report.html \
-  --pnr-json out_pnr.json
+  --pnr-json out_pnr.json --fs out.fs
 
 # Standalone board electrical preflight
 cargo run -p siloom-cli -- preflight --board tangnano9k --cst benchmarks/gowin_smoke/tangnano9k.cst

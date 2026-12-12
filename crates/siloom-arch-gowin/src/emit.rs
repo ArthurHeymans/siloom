@@ -13,12 +13,12 @@ pub struct GowinEmitter<'a> {
     pub device: &'a dyn GowinDb,
 }
 
-impl BitstreamEmitter for GowinEmitter<'_> {
-    fn emit_config(
+impl GowinEmitter<'_> {
+    pub(crate) fn validate(
         &self,
         db: &dyn DeviceView,
         design: &siloom_physdb::LegalDesign,
-    ) -> Result<String, EmitError> {
+    ) -> Result<(), EmitError> {
         if design.device_meta() != db.meta() || design.device_meta() != self.device.meta() {
             return Err(EmitError::Failed(format!(
                 "LegalDesign was validated for {}/{} but emitting for {}/{}",
@@ -28,6 +28,23 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                 self.device.meta().part,
             )));
         }
+        check_gowin_placement_legality(
+            self.device,
+            self.device.family(),
+            &design.packed().netlist,
+            &design.pr().cell_to_bel,
+        )
+        .map_err(EmitError::Failed)
+    }
+}
+
+impl BitstreamEmitter for GowinEmitter<'_> {
+    fn emit_config(
+        &self,
+        db: &dyn DeviceView,
+        design: &siloom_physdb::LegalDesign,
+    ) -> Result<String, EmitError> {
+        self.validate(db, design)?;
         let packed = design.packed();
         let pr = design.pr();
         let nl = &packed.netlist;
@@ -54,11 +71,6 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                 .collect();
             ports_obj.insert(tp.name.clone(), json!({ "direction": dir, "bits": bits }));
         }
-
-        // Defense-in-depth: verify CLS, slice, and DSP legality before emitting JSON.
-        let view: &dyn DeviceView = self.device;
-        check_gowin_placement_legality(view, self.device.family(), nl, &pr.cell_to_bel)
-            .map_err(EmitError::Failed)?;
 
         let mut cells_obj = Map::new();
         for cell in &nl.cells {

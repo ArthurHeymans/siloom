@@ -12,6 +12,7 @@ mod arch;
 mod cst;
 mod device;
 mod emit;
+mod fs;
 mod legality;
 mod pack;
 mod shannon;
