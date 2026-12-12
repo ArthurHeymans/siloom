@@ -1762,9 +1762,26 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
             let pnr_path = tmp_dir.join(format!("{name}_pnr.json"));
             let fs_path = tmp_dir.join(format!("{name}.fs"));
             let native_path = tmp_dir.join(format!("{name}.native.fs"));
-            let native = GowinEmitter { device: &device }
-                .emit_fs(&device, legal, &fuses)
-                .expect("native FS");
+            let config = GowinEmitter { device: &device }
+                .configure(&device, legal, &fuses)
+                .unwrap();
+            let native = config.fs().expect("native FS");
+            siloom_verify::gowin::check_fs("GW1N-9C", &native, config.logic(), config.ram())
+                .unwrap();
+            if name == "inv_and" {
+                let mut damaged = native.as_bytes().to_vec();
+                let index = damaged.len() / 2;
+                damaged[index] ^= 1;
+                assert!(
+                    siloom_verify::gowin::check_fs(
+                        "GW1N-9C",
+                        std::str::from_utf8(&damaged).unwrap(),
+                        config.logic(),
+                        config.ram()
+                    )
+                    .is_err()
+                );
+            }
             fs::write(&native_path, &native).unwrap();
             fs::write(&pnr_path, json).unwrap();
             let pack_out = Command::new("gowin_pack")
@@ -2162,6 +2179,7 @@ fn gowin_gw5a25a_native_shift_register() {
             "shift.cst",
             "--fs",
             "native.fs",
+            "--verify",
             "--pnr-json",
             "shift.json",
         ])
@@ -2424,9 +2442,11 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
             "gowin_pack produced empty GW2A-18C bitstream"
         );
         let db = siloom_arch_gowin::GowinFuseDb::open("GW2A-18C", &raw).unwrap();
-        let native = GowinEmitter { device: &device }
-            .emit_fs(&device, &out.legal, &db)
-            .expect("native DDR3 frames");
+        let config = GowinEmitter { device: &device }
+            .configure(&device, &out.legal, &db)
+            .unwrap();
+        let native = config.fs().expect("native DDR3 frames");
+        siloom_verify::gowin::check_fs("GW2A-18C", &native, config.logic(), config.ram()).unwrap();
         assert!(
             fs::read(&fs_path).unwrap() == native.as_bytes(),
             "GW2A-18C DDR3 image differs from gowin_pack"

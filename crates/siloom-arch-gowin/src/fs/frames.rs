@@ -1,4 +1,4 @@
-//! Uncompressed GW1N frames. The data checksum excludes padding and RAM,
+//! Uncompressed Gowin frames. The data checksum excludes padding and RAM,
 //! while each frame CRC includes the padding and the previous trailer.
 use super::{Image, Result, Value, array, err};
 use crc::{CRC_16_ARC, Crc};
@@ -21,30 +21,27 @@ fn line(out: &mut String, bytes: &[u8]) {
     out.push('\n');
 }
 
-pub(super) fn encode(db: &Value, mut image: Image, layout: super::Layout) -> Result<String> {
-    if layout.is_5a() {
+pub(super) fn encode(db: &Value, image: &Image, layout: super::Layout) -> Result<String> {
+    let rows = if layout.is_5a() {
         let mut columns = vec![vec![false; image.rows.len()]; image.rows[0].len()];
         for (r, row) in image.rows.iter().enumerate() {
             for (c, &bit) in row.iter().enumerate() {
                 columns[c][r] = bit;
             }
         }
-        image.rows = columns;
-    }
+        std::borrow::Cow::Owned(columns)
+    } else {
+        std::borrow::Cow::Borrowed(image.rows.as_slice())
+    };
     let mut header = commands(&db["cmd_hdr"])?;
     let mut footer = commands(&db["cmd_ftr"])?;
-    let count = (image.rows.len() + image.init.len()) as u16;
+    let count = (rows.len() + image.init.len()) as u16;
     header
         .last_mut()
         .ok_or_else(|| err("missing frame count"))?[2..]
         .copy_from_slice(&count.to_be_bytes());
     let mut checksum = 0u16;
-    for (i, &set) in image
-        .rows
-        .iter()
-        .flat_map(|row| row.iter().rev())
-        .enumerate()
-    {
+    for (i, &set) in rows.iter().flat_map(|row| row.iter().rev()).enumerate() {
         if set {
             checksum = checksum.wrapping_add(1 << (15 - i % 16));
         }
@@ -62,7 +59,7 @@ pub(super) fn encode(db: &Value, mut image: Image, layout: super::Layout) -> Res
         }
         line(&mut out, cmd);
     }
-    for row in image.rows.iter().chain(&image.init) {
+    for row in rows.iter().chain(&image.init) {
         let len = row.len().div_ceil(8);
         let mut frame = vec![0u8; len];
         if !row.len().is_multiple_of(8) {

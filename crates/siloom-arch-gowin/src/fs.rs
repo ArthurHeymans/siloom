@@ -294,14 +294,40 @@ impl GowinFuseDb {
     }
 }
 
+/// Resolved physical fuses before wire-format transforms.
+pub struct GowinConfig<'a> {
+    fuses: &'a GowinFuseDb,
+    image: Image,
+}
+impl GowinConfig<'_> {
+    pub fn logic(&self) -> &[Vec<bool>] {
+        &self.image.rows
+    }
+    pub fn ram(&self) -> &[Vec<bool>] {
+        &self.image.init
+    }
+    pub fn fs(&self) -> Result<String> {
+        frames::encode(&self.fuses.0, &self.image, self.fuses.1)
+    }
+}
+
 impl GowinEmitter<'_> {
-    /// Resolve fuses directly from a checked routed design, without JSON or Python.
     pub fn emit_fs(
         &self,
         view: &dyn DeviceView,
         design: &LegalDesign,
         fuses: &GowinFuseDb,
     ) -> Result<String> {
+        self.configure(view, design, fuses)?.fs()
+    }
+
+    /// Resolve fuses directly from a checked routed design, without JSON or Python.
+    pub fn configure<'a>(
+        &self,
+        view: &dyn DeviceView,
+        design: &LegalDesign,
+        fuses: &'a GowinFuseDb,
+    ) -> Result<GowinConfig<'a>> {
         self.validate(view, design)?;
         if self.device.family_code() != fuses.1.name() {
             return Err(err("fuse database does not match design"));
@@ -328,6 +354,6 @@ impl GowinEmitter<'_> {
             grid.park(&mut image, &driven)?;
         }
         grid.place(&mut image, self.device, design)?;
-        frames::encode(db, image, grid.layout)
+        Ok(GowinConfig { fuses, image })
     }
 }

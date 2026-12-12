@@ -325,6 +325,35 @@ pub fn decode_gowin_pnr_json(
         if matches!(kind, "VCC" | "GND") {
             continue;
         }
+        if kind == "PINCFG" {
+            // GW5A-25A reserves five pins tied high. GPIO release is valid
+            // only when the matching parameter and routed tie agree.
+            let mut required = vec!["UNK0_VCC", "UNK1_VCC", "UNK2_VCC", "UNK3_VCC", "UNK4_VCC"];
+            for (key, value) in &cell.params {
+                if !matches!(key.as_str(), "I2C" | "SSPI")
+                    || siloom_ir::param::parse_int(value) != Some(1)
+                {
+                    return Err(VerifyError::Unsupported(format!(
+                        "unsupported PINCFG {key}={value}"
+                    )));
+                }
+                required.push(key.as_str());
+            }
+            if cell.connections.len() != required.len() {
+                return Err(VerifyError::Decode("unexpected PINCFG connections".into()));
+            }
+            for pin in required {
+                if cell.port_dirs.get(pin) != Some(&PortDir::Input)
+                    || resolve_input(cell, pin, &mut builder, &mut bit_to_net)?
+                        != Some(Signal::Const(ConstBit::One))
+                {
+                    return Err(VerifyError::Decode(format!(
+                        "PINCFG {pin} must be tied high"
+                    )));
+                }
+            }
+            continue;
+        }
         if kind == "GSR" {
             let sig =
                 resolve_input(cell, "GSRI", &mut builder, &mut bit_to_net)?.ok_or_else(|| {

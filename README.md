@@ -17,7 +17,7 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 
 ### Native configuration output
 
-`ice40 --bin` writes a single warmboot-enabled image at the low SPI clock rate. With `--verify`, Siloom independently decodes that image and checks the CRC, routing, tile configuration and RAM contents. `verify ice40 --bin` accepts the same format. `gowin --fs` writes uncompressed frames. Both flags work alone or with the existing text output. Neither invokes an external packer. `gowin --verify` checks the routed JSON, not the FS frames.
+`ice40 --bin` writes a single warmboot-enabled image at the low SPI clock rate. With `--verify`, Siloom independently decodes that image and checks the CRC, routing, tile configuration and RAM contents. `verify ice40 --bin` accepts the same format. `gowin --fs` writes uncompressed frames. Both flags work alone or with the existing text output. Neither invokes an external packer. `gowin --fs --verify` checks the FS commands, CRCs, checksum, and every decoded bit against the resolved fuse grid. It checks logical equivalence using routed JSON. That second check does not independently reconstruct circuit behavior from fuses.
 
 The experimental FS writer accepts the following Apycula `.msgpack.xz` files. It checks the revision before synthesis because fuse numbers vary across database versions.
 

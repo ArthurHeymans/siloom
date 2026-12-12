@@ -1,4 +1,4 @@
-//! GW1N-9C feature selections. Numbers index the pinned database's logicinfo
+//! Gowin feature selections. Numbers index the pinned database's logicinfo
 //! tables, not fuse coordinates. The tile tables resolve them to physical bits.
 use super::{Grid, Image, Layout, Result, Site, err, lookup, map, number, pads::Bank};
 use crate::GowinDb;

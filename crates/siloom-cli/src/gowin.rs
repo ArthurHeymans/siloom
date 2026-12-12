@@ -1,4 +1,4 @@
-//! `siloom gowin`: Gowin flow emitting `gowin_pack`-compatible PNR JSON.
+//! `siloom gowin`: Gowin flow emitting native FS and/or PNR JSON.
 
 use crate::CliResult;
 use crate::args::{OptArgs, RunArgs, SourceArgs};
@@ -190,10 +190,24 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     };
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, |legal| {
         let emitter = GowinEmitter { device };
-        let image = fuses
-            .as_ref()
-            .map(|db| emitter.emit_fs(view, legal, db))
-            .transpose()?;
+        let image = if let Some(db) = &fuses {
+            let config = emitter.configure(view, legal, db)?;
+            let text = config.fs()?;
+            if args.run.verify {
+                siloom_verify::gowin::check_fs(
+                    device.family_code(),
+                    &text,
+                    config.logic(),
+                    config.ram(),
+                )?;
+                eprintln!(
+                    "siloom: FS frames match configuration; checking routed JSON equivalence"
+                );
+            }
+            Some(text)
+        } else {
+            None
+        };
         if args.pnr_json.is_some() || args.run.verify {
             let json = emitter.emit_config(view, legal)?;
             if let Some(path) = &args.pnr_json {
@@ -202,9 +216,6 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
             if args.run.verify {
                 let resolver = gowin_wire_resolver(device, legal.pr());
                 let verdict = verify_gowin_pnr_json(&netlist, &json, None, Some(&resolver));
-                if image.is_some() {
-                    eprintln!("siloom: verifying PNR JSON, not the FS frames");
-                }
                 crate::verify::report_verdict("gowin", &verdict)?;
             }
         }
