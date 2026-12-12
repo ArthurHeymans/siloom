@@ -1752,7 +1752,23 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     if tool_in_path("gowin_pack") {
         let tmp_dir = std::env::temp_dir().join(format!("siloom_gowin_e2e_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
-        let fuses = siloom_arch_gowin::GowinFuseDb::open("GW1N-9C", &raw).unwrap();
+        let cache = tmp_dir.join("test.gwfuses");
+        let open = || {
+            siloom_arch_gowin::GowinFuseDb::open_cached("GW1N-9C", &raw, cache.to_str()).unwrap()
+        };
+        let emit = |db: &siloom_arch_gowin::GowinFuseDb| {
+            GowinEmitter { device: &device }
+                .emit_fs(&device, &inv_out.legal, db)
+                .unwrap()
+        };
+        let reference = emit(&open());
+        let mut bytes = fs::read(&cache).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        fs::write(&cache, bytes).unwrap();
+        assert!(reference == emit(&open()), "corrupt fuse cache not rebuilt");
+        let fuses = open();
+        assert!(reference == emit(&fuses), "cached fuse image changed");
         for (name, legal, json) in [
             ("inv_and", &inv_out.legal, &inv_pnr_json),
             ("rpll_blink", &pll_out.legal, &pll_json),

@@ -19,6 +19,8 @@ Long-term goals and the original design rationale are in [docs/vision.md](docs/v
 
 `ice40 --bin` writes a single warmboot-enabled image at the low SPI clock rate. With `--verify`, Siloom independently decodes that image and checks the CRC, routing, tile configuration and RAM contents. `verify ice40 --bin` accepts the same format. `gowin --fs` writes uncompressed frames. Both flags work alone or with the existing text output. Neither invokes an external packer. `gowin --fs --verify` checks the FS commands, CRCs, checksum, and every decoded bit against the resolved fuse grid. It checks logical equivalence using routed JSON. That second check does not independently reconstruct circuit behavior from fuses.
 
+With `--archive cache.slmar`, only `--fs` builds or opens `cache.slmar.gwfuses`. The sidecar stores configuration tables separately from the routing graph. A changed database or corrupt cache triggers a rebuild.
+
 The experimental FS writer accepts the following Apycula `.msgpack.xz` files. It checks the revision before synthesis because fuse numbers vary across database versions.
 
 | Device | Database | Native coverage |
@@ -27,7 +29,7 @@ The experimental FS writer accepts the following Apycula `.msgpack.xz` files. It
 | GW2A-18C | Development `925206b` | Includes the DDR3 PHY regression with DLL, X4 DQS, paired serializers and SSTL15 pads |
 | GW5A-25A | 0.36 or development `925206b` | Logic, register input selection, LVCMOS pads, transposed frames. No PLL slots or BSRAM |
 
- Unsupported resources and database revisions return errors. Use `--pnr-json` without `--fs` for other targets. The native writer sets the direct register input select for `OF -> DI` routes, which stock 0.36 omits. The real-device tests compare complete images and check that correction against the device tables. No hardware validation is implied by a matching image.
+Unsupported resources and database revisions return errors. Use `--pnr-json` without `--fs` for other targets. The native writer sets the direct register input select for `OF -> DI` routes, which stock 0.36 omits. The real-device tests compare complete images and check that correction against the device tables. No hardware validation is implied by a matching image.
 
 ## Architecture & Crate Map
 

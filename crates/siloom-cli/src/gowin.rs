@@ -135,6 +135,20 @@ impl GowinArgs {
 pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     args.source.validate()?;
     let mut paths = vec![args.db.as_str(), args.cst.as_str()];
+    let names = args
+        .run
+        .archive
+        .as_deref()
+        .map(GowinArchivedDevice::names_path);
+    let fuse_path = args.run.archive.as_ref().map(|p| format!("{p}.gwfuses"));
+    for path in [names.as_deref(), fuse_path.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        args.run
+            .validate_output("--archive sidecar", path, &args.source, &paths)?;
+        paths.push(path);
+    }
     for (flag, path) in [("--pnr-json", &args.pnr_json), ("--fs", &args.fs)] {
         if let Some(path) = path {
             args.run.validate_output(flag, path, &args.source, &paths)?;
@@ -149,9 +163,10 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     let t0 = Instant::now();
     let raw = fs::read(&args.db)?;
     let fuses = if args.fs.is_some() {
-        Some(siloom_arch_gowin::GowinFuseDb::open(
+        Some(siloom_arch_gowin::GowinFuseDb::open_cached(
             &args.family_code()?,
             &raw,
+            fuse_path.as_deref(),
         )?)
     } else {
         None

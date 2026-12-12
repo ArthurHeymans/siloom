@@ -1,4 +1,5 @@
 //! Native Gowin configuration. Only load fuse tables when FS is requested.
+mod cache;
 mod cells;
 mod ddr;
 mod frames;
@@ -10,7 +11,6 @@ use crate::GowinEmitter;
 use rmpv::Value;
 use siloom_pack::EmitError;
 use siloom_physdb::{DeviceView, LegalDesign};
-use std::io::Cursor;
 
 type Result<T> = std::result::Result<T, EmitError>;
 type Site = (usize, usize);
@@ -42,6 +42,7 @@ fn lookup(v: &Value, key: usize) -> Option<&Value> {
 struct Tile<'a> {
     kind: usize,
     data: &'a Value,
+    routes: &'a cache::ArchivedTileRoutes,
     origin: Site,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,7 +80,10 @@ struct Image {
 }
 
 impl<'a> Grid<'a> {
-    fn new(db: &'a Value, layout: Layout) -> Result<(Self, Image)> {
+    fn new(fuses: &'a GowinFuseDb) -> Result<(Self, Image)> {
+        let db = &fuses.0;
+        let layout = fuses.1;
+        let routes = &fuses.2.root().routes;
         let (cols, rows, width, height) = match layout {
             Layout::Gw1n9c => (47, 29, 2836, 712),
             Layout::Gw2a18c => (56, 55, 3376, 1342),
@@ -93,9 +97,14 @@ impl<'a> Grid<'a> {
             for id in array(row)? {
                 let kind = number(id)?;
                 let data = lookup(&db["tiles"], kind).ok_or_else(|| err("unknown tile type"))?;
+                let routing = routes
+                    .iter()
+                    .find(|r| usize::from(r.kind.to_native()) == kind)
+                    .ok_or_else(|| err("missing tile routing table"))?;
                 line.push(Tile {
                     kind,
                     data,
+                    routes: routing,
                     origin: (x, y),
                 });
                 x += number(&data["width"])?;
@@ -247,8 +256,18 @@ impl<'a> Grid<'a> {
                 .map_err(|_| bad())?;
             return Ok(Some((site, dest.to_owned())));
         }
-        self.set(image, site, &tile["pips"][dest][src])
+        let mux = self
+            .tile(site)?
+            .routes
+            .muxes
+            .iter()
+            .find(|mux| mux.dest.as_str() == dest)
+            .ok_or_else(bad)?;
+        let index = mux
+            .switches
+            .binary_search_by(|s| s.source.as_str().cmp(src))
             .map_err(|_| bad())?;
+        self.connect(image, site, mux, &mux.switches[index])?;
         // The OF -> DI mux and the register's direct-input select are
         // separate fuses. DI -> XD is only a graph bridge.
         if let Some(lane) = dest.strip_prefix("DI")
@@ -257,6 +276,28 @@ impl<'a> Grid<'a> {
         {
             image.direct.insert((site, i));
         }
+        Ok(Some((site, dest.to_owned())))
+    }
+
+    fn connect(
+        &self,
+        image: &mut Image,
+        site: Site,
+        mux: &cache::ArchivedMux,
+        switch: &cache::ArchivedSwitch,
+    ) -> Result<()> {
+        let t = self.tile(site)?;
+        let (x, y) = t.origin;
+        let tile = t.data;
+        for &[r, c] in switch.bits.iter() {
+            let (r, c) = (usize::from(r), usize::from(c));
+            if r >= number(&tile["height"])? || c >= number(&tile["width"])? {
+                return Err(err("PIP outside tile"));
+            }
+            image.rows[y + r][x + c] = true;
+        }
+        let dest = mux.dest.as_str();
+        let src = switch.source.as_str();
         if let Some(groups) = tile["alonenode"][dest].as_array() {
             for group in groups {
                 if !array(&group[0])?.iter().any(|s| s.as_str() == Some(src)) {
@@ -264,16 +305,21 @@ impl<'a> Grid<'a> {
                 }
             }
         }
-        Ok(Some((site, dest.to_owned())))
+        Ok(())
     }
 }
 
 /// Fuse data is optional and separate from the routing archive. Open it once
 /// before synthesis and reuse it across implementations of the same device.
-pub struct GowinFuseDb(Value, Layout);
+pub struct GowinFuseDb(Value, Layout, cache::Backing);
 
 impl GowinFuseDb {
     pub fn open(family: &str, raw: &[u8]) -> Result<Self> {
+        Self::open_cached(family, raw, None)
+    }
+
+    /// Use the optional fuse sidecar, rebuilding it for stale or corrupt data.
+    pub fn open_cached(family: &str, raw: &[u8], path: Option<&str>) -> Result<Self> {
         // Feature numbers are local to a database revision. Never interpret a
         // different revision as this layout, even if its family name matches.
         let layout = match (family, siloom_archive::fnv1a_bytes(raw)) {
@@ -287,10 +333,8 @@ impl GowinFuseDb {
                 ));
             }
         };
-        let mut payload = Vec::new();
-        lzma_rs::xz_decompress(&mut Cursor::new(raw), &mut payload).map_err(err)?;
-        let db = rmpv::decode::read_value(&mut payload.as_slice()).map_err(err)?;
-        Ok(Self(db, layout))
+        let (db, backing) = cache::open(raw, path)?;
+        Ok(Self(db, layout, backing))
     }
 }
 
@@ -333,7 +377,7 @@ impl GowinEmitter<'_> {
             return Err(err("fuse database does not match design"));
         }
         let db = &fuses.0;
-        let (grid, mut image) = Grid::new(db, fuses.1)?;
+        let (grid, mut image) = Grid::new(fuses)?;
         for (y, row) in grid.tiles.iter().enumerate() {
             for (x, tile) in row.iter().enumerate() {
                 if let Some(bits) = lookup(&db["const"], tile.kind) {

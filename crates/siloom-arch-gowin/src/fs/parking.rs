@@ -1,6 +1,6 @@
 //! GW2A unused routing inputs default to nearby toggling logic. First tie off
 //! free spans directly, then via quiet spans, then disconnect unused LUT pins.
-use super::{Grid, Image, Result, Site, err, map};
+use super::{Grid, Image, Result, Site};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Wires = BTreeMap<Site, BTreeSet<String>>;
@@ -50,12 +50,12 @@ impl Grid<'_> {
         let mut parked = Wires::new();
         for pass in [Pass::Constant, Pass::Span, Pass::Lut] {
             for (&site, driven) in used {
-                let tile = self.tile(site)?.data;
-                if tile["bels"]["LUT0"].is_nil() {
+                let tile = self.tile(site)?;
+                if tile.data["bels"]["LUT0"].is_nil() {
                     continue;
                 }
-                for (key, choices) in map(&tile["pips"])? {
-                    let dest = key.as_str().ok_or_else(|| err("invalid PIP name"))?;
+                for mux in tile.routes.muxes.iter() {
+                    let dest = mux.dest.as_str();
                     let eligible = if pass == Pass::Lut {
                         matches!(dest.as_bytes(), [b'A'..=b'D', b'0'..=b'5'])
                     } else {
@@ -67,10 +67,11 @@ impl Grid<'_> {
                     {
                         continue;
                     }
-                    let source = map(choices)?
+                    let source = mux
+                        .switches
                         .iter()
-                        .filter_map(|(k, _)| k.as_str())
-                        .filter_map(|s| {
+                        .filter_map(|switch| {
+                            let s = switch.source.as_str();
                             let priority = match s {
                                 "VCC" => 0,
                                 "VSS" => 1,
@@ -83,11 +84,11 @@ impl Grid<'_> {
                                 _ if pass != Pass::Constant && quiet(site, s, used, &parked) => 3,
                                 _ => return None,
                             };
-                            Some((priority, s))
+                            Some((priority, switch))
                         })
-                        .min();
-                    if let Some((_, src)) = source {
-                        self.route(image, &format!("X{}Y{}/{dest}/{src}", site.0, site.1))?;
+                        .min_by_key(|(priority, _)| *priority);
+                    if let Some((_, switch)) = source {
+                        self.connect(image, site, mux, switch)?;
                         parked.entry(site).or_default().insert(dest.to_owned());
                     }
                 }

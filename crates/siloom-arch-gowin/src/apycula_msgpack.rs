@@ -25,13 +25,13 @@ type ParsedBels = (
     BTreeMap<String, bool>,
 );
 
-struct MpReader<'a> {
+pub(crate) struct MpReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> MpReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
@@ -75,7 +75,7 @@ impl<'a> MpReader<'a> {
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_map_len(&mut self) -> Result<usize, GowinError> {
+    pub(crate) fn read_map_len(&mut self) -> Result<usize, GowinError> {
         let tag = self.read_u8()?;
         match tag {
             0x80..=0x8f => Ok(usize::from(tag & 0x0f)),
@@ -85,7 +85,7 @@ impl<'a> MpReader<'a> {
         }
     }
 
-    fn read_str(&mut self) -> Result<&'a str, GowinError> {
+    pub(crate) fn read_str(&mut self) -> Result<&'a str, GowinError> {
         let tag = self.read_u8()?;
         let len = match tag {
             0xa0..=0xbf => usize::from(tag & 0x1f),
@@ -102,7 +102,7 @@ impl<'a> MpReader<'a> {
         std::str::from_utf8(bytes).map_err(|e| mp_err(format!("invalid UTF-8 in msgpack: {e}")))
     }
 
-    fn read_i64(&mut self) -> Result<i64, GowinError> {
+    pub(crate) fn read_i64(&mut self) -> Result<i64, GowinError> {
         let tag = self.read_u8()?;
         match tag {
             0x00..=0x7f => Ok(i64::from(tag)),
@@ -132,7 +132,7 @@ impl<'a> MpReader<'a> {
         }
     }
 
-    fn read_value(&mut self) -> Result<Value, GowinError> {
+    pub(crate) fn read_value(&mut self) -> Result<Value, GowinError> {
         let mut cursor = Cursor::new(&self.buf[self.pos..]);
         let val = rmpv::decode::read_value(&mut cursor)
             .map_err(|e| mp_err(format!("msgpack decode failed: {e}")))?;
@@ -141,7 +141,7 @@ impl<'a> MpReader<'a> {
     }
 
     /// Skip one complete MessagePack value iteratively without allocating a DOM.
-    fn skip_value(&mut self) -> Result<(), GowinError> {
+    pub(crate) fn skip_value(&mut self) -> Result<(), GowinError> {
         let mut remaining: usize = 1;
         while remaining > 0 {
             remaining -= 1;
