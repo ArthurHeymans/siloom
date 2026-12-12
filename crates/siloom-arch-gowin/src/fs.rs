@@ -3,6 +3,7 @@ mod cache;
 mod cells;
 mod ddr;
 mod frames;
+pub use frames::FrameCache;
 mod pads;
 mod parking;
 mod pll;
@@ -351,7 +352,11 @@ impl GowinConfig<'_> {
         &self.image.init
     }
     pub fn fs(&self) -> Result<String> {
-        frames::encode(&self.fuses.0, &self.image, self.fuses.1)
+        frames::encode(&self.fuses.0, &self.image, self.fuses.1, None)
+    }
+    /// Re-encode changed rows and the header, checksum and footer.
+    pub fn fs_incremental(&self, cache: &mut FrameCache) -> Result<String> {
+        frames::encode(&self.fuses.0, &self.image, self.fuses.1, Some(cache))
     }
 }
 

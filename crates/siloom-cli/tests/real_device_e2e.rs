@@ -1769,6 +1769,7 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
         assert!(reference == emit(&open()), "corrupt fuse cache not rebuilt");
         let fuses = open();
         assert!(reference == emit(&fuses), "cached fuse image changed");
+        let mut frames = siloom_arch_gowin::FrameCache::default();
         for (name, legal, json) in [
             ("inv_and", &inv_out.legal, &inv_pnr_json),
             ("rpll_blink", &pll_out.legal, &pll_json),
@@ -1782,6 +1783,13 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
                 .configure(&device, legal, &fuses)
                 .unwrap();
             let native = config.fs().expect("native FS");
+            assert!(
+                config.fs_incremental(&mut frames).unwrap() == native,
+                "{name}: incremental FS differs"
+            );
+            if name == "rpll_blink" {
+                assert!(frames.reused() > 0, "no unchanged frame reused");
+            }
             siloom_verify::gowin::check_fs("GW1N-9C", &native, config.logic(), config.ram())
                 .unwrap();
             if name == "inv_and" {

@@ -21,7 +21,26 @@ fn line(out: &mut String, bytes: &[u8]) {
     out.push('\n');
 }
 
-pub(super) fn encode(db: &Value, image: &Image, layout: super::Layout) -> Result<String> {
+/// Optional frame reuse for callers compiling a succession of designs. Only
+/// complete FS images are emitted. This does not program the device in place.
+#[derive(Default)]
+pub struct FrameCache {
+    records: Vec<(Vec<bool>, String)>,
+    reused: usize,
+}
+impl FrameCache {
+    /// Number of non-header frames copied unchanged on the last invocation.
+    pub fn reused(&self) -> usize {
+        self.reused
+    }
+}
+
+pub(super) fn encode(
+    db: &Value,
+    image: &Image,
+    layout: super::Layout,
+    mut cache: Option<&mut FrameCache>,
+) -> Result<String> {
     let rows = if layout.is_5a() {
         let mut columns = vec![vec![false; image.rows.len()]; image.rows[0].len()];
         for (r, row) in image.rows.iter().enumerate() {
@@ -59,7 +78,24 @@ pub(super) fn encode(db: &Value, image: &Image, layout: super::Layout) -> Result
         }
         line(&mut out, cmd);
     }
-    for row in rows.iter().chain(&image.init) {
+    if let Some(state) = cache.as_deref_mut() {
+        state.reused = 0;
+        state
+            .records
+            .resize_with(usize::from(count) - 1, Default::default);
+    }
+    for (index, row) in rows.iter().chain(&image.init).enumerate() {
+        // Frame zero covers the header (including the mutable frame count).
+        // Every later frame starts with the same six trailer bytes, so equality
+        // of the complete row is sufficient even across different designs.
+        if index > 0
+            && let Some(state) = cache.as_deref_mut()
+            && state.records[index - 1].0 == *row
+        {
+            out.push_str(&state.records[index - 1].1);
+            state.reused += 1;
+            continue;
+        }
         let len = row.len().div_ceil(8);
         let mut frame = vec![0u8; len];
         if !row.len().is_multiple_of(8) {
@@ -73,7 +109,16 @@ pub(super) fn encode(db: &Value, image: &Image, layout: super::Layout) -> Result
         digest.update(&frame);
         frame.extend(digest.finalize().to_le_bytes());
         frame.extend([0xff; 6]);
+        let start = out.len();
         line(&mut out, &frame);
+        if index > 0
+            && let Some(state) = cache.as_deref_mut()
+        {
+            let (last, record) = &mut state.records[index - 1];
+            last.clone_from(row);
+            record.clear();
+            record.push_str(&out[start..]);
+        }
         digest = crc.digest();
         digest.update(&[0xff; 6]);
     }
