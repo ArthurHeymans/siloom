@@ -156,7 +156,7 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     };
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, &args.asc)?;
     let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
-    if let Ok(config) = &done.config {
+    if let run::Emission::Emitted(config) = &done.emission {
         // Verify before printing OK. The `.asc` is already written, so a failed
         // verdict leaves it on disk for debugging.
         if args.run.verify {
@@ -180,23 +180,29 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
             t0,
         );
     }
-    if args.run.report_timing > 0 {
-        crate::report::print_timing_paths(
-            "ice40",
-            view,
-            &arch,
-            packed,
-            pr,
-            &sdc,
-            args.run.report_timing,
-        )?;
-    }
-    if let Some(html_path) = &args.run.html_report {
-        let db: Arc<dyn DeviceView> = match archive {
-            Some(a) => Arc::new(a),
-            None => Arc::new(device),
-        };
-        crate::report::write_html_report(html_path, db, Arc::new(arch), packed, pr, &sdc)?;
-    }
-    done.config.map(drop)
+    done.emission.finish(|| {
+        if args.run.report_timing > 0 {
+            let view: &dyn DeviceView = match &archive {
+                Some(a) => a,
+                None => &device,
+            };
+            crate::report::print_timing_paths(
+                "ice40",
+                view,
+                &arch,
+                packed,
+                pr,
+                &sdc,
+                args.run.report_timing,
+            )?;
+        }
+        if let Some(html_path) = &args.run.html_report {
+            let db: Arc<dyn DeviceView> = match archive {
+                Some(a) => Arc::new(a),
+                None => Arc::new(device),
+            };
+            crate::report::write_html_report(html_path, db, Arc::new(arch), packed, pr, &sdc)?;
+        }
+        Ok(())
+    })
 }

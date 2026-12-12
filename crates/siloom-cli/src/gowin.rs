@@ -179,7 +179,7 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         &args.pnr_json,
     )?;
     let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
-    if let Ok(config) = &done.config {
+    if let run::Emission::Emitted(config) = &done.emission {
         // Verify before printing OK. The PNR JSON is already written, so a failed
         // verdict leaves it on disk for debugging.
         if args.run.verify {
@@ -200,26 +200,28 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
             t0,
         );
     }
-    if args.run.report_timing > 0 {
-        crate::report::print_timing_paths(
-            "gowin",
-            view,
-            &arch,
-            packed,
-            pr,
-            &sdc,
-            args.run.report_timing,
-        )?;
-    }
-    if let Some(html_path) = &args.run.html_report {
-        crate::report::write_html_report(
-            html_path,
-            loaded.into_view(),
-            Arc::new(arch),
-            packed,
-            pr,
-            &sdc,
-        )?;
-    }
-    done.config.map(drop)
+    done.emission.finish(|| {
+        if args.run.report_timing > 0 {
+            crate::report::print_timing_paths(
+                "gowin",
+                loaded.db(),
+                &arch,
+                packed,
+                pr,
+                &sdc,
+                args.run.report_timing,
+            )?;
+        }
+        if let Some(html_path) = &args.run.html_report {
+            crate::report::write_html_report(
+                html_path,
+                loaded.into_view(),
+                Arc::new(arch),
+                packed,
+                pr,
+                &sdc,
+            )?;
+        }
+        Ok(())
+    })
 }

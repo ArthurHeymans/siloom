@@ -83,12 +83,29 @@ pub(crate) fn load_sdc(path: Option<&str>) -> CliResult<SdcConstraints> {
 }
 
 /// Result of [`implement`].
+pub(crate) enum Emission {
+    Emitted(String),
+    RejectedByTiming(String),
+}
+
+impl Emission {
+    pub(crate) fn finish(self, reports: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
+        match self {
+            Self::Emitted(_) => reports(),
+            Self::RejectedByTiming(reason) => match reports() {
+                Ok(()) => Err(reason.into()),
+                Err(err) => Err(format!("{reason}; diagnostic report failed: {err}").into()),
+            },
+        }
+    }
+}
+
 pub(crate) struct Implemented {
     pub(crate) outcome: PnrOutcome,
     /// `Some(accepted)` when `--phys-remap` ran.
     pub(crate) phys_remap: Option<bool>,
     /// Keep a rejected design available for the requested path and HTML reports.
-    pub(crate) config: CliResult<String>,
+    pub(crate) emission: Emission,
     /// Wall time from packing through writing the output.
     pub(crate) pnr_time: Duration,
 }
@@ -103,7 +120,7 @@ pub(crate) struct Target<'a> {
 }
 
 /// Evaluate the final routed design, not an intermediate refinement candidate.
-fn check_timing(args: &RunArgs, r: &siloom_sta::TimingReport) -> CliResult<()> {
+fn timing_rejection(args: &RunArgs, r: &siloom_sta::TimingReport) -> CliResult<Option<String>> {
     let mut violations = Vec::new();
     if r.wns_ps < 0 {
         violations.push(format!("setup slack {} ps", r.wns_ps));
@@ -137,11 +154,11 @@ fn check_timing(args: &RunArgs, r: &siloom_sta::TimingReport) -> CliResult<()> {
     if !violations.is_empty() {
         let message = format!("timing: {}", violations.join("; "));
         match args.timing_policy {
-            TimingPolicy::Strict => return Err(message.into()),
+            TimingPolicy::Strict => return Ok(Some(message)),
             TimingPolicy::Report => eprintln!("siloom: warning: {message}"),
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Pack, place, route, refine, optionally remap, then emit to `output`.
@@ -192,15 +209,17 @@ pub(crate) fn implement(
     for msg in &outcome.internal_errors {
         eprintln!("siloom: internal error (please report): {msg}");
     }
-    let config = check_timing(run, &outcome.report).and_then(|()| {
+    let emission = if let Some(reason) = timing_rejection(run, &outcome.report)? {
+        Emission::RejectedByTiming(reason)
+    } else {
         let config = emitter.emit_config(view, &outcome.legal)?;
         fs::write(output, &config)?;
-        Ok(config)
-    });
+        Emission::Emitted(config)
+    };
     Ok(Implemented {
         outcome,
         phys_remap: flags.phys_remap.then_some(accepted),
-        config,
+        emission,
         pnr_time: t_pnr.elapsed(),
     })
 }
