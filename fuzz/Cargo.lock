@@ -819,6 +819,7 @@ name = "siloom-verify"
 version = "0.1.0"
 dependencies = [
  "rustc-hash",
+ "serde",
  "serde_json",
  "siloom-board",
  "siloom-ir",

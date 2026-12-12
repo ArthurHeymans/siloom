@@ -20,7 +20,7 @@ use siloom_arch_ice40::{
     Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, Ice40SpeedGrade,
     ice40_tech_library,
 };
-use siloom_cli::targets::{gowin_frontend_options, ice40_frontend_options};
+use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver, ice40_frontend_options};
 use siloom_flow::{Effort, LutOpt, OptFlags, place_route_and_refine};
 use siloom_frontend::elaborate_sv_args;
 use siloom_ir::{Netlist, PortDir};
@@ -33,7 +33,9 @@ use siloom_testkit::devices::{
     find_apycula_db, find_attosoc_dir, find_ice40_chipdb, require_real_db, tool_in_path,
 };
 use siloom_testkit::netlist::count_cells;
-use siloom_verify::{Ice40BitDb, verify_ice40_asc};
+use siloom_verify::{
+    Ice40BitDb, RoutingCoverage, Verdict, VerdictOutcome, verify_gowin_pnr_json, verify_ice40_asc,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -140,7 +142,7 @@ struct RealBenchRow {
     wns_ps: i32,
     fmax_mhz: u32,
     archcheck_ok: bool,
-    verify_ok: Option<bool>,
+    verification: Verdict,
     db_ms: u128,
     frontend_opt_ms: u128,
     pack_ms: u128,
@@ -423,6 +425,24 @@ impl BenchRow {
 }
 
 impl RealBenchRow {
+    fn meets_verification_floor(&self) -> bool {
+        match &self.verification.outcome {
+            VerdictOutcome::Proved { coverage: RoutingCoverage::Full, unmodeled } => {
+                match (self.target, self.design.as_str()) {
+                    ("ice40", "picorv32_attosoc") => unmodeled.len() <= 4 && unmodeled.iter().all(|b| b.box_kind == "SB_RAM40_4K"),
+                    ("gowin", "tangnano9k_selftest") => unmodeled.len() <= 1 && unmodeled.iter().all(|b| b.box_kind == "SDP"),
+                    _ => unmodeled.is_empty(),
+                }
+            }
+            // Reference lowering stops at the distributed register file. Fail
+            // closed on other unsupported primitives and SAT budget exhaustion.
+            VerdictOutcome::Inconclusive(reason) => self.target == "gowin"
+                && self.design == "picorv32_attosoc"
+                && reason.starts_with("reference: unsupported primitive or feature: unsupported Gowin reference primitive `RAM16SDP4` ("),
+            VerdictOutcome::Proved { .. } | VerdictOutcome::Refuted(_) => false,
+        }
+    }
+
     /// `external_synthesis`: the netlist was synthesized by Yosys during the
     /// run, so it depends on the installed Yosys version.
     fn qor(&self, external_synthesis: bool) -> QorRow {
@@ -816,8 +836,6 @@ fn run_real_bench(
                 + outcome.timings.sta_ms
                 + outcome.timings.refine_ms
                 + emit_ms;
-            let verify_ok =
-                verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "sg48", None).is_fully_verified();
             let asc_path = tmp_dir.join("inv_and.asc");
             fs::write(&asc_path, &asc)?;
             let siloom_icetime_mhz = run_icetime_mhz("up5k", &asc_path);
@@ -841,7 +859,7 @@ fn run_real_bench(
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
-                verify_ok: Some(verify_ok),
+                verification: verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "sg48", None),
                 db_ms,
                 frontend_opt_ms,
                 pack_ms,
@@ -907,8 +925,6 @@ fn run_real_bench(
                 + outcome.timings.sta_ms
                 + outcome.timings.refine_ms
                 + emit_ms;
-            let verify_ok =
-                verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "sg48", None).is_fully_verified();
             let asc_path = tmp_dir.join("counter12_sv.asc");
             fs::write(&asc_path, &asc)?;
             let siloom_icetime_mhz = run_icetime_mhz("up5k", &asc_path);
@@ -949,7 +965,7 @@ fn run_real_bench(
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
-                verify_ok: Some(verify_ok),
+                verification: verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "sg48", None),
                 db_ms,
                 frontend_opt_ms,
                 pack_ms,
@@ -1009,7 +1025,8 @@ fn run_real_bench(
             let t_all = Instant::now();
             let t_fe = Instant::now();
             let nl = Netlist::from_yosys_json(&fs::read_to_string(&json_path)?, None)?;
-            let pcf = Ice40Pcf::parse(&fs::read_to_string(&pcf_path)?)?;
+            let pcf_txt = fs::read_to_string(&pcf_path)?;
+            let pcf = Ice40Pcf::parse(&pcf_txt)?;
             let frontend_opt_ms = t_fe.elapsed().as_millis();
 
             let t_pack = Instant::now();
@@ -1063,7 +1080,14 @@ fn run_real_bench(
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
-                verify_ok: None,
+                verification: verify_ice40_asc(
+                    &nl,
+                    &asc,
+                    &Ice40BitDb::parse(&chipdb_txt)?,
+                    &pcf_txt,
+                    "ct256",
+                    None,
+                ),
                 db_ms,
                 frontend_opt_ms,
                 pack_ms,
@@ -1167,8 +1191,7 @@ fn run_real_bench(
             let archcheck_ok = archcheck(&device, &arch, outcome.packed(), outcome.pr()).is_ok();
             ensure_no_internal_errors(&outcome)?;
             let t_emit = Instant::now();
-            let _pnr_json =
-                GowinEmitter { device: &device }.emit_config(&device, &outcome.legal)?;
+            let pnr_json = GowinEmitter { device: &device }.emit_config(&device, &outcome.legal)?;
             let emit_ms = t_emit.elapsed().as_millis();
             let pnr_ms = pack_ms
                 + outcome.timings.place_ms
@@ -1197,7 +1220,12 @@ fn run_real_bench(
                 wns_ps: outcome.report.wns_ps,
                 fmax_mhz: outcome.report.fmax_mhz,
                 archcheck_ok,
-                verify_ok: None,
+                verification: verify_gowin_pnr_json(
+                    &nl,
+                    &pnr_json,
+                    None,
+                    Some(&gowin_wire_resolver(&device, outcome.pr())),
+                ),
                 db_ms,
                 frontend_opt_ms,
                 pack_ms,
@@ -1228,8 +1256,12 @@ fn run_real_bench(
             "archcheck failed on {} {}",
             r.target, r.design
         );
-        if let Some(ok) = r.verify_ok {
-            assert!(ok, "verification failed on {} {}", r.target, r.design);
+        if !r.meets_verification_floor() {
+            return Err(format!(
+                "verification failed on {} {}: {:?}",
+                r.target, r.design, r.verification.outcome
+            )
+            .into());
         }
     }
     let measured: Vec<QorRow> = rows

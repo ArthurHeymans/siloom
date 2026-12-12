@@ -38,7 +38,8 @@ use siloom_synth::{ConeEquivOracle, EquivalenceResult};
 pub const DEFAULT_SAT_BUDGET: u64 = 10_000_000;
 
 /// How deeply physical routing was verified in the post-emit artifact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RoutingCoverage {
     /// Physical routing switches / `ROUTING` trees were independently decoded
     /// to reconstruct cell-to-cell connectivity.
@@ -51,7 +52,7 @@ pub enum RoutingCoverage {
 
 /// An opaque hard block whose pins and configuration were verified, but whose
 /// internal memory array or DSP behavior is outside the combinational model.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UnmodeledBlock {
     pub hier_name: String,
     pub box_kind: String,
@@ -60,7 +61,7 @@ pub struct UnmodeledBlock {
 
 /// Explicit clock, reset, and initial-state contract under which equivalence
 /// was evaluated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct VerificationContract {
     /// Maximum SAT literal inspections / decisions allowed in `ConeEquivOracle`.
     pub sat_step_budget: u64,
@@ -81,7 +82,8 @@ impl Default for VerificationContract {
 ///
 /// [`RoutingCoverage`] and [`UnmodeledBlock`] are attached only to [`Self::Proved`]
 /// so parse or alignment failures never report a bogus routing coverage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "outcome", content = "details", rename_all = "snake_case")]
 pub enum VerdictOutcome {
     Proved {
         coverage: RoutingCoverage,
@@ -92,8 +94,9 @@ pub enum VerdictOutcome {
 }
 
 /// Structured outcome of a post-emit equivalence verification run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Verdict {
+    #[serde(flatten)]
     pub outcome: VerdictOutcome,
     pub contract: VerificationContract,
 }
