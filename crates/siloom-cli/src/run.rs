@@ -2,7 +2,7 @@
 //! route with optional physical remapping, emission, and the summary line.
 
 use crate::CliResult;
-use crate::args::{OptArgs, SourceArgs};
+use crate::args::{OptArgs, RunArgs, SourceArgs, TimingPolicy};
 use siloom_flow::{LutOpt, PnrOutcome, maybe_phys_remap, place_route_and_refine_with_gpu};
 use siloom_frontend::FrontendOptions;
 use siloom_ir::Netlist;
@@ -83,12 +83,29 @@ pub(crate) fn load_sdc(path: Option<&str>) -> CliResult<SdcConstraints> {
 }
 
 /// Result of [`implement`].
+pub(crate) enum Emission {
+    Emitted(String),
+    RejectedByTiming(String),
+}
+
+impl Emission {
+    pub(crate) fn finish(self, reports: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
+        match self {
+            Self::Emitted(_) => reports(),
+            Self::RejectedByTiming(reason) => match reports() {
+                Ok(()) => Err(reason.into()),
+                Err(err) => Err(format!("{reason}; diagnostic report failed: {err}").into()),
+            },
+        }
+    }
+}
+
 pub(crate) struct Implemented {
     pub(crate) outcome: PnrOutcome,
     /// `Some(accepted)` when `--phys-remap` ran.
     pub(crate) phys_remap: Option<bool>,
-    /// Emitted configuration text (also written to the output path).
-    pub(crate) config: String,
+    /// Keep a rejected design available for the requested path and HTML reports.
+    pub(crate) emission: Emission,
     /// Wall time from packing through writing the output.
     pub(crate) pnr_time: Duration,
 }
@@ -102,12 +119,55 @@ pub(crate) struct Target<'a> {
     pub(crate) emitter: &'a dyn BitstreamEmitter,
 }
 
+/// Evaluate the final routed design, not an intermediate refinement candidate.
+fn timing_rejection(args: &RunArgs, r: &siloom_sta::TimingReport) -> CliResult<Option<String>> {
+    let mut violations = Vec::new();
+    if r.wns_ps < 0 {
+        violations.push(format!("setup slack {} ps", r.wns_ps));
+    }
+    if r.whs_ps < 0 {
+        violations.push(format!("hold slack {} ps", r.whs_ps));
+    }
+    if r.unconstrained_endpoints != 0 {
+        violations.push(format!(
+            "{} unconstrained endpoints",
+            r.unconstrained_endpoints
+        ));
+    }
+    if !r.unmatched_clocks.is_empty() {
+        violations.push(format!(
+            "unmatched clocks: {}",
+            r.unmatched_clocks.join(", ")
+        ));
+    }
+    if let Some(path) = &args.timing_json {
+        // Exclude internal sink maps: their keys are netlist-local pin IDs.
+        let summary = serde_json::json!({
+            "wns_ps": r.wns_ps, "whs_ps": r.whs_ps,
+            "fmax_mhz": r.fmax_mhz, "reg_to_reg_fmax_mhz": r.reg_to_reg_fmax_mhz,
+            "clock_domains": r.clock_domains, "derived_clocks": r.derived_clocks,
+            "unconstrained_endpoints": r.unconstrained_endpoints,
+            "unmatched_clocks": r.unmatched_clocks, "violations": violations,
+        });
+        fs::write(path, serde_json::to_string_pretty(&summary)?)?;
+    }
+    if !violations.is_empty() {
+        let message = format!("timing: {}", violations.join("; "));
+        match args.timing_policy {
+            TimingPolicy::Strict => return Ok(Some(message)),
+            TimingPolicy::Report => eprintln!("siloom: warning: {message}"),
+        }
+    }
+    Ok(None)
+}
+
 /// Pack, place, route, refine, optionally remap, then emit to `output`.
 pub(crate) fn implement(
     target: &Target<'_>,
     netlist: &Netlist,
     sdc: &SdcConstraints,
     opt: &OptArgs,
+    run: &RunArgs,
     output: &str,
 ) -> CliResult<Implemented> {
     let t_pnr = Instant::now();
@@ -149,12 +209,17 @@ pub(crate) fn implement(
     for msg in &outcome.internal_errors {
         eprintln!("siloom: internal error (please report): {msg}");
     }
-    let config = emitter.emit_config(view, &outcome.legal)?;
-    fs::write(output, &config)?;
+    let emission = if let Some(reason) = timing_rejection(run, &outcome.report)? {
+        Emission::RejectedByTiming(reason)
+    } else {
+        let config = emitter.emit_config(view, &outcome.legal)?;
+        fs::write(output, &config)?;
+        Emission::Emitted(config)
+    };
     Ok(Implemented {
         outcome,
         phys_remap: flags.phys_remap.then_some(accepted),
-        config,
+        emission,
         pnr_time: t_pnr.elapsed(),
     })
 }

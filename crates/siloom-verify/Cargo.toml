@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 rustc-hash.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 siloom-board.workspace = true
 siloom-ir.workspace = true

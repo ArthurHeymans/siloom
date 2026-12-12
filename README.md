@@ -87,6 +87,12 @@ cargo run -p siloom-cli -- verify gowin --json design.json --pnr-json out_pnr.js
 
 Options shared by `ice40` and `gowin`: `--json` or `--sv`/`-f`/`-F` (+ `--top`), `--sdc`, `--archive <cache.slmar>`, `--board`, `--report-timing <N>`, `--html-report <path>`, `--verify`, `--opt`, `--verify-opt`, `--phys-remap`, `--effort fast|default|high`, `--threads <N>`. Run `siloom <command> --help` for the full list.
 
+### Timing in CI
+
+Add `--timing-policy strict --timing-json timing.json` to either target. Strict mode exits unsuccessfully before writing the ASC or PNR JSON if setup or hold slack is negative, a clock target is unmatched, or a capture endpoint is unconstrained. Existing configuration files remain untouched. Include output delays in the SDC: a clock alone does not constrain output ports.
+
+The default `--timing-policy report` warns and continues. Both modes write the same requested JSON summary before applying the policy. It includes `wns_ps`, `whs_ps`, `fmax_mhz`, `clock_domains`, `derived_clocks`, `unmatched_clocks`, `unconstrained_endpoints` and `violations`. Strict mode evaluates the STA results. It does not certify that every delay in the device model was characterized.
+
 ### Device databases
 
 - **iCE40**: IceStorm `chipdb-*.txt` (e.g. `share/icebox/chipdb-5k.txt` from an IceStorm install).

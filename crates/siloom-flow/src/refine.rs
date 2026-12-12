@@ -36,7 +36,6 @@ struct RefineSession<'a> {
     clock_periods: &'a BTreeMap<NetId, i32>,
     sdc: &'a SdcConstraints,
     pin_swapper: PhysicalPinSwapper,
-    parallel: bool,
     router_ctx: &'a mut RouterCtx,
     sta: &'a mut StaEngine,
     best_packed: PackedDesign,
@@ -355,7 +354,7 @@ impl<'a> RefineSession<'a> {
                 RouteTarget::new(self.view, self.arch, &self.best_packed),
                 &mut cand,
                 report_criticality(&self.report),
-                RouteOptions::new(32).parallel(self.parallel),
+                RouteOptions::new(32).parallel(true),
             ) {
                 self.diagnostics
                     .push(format!("full TD refine route failed ({err})"));
@@ -568,7 +567,7 @@ impl<'a> RefineSession<'a> {
                         &mut cand.pr,
                         report_criticality(&self.report),
                         RouteOptions::new(32)
-                            .parallel(self.parallel)
+                            .parallel(true)
                             .free_pins(&cand.free_pins),
                     )
                     .is_ok()
@@ -686,7 +685,7 @@ impl<'a> RefineSession<'a> {
                     &mut cand.pr,
                     report_criticality(&self.report),
                     RouteOptions::new(32)
-                        .parallel(self.parallel)
+                        .parallel(true)
                         .free_pins(&cand.free_pins),
                 ) {
                     self.diagnostics
@@ -791,8 +790,7 @@ fn empty_report() -> TimingReport {
 
 /// Fresh placement seeds [`place_route_and_refine`] may try after every
 /// initially placed seed fails. A single placement can be too congested to
-/// route (e.g. PicoRV32 on iCE40-8K with one thread, where only one seed is
-/// placed up front), so a few more are tried before giving up.
+/// route, so try a few more before giving up.
 const MAX_FALLBACK_SEEDS: u64 = 3;
 
 /// Placements to try, in order: the ranked initial placements, then up to
@@ -895,6 +893,8 @@ fn terminal_seed_error(last: FlowError, internal_errors: &[String]) -> FlowError
 }
 
 /// Place, route, analyze, and refine using a single persistent [`RouterCtx`].
+/// Worker count limits concurrency, not search effort. Even one worker evaluates
+/// two seeds at fast effort or four otherwise for designs of at least 64 cells.
 pub fn place_route_and_refine(
     view: &dyn DeviceView,
     arch: &dyn Arch,
@@ -922,7 +922,7 @@ pub fn place_route_and_refine_with_gpu(
     use_gpu: bool,
 ) -> FlowResult<PnrOutcome> {
     let placer = AnalyticalPlacer::default();
-    let parallel = threads > 1;
+    // A single worker executes the same routing batches and seed search as many.
     let delay_table = DelayTable::build(view, arch);
     let mut router_ctx = RouterCtx::with_delay_table(view, arch, delay_table.clone(), threads);
     router_ctx.set_gpu(use_gpu);
@@ -933,14 +933,12 @@ pub fn place_route_and_refine_with_gpu(
     let clock_periods = siloom_sta::resolve_clock_periods(arch, &best_packed.netlist, sdc);
 
     let t_place = Instant::now();
-    let num_seeds = if parallel && best_packed.netlist.cells.len() >= 64 {
-        if effort == Effort::Fast {
-            threads.min(2)
-        } else {
-            threads.min(4)
-        }
-    } else {
+    let num_seeds: usize = if best_packed.netlist.cells.len() < 64 {
         1
+    } else if effort == Effort::Fast {
+        2
+    } else {
+        4
     };
     let ranked_seeds: Vec<PhysState> = if num_seeds == 1 {
         vec![placer.place_with_options_and_delay(
@@ -955,32 +953,43 @@ pub fn place_route_and_refine_with_gpu(
     } else {
         type SeedPlacement = (u64, PhysState, Option<i32>, i32, u64);
         let empty_weights = BTreeMap::new();
-        let results: Vec<Result<SeedPlacement, siloom_place::PlaceError>> =
+        let evaluate = |seed| -> Result<SeedPlacement, siloom_place::PlaceError> {
+            let st = placer.place_with_options_and_delay(
+                view,
+                arch,
+                &best_packed,
+                seed,
+                &empty_weights,
+                &clock_periods,
+                &delay_table,
+            )?;
+            let (wns, worst_reg) = placement_wns_and_period_with_delay(
+                view,
+                arch,
+                &best_packed,
+                &st,
+                &clock_periods,
+                &delay_table,
+            );
+            let hpwl = st.hpwl(view, &best_packed.netlist);
+            Ok((seed, st, wns, worst_reg, hpwl))
+        };
+        let mut results = Vec::with_capacity(num_seeds);
+        let seeds: Vec<_> = (1..=num_seeds as u64).collect();
+        for batch in seeds.chunks(threads.max(1)) {
             std::thread::scope(|s| {
-                let handles: Vec<_> = (1..=num_seeds as u64)
-                    .map(|seed| {
-                        let placer = &placer;
-                        let packed_ref = &best_packed;
-                        let cp_ref = &clock_periods;
-                        let dt_ref = &delay_table;
-                        let ew_ref = &empty_weights;
-                        s.spawn(move || {
-                            let st = placer.place_with_options_and_delay(
-                                view, arch, packed_ref, seed, ew_ref, cp_ref, dt_ref,
-                            )?;
-                            let (wns, worst_reg) = placement_wns_and_period_with_delay(
-                                view, arch, packed_ref, &st, cp_ref, dt_ref,
-                            );
-                            let hpwl = st.hpwl(view, &packed_ref.netlist);
-                            Ok((seed, st, wns, worst_reg, hpwl))
-                        })
-                    })
+                let handles: Vec<_> = batch[1..]
+                    .iter()
+                    .map(|&seed| s.spawn(move || evaluate(seed)))
                     .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("placement seed worker panicked"))
-                    .collect()
+                results.push(evaluate(batch[0]));
+                results.extend(
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("placement seed worker panicked")),
+                );
             });
+        }
         let mut ok_seeds: Vec<SeedPlacement> = Vec::with_capacity(results.len());
         let mut first_place_err = None;
         for res in results {
@@ -1069,7 +1078,7 @@ pub fn place_route_and_refine_with_gpu(
             &mut cand_pr,
             Criticality::new(&init_net_crit, &raw_sink_crit),
             RouteOptions::new(32)
-                .parallel(parallel)
+                .parallel(true)
                 .free_pins(&init_free_pins),
         ) {
             Ok(()) => {
@@ -1155,7 +1164,6 @@ pub fn place_route_and_refine_with_gpu(
         clock_periods: &clock_periods,
         sdc,
         pin_swapper: PhysicalPinSwapper::with_library(lib),
-        parallel,
         router_ctx: &mut router_ctx,
         sta: &mut sta,
         best_packed,

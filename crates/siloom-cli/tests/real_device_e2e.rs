@@ -632,6 +632,104 @@ fn run_with_board(args: &[&str], tmp_dir: &Path, constraints: &str) -> (bool, St
     (out.status.success(), stderr)
 }
 
+#[test]
+fn ice40_timing_policy_reports_before_rejecting_emission() {
+    let Some(db) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let smoke = repo_root().join("benchmarks/ice40_smoke");
+    let dir = std::env::temp_dir().join(format!(
+        "siloom_timing_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let run = |policy: &str, sdc: &str, name: &str| {
+        fs::write(dir.join("test.sdc"), sdc).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_siloom"))
+            .current_dir(&dir)
+            .args(["ice40", "--chipdb"])
+            .arg(&db)
+            .arg("--sv")
+            .arg(smoke.join("counter12.v"))
+            .arg("--pcf")
+            .arg(smoke.join("counter12.pcf"))
+            .args([
+                "--sdc",
+                "test.sdc",
+                "--timing-policy",
+                policy,
+                "--timing-json",
+                name,
+                "--report-timing",
+                "1",
+                "--html-report",
+                "timing.html",
+                "--asc",
+                "out.asc",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("timing details:"), "{stdout} {stderr}");
+        assert_eq!(stdout.contains("ice40 OK:"), output.status.success());
+        fs::remove_file(dir.join("timing.html")).expect("HTML report even for rejected designs");
+        let json: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{e}: {stderr}")),
+        )
+        .unwrap();
+        assert_eq!(
+            output.status.success(),
+            dir.join("out.asc").exists(),
+            "{stderr}"
+        );
+        if output.status.success() {
+            fs::remove_file(dir.join("out.asc")).unwrap();
+        }
+        (output.status.success(), json)
+    };
+    let mut complete = fs::read_to_string(smoke.join("counter12.sdc")).unwrap();
+    let (ok, incomplete) = run("strict", &complete, "incomplete.json");
+    assert!(
+        !ok && incomplete["unconstrained_endpoints"] == 12,
+        "{incomplete}"
+    );
+    for i in 0..12 {
+        complete.push_str(&format!(
+            "\nset_output_delay -clock clk -max 1.0 [get_ports {{cnt[{i}]}}]"
+        ));
+    }
+    let (ok, met) = run("strict", &complete, "met.json");
+    assert!(ok, "{met}");
+    let tight = complete.replace("83.333", "0.1");
+    let (ok, strict) = run("strict", &tight, "strict.json");
+    assert!(!ok && strict["wns_ps"].as_i64().unwrap() < 0, "{strict}");
+    let (ok, report) = run("report", &tight, "report.json");
+    assert!(ok);
+    assert_eq!(strict, report);
+    let (ok, missing) = run(
+        "strict",
+        &format!("{complete}\ncreate_clock -period 80 typo"),
+        "missing.json",
+    );
+    assert!(
+        !ok && missing["unmatched_clocks"] == serde_json::json!(["typo"]),
+        "{missing}"
+    );
+    let (ok, hold) = run(
+        "strict",
+        &format!("{complete}\nset_output_delay -clock clk -min -100 [get_ports {{cnt[0]}}]"),
+        "hold.json",
+    );
+    assert!(!ok && hold["whs_ps"].as_i64().unwrap() < 0, "{hold}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// `siloom ice40 --board` checks each pin with its port's direction: output
 /// `y` on MCH2022 pin 6, which the RP2040 drives, fails preflight, while the
 /// checked-in PCF, with input `a` there, passes.
@@ -1665,7 +1763,7 @@ fn gowin_real_archive_and_text_device_emit_identical_attosoc_pnr_json() {
         ));
     }
     let cst = GowinCst::parse(&cst_txt).expect("parse attosoc CST");
-    let pnr_json = |device: &dyn GowinDb| -> String {
+    let pnr_json = |device: &dyn GowinDb, threads| {
         let arch = GowinArch::from_device(device);
         let packed = GowinPacker { device, cst: &cst }
             .pack(&nl, device)
@@ -1677,22 +1775,30 @@ fn gowin_real_archive_and_text_device_emit_identical_attosoc_pnr_json() {
             gowin_tech_library(),
             &SdcConstraints::default(),
             Effort::Default,
-            4,
+            threads,
         )
         .expect("PnR attosoc");
-        GowinEmitter { device }
+        let json = GowinEmitter { device }
             .emit_config(device, &out.legal)
-            .expect("emit attosoc PNR JSON")
+            .expect("emit attosoc PNR JSON");
+        (json, out.report)
     };
-    let text_json = pnr_json(&text);
+    let (text_json, timing) = pnr_json(&text, 4);
     assert!(
         text_json.contains("\"MUX2_LUT5\""),
         "attosoc must map onto MUX2_LUT5 wide muxes"
     );
-    assert!(
-        text_json == pnr_json(&archived),
-        "archive-backed GW1N-9C attosoc PNR JSON differs from the text-backed run"
-    );
+    for threads in [4, 1, 2, 8] {
+        let (json, report) = pnr_json(&archived, threads);
+        assert_eq!(
+            timing, report,
+            "GW1N-9C attosoc timing at {threads} threads"
+        );
+        assert!(
+            text_json == json,
+            "GW1N-9C attosoc JSON differs at {threads} threads"
+        );
+    }
 }
 
 #[test]
@@ -1768,9 +1874,8 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
     }
     .pack(&nl, &device)
     .expect("pack attosoc");
-    // Serial routing is covered too: with one thread there is a single
-    // placement seed, so a congested placement used to fail outright.
-    for threads in [4, 1] {
+    let mut reference = None;
+    for threads in [4, 1, 2, 8] {
         let outcome = place_route_and_refine(
             &device,
             &arch,
@@ -1791,16 +1896,19 @@ fn ice40_real_e2e_picorv32_attosoc_post_pnr_sim() {
         let asc = Ice40Emitter { device: &device }
             .emit_config(&device, &outcome.legal)
             .expect("emit attosoc.asc");
+        if let Some((expected, timing)) = &reference {
+            assert_eq!(timing, &outcome.report, "HX8K timing at {threads} threads");
+            assert!(expected == &asc, "HX8K ASC differs at {threads} threads");
+            // Identical configurations need only one SAT run and simulation.
+            continue;
+        }
+        reference = Some((asc.clone(), outcome.report));
         let asc_path = tmp_dir.join(format!("attosoc_t{threads}.asc"));
         fs::write(&asc_path, &asc).unwrap();
         // Without a map, as `siloom verify ice40` runs: every flop and RAM
         // pairs by function (`instr_xor` and `instr_xori` are the hardest).
-        // The 1-thread placement exhausts the SAT budget at `reg_next_pc`,
-        // with or without a map.
-        if threads == 4 {
-            let verdict = verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "ct256", None);
-            assert!(verdict.is_fully_verified(), "attosoc: {verdict:?}");
-        }
+        let verdict = verify_ice40_asc(&nl, &asc, &bit_db, &pcf_txt, "ct256", None);
+        assert!(verdict.is_fully_verified(), "attosoc: {verdict:?}");
 
         // 3. Decompile with icebox_vlog, simulate in iverilog/vvp, and diff against golden.txt.
         let vlog = Command::new("icebox_vlog")

@@ -81,7 +81,7 @@ pub(crate) struct OptArgs {
     /// PnR optimization effort preset.
     #[arg(long, value_enum, default_value_t = EffortArg::Default)]
     pub(crate) effort: EffortArg,
-    /// Number of router worker threads.
+    /// Worker limit for placement and routing. Does not change the seed budget.
     #[arg(long, default_value_t = 4)]
     pub(crate) threads: usize,
     /// Enable optional CUDA GPU acceleration for tile lookahead precomputation
@@ -106,6 +106,12 @@ impl OptArgs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TimingPolicy {
+    Report,
+    Strict,
+}
+
 /// Constraints, caching, checks, and reports common to every target.
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
@@ -118,6 +124,12 @@ pub(crate) struct RunArgs {
     /// Optional board profile (built-in name or `.toml` path) for electrical preflight checks.
     #[arg(long)]
     pub(crate) board: Option<String>,
+    /// Strict rejects negative setup/hold slack, unmatched clocks and unconstrained captures before emission.
+    #[arg(long, value_enum, default_value = "report")]
+    pub(crate) timing_policy: TimingPolicy,
+    /// Write the final STA summary even when strict timing rejects the design.
+    #[arg(long)]
+    pub(crate) timing_json: Option<String>,
     /// Print the N worst setup/hold timing paths with HDL provenance (0 = off).
     #[arg(long, default_value_t = 0)]
     pub(crate) report_timing: usize,
@@ -127,4 +139,58 @@ pub(crate) struct RunArgs {
     /// Independently decode the emitted configuration and prove functional equivalence.
     #[arg(long)]
     pub(crate) verify: bool,
+}
+
+impl RunArgs {
+    pub(crate) fn validate_timing_output(
+        &self,
+        source: &SourceArgs,
+        target_paths: &[&str],
+    ) -> CliResult<()> {
+        let Some(path) = self.timing_json.as_deref() else {
+            return Ok(());
+        };
+        // Output files need not exist yet. Resolve their parent directories too.
+        fn resolved(name: &str) -> std::path::PathBuf {
+            let path = std::path::Path::new(name);
+            path.canonicalize().unwrap_or_else(|_| {
+                let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+                match (absolute.parent(), absolute.file_name()) {
+                    (Some(dir), Some(file)) => dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| dir.to_owned())
+                        .join(file),
+                    _ => absolute,
+                }
+            })
+        }
+        let json = resolved(path);
+        for other in [
+            source.json.as_deref(),
+            self.board
+                .as_deref()
+                .filter(|p| std::path::Path::new(p).is_file()),
+            self.html_report.as_deref(),
+            self.archive.as_deref(),
+            self.sdc.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(target_paths.iter().copied())
+        .chain(
+            source
+                .sv
+                .iter()
+                .chain(&source.filelist)
+                .chain(&source.rel_filelist)
+                .map(String::as_str),
+        ) {
+            if json == resolved(other) {
+                return Err(
+                    format!("--timing-json requires a separate output path from {other}").into(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
