@@ -171,20 +171,24 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         let config = Ice40Emitter { device: &device }.configure(view, legal)?;
         let bin = args.bin.as_ref().map(|_| config.bin()).transpose()?;
         let asc = args.asc.as_ref().map(|_| config.asc());
-        if let (Some(path), Some(text)) = (&args.asc, &asc) {
-            fs::write(path, text)?;
-        }
         if args.run.verify {
             let bit_db = Ice40BitDb::parse(chipdb_txt)?;
             let bmap = ice40_boundary_map(&netlist, legal.packed(), legal.pr(), view);
             let bmap = (!bmap.is_empty()).then_some(&bmap);
-            let parsed = match &bin {
-                Some(bytes) => AscFile::from_bin(bytes, &bit_db)?,
-                None => AscFile::parse(asc.as_deref().ok_or("missing ASC output")?)?,
+            let verify = |parsed: AscFile| {
+                let verdict =
+                    verify_ice40_config(&netlist, &parsed, &bit_db, &pcf_txt, &args.package, bmap);
+                crate::verify::report_verdict("ice40", &verdict)
             };
-            let verdict =
-                verify_ice40_config(&netlist, &parsed, &bit_db, &pcf_txt, &args.package, bmap);
-            crate::verify::report_verdict("ice40", &verdict)?;
+            if let Some(text) = &asc {
+                verify(AscFile::parse(text)?)?;
+            }
+            if let Some(bytes) = &bin {
+                verify(AscFile::from_bin(bytes, &bit_db)?)?;
+            }
+        }
+        if let (Some(path), Some(text)) = (&args.asc, &asc) {
+            fs::write(path, text)?;
         }
         if let (Some(path), Some(bytes)) = (&args.bin, bin) {
             fs::write(path, bytes)?;

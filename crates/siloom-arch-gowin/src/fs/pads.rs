@@ -35,13 +35,25 @@ impl Bank {
     pub(super) fn add(&mut self, layout: Layout, kind: &str, cell: &Cell) -> Result<()> {
         let io = cell.attrs.get("IO_TYPE").map(String::as_str);
         let diff = cell.params.get("DIFF_TYPE").map(String::as_str);
+        if diff.is_some() != cell.params.contains_key("DIFF")
+            || cell.params.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "DIFF" | "DIFF_TYPE" | "NET_OEN" | "NET_I" | "NET_O"
+                )
+            })
+        {
+            return Err(err("invalid or unsupported IO mode"));
+        }
         let standard = match (io, diff, kind) {
             (Some("SSTL15D"), Some("TLVDS_OBUF"), "OBUF")
             | (Some("SSTL15D"), Some("TLVDS_IOBUF"), "IOBUF")
                 if layout == Layout::Gw2a18c =>
             {
+                // A differential output fixes VCCIO, not the single-ended
+                // standard or the input voltage reference.
                 self.differential = true;
-                Some(Standard::Sstl15)
+                None
             }
             (Some("SSTL15"), None, "IOBUF") if layout == Layout::Gw2a18c => Some(Standard::Sstl15),
             (io, None, "IBUF" | "OBUF") if cell.params.is_empty() => match io {
@@ -59,6 +71,14 @@ impl Bank {
             return Err(err("conflicting IO_TYPE"));
         }
         self.standard = standard.or(self.standard);
+        if self.differential
+            && !matches!(
+                self.standard,
+                None | Some(Standard::Sstl15 | Standard::Cmos15)
+            )
+        {
+            return Err(err("SSTL15D requires a 1.5 V bank"));
+        }
         if kind == "IBUF" {
             self.inputs += 1;
         } else {
@@ -71,7 +91,9 @@ impl Bank {
             return Standard::Cmos18.features();
         }
         let mut fields = self.standard.unwrap_or(Standard::Cmos12).features();
-        if self.outputs == 0 {
+        if self.differential {
+            fields[1] = 65;
+        } else if self.outputs == 0 {
             fields[1] = 64;
         }
         fields
@@ -170,8 +192,11 @@ impl Bank {
         }
         let mut ids = self.base().to_vec();
         if self.differential {
-            ids.extend([79, 83]);
-        } // LVDS_OUT and I50
+            ids.push(79); // LVDS_OUT
+        }
+        if self.standard == Some(Standard::Sstl15) {
+            ids.push(83);
+        } // I50 internal VREF
         ids
     }
     pub(super) fn pad(
@@ -180,19 +205,17 @@ impl Bank {
         kind: &str,
         name: &str,
         cell: &Cell,
+        oen_connected: bool,
     ) -> Result<Vec<i64>> {
         let mut ids = self.base().to_vec();
+        let differential = cell.params.contains_key("DIFF");
         if let Some(side) = cell.params.get("DIFF") {
             // Differential pairs share the SSTL bank voltage but use the
             // LVDS driver controls on A and the complementary B buffer.
             ids = vec![42, 45, 46, 56, 63, 64, 85, 86];
             match (name, side.as_str()) {
                 ("IOBA", "P") => ids.push(79),
-                ("IOBB", "N") => {
-                    if kind == "IOBUF" {
-                        ids.push(87);
-                    }
-                }
+                ("IOBB", "N") => {}
                 _ => return Err(err("invalid differential pad pair")),
             }
             if kind == "IOBUF" {
@@ -210,17 +233,20 @@ impl Bank {
                 Layout::Gw5a25a(_) => return Err(err("expected GW5A pad configuration")),
             });
         }
+        if kind == "IOBUF" && !oen_connected {
+            ids.push(87);
+        }
         for (key, value) in &cell.attrs {
             match (key.as_str(), value.as_str()) {
                 (
                     "IO_TYPE" | "BEL" | "LOC" | "src" | "module_not_derived" | "hdlname" | "keep",
                     _,
                 ) => {}
-                ("PULL_MODE", "UP") if !self.differential => {}
+                ("PULL_MODE", "UP") if !differential => {}
                 ("PULL_MODE", "NONE") => ids.push(45),
-                ("PULL_MODE", "DOWN") if !self.differential => ids.push(43),
-                ("PULL_MODE", "KEEPER") if !self.differential => ids.push(44),
-                ("DRIVE", "8") if kind == "OBUF" && !self.differential => ids.push(50),
+                ("PULL_MODE", "DOWN") if !differential => ids.push(43),
+                ("PULL_MODE", "KEEPER") if !differential => ids.push(44),
+                ("DRIVE", "8") if matches!(kind, "OBUF" | "IOBUF") && !differential => ids.push(50),
                 _ => return Err(err(format!("unsupported {kind} {key}={value}"))),
             }
         }

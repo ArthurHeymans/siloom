@@ -243,7 +243,7 @@ impl Grid<'_> {
         if self.layout == Layout::Gw2a18c {
             self.serializers(image, dev, design)?;
         }
-        self.io(image, ios)
+        self.io(image, ios, nl)
     }
 
     fn sdp(&self, image: &mut Image, (x, y): Site, cell: &Cell) -> Result<()> {
@@ -277,7 +277,7 @@ impl Grid<'_> {
             "ASYNC" => features.push(17),
             _ => return Err(err("unsupported RESET_MODE")),
         }
-        if param(cell, "READ_MODE", "0") != "0" {
+        if siloom_ir::param::parse_int(param(cell, "READ_MODE", "0")) != Some(0) {
             return Err(err("registered SDP not supported"));
         }
         if cell.params.keys().any(|k| k.starts_with("INIT_RAM_")) {
@@ -289,7 +289,12 @@ impl Grid<'_> {
         Ok(())
     }
 
-    fn io(&self, image: &mut Image, mut used: BTreeMap<(Site, &str), (&str, &Cell)>) -> Result<()> {
+    fn io(
+        &self,
+        image: &mut Image,
+        mut used: BTreeMap<(Site, &str), (&str, &Cell)>,
+        nl: &siloom_ir::Netlist,
+    ) -> Result<()> {
         let mut banks = BTreeMap::<usize, Bank>::new();
         let mut sites = BTreeMap::new();
         for (y, row) in self.tiles.iter().enumerate() {
@@ -329,6 +334,14 @@ impl Grid<'_> {
             let bank = number(pin)?;
             let pad = used.remove(&(site, name));
             if let Some((kind, cell)) = pad {
+                if let Some(side) = cell.params.get("DIFF") {
+                    let bel = &self.tile(site)?.data["bels"][name];
+                    if bel["is_true_lvds"].as_bool() != Some(true)
+                        || bel["is_diff_p"].as_bool() != Some(side == "P")
+                    {
+                        return Err(err(format!("invalid true LVDS location {loc}")));
+                    }
+                }
                 banks
                     .get_mut(&bank)
                     .ok_or_else(|| err("missing IO bank"))?
@@ -368,7 +381,14 @@ impl Grid<'_> {
                 continue;
             }
             let ids = match pad {
-                Some((kind, cell)) => state.pad(self.layout, kind, name, cell)?,
+                Some((kind, cell)) => {
+                    let oen = cell.params.contains_key("NET_OEN")
+                        || cell
+                            .ports
+                            .iter()
+                            .any(|p| nl.interner.resolve(p.port) == "OEN");
+                    state.pad(self.layout, kind, name, cell, oen)?
+                }
                 None => state.base().to_vec(),
             };
             self.apply(image, site, name, &ids, None)?;

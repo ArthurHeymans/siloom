@@ -210,13 +210,13 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         };
         if args.pnr_json.is_some() || args.run.verify {
             let json = emitter.emit_config(view, legal)?;
-            if let Some(path) = &args.pnr_json {
-                fs::write(path, &json)?;
-            }
             if args.run.verify {
                 let resolver = gowin_wire_resolver(device, legal.pr());
                 let verdict = verify_gowin_pnr_json(&netlist, &json, None, Some(&resolver));
                 crate::verify::report_verdict("gowin", &verdict)?;
+            }
+            if let Some(path) = &args.pnr_json {
+                fs::write(path, &json)?;
             }
         }
         if let (Some(path), Some(image)) = (&args.fs, image) {
