@@ -148,6 +148,14 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
 
     let t0 = Instant::now();
     let raw = fs::read(&args.db)?;
+    let fuses = if args.fs.is_some() {
+        Some(siloom_arch_gowin::GowinFuseDb::open(
+            &args.family_code()?,
+            &raw,
+        )?)
+    } else {
+        None
+    };
     let (loaded, archive_use) = args.load_device(&raw)?;
     let device = loaded.db();
     let view: &dyn DeviceView = device;
@@ -182,10 +190,9 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     };
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, |legal| {
         let emitter = GowinEmitter { device };
-        let image = args
-            .fs
+        let image = fuses
             .as_ref()
-            .map(|_| emitter.emit_fs(view, legal, &raw))
+            .map(|db| emitter.emit_fs(view, legal, db))
             .transpose()?;
         if args.pnr_json.is_some() || args.run.verify {
             let json = emitter.emit_config(view, legal)?;

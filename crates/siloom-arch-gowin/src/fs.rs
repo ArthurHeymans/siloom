@@ -164,7 +164,8 @@ impl<'a> Grid<'a> {
         {
             return Err(bad());
         }
-        if !tile["clock_pips"][dest].is_nil() {
+        // LWSPINE destinations can have both regular and clock sources.
+        if !tile["clock_pips"][dest][src].is_nil() {
             return self
                 .set(image, site, &tile["clock_pips"][dest][src])
                 .map_err(|_| bad());
@@ -190,18 +191,15 @@ impl<'a> Grid<'a> {
     }
 }
 
-impl GowinEmitter<'_> {
-    /// Resolve fuses directly from a checked routed design, without JSON or Python.
-    pub fn emit_fs(
-        &self,
-        view: &dyn DeviceView,
-        design: &LegalDesign,
-        raw: &[u8],
-    ) -> Result<String> {
-        self.validate(view, design)?;
+/// Fuse data is optional and separate from the routing archive. Open it once
+/// before synthesis and reuse it across implementations of the same device.
+pub struct GowinFuseDb(Value);
+
+impl GowinFuseDb {
+    pub fn open(family: &str, raw: &[u8]) -> Result<Self> {
         // Feature numbers are local to a database revision. Never interpret a
         // different revision as this layout, even if its family name matches.
-        if self.device.family_code() != "GW1N-9C"
+        if family != "GW1N-9C"
             || !matches!(
                 siloom_archive::fnv1a_bytes(raw),
                 0x59a6474f68db9f8c | 0xeffaf006732ef15f
@@ -214,7 +212,24 @@ impl GowinEmitter<'_> {
         let mut payload = Vec::new();
         lzma_rs::xz_decompress(&mut Cursor::new(raw), &mut payload).map_err(err)?;
         let db = rmpv::decode::read_value(&mut payload.as_slice()).map_err(err)?;
-        let (grid, mut image) = Grid::new(&db)?;
+        Ok(Self(db))
+    }
+}
+
+impl GowinEmitter<'_> {
+    /// Resolve fuses directly from a checked routed design, without JSON or Python.
+    pub fn emit_fs(
+        &self,
+        view: &dyn DeviceView,
+        design: &LegalDesign,
+        fuses: &GowinFuseDb,
+    ) -> Result<String> {
+        self.validate(view, design)?;
+        if self.device.family_code() != "GW1N-9C" {
+            return Err(err("fuse database does not match design"));
+        }
+        let db = &fuses.0;
+        let (grid, mut image) = Grid::new(db)?;
         for (y, row) in grid.tiles.iter().enumerate() {
             for (x, tile) in row.iter().enumerate() {
                 if let Some(bits) = lookup(&db["const"], tile.kind) {
@@ -226,6 +241,6 @@ impl GowinEmitter<'_> {
             grid.route(&mut image, &self.device.pip_name(id))?;
         }
         grid.place(&mut image, self.device, design)?;
-        frames::encode(&db, image)
+        frames::encode(db, image)
     }
 }

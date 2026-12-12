@@ -1726,6 +1726,7 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     if tool_in_path("gowin_pack") {
         let tmp_dir = std::env::temp_dir().join(format!("siloom_gowin_e2e_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
+        let fuses = siloom_arch_gowin::GowinFuseDb::open("GW1N-9C", &raw).unwrap();
         for (name, legal, json) in [
             ("inv_and", &inv_out.legal, &inv_pnr_json),
             ("rpll_blink", &pll_out.legal, &pll_json),
@@ -1735,7 +1736,7 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
             let fs_path = tmp_dir.join(format!("{name}.fs"));
             let native_path = tmp_dir.join(format!("{name}.native.fs"));
             let native = GowinEmitter { device: &device }
-                .emit_fs(&device, legal, &raw)
+                .emit_fs(&device, legal, &fuses)
                 .expect("native FS");
             fs::write(&native_path, &native).unwrap();
             fs::write(&pnr_path, json).unwrap();

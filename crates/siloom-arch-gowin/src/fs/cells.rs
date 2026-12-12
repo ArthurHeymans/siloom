@@ -43,6 +43,26 @@ fn param<'a>(cell: &'a Cell, key: &str, default: &'a str) -> &'a str {
 }
 
 impl Grid<'_> {
+    fn lut(&self, image: &mut Image, site: Site, i: usize, init: &str) -> Result<()> {
+        if init.is_empty()
+            || !init.bytes().all(|b| matches!(b, b'0' | b'1'))
+            || (init.len() < 16 && !16usize.is_multiple_of(init.len()))
+        {
+            return Err(err("invalid LUT INIT"));
+        }
+        let flags = &self.tile(site)?.data["bels"][format!("LUT{i}").as_str()]["flags"];
+        for (bit, b) in init.bytes().rev().cycle().take(16).enumerate() {
+            if b == b'0' {
+                self.set(
+                    image,
+                    site,
+                    lookup(flags, bit).ok_or_else(|| err("missing LUT fuse"))?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn place(
         &self,
         image: &mut Image,
@@ -82,7 +102,8 @@ impl Grid<'_> {
                         .get("RAW_ALU_LUT")
                         .or_else(|| cell.params.get("RAW_ALU_LUT"));
                     if kind == "ALU" && raw.is_none() {
-                        let mode = param(cell, "ALU_MODE", "");
+                        let mode = param(cell, "ALU_MODE", "").to_ascii_uppercase();
+                        let mode = mode.as_str();
                         let modes = &tile["bels"][name]["modes"];
                         let bits = if modes[mode].is_nil() {
                             let n = u16::from_str_radix(mode, 2).map_err(err)?;
@@ -98,23 +119,15 @@ impl Grid<'_> {
                         } else {
                             param(cell, "INIT", "")
                         };
-                        if init.is_empty()
-                            || !init.bytes().all(|b| matches!(b, b'0' | b'1'))
-                            || (init.len() < 16 && !16usize.is_multiple_of(init.len()))
-                        {
-                            return Err(err("invalid LUT INIT"));
-                        }
-                        let lut = format!("LUT{i}");
-                        let flags = &tile["bels"][lut.as_str()]["flags"];
-                        for (bit, b) in init.bytes().rev().cycle().take(16).enumerate() {
-                            if b == b'0' {
-                                self.set(
-                                    image,
-                                    site,
-                                    lookup(flags, bit).ok_or_else(|| err("missing LUT fuse"))?,
-                                )?;
-                            }
-                        }
+                        self.lut(image, site, i, init)?;
+                    }
+                }
+                "RAM16SDP4" => {
+                    for i in 0..4 {
+                        self.lut(image, site, i, param(cell, &format!("INIT_{i}"), "0"))?;
+                        // CLS2 controls the shared write clock and active-low enable.
+                        let features: &[i64] = if i == 2 { &[2, 7, 15, 12] } else { &[2] };
+                        self.apply(image, site, &format!("CLS{i}"), features, None)?;
                     }
                 }
                 "DFF" | "DFFE" | "DFFN" | "DFFNE" | "DFFR" | "DFFRE" | "DFFNR" | "DFFNRE"
@@ -122,7 +135,12 @@ impl Grid<'_> {
                 | "DFFP" | "DFFPE" | "DFFNP" | "DFFNPE" => {
                     let i = index(name)?;
                     let mut fields = vec![
-                        if cell.attrs.get("LATCH").is_some_and(|s| s == "1") {
+                        if siloom_ir::param::parse_int(
+                            cell.attrs.get("LATCH").map_or("0", String::as_str),
+                        )
+                        .ok_or_else(|| err("invalid LATCH attribute"))?
+                            != 0
+                        {
                             4
                         } else {
                             3
@@ -153,6 +171,12 @@ impl Grid<'_> {
                     }
                 }
                 "IBUF" | "OBUF" => {
+                    if !cell.params.is_empty() {
+                        return Err(err(format!(
+                            "unsupported {kind} mode at {site:?}: {:?}",
+                            cell.params.keys()
+                        )));
+                    }
                     ios.insert((site, name), (kind, cell));
                 }
                 "rPLL" => self.pll(image, site, cell)?,
@@ -200,7 +224,10 @@ impl Grid<'_> {
             };
             features.push(field + 4 * port);
         }
-        match param(cell, "RESET_MODE", "SYNC") {
+        match param(cell, "RESET_MODE", "SYNC")
+            .to_ascii_uppercase()
+            .as_str()
+        {
             "SYNC" => {}
             "ASYNC" => features.push(17),
             _ => return Err(err("unsupported RESET_MODE")),
@@ -276,7 +303,12 @@ impl Grid<'_> {
                 }
                 for (key, value) in &cell.attrs {
                     match (key.as_str(), value.as_str()) {
-                        ("IO_TYPE" | "BEL" | "LOC" | "src", _) | ("PULL_MODE", "UP") => {}
+                        (
+                            "IO_TYPE" | "BEL" | "LOC" | "src" | "module_not_derived" | "hdlname"
+                            | "keep",
+                            _,
+                        )
+                        | ("PULL_MODE", "UP") => {}
                         ("PULL_MODE", "NONE") => ids.push(45),
                         ("PULL_MODE", "DOWN") => ids.push(43),
                         ("PULL_MODE", "KEEPER") => ids.push(44),
