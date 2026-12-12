@@ -150,6 +150,16 @@ impl RunArgs {
         let Some(path) = self.timing_json.as_deref() else {
             return Ok(());
         };
+        self.validate_output("--timing-json", path, source, target_paths)
+    }
+
+    pub(crate) fn validate_output(
+        &self,
+        flag: &str,
+        path: &str,
+        source: &SourceArgs,
+        target_paths: &[&str],
+    ) -> CliResult<()> {
         // Output files need not exist yet. Resolve their parent directories too.
         fn resolved(name: &str) -> std::path::PathBuf {
             let path = std::path::Path::new(name);
@@ -164,7 +174,7 @@ impl RunArgs {
                 }
             })
         }
-        let json = resolved(path);
+        let output = resolved(path);
         for other in [
             source.json.as_deref(),
             self.board
@@ -185,10 +195,8 @@ impl RunArgs {
                 .chain(&source.rel_filelist)
                 .map(String::as_str),
         ) {
-            if json == resolved(other) {
-                return Err(
-                    format!("--timing-json requires a separate output path from {other}").into(),
-                );
+            if output == resolved(other) {
+                return Err(format!("{flag} requires a separate output path from {other}").into());
             }
         }
         Ok(())

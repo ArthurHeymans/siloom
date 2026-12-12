@@ -11,6 +11,7 @@ use siloom_arch_gowin::{
 };
 use siloom_archive::fnv1a_bytes;
 use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver};
+use siloom_pack::BitstreamEmitter;
 use siloom_physdb::DeviceView;
 use siloom_verify::verify_gowin_pnr_json;
 use std::fs;
@@ -130,6 +131,12 @@ impl GowinArgs {
 
 pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     args.source.validate()?;
+    args.run.validate_output(
+        "--pnr-json",
+        &args.pnr_json,
+        &args.source,
+        &[&args.db, &args.cst],
+    )?;
     args.run
         .validate_timing_output(&args.source, &[&args.pnr_json, &args.db, &args.cst])?;
     if args.opt.gpu {
@@ -168,25 +175,19 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         arch: &arch,
         lib: &lib,
         packer: &GowinPacker { device, cst: &cst },
-        emitter: &GowinEmitter { device },
     };
-    let done = run::implement(
-        &target,
-        &netlist,
-        &sdc,
-        &args.opt,
-        &args.run,
-        &args.pnr_json,
-    )?;
-    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
-    if let run::Emission::Emitted(config) = &done.emission {
-        // Verify before printing OK. The PNR JSON is already written, so a failed
-        // verdict leaves it on disk for debugging.
+    let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, |legal| {
+        let json = GowinEmitter { device }.emit_config(view, legal)?;
+        fs::write(&args.pnr_json, &json)?;
         if args.run.verify {
-            let resolver = gowin_wire_resolver(device, pr);
-            let verdict = verify_gowin_pnr_json(&netlist, config, None, Some(&resolver));
+            let resolver = gowin_wire_resolver(device, legal.pr());
+            let verdict = verify_gowin_pnr_json(&netlist, &json, None, Some(&resolver));
             crate::verify::report_verdict("gowin", &verdict)?;
         }
+        Ok(())
+    })?;
+    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
+    if let run::Emission::Emitted = &done.emission {
         let meta = view.meta();
         run::print_summary(
             "gowin",

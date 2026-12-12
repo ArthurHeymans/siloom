@@ -1,4 +1,4 @@
-//! `siloom ice40`: Lattice iCE40 flow emitting IceStorm `.asc`.
+//! `siloom ice40`: Lattice iCE40 flow emitting `.asc` and native `.bin`.
 
 use crate::CliResult;
 use crate::args::{OptArgs, RunArgs, SourceArgs};
@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("output").required(true).multiple(true).args(["asc", "bin"])))]
 pub(crate) struct Ice40Args {
     /// Path to IceStorm text chipdb (`chipdb-*.txt`).
     #[arg(long)]
@@ -32,7 +33,10 @@ pub(crate) struct Ice40Args {
     pcf: String,
     /// Output `.asc` file path.
     #[arg(long)]
-    asc: String,
+    asc: Option<String>,
+    /// Output a native single-image SPI bitstream, with or without --asc.
+    #[arg(long)]
+    bin: Option<String>,
     #[command(flatten)]
     pub(crate) source: SourceArgs,
     #[command(flatten)]
@@ -99,8 +103,18 @@ fn open_archive(
 
 pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     args.source.validate()?;
-    args.run
-        .validate_timing_output(&args.source, &[&args.asc, &args.chipdb, &args.pcf])?;
+    let mut paths = vec![args.chipdb.as_str(), args.pcf.as_str()];
+    if let Some(path) = args.asc.as_deref() {
+        args.run
+            .validate_output("--asc", path, &args.source, &paths)?;
+        paths.push(path);
+    }
+    if let Some(path) = args.bin.as_deref() {
+        args.run
+            .validate_output("--bin", path, &args.source, &paths)?;
+        paths.push(path);
+    }
+    args.run.validate_timing_output(&args.source, &paths)?;
     if args.opt.gpu {
         siloom_route::gpu_warmup_async();
     }
@@ -152,21 +166,34 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
             device: &device,
             pcf: &pcf,
         },
-        emitter: &Ice40Emitter { device: &device },
     };
-    let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, &args.asc)?;
-    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
-    if let run::Emission::Emitted(config) = &done.emission {
-        // Verify before printing OK. The `.asc` is already written, so a failed
-        // verdict leaves it on disk for debugging.
-        if args.run.verify {
-            let bit_db = Ice40BitDb::parse(chipdb_txt)?;
-            let bmap = ice40_boundary_map(&netlist, packed, pr, view);
-            let bmap = (!bmap.is_empty()).then_some(&bmap);
-            let verdict =
-                verify_ice40_asc(&netlist, config, &bit_db, &pcf_txt, &args.package, bmap);
-            crate::verify::report_verdict("ice40", &verdict)?;
+    let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, |legal| {
+        let config = Ice40Emitter { device: &device }.configure(view, legal)?;
+        let bin = args.bin.as_ref().map(|_| config.bin()).transpose()?;
+        if args.asc.is_some() || args.run.verify {
+            let asc = config.asc();
+            if let Some(path) = &args.asc {
+                fs::write(path, &asc)?;
+            }
+            if args.run.verify {
+                let bit_db = Ice40BitDb::parse(chipdb_txt)?;
+                let bmap = ice40_boundary_map(&netlist, legal.packed(), legal.pr(), view);
+                let bmap = (!bmap.is_empty()).then_some(&bmap);
+                let verdict =
+                    verify_ice40_asc(&netlist, &asc, &bit_db, &pcf_txt, &args.package, bmap);
+                if bin.is_some() {
+                    eprintln!("siloom: verifying ASC configuration before SPI encoding output");
+                }
+                crate::verify::report_verdict("ice40", &verdict)?;
+            }
         }
+        if let (Some(path), Some(bytes)) = (&args.bin, bin) {
+            fs::write(path, bytes)?;
+        }
+        Ok(())
+    })?;
+    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
+    if let run::Emission::Emitted = &done.emission {
         run::print_summary(
             "ice40",
             &format!("part={} pkg={}", view.meta().part, view.meta().package),

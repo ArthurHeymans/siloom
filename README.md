@@ -9,7 +9,7 @@ Siloom is designed for deterministic, parallel, architecture-neutral FPGA place-
 | Target | Crate | Status | Inputs / Outputs |
 |---|---|---|---|
 | Synthetic Mock Grid | `siloom-physdb` | Synthetic test device | Synthetic netlist -> `archcheck` + STA |
-| Lattice iCE40 (HX/LP/UP5K) | `siloom-arch-ice40` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + IceStorm `chipdb-*.txt` (optional `.slmar` cache) + `.pcf` + `.sdc` -> `.asc` (hard primitives: `SB_GB*`, `SB_RAM40_4K*`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_PLL40_*`, `SB_HFOSC`/`LFOSC`) |
+| Lattice iCE40 (HX/LP/UP5K) | `siloom-arch-ice40` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + IceStorm `chipdb-*.txt` (optional `.slmar` cache) + `.pcf` + `.sdc` -> `.asc` and/or native SPI `.bin` (hard primitives: `SB_GB*`, `SB_RAM40_4K*`, `SB_SPRAM256KA`, `SB_MAC16`, `SB_PLL40_*`, `SB_HFOSC`/`LFOSC`) |
 | Gowin (GW1N / GW2A / GW5A) | `siloom-arch-gowin` | Active | Pure-Rust SystemVerilog (`--sv`) or Yosys JSON + Apycula `.msgpack.xz` / `.gwdb` + `.cst` + `.sdc` -> `gowin_pack` PNR JSON |
 | FPGA Interchange (Xilinx) | `siloom-arch-interchange` | Experimental (library only, synthetic devices; not in the CLI) | Siloom-specific Cap'n Proto device layout + `.xdc` -> PhysicalNetlist JSON. The layout is not the upstream `DeviceResources` schema. |
 
@@ -63,7 +63,7 @@ cargo run -p siloom-cli -- ice40 \
   --board mch2022 \
   --report-timing 5 \
   --verify \
-  --asc out.asc
+  --asc out.asc --bin out.bin
 
 # Gowin with pure-Rust SystemVerilog frontend (--sv), board preflight, and HTML report
 cargo run -p siloom-cli -- gowin \

@@ -357,6 +357,12 @@ fn ice40_real_bram_verify_and_mutations() {
             let asc = Ice40Emitter { device: &device }
                 .emit_config(&device, &out.legal)
                 .expect(&what);
+            let image = Ice40Emitter { device: &device }
+                .configure(&device, &out.legal)
+                .unwrap()
+                .bin()
+                .unwrap();
+            check_icepack(&asc, &image);
             let bmap = ice40_boundary_map(&nl, out.packed(), out.pr(), &device);
             assert_eq!(bmap.ref_ram_to_site.len(), rams, "{what}: {bmap:?}");
             let verify =
@@ -446,6 +452,12 @@ fn ice40_real_lp384_inv_and_verify() {
     let asc = Ice40Emitter { device: &device }
         .emit_config(&device, &out.legal)
         .expect("emit inv_and");
+    let image = Ice40Emitter { device: &device }
+        .configure(&device, &out.legal)
+        .unwrap()
+        .bin()
+        .unwrap();
+    check_icepack(&asc, &image);
     let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "qn32", None);
     assert!(verdict.is_fully_verified(), "LP384 inv_and: {verdict:?}");
 }
@@ -632,6 +644,43 @@ fn run_with_board(args: &[&str], tmp_dir: &Path, constraints: &str) -> (bool, St
     (out.status.success(), stderr)
 }
 
+fn check_icepack(asc: &str, native: &[u8]) {
+    use std::io::Write;
+    use std::process::Stdio;
+    if !tool_in_path("icepack") || !tool_in_path("iceunpack") {
+        skip_or_fail(
+            require_real_db(),
+            "icepack and iceunpack required for SPI comparison",
+        );
+        return;
+    }
+    let run = |tool: &str, input: &[u8]| {
+        let mut child = Command::new(tool)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || stdin.write_all(input).unwrap());
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{tool} failed");
+            output.stdout
+        })
+    };
+    let reference = run("icepack", asc.as_bytes());
+    assert_eq!(native.len(), reference.len());
+    assert_eq!(
+        native.iter().zip(&reference).position(|(a, b)| a != b),
+        None,
+        "first SPI byte differing from icepack"
+    );
+    assert!(
+        run("icepack", &run("iceunpack", native)) == native,
+        "SPI round trip"
+    );
+}
+
 #[test]
 fn ice40_timing_policy_reports_before_rejecting_emission() {
     let Some(db) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
@@ -671,6 +720,8 @@ fn ice40_timing_policy_reports_before_rejecting_emission() {
                 "timing.html",
                 "--asc",
                 "out.asc",
+                "--bin",
+                "out.bin",
             ])
             .output()
             .unwrap();
@@ -688,7 +739,13 @@ fn ice40_timing_policy_reports_before_rejecting_emission() {
             dir.join("out.asc").exists(),
             "{stderr}"
         );
+        assert_eq!(output.status.success(), dir.join("out.bin").exists());
         if output.status.success() {
+            check_icepack(
+                &fs::read_to_string(dir.join("out.asc")).unwrap(),
+                &fs::read(dir.join("out.bin")).unwrap(),
+            );
+            fs::remove_file(dir.join("out.bin")).unwrap();
             fs::remove_file(dir.join("out.asc")).unwrap();
         }
         (output.status.success(), json)
