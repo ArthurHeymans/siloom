@@ -210,13 +210,14 @@ impl Grid<'_> {
                 "IBUF" | "OBUF" | "IOBUF" => {
                     ios.insert((site, name), (kind, cell));
                 }
+                "DHCEN" if self.layout == Layout::Gw2a18c => self.dhcen(image, site, name)?,
                 "DLL" if self.layout == Layout::Gw2a18c => self.dll(image, site, cell)?,
                 "DQS" if self.layout == Layout::Gw2a18c => self.dqs(image, site, cell)?,
                 "OSER8" | "OSER8_MEM" | "IDES8_MEM" | "IOLOGIC_DUMMY"
                     if self.layout == Layout::Gw2a18c => {}
                 "rPLL" => self.pll(image, site, cell)?,
                 "PINCFG" if self.layout.is_5a() => {}
-                "SDP" if !self.layout.is_5a() => self.sdp(image, site, cell)?,
+                "SDP" if !self.layout.is_5a() => self.sdp(image, site, cell, nl)?,
                 _ => {
                     return Err(err(format!(
                         "unsupported {kind} at {site:?}; use --pnr-json"
@@ -246,7 +247,49 @@ impl Grid<'_> {
         self.io(image, ios, nl)
     }
 
-    fn sdp(&self, image: &mut Image, (x, y): Site, cell: &Cell) -> Result<()> {
+    fn dhcen(&self, image: &mut Image, (x, y): Site, name: &str) -> Result<()> {
+        let idx = index(name)?;
+        let meta = map(&self.db["extra_func"])?
+            .iter()
+            .find(|(k, _)| k[0].as_u64() == Some(y as u64) && k[1].as_u64() == Some(x as u64))
+            .ok_or_else(|| err("missing DHCEN metadata"))?;
+        let pip = &meta.1["dhcen"][idx]["pip"];
+        let field = match pip[1].as_str() {
+            Some("HCLK_IN0") => 25,
+            Some("HCLK_IN1") => 27,
+            Some("HCLK_IN2") => 26,
+            Some("HCLK_IN3") => 28,
+            Some("HCLK_BANK_OUT0") => 13,
+            Some("HCLK_BANK_OUT1") => 14,
+            _ => return Err(err("unknown DHCEN wire")),
+        };
+        for (r, row) in self.tiles.iter().enumerate() {
+            for (c, tile) in row.iter().enumerate() {
+                let edge = match pip[3].as_str() {
+                    Some("T") => r == 0,
+                    Some("B") => r + 1 == self.tiles.len(),
+                    Some("L") => c == 0,
+                    Some("R") => c + 1 == row.len(),
+                    _ => return Err(err("invalid DHCEN edge")),
+                };
+                if edge
+                    && lookup(&self.db["shortval"], tile.kind)
+                        .is_some_and(|tables| !tables["HCLK"].is_nil())
+                {
+                    self.apply(image, (c, r), "HCLK", &[field], None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sdp(
+        &self,
+        image: &mut Image,
+        (x, y): Site,
+        cell: &Cell,
+        nl: &siloom_ir::Netlist,
+    ) -> Result<()> {
         let mut features = vec![15, 16]; // GSR disabled, block enabled
         for port in 0..2 {
             let sel = param(cell, &format!("BLK_SEL_{port}"), "000");
@@ -265,6 +308,25 @@ impl Grid<'_> {
                 2 => 48,
                 4 => 49,
                 8 | 9 => 50,
+                16 | 18 | 32 | 36 => {
+                    if width >= 32 {
+                        features.push(13 + port);
+                    }
+                    // Wide ports repurpose low address bits as byte enables.
+                    if port == 0
+                        && (0..width / 8).all(|i| {
+                            nl.port_net(cell.id, &format!("ADA{i}")).is_some_and(|net| {
+                                matches!(
+                                    nl.nets[net].hier_name.as_str(),
+                                    "$PACKER_GND" | "$PACKER_VCC"
+                                )
+                            })
+                        })
+                    {
+                        features.extend([56, 58, 62, 64]);
+                    }
+                    continue;
+                }
                 _ => return Err(err(format!("unsupported SDP width {width}"))),
             };
             features.push(field + 4 * port);
@@ -336,10 +398,15 @@ impl Grid<'_> {
             if let Some((kind, cell)) = pad {
                 if let Some(side) = cell.params.get("DIFF") {
                     let bel = &self.tile(site)?.data["bels"][name];
-                    if bel["is_true_lvds"].as_bool() != Some(true)
+                    let true_lvds = cell
+                        .params
+                        .get("DIFF_TYPE")
+                        .is_some_and(|t| t.starts_with("TLVDS_"));
+                    if bel["is_diff"].as_bool() != Some(true)
+                        || bel["is_true_lvds"].as_bool() != Some(true_lvds)
                         || bel["is_diff_p"].as_bool() != Some(side == "P")
                     {
-                        return Err(err(format!("invalid true LVDS location {loc}")));
+                        return Err(err(format!("invalid differential pad location {loc}")));
                     }
                 }
                 banks

@@ -29,6 +29,8 @@ pub(super) struct Bank {
     inputs: usize,
     outputs: usize,
     differential: bool,
+    emulated: bool,
+    internal_vref: bool,
 }
 
 impl Bank {
@@ -55,7 +57,20 @@ impl Bank {
                 self.differential = true;
                 None
             }
-            (Some("SSTL15"), None, "IOBUF") if layout == Layout::Gw2a18c => Some(Standard::Sstl15),
+            (Some("SSTL15D"), Some("ELVDS_OBUF"), "OBUF")
+            | (Some("SSTL15D"), Some("ELVDS_IOBUF"), "IOBUF")
+                if layout == Layout::Gw2a18c =>
+            {
+                self.emulated = true;
+                None
+            }
+            (Some("SSTL15"), None, "IOBUF" | "OBUF") if layout == Layout::Gw2a18c => {
+                self.internal_vref |= kind == "IOBUF";
+                Some(Standard::Sstl15)
+            }
+            (Some("LVCMOS33"), None, "IOBUF") if layout == Layout::Gw2a18c => {
+                Some(Standard::Cmos33)
+            }
             (io, None, "IBUF" | "OBUF") if cell.params.is_empty() => match io {
                 None => None,
                 Some("LVCMOS12") => Some(Standard::Cmos12),
@@ -67,11 +82,20 @@ impl Bank {
             },
             _ => return Err(err(format!("unsupported {kind} {io:?} {diff:?}"))),
         };
-        if self.standard.is_some() && standard.is_some() && standard != self.standard {
+        // SSTL15 and LVCMOS15 share VCCIO. SSTL determines the bank mode,
+        // while the reset button still uses its own CMOS input buffer.
+        if matches!(
+            (self.standard, standard),
+            (Some(Standard::Sstl15), Some(Standard::Cmos15))
+                | (Some(Standard::Cmos15), Some(Standard::Sstl15))
+        ) {
+            self.standard = Some(Standard::Sstl15);
+        } else if self.standard.is_some() && standard.is_some() && standard != self.standard {
             return Err(err("conflicting IO_TYPE"));
+        } else {
+            self.standard = standard.or(self.standard);
         }
-        self.standard = standard.or(self.standard);
-        if self.differential
+        if (self.differential || self.emulated)
             && !matches!(
                 self.standard,
                 None | Some(Standard::Sstl15 | Standard::Cmos15)
@@ -91,7 +115,7 @@ impl Bank {
             return Standard::Cmos18.features();
         }
         let mut fields = self.standard.unwrap_or(Standard::Cmos12).features();
-        if self.differential {
+        if self.differential || self.emulated {
             fields[1] = 65;
         } else if self.outputs == 0 {
             fields[1] = 64;
@@ -194,7 +218,7 @@ impl Bank {
         if self.differential {
             ids.push(79); // LVDS_OUT
         }
-        if self.standard == Some(Standard::Sstl15) {
+        if self.internal_vref {
             ids.push(83);
         } // I50 internal VREF
         ids
@@ -209,7 +233,16 @@ impl Bank {
     ) -> Result<Vec<i64>> {
         let mut ids = self.base().to_vec();
         let differential = cell.params.contains_key("DIFF");
-        if let Some(side) = cell.params.get("DIFF") {
+        let emulated = cell
+            .params
+            .get("DIFF_TYPE")
+            .is_some_and(|t| t.starts_with("ELVDS_"));
+        if emulated {
+            ids = vec![6, 42, 45, 50, 56, 63, 65, 85, 86];
+            if kind == "IOBUF" {
+                ids.push(88);
+            }
+        } else if let Some(side) = cell.params.get("DIFF") {
             // Differential pairs share the SSTL bank voltage but use the
             // LVDS driver controls on A and the complementary B buffer.
             ids = vec![42, 45, 46, 56, 63, 64, 85, 86];
@@ -224,6 +257,9 @@ impl Bank {
         } else if kind == "IOBUF" {
             ids.extend([42, 50, 56, 63, 85, 86, 88]);
         } else if kind == "IBUF" {
+            if cell.attrs.get("IO_TYPE").is_some_and(|s| s == "LVCMOS15") {
+                ids[0] = 8;
+            }
             ids.extend([46, 56, 60, 63, 88]);
         } else {
             ids.extend([42, 56, 87]);
@@ -246,7 +282,13 @@ impl Bank {
                 ("PULL_MODE", "NONE") => ids.push(45),
                 ("PULL_MODE", "DOWN") if !differential => ids.push(43),
                 ("PULL_MODE", "KEEPER") if !differential => ids.push(44),
-                ("DRIVE", "8") if matches!(kind, "OBUF" | "IOBUF") && !differential => ids.push(50),
+                ("DRIVE", "8")
+                    if matches!(kind, "OBUF" | "IOBUF") && (!differential || emulated) =>
+                {
+                    ids.push(50)
+                }
+                ("BANK_VCCIO", "1.5") if self.base()[1] == 65 => {}
+                ("VREF", "INTERNAL") if self.internal_vref && kind == "IOBUF" => {}
                 _ => return Err(err(format!("unsupported {kind} {key}={value}"))),
             }
         }

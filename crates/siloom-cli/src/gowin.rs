@@ -51,6 +51,9 @@ pub(crate) struct GowinArgs {
     /// Release GW5A dual-purpose SSPI pins as GPIO (`PINCFG.SSPI`).
     #[arg(long)]
     sspi_as_gpio: bool,
+    /// Release GW2A configuration pins after boot (comma-separated names).
+    #[arg(long,requires="fs",value_delimiter=',',value_parser=["mspi","sspi","done","ready"])]
+    config_gpio: Vec<String>,
     /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` instead of passthrough `LUT1`s.
     #[arg(long)]
     ff_d_from_sel: bool,
@@ -206,7 +209,19 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, |legal| {
         let emitter = GowinEmitter { device };
         let image = if let Some(db) = &fuses {
-            let config = emitter.configure(view, legal, db)?;
+            use siloom_arch_gowin::ConfigPin;
+            let pins = args
+                .config_gpio
+                .iter()
+                .map(|s| match s.as_str() {
+                    "done" => ConfigPin::Done,
+                    "ready" => ConfigPin::Ready,
+                    "mspi" => ConfigPin::Mspi,
+                    "sspi" => ConfigPin::Sspi,
+                    _ => unreachable!("validated by clap"),
+                })
+                .collect::<Vec<_>>();
+            let config = emitter.configure_with_gpio(view, legal, db, &pins)?;
             let text = config.fs()?;
             if args.run.verify {
                 siloom_verify::gowin::check_fs(

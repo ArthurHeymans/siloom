@@ -339,6 +339,15 @@ impl GowinFuseDb {
     }
 }
 
+/// Dual-purpose GW2A configuration pins explicitly released after boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigPin {
+    Done,
+    Ready,
+    Mspi,
+    Sspi,
+}
+
 /// Resolved physical fuses before wire-format transforms.
 pub struct GowinConfig<'a> {
     fuses: &'a GowinFuseDb,
@@ -377,7 +386,22 @@ impl GowinEmitter<'_> {
         design: &LegalDesign,
         fuses: &'a GowinFuseDb,
     ) -> Result<GowinConfig<'a>> {
+        self.configure_with_gpio(view, design, fuses, &[])
+    }
+
+    pub fn configure_with_gpio<'a>(
+        &self,
+        view: &dyn DeviceView,
+        design: &LegalDesign,
+        fuses: &'a GowinFuseDb,
+        pins: &[ConfigPin],
+    ) -> Result<GowinConfig<'a>> {
         self.validate(view, design)?;
+        if !pins.is_empty() && fuses.1 != Layout::Gw2a18c {
+            return Err(err(
+                "dual-purpose configuration pin selection requires GW2A-18C",
+            ));
+        }
         if self.device.family_code() != fuses.1.name() {
             return Err(err("fuse database does not match design"));
         }
@@ -403,6 +427,24 @@ impl GowinEmitter<'_> {
             grid.park(&mut image, &driven)?;
         }
         grid.place(&mut image, self.device, design)?;
+        if !pins.is_empty() {
+            let fields: Vec<_> = pins
+                .iter()
+                .map(|p| match p {
+                    ConfigPin::Done => 1,
+                    ConfigPin::Ready => 18,
+                    ConfigPin::Mspi => 19,
+                    ConfigPin::Sspi => 21,
+                })
+                .collect();
+            for (y, row) in grid.tiles.iter().enumerate() {
+                for (x, tile) in row.iter().enumerate() {
+                    if lookup(&db["shortval"], tile.kind).is_some_and(|t| !t["CFG"].is_nil()) {
+                        grid.apply(&mut image, (x, y), "CFG", &fields, None)?;
+                    }
+                }
+            }
+        }
         Ok(GowinConfig { fuses, image })
     }
 }

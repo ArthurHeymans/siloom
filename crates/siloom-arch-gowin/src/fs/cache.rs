@@ -29,7 +29,7 @@ pub(super) struct Tables {
     metadata: Vec<u8>,
 }
 pub(super) type Backing = MappedRkyv<ArchivedTables>;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 fn compile(raw: &[u8]) -> Result<Vec<u8>> {
     let mut payload = Vec::new();
@@ -78,7 +78,7 @@ fn compile(raw: &[u8]) -> Result<Vec<u8>> {
                 Value::Map(tiles)
             }
             "grid" | "logicinfo" | "shortval" | "longval" | "longfuses" | "const" | "cmd_hdr"
-            | "cmd_ftr" | "io_cfg" | "pin_bank" | "simplio_rows" | "hclk_pips" => {
+            | "extra_func" | "cmd_ftr" | "io_cfg" | "pin_bank" | "simplio_rows" | "hclk_pips" => {
                 reader.read_value().map_err(err)?
             }
             _ => {
