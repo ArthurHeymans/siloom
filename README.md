@@ -25,7 +25,7 @@ The experimental FS writer accepts the following Apycula `.msgpack.xz` files. It
 
 | Device | Database | Native coverage |
 |---|---|---|
-| GW1N-9C | 0.36 or development `925206b` | Logic, carry chains, LVCMOS pads, RAM16SDP4, initialized narrow SDP RAM, static rPLL |
+| GW1N-9C | 0.36 or development `925206b` | Logic, carry chains, LVCMOS pads, RAM16SDP4, initialized SDP RAM with equal port widths, static rPLL |
 | GW2A-18C | Development `925206b` | DDR3 PHY, DHCEN clock enables, wide SDP RAM, differential SSTL15 pads and dual-purpose configuration pins |
 | GW5A-25A | 0.36 or development `925206b` | Logic, register input selection, LVCMOS pads, transposed frames. No PLL slots or BSRAM |
 

@@ -1,6 +1,8 @@
 //! Gowin feature selections. Numbers index the pinned database's logicinfo
 //! tables, not fuse coordinates. The tile tables resolve them to physical bits.
-use super::{Grid, Image, Layout, Result, Site, err, lookup, map, number, pads::Bank};
+use super::{
+    ConfigPin, Grid, Image, Layout, Result, Site, array, err, lookup, map, number, pads::Bank,
+};
 use crate::GowinDb;
 use siloom_ir::Cell;
 use siloom_physdb::LegalDesign;
@@ -82,6 +84,7 @@ impl Grid<'_> {
         image: &mut Image,
         dev: &dyn GowinDb,
         design: &LegalDesign,
+        pins: &[ConfigPin],
     ) -> Result<()> {
         let nl = &design.packed().netlist;
         let mut slices = BTreeMap::<(Site, usize), Slice>::new();
@@ -244,7 +247,7 @@ impl Grid<'_> {
         if self.layout == Layout::Gw2a18c {
             self.serializers(image, dev, design)?;
         }
-        self.io(image, ios, nl)
+        self.io(image, ios, nl, pins)
     }
 
     fn dhcen(&self, image: &mut Image, (x, y): Site, name: &str) -> Result<()> {
@@ -290,6 +293,13 @@ impl Grid<'_> {
         cell: &Cell,
         nl: &siloom_ir::Netlist,
     ) -> Result<()> {
+        // Both ports share the byte-enable selection. The packer only
+        // models symmetric SDP; reject any other layout at emission too.
+        let width = |key| usize::from_str_radix(param(cell, key, ""), 2).map_err(err);
+        let width_a = width("BIT_WIDTH_0")?;
+        if width_a != width("BIT_WIDTH_1")? {
+            return Err(err("asymmetric SDP port widths are unsupported"));
+        }
         let mut features = vec![15, 16]; // GSR disabled, block enabled
         for port in 0..2 {
             let sel = param(cell, &format!("BLK_SEL_{port}"), "000");
@@ -301,8 +311,7 @@ impl Grid<'_> {
                     features.push(6 + 4 * port + i as i64);
                 }
             }
-            let width = usize::from_str_radix(param(cell, &format!("BIT_WIDTH_{port}"), ""), 2)
-                .map_err(err)?;
+            let width = width_a;
             let field = match width {
                 1 => 47,
                 2 => 48,
@@ -356,6 +365,7 @@ impl Grid<'_> {
         image: &mut Image,
         mut used: BTreeMap<(Site, &str), (&str, &Cell)>,
         nl: &siloom_ir::Netlist,
+        pins: &[ConfigPin],
     ) -> Result<()> {
         let mut banks = BTreeMap::<usize, Bank>::new();
         let mut sites = BTreeMap::new();
@@ -396,6 +406,29 @@ impl Grid<'_> {
             let bank = number(pin)?;
             let pad = used.remove(&(site, name));
             if let Some((kind, cell)) = pad {
+                if self.layout == Layout::Gw2a18c {
+                    for function in array(cfg)? {
+                        let function = function
+                            .as_str()
+                            .ok_or_else(|| err("bad configuration pin function"))?;
+                        let required = match function {
+                            "MCLK" | "MCS_N" | "MI" | "MO" => ConfigPin::Mspi,
+                            "SSPI_CS_N" | "SI" | "SO" | "SCLK" => ConfigPin::Sspi,
+                            "READY" => ConfigPin::Ready,
+                            "DONE" => ConfigPin::Done,
+                            "RECONFIG_N" | "TCK" | "TMS" | "TDO" | "TDI" => {
+                                return Err(err(format!("{loc} is reserved for {function}")));
+                            }
+                            _ => continue,
+                        };
+                        if !pins.contains(&required) {
+                            return Err(err(format!(
+                                "{loc} ({function}) requires --config-gpio {}",
+                                format!("{required:?}").to_ascii_lowercase()
+                            )));
+                        }
+                    }
+                }
                 if let Some(side) = cell.params.get("DIFF") {
                     let bel = &self.tile(site)?.data["bels"][name];
                     let true_lvds = cell

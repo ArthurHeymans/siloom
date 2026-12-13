@@ -232,6 +232,12 @@ impl Bank {
         oen_connected: bool,
     ) -> Result<Vec<i64>> {
         let mut ids = self.base().to_vec();
+        if kind == "OBUF"
+            && self.standard == Some(Standard::Sstl15)
+            && cell.attrs.get("IO_TYPE").is_some_and(|s| s == "LVCMOS15")
+        {
+            return Err(err("LVCMOS15 output in SSTL15 bank is unsupported"));
+        }
         let differential = cell.params.contains_key("DIFF");
         let emulated = cell
             .params

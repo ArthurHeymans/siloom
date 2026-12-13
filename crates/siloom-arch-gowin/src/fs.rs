@@ -426,7 +426,7 @@ impl GowinEmitter<'_> {
         if grid.layout == Layout::Gw2a18c {
             grid.park(&mut image, &driven)?;
         }
-        grid.place(&mut image, self.device, design)?;
+        grid.place(&mut image, self.device, design, pins)?;
         if !pins.is_empty() {
             let fields: Vec<_> = pins
                 .iter()

@@ -2476,6 +2476,82 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
             "GW2A-18C DDR3 image differs from gowin_pack"
         );
 
+        // Exercise the wide SDP byte enables and a real Primer 20K LED on DONE.
+        let wide_sv = tmp_dir.join("wide.sv");
+        fs::write(
+            &wide_sv,
+            r#"
+            module top(input clk, input d, output q);
+                reg [9:0] addr;
+                reg [15:0] mem [0:1023];
+                reg [15:0] word;
+                always @(posedge clk) begin
+                    addr <= addr + 1'b1;
+                    mem[addr] <= {addr, {6{d}}};
+                    word <= mem[addr ^ 10'h155];
+                end
+                assign q = ^word;
+            endmodule
+        "#,
+        )
+        .unwrap();
+        let wide = elaborate_for_gowin(&device, &wide_sv);
+        let pins =
+            GowinCst::parse("IO_LOC \"clk\" H11;\nIO_LOC \"d\" T13;\nIO_LOC \"q\" C13;\n").unwrap();
+        let packed = GowinPacker {
+            device: &device,
+            cst: &pins,
+        }
+        .pack(&wide, &device)
+        .unwrap();
+        let wide_out = place_route_and_refine(
+            &device,
+            &GowinArch::from_device(&device),
+            packed,
+            gowin_tech_library(),
+            &SdcConstraints::default(),
+            Effort::Fast,
+            1,
+        )
+        .unwrap();
+        let emitter = GowinEmitter { device: &device };
+        let sdp = wide_out
+            .packed()
+            .netlist
+            .cells_of_kind("SDP")
+            .next()
+            .expect("wide RAM was not inferred");
+        assert_eq!(
+            siloom_ir::param::parse_int(&sdp.params["BIT_WIDTH_0"]),
+            Some(16)
+        );
+        let failure = emitter.emit_fs(&device, &wide_out.legal, &db).unwrap_err();
+        assert!(
+            failure.to_string().contains("--config-gpio done"),
+            "{failure}"
+        );
+        let wide_json = emitter.emit_config(&device, &wide_out.legal).unwrap();
+        fs::write(&pnr_path, wide_json).unwrap();
+        let wide_fs = emitter
+            .configure_with_gpio(&device, &wide_out.legal, &db, &[ConfigPin::Done])
+            .unwrap()
+            .fs()
+            .unwrap();
+        assert!(
+            Command::new("gowin_pack")
+                .args(["-d", "GW2A-18C", "--done_as_gpio", "-o"])
+                .arg(&fs_path)
+                .arg(&pnr_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            wide_fs.as_bytes() == fs::read(&fs_path).unwrap(),
+            "wide SDP configuration differs from gowin_pack"
+        );
+        fs::write(&pnr_path, &pnr_json).unwrap();
+
         // The Primer 20K NORbert build reuses these four configuration pins.
         // Check each option separately so swapped fuse assignments cannot pass.
         use siloom_arch_gowin::ConfigPin;
