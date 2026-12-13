@@ -68,8 +68,8 @@ impl Default for AnalyticalPlacer {
 impl AnalyticalPlacer {
     /// Place with per-net criticalities in thousandths. Critical nets receive
     /// quadratic weighting `1 + (crit/1000)^2 * 10` (attenuated by `1/sqrt(fanout)`
-    /// for high-fanout nets). Clocks, constant nets, and nets with more than 64
-    /// pins are excluded from steering.
+    /// for high-fanout nets). Exclude clocks, constants and nets above 256
+    /// pins, except register-bank broadcasts with up to 512 sinks.
     pub fn place_with_net_weights(
         &self,
         db: &dyn DeviceView,

@@ -367,6 +367,7 @@ fn steering_excludes_globals_and_preserves_fractional_criticality() {
     let mut nl = Netlist::new("steering-nets");
     let ordinary = nl.add_net("ordinary");
     let fanout = nl.add_net("high_fanout");
+    let enable = nl.add_net("bank_enable");
     let constant = nl.add_net("constant");
     let clock = nl.add_net("implicit_clock");
     let explicit_clock = nl.add_net("explicit_clock");
@@ -376,6 +377,7 @@ fn steering_excludes_globals_and_preserves_fractional_criticality() {
     for (net, driver, port) in [
         (ordinary, source, "O0"),
         (fanout, source, "O1"),
+        (enable, source, "O4"),
         (constant, vcc, "V"),
         (clock, source, "O2"),
         (explicit_clock, source, "O3"),
@@ -387,6 +389,8 @@ fn steering_excludes_globals_and_preserves_fractional_criticality() {
     for i in 0..256 {
         let lut = nl.add_cell(format!("lut{i}"), "LUT4");
         nl.connect(lut, "I0", PortDir::Input, fanout).unwrap();
+        let reg = nl.add_cell(format!("reg{i}"), "DFF");
+        nl.connect(reg, "CE", PortDir::Input, enable).unwrap();
         if i == 0 {
             nl.connect(lut, "I1", PortDir::Input, ordinary).unwrap();
             nl.connect(lut, "I2", PortDir::Input, constant).unwrap();
@@ -395,8 +399,19 @@ fn steering_excludes_globals_and_preserves_fractional_criticality() {
         }
     }
     let nets = SteeringNets::new(&MockArch, &nl, &BTreeMap::from([(ordinary, 1)]));
-    assert_eq!(nets.nets.len(), 1);
+    assert_eq!(nets.nets.len(), 2);
     assert_eq!(nets.nets[0].weight, 1001);
+    assert_eq!(nets.nets[1].id, enable);
+    assert_eq!(nets.nets[1].pins.len(), 257);
+    // Adding a combinational load makes this a mixed-use global again.
+    let tap = nl.add_cell("tap", "LUT4");
+    nl.connect(tap, "I0", PortDir::Input, enable).unwrap();
+    assert_eq!(
+        SteeringNets::new(&MockArch, &nl, &BTreeMap::new())
+            .nets
+            .len(),
+        1
+    );
     assert!(nets.by_cell[ff.0 as usize].is_empty());
     assert!(nets.by_cell[vcc.0 as usize].is_empty());
 }

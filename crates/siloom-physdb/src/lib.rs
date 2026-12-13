@@ -510,6 +510,25 @@ impl TileBelIndex {
     }
 }
 
+/// A broadcast to the same capture pin across a bank of sequential cells.
+/// Mixed logic/control nets, clocks and asynchronous read ports are not banks.
+pub fn drives_register_bank(arch: &dyn Arch, nl: &Netlist, net: &siloom_ir::Net) -> bool {
+    let Some(first) = net.users.first() else {
+        return false;
+    };
+    let pin = nl.interner.resolve(first.port);
+    !net.is_clock
+        && net.users.iter().all(|u| {
+            let cell = &nl.cells[u.cell];
+            let kind = nl.cell_kind(u.cell);
+            u.port == first.port
+                && arch.is_timing_endpoint(nl, cell)
+                && !arch.is_io_endpoint(nl, cell)
+                && !arch.is_clock_port(kind, pin)
+                && !arch.is_comb_input_on_endpoint(kind, pin)
+        })
+}
+
 /// Architecture-specific timing & legality hooks implemented per FPGA family.
 pub trait Arch: Send + Sync {
     fn name(&self) -> &str;
