@@ -420,7 +420,7 @@ impl CutModel {
         if self.is_native(leaves.len()) {
             leaves.iter().map(|&j| arrivals[j]).max().unwrap_or(0) + delay
         } else {
-            select_mux5_split(leaves, table, arrivals, delay).map_or(i64::MAX / 4, |s| s.arrival)
+            score_mux5_split(leaves, table, arrivals, delay).map_or(i64::MAX / 4, |s| s.arrival)
         }
     }
 }
@@ -436,15 +436,6 @@ fn truth_mask128(k: usize) -> u128 {
         u128::MAX
     } else {
         (1u128 << (1usize << k)) - 1
-    }
-}
-
-#[inline]
-fn truth_mask64(k: usize) -> u64 {
-    if k >= 6 {
-        u64::MAX
-    } else {
-        (1u64 << (1usize << k)) - 1
     }
 }
 
@@ -533,6 +524,70 @@ fn can_split_k7_mux5(tt: u128) -> bool {
     false
 }
 
+/// Select the split without allocating leaf vectors or building cofactor LUTs.
+/// `diff[v]` marks the rows where toggling v changes the output. Intersect
+/// with either half of the select variable to find that cofactor's support.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct SplitScore {
+    // Field order is the mapping policy: prefer a hard mux over a constant
+    // cofactor, then minimize arrival, total LUT inputs and select index.
+    constant: bool,
+    arrival: i64,
+    inputs: usize,
+    select: usize,
+}
+
+fn score_mux5_split(
+    leaves: &[usize],
+    table: u128,
+    arrivals: &[i64],
+    delay: i64,
+) -> Option<SplitScore> {
+    let n = leaves.len();
+    debug_assert!((5..=7).contains(&n));
+    let rows = truth_mask128(n);
+    let mut diff = [0; MAX_CUT_LEAVES];
+    let (mut latest, mut second) = (i64::MIN, i64::MIN);
+    for (v, &leaf) in leaves.iter().enumerate() {
+        diff[v] = (table ^ (table >> (1 << v))) & MASK7[v] & rows;
+        let t = arrivals[leaf];
+        second = second.max(latest.min(t));
+        latest = latest.max(t);
+    }
+    let mut best = None;
+    for (select, &leaf) in leaves.iter().enumerate() {
+        let (mut low, mut high) = (0, 0);
+        for (v, &d) in diff[..n].iter().enumerate() {
+            if v != select {
+                low += usize::from(d & MASK7[select] != 0);
+                high += usize::from(d & VAR7[select] != 0);
+            }
+        }
+        if low > 4 || high > 4 {
+            continue;
+        }
+        let constant = low == 0 || high == 0;
+        let arrival = if constant {
+            latest + 2 * delay
+        } else {
+            // The select bypasses the LUT, but not the mux itself.
+            let sel = arrivals[leaf];
+            let other = if sel == latest { second } else { latest };
+            (other + delay).max(sel) + delay / 4
+        };
+        let score = SplitScore {
+            constant,
+            arrival,
+            inputs: low + high,
+            select,
+        };
+        if best.is_none_or(|b| score < b) {
+            best = Some(score);
+        }
+    }
+    best
+}
+
 struct K5Split {
     s_idx: usize,
     l0: Vec<usize>,
@@ -540,105 +595,40 @@ struct K5Split {
     l1: Vec<usize>,
     t1: u16,
     is_const_split: bool,
-    arrival: i64,
 }
 
-/// Choose the timing-optimal Shannon split for a 5- or 6-input `MUX2_LUT5` cut:
-/// 1. Prefer non-constant cofactors (hard `MUX2_LUT5`) over constant cofactors (`LUT4 -> LUT2`).
-/// 2. Among non-constant splits, place the latest-arriving leaf on `S0` (which bypasses the
-///    leaf LUT4: `arr = max(max_{k!=s} arr[k] + delay + delay/4, arr[s] + delay/4)`).
-/// 3. Constant-cofactor fallback is costed as two full LUT stages (`max arr + 2*delay`).
+/// Materialize just the winning cofactors during emission.
 fn select_mux5_split(
     leaves: &[usize],
     table: u128,
     arrivals: &[i64],
     delay: i64,
 ) -> Option<K5Split> {
-    let k_in = leaves.len();
-    debug_assert!((5..=7).contains(&k_in));
-    let cofactor = |tt: u128, var: usize, val: usize| -> u64 {
-        let mut out = 0u64;
-        let n_rows = 1usize << (k_in - 1);
-        for m in 0..n_rows {
-            let low = m & ((1 << var) - 1);
-            let high = (m >> var) << (var + 1);
-            let idx = high | (val << var) | low;
-            out |= (((tt >> idx) & 1) as u64) << m;
-        }
-        out
-    };
-    let reduce = |mut lvs: Vec<usize>, mut tt: u64| -> (Vec<usize>, u64) {
-        for bit in (0..lvs.len()).rev() {
-            let stride = 1usize << bit;
-            let mut compact = 0u64;
-            let mut redundant = true;
-            for i in 0..(1usize << (lvs.len() - 1)) {
-                let low = (i & (stride - 1)) | ((i & !(stride - 1)) << 1);
-                let v = (tt >> low) & 1;
-                if ((tt >> (low | stride)) & 1) != v {
-                    redundant = false;
-                    break;
-                }
-                compact |= v << i;
-            }
-            if redundant {
-                lvs.remove(bit);
-                tt = compact;
+    let score = score_mux5_split(leaves, table, arrivals, delay)?;
+    let s_idx = score.select;
+    let cofactor = |value: usize| {
+        let mut pins = leaves.to_vec();
+        pins.remove(s_idx);
+        let mut tt = compact_tt128(table >> (value << s_idx), s_idx) & truth_mask128(pins.len());
+        for bit in (0..pins.len()).rev() {
+            if (tt ^ (tt >> (1 << bit))) & MASK7[bit] & truth_mask128(pins.len()) == 0 {
+                pins.remove(bit);
+                tt = compact_tt128(tt, bit);
             }
         }
-        (lvs, tt)
+        debug_assert!(pins.len() <= 4);
+        (pins, tt as u16)
     };
-    let d_mux = delay / 4;
-    let mut best: Option<K5Split> = None;
-    for s_idx in 0..k_in {
-        let rem: Vec<usize> = leaves
-            .iter()
-            .enumerate()
-            .filter_map(|(k, &l)| (k != s_idx).then_some(l))
-            .collect();
-        let (l0, t0) = reduce(rem.clone(), cofactor(table, s_idx, 0));
-        if l0.len() > 4 {
-            continue;
-        }
-        let (l1, t1) = reduce(rem, cofactor(table, s_idx, 1));
-        if l1.len() > 4 {
-            continue;
-        }
-        let is_const_split = l0.is_empty() || l1.is_empty();
-        let s_arr = arrivals[leaves[s_idx]];
-        let other_max = leaves
-            .iter()
-            .enumerate()
-            .filter_map(|(k, &l)| (k != s_idx).then_some(arrivals[l]))
-            .max()
-            .unwrap_or(0);
-        let arrival = if is_const_split {
-            s_arr.max(other_max) + 2 * delay
-        } else {
-            (other_max + delay + d_mux).max(s_arr + d_mux)
-        };
-        let key = (is_const_split, arrival, l0.len() + l1.len(), s_idx);
-        let better = best.as_ref().is_none_or(|b| {
-            key < (
-                b.is_const_split,
-                b.arrival,
-                b.l0.len() + b.l1.len(),
-                b.s_idx,
-            )
-        });
-        if better {
-            best = Some(K5Split {
-                s_idx,
-                l0,
-                t0: t0 as u16,
-                l1,
-                t1: t1 as u16,
-                is_const_split,
-                arrival,
-            });
-        }
-    }
-    best
+    let (l0, t0) = cofactor(0);
+    let (l1, t1) = cofactor(1);
+    Some(K5Split {
+        s_idx,
+        l0,
+        t0,
+        l1,
+        t1,
+        is_const_split: score.constant,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -722,8 +712,6 @@ struct Cut {
 
 const MAX_STORED_CUTS: usize = 32;
 
-use crate::truth_table::VAR_TT_6 as VAR6;
-
 const MASK6: [u64; 6] = [
     0x5555_5555_5555_5555,
     0x3333_3333_3333_3333,
@@ -733,148 +721,20 @@ const MASK6: [u64; 6] = [
     0x0000_0000_ffff_ffff,
 ];
 
-#[inline(always)]
-fn bmask(b: u64) -> u64 {
-    (b & 1).wrapping_neg()
-}
-
-#[inline(always)]
-fn eval1_tt6(tt: u64, v0: u64) -> u64 {
-    (bmask(tt) & !v0) | (bmask(tt >> 1) & v0)
-}
-
-#[inline(always)]
-fn eval2_tt6(tt: u64, v0: u64, v1: u64) -> u64 {
-    (eval1_tt6(tt, v0) & !v1) | (eval1_tt6(tt >> 2, v0) & v1)
-}
-
-#[inline(always)]
-fn eval3_tt6(tt: u64, v0: u64, v1: u64, v2: u64) -> u64 {
-    (eval2_tt6(tt, v0, v1) & !v2) | (eval2_tt6(tt >> 4, v0, v1) & v2)
-}
-
-#[inline(always)]
-fn eval4_tt6(tt: u64, v0: u64, v1: u64, v2: u64, v3: u64) -> u64 {
-    (eval3_tt6(tt, v0, v1, v2) & !v3) | (eval3_tt6(tt >> 8, v0, v1, v2) & v3)
-}
-
-#[inline(always)]
-fn eval5_tt6(tt: u64, v0: u64, v1: u64, v2: u64, v3: u64, v4: u64) -> u64 {
-    (eval4_tt6(tt, v0, v1, v2, v3) & !v4) | (eval4_tt6(tt >> 16, v0, v1, v2, v3) & v4)
-}
-
-#[inline(always)]
-fn bmask128(b: u128) -> u128 {
-    (b & 1).wrapping_neg()
-}
-
-#[inline(always)]
-fn eval1_tt7(tt: u128, v0: u128) -> u128 {
-    (bmask128(tt) & !v0) | (bmask128(tt >> 1) & v0)
-}
-
-#[inline(always)]
-fn eval2_tt7(tt: u128, v0: u128, v1: u128) -> u128 {
-    (eval1_tt7(tt, v0) & !v1) | (eval1_tt7(tt >> 2, v0) & v1)
-}
-
-#[inline(always)]
-fn eval3_tt7(tt: u128, v0: u128, v1: u128, v2: u128) -> u128 {
-    (eval2_tt7(tt, v0, v1) & !v2) | (eval2_tt7(tt >> 4, v0, v1) & v2)
-}
-
-#[inline(always)]
-fn eval4_tt7(tt: u128, v0: u128, v1: u128, v2: u128, v3: u128) -> u128 {
-    (eval3_tt7(tt, v0, v1, v2) & !v3) | (eval3_tt7(tt >> 8, v0, v1, v2) & v3)
-}
-
-#[inline(always)]
-fn eval5_tt7(tt: u128, v0: u128, v1: u128, v2: u128, v3: u128, v4: u128) -> u128 {
-    (eval4_tt7(tt, v0, v1, v2, v3) & !v4) | (eval4_tt7(tt >> 16, v0, v1, v2, v3) & v4)
-}
-
-#[inline(always)]
-fn eval6_tt7(tt: u128, v0: u128, v1: u128, v2: u128, v3: u128, v4: u128, v5: u128) -> u128 {
-    (eval5_tt7(tt, v0, v1, v2, v3, v4) & !v5) | (eval5_tt7(tt >> 32, v0, v1, v2, v3, v4) & v5)
-}
-
-#[inline(always)]
-fn expand_tt7(tt: u128, k: usize, len: usize, pos: &[u8; MAX_CUT_LEAVES]) -> u128 {
-    if k == len {
-        return tt;
+/// Insert the absent axes in ascending order. Spread each block of rows
+/// into the zero half of its new axis, then duplicate it into the one half.
+/// The operands' common leaves already have the same relative order.
+#[inline]
+fn expand_table(mut tt: u128, mut missing: u8) -> u128 {
+    while missing != 0 {
+        let bit = missing.trailing_zeros() as usize;
+        missing &= missing - 1;
+        for v in (bit..6).rev() {
+            tt = (tt | (tt << (1 << v))) & MASK7[v];
+        }
+        tt |= tt << (1 << bit);
     }
-    match k {
-        0 => bmask128(tt),
-        1 => eval1_tt7(tt, VAR7[pos[0] as usize]),
-        2 => eval2_tt7(tt, VAR7[pos[0] as usize], VAR7[pos[1] as usize]),
-        3 => eval3_tt7(
-            tt,
-            VAR7[pos[0] as usize],
-            VAR7[pos[1] as usize],
-            VAR7[pos[2] as usize],
-        ),
-        4 => eval4_tt7(
-            tt,
-            VAR7[pos[0] as usize],
-            VAR7[pos[1] as usize],
-            VAR7[pos[2] as usize],
-            VAR7[pos[3] as usize],
-        ),
-        5 => eval5_tt7(
-            tt,
-            VAR7[pos[0] as usize],
-            VAR7[pos[1] as usize],
-            VAR7[pos[2] as usize],
-            VAR7[pos[3] as usize],
-            VAR7[pos[4] as usize],
-        ),
-        6 => eval6_tt7(
-            tt,
-            VAR7[pos[0] as usize],
-            VAR7[pos[1] as usize],
-            VAR7[pos[2] as usize],
-            VAR7[pos[3] as usize],
-            VAR7[pos[4] as usize],
-            VAR7[pos[5] as usize],
-        ),
-        _ => tt,
-    }
-}
-
-/// Expand a `k`-variable truth table (`k <= 6`) into the `len`-variable merged
-/// space (`len <= 6`) using branchless bitwise Shannon expansion.
-#[inline(always)]
-fn expand_tt6(tt: u64, k: usize, len: usize, pos: &[u8; MAX_CUT_LEAVES]) -> u64 {
-    if k == len {
-        return tt;
-    }
-    match k {
-        0 => bmask(tt),
-        1 => eval1_tt6(tt, VAR6[pos[0] as usize]),
-        2 => eval2_tt6(tt, VAR6[pos[0] as usize], VAR6[pos[1] as usize]),
-        3 => eval3_tt6(
-            tt,
-            VAR6[pos[0] as usize],
-            VAR6[pos[1] as usize],
-            VAR6[pos[2] as usize],
-        ),
-        4 => eval4_tt6(
-            tt,
-            VAR6[pos[0] as usize],
-            VAR6[pos[1] as usize],
-            VAR6[pos[2] as usize],
-            VAR6[pos[3] as usize],
-        ),
-        5 => eval5_tt6(
-            tt,
-            VAR6[pos[0] as usize],
-            VAR6[pos[1] as usize],
-            VAR6[pos[2] as usize],
-            VAR6[pos[3] as usize],
-            VAR6[pos[4] as usize],
-        ),
-        _ => tt,
-    }
+    tt
 }
 
 /// Branchlessly remove variable `bit` (`0..7`) from a `<= 7`-variable truth table,
@@ -945,8 +805,7 @@ fn merge_cut_with_tt(
     let sb = b.leaves.as_slice();
     let (mut ia, mut ib) = (0usize, 0usize);
     let mut leaves = [0u32; MAX_CUT_LEAVES];
-    let mut pos_a = [0u8; MAX_CUT_LEAVES];
-    let mut pos_b = [0u8; MAX_CUT_LEAVES];
+    let (mut missing_a, mut missing_b) = (0u8, 0u8);
     let mut len = 0usize;
     while ia < sa.len() || ib < sb.len() {
         if len == max_k {
@@ -954,30 +813,28 @@ fn merge_cut_with_tt(
         }
         let next = if ia < sa.len() && ib < sb.len() {
             if sa[ia] == sb[ib] {
-                pos_a[ia] = len as u8;
-                pos_b[ib] = len as u8;
                 let v = sa[ia];
                 ia += 1;
                 ib += 1;
                 v
             } else if sa[ia] < sb[ib] {
-                pos_a[ia] = len as u8;
+                missing_b |= 1 << len;
                 let v = sa[ia];
                 ia += 1;
                 v
             } else {
-                pos_b[ib] = len as u8;
+                missing_a |= 1 << len;
                 let v = sb[ib];
                 ib += 1;
                 v
             }
         } else if ia < sa.len() {
-            pos_a[ia] = len as u8;
+            missing_b |= 1 << len;
             let v = sa[ia];
             ia += 1;
             v
         } else {
-            pos_b[ib] = len as u8;
+            missing_a |= 1 << len;
             let v = sb[ib];
             ib += 1;
             v
@@ -985,27 +842,10 @@ fn merge_cut_with_tt(
         leaves[len] = next;
         len += 1;
     }
-    let mut table: u128 = if len <= 6 {
-        let mut ta = expand_tt6(a.table as u64, sa.len(), len, &pos_a);
-        let mut tb = expand_tt6(b.table as u64, sb.len(), len, &pos_b);
-        if inv_a {
-            ta = !ta;
-        }
-        if inv_b {
-            tb = !tb;
-        }
-        u128::from((ta & tb) & truth_mask64(len))
-    } else {
-        let mut ta = expand_tt7(a.table, sa.len(), len, &pos_a);
-        let mut tb = expand_tt7(b.table, sb.len(), len, &pos_b);
-        if inv_a {
-            ta = !ta;
-        }
-        if inv_b {
-            tb = !tb;
-        }
-        ta & tb
-    };
+    let ta = expand_table(a.table, missing_a);
+    let tb = expand_table(b.table, missing_b);
+    let mut table =
+        (if inv_a { !ta } else { ta }) & (if inv_b { !tb } else { tb }) & truth_mask128(len);
     // Inline support reduction using O(1) bitwise check and branchless compaction.
     for bit in (0..len).rev() {
         let stride = 1usize << bit;
@@ -1853,6 +1693,77 @@ fn fresh_name(names: &mut BTreeSet<String>, next: &mut usize, kind: &str) -> Str
         *next += 1;
         if names.insert(name.clone()) {
             return name;
+        }
+    }
+}
+
+#[cfg(test)]
+mod truth_tests {
+    use super::*;
+
+    #[test]
+    fn expansion_maps_every_row_for_each_subset_of_seven_leaves() {
+        for missing in 0u8..128 {
+            let mut rows = vec![0u128; 1 << (7 - missing.count_ones())];
+            for row in 0..128 {
+                let mut src = 0usize;
+                for bit in (0..7).rev() {
+                    if missing & (1 << bit) == 0 {
+                        src = (src << 1) | ((row >> bit) & 1);
+                    }
+                }
+                rows[src] |= 1u128 << row;
+            }
+            for (i, want) in rows.into_iter().enumerate() {
+                assert_eq!(
+                    expand_table(1u128 << i, missing),
+                    want,
+                    "missing {missing:#09b}, row {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mux_scores_and_emitted_cofactors_agree_with_row_enumeration() {
+        let times = [2, 5, 21, 21, 0, 8, 7];
+        for n in 5..=7 {
+            let leaves: Vec<_> = (0..n).collect();
+            for sel in 0..n {
+                for (a, b) in [
+                    (0, 0x6996u16),
+                    (0x9669, 0x8000),
+                    (0x1234, 0xabcd),
+                    (0, 0xffff),
+                ] {
+                    let mut tt = 0u128;
+                    for row in 0usize..1 << n {
+                        let rest = (row & ((1 << sel) - 1)) | ((row >> (sel + 1)) << sel);
+                        let (lut, idx) = if row & (1 << sel) == 0 {
+                            (a, rest & 15)
+                        } else {
+                            (b, rest >> (n - 5))
+                        };
+                        tt |= u128::from((lut >> idx) & 1) << row;
+                    }
+                    let score = score_mux5_split(&leaves, tt, &times, 8).unwrap();
+                    let split = select_mux5_split(&leaves, tt, &times, 8).unwrap();
+                    assert_eq!(split.l0.len() + split.l1.len(), score.inputs);
+                    assert_eq!(split.l0.is_empty() || split.l1.is_empty(), score.constant);
+                    for row in 0usize..1 << n {
+                        let (pins, lut) = if row & (1 << split.s_idx) == 0 {
+                            (&split.l0, split.t0)
+                        } else {
+                            (&split.l1, split.t1)
+                        };
+                        let idx = pins
+                            .iter()
+                            .rev()
+                            .fold(0usize, |x, &v| (x << 1) | ((row >> v) & 1));
+                        assert_eq!(u128::from((lut >> idx) & 1), (tt >> row) & 1);
+                    }
+                }
+            }
         }
     }
 }
