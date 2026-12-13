@@ -47,7 +47,7 @@ fn format_sources(sources: &[SourceLoc]) -> String {
     }
 }
 
-/// Print one path; the worst path (`idx == 0`) also lists every stage.
+/// Print every stage so cell and wire delays can be compared per endpoint.
 fn print_path(idx: usize, path: &TimingPath) {
     let launch = path.launch_clock.as_deref().unwrap_or("<unclocked>");
     let capture = path.capture_clock.as_deref().unwrap_or("<unclocked>");
@@ -60,9 +60,6 @@ fn print_path(idx: usize, path: &TimingPath) {
         path.required_ps,
         path.endpoint_name
     );
-    if idx != 0 {
-        return;
-    }
     for stage in &path.stages {
         let port_str = match (&stage.in_port, &stage.out_port) {
             (Some(i), Some(o)) => format!(" .{i}->.{o}"),

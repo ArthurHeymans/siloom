@@ -34,6 +34,26 @@ baseline was not measured. See [`xtask/src/qor.rs`](../xtask/src/qor.rs).
 
 The suite requires full routing proofs, with up to four opaque `SB_RAM40_4K` blocks on iCE40 PicoRV32 and one `SDP` on the Tang Nano self-test. Gowin PicoRV32 has one known gap: reference lowering cannot yet model the `RAM16SDP4` register file. That specific inconclusive verdict does not count as a proof. Other inconclusive results, refutations and endpoint-only checks fail even with `--update-baseline`.
 
+## Matched Gowin setup and hold paths
+
+`calibrate_gowin.py` runs Gowin Education 1.9.11.03 and Yosys + Siloom on
+four FF → LUT4 → FF paths with either one source per path or a shared source.
+It checks that the tools used the same launch, LUT and capture sites before
+reporting clock-to-Q, routed wire, LUT and local connection delays in ps.
+For the common clock with zero skew, `adjust_ps` adds setup time or subtracts
+hold time. `total_ps` is the minimum period for setup or slack for hold.
+
+```sh
+cargo build --release -p siloom-cli
+# Put gw_sh and yosys on PATH. Use a fresh output directory.
+python3 benchmarks/calibrate_gowin.py --db "$SILOOM_GOWIN_DB" --out target/gowin-paths
+```
+
+Compare individual columns, not just Fmax. Fixing the sites does not fix
+routes or LUT input permutations. Gowin names the logical LUT input in its
+report while Siloom reports the physical input after pin swapping. These
+short paths do not characterize high-fanout control nets or clock skew.
+
 ## Large Gowin designs
 
 `compare_gowin.py` takes two release binaries and one pre-synthesized Yosys
