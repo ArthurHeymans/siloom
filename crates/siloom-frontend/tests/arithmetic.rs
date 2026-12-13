@@ -89,6 +89,35 @@ fn check(nl: &Netlist, width: usize, a: u64, b: u64) {
 }
 
 #[test]
+fn carry_chains_are_shared_only_for_commutative_operations() {
+    let mut opts = FrontendOptions::default();
+    opts.target.alu_carry_chains = std::num::NonZeroUsize::new(7);
+    for (expr, expected) in [
+        ("{a+b,b+a}", 32),
+        ("{a-b,b-a}", 64),
+        ("a*255", 32),
+        ("$countones(a)", 0),
+        ("{a-a,a+a}", 0),
+        ("{a<a,a<=a}", 0),
+    ] {
+        let width = if expr.starts_with('{') { 64 } else { 32 };
+        let source = format!(
+            "module top(input logic [31:0] a,b,output logic [{}:0] y); assign y={expr}; endmodule",
+            width - 1
+        );
+        let nl = elaborate_sv_source("top.sv", &source, &opts).unwrap();
+        assert_eq!(
+            nl.cells
+                .iter()
+                .filter(|c| nl.interner.resolve(c.kind) == "ALU")
+                .count(),
+            expected,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
 fn binary_arithmetic_matches_integer_results() {
     for width in [4, 9, 17, 32] {
         let src = format!("module top(input logic [{0}:0] a,b, output logic [{0}:0] prod,dense,runs,sum,rev,diff,double_a,id,zero, output logic [31:0] pop, output logic one,few,lt);
