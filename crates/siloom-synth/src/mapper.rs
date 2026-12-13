@@ -791,18 +791,25 @@ fn compact_tt128(tt: u128, bit: usize) -> u128 {
 /// Shannon-split filtering when wider than `model.native_k`.
 #[inline]
 fn merge_cut_with_tt(
-    a: CutWithTt,
+    a: &CutWithTt,
     inv_a: bool,
-    b: CutWithTt,
+    b: &CutWithTt,
     inv_b: bool,
     max_k: usize,
     model: CutModel,
 ) -> Option<CutWithTt> {
-    if (a.leaves.sig | b.leaves.sig).count_ones() as usize > max_k {
-        return None;
-    }
     let sa = a.leaves.as_slice();
     let sb = b.leaves.as_slice();
+    // Signature collisions can hide distinct leaves, but never a shared one.
+    let disjoint = a.leaves.sig & b.leaves.sig == 0;
+    let min_size = if disjoint {
+        sa.len() + sb.len()
+    } else {
+        (a.leaves.sig | b.leaves.sig).count_ones() as usize
+    };
+    if min_size > max_k {
+        return None;
+    }
     let (mut ia, mut ib) = (0usize, 0usize);
     let mut leaves = [0u32; MAX_CUT_LEAVES];
     let (mut missing_a, mut missing_b) = (0u8, 0u8);
@@ -846,8 +853,10 @@ fn merge_cut_with_tt(
     let tb = expand_table(b.table, missing_b);
     let mut table =
         (if inv_a { !ta } else { ta }) & (if inv_b { !tb } else { tb }) & truth_mask128(len);
-    // Inline support reduction using O(1) bitwise check and branchless compaction.
-    for bit in (0..len).rev() {
+    // For disjoint nonconstant operands, setting either operand to one
+    // preserves every essential variable of the other.
+    let reduce = !disjoint || sa.is_empty() || sb.is_empty();
+    for bit in (0..if reduce { len } else { 0 }).rev() {
         let stride = 1usize << bit;
         let check_mask = MASK7[bit] & truth_mask128(len);
         if ((table ^ (table >> stride)) & check_mask) == 0 {
@@ -917,8 +926,8 @@ fn enumerate_cuts(
                     let ib = rb.node_index();
                     let inv_a = a.is_inverted() ^ ra.is_inverted();
                     let inv_b = b.is_inverted() ^ rb.is_inverted();
-                    for &ca in &cuts[ia] {
-                        for &cb in &cuts[ib] {
+                    for ca in &cuts[ia] {
+                        for cb in &cuts[ib] {
                             if let Some(mut cut) =
                                 merge_cut_with_tt(ca, inv_a, cb, inv_b, node_max_k, model)
                             {
