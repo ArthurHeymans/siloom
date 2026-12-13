@@ -82,7 +82,7 @@ fn as_str<'a>(v: &'a Value, ctx: &str) -> Result<&'a str, GowinError> {
 }
 
 /// Exact Rust port of `apycula.chipdb.wire2global` (1-based `row`, `col`).
-fn wire2global(row: i32, col: i32, rows: i32, cols: i32, wire: &str) -> String {
+pub(crate) fn wire2global(row: i32, col: i32, rows: i32, cols: i32, wire: &str) -> String {
     if wire == "VCC" || wire == "VSS" {
         return wire.to_owned();
     }

@@ -12,9 +12,9 @@ cargo run --release -p siloom-cli -- gowin \
   --cst benchmarks/hw_selftest/tangnano9k_selftest.cst \
   --sdc benchmarks/hw_selftest/tangnano9k_selftest.sdc \
   --board tangnano9k \
-  --pnr-json tangnano9k_selftest_pnr.json
+  --pnr-json tangnano9k_selftest_pnr.json \
+  --fs tangnano9k_selftest.fs
 
-gowin_pack -d GW1N-9C -o tangnano9k_selftest.fs tangnano9k_selftest_pnr.json
 openFPGALoader -b tangnano9k tangnano9k_selftest.fs
 ```
 

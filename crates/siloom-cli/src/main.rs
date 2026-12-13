@@ -33,13 +33,13 @@ struct Cli {
 enum Command {
     /// Run a small synthetic mock-grid smoke flow.
     Mock,
-    /// Synthesize (optional `--sv`), place, route, and emit `.asc` for Lattice iCE40.
+    /// Synthesize (optional `--sv`), place, route, and emit `.asc` or `.bin` for Lattice iCE40.
     Ice40(ice40::Ice40Args),
-    /// Synthesize (optional `--sv`), place, route, and emit PNR JSON for Gowin.
+    /// Synthesize (optional `--sv`), place, route, and emit Gowin PNR JSON or `.fs`.
     Gowin(gowin::GowinArgs),
     /// Run board-aware electrical & PCB preflight checks on `.cst` or `.pcf` constraints.
     Preflight(preflight::PreflightArgs),
-    /// Independently decode emitted `.asc` or Gowin PNR JSON and prove functional equivalence.
+    /// Independently decode emitted `.asc`, `.bin` or Gowin PNR JSON and prove functional equivalence.
     Verify(verify::VerifyArgs),
 }
 

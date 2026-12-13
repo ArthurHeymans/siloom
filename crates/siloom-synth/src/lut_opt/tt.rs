@@ -144,7 +144,7 @@ impl Tt {
             if ((table >> row) & 1) == 0 {
                 continue;
             }
-            for w in 0..nw {
+            for (w, word) in out[..nw].iter_mut().enumerate() {
                 let mut term = valid;
                 for (bit, itt) in in_tts.iter().enumerate() {
                     if ((row >> bit) & 1) != 0 {
@@ -153,7 +153,7 @@ impl Tt {
                         term &= !itt.words[w];
                     }
                 }
-                out[w] |= term;
+                *word |= term;
             }
         }
         Self { words: out, n_vars }

@@ -22,7 +22,7 @@ pub use device::{
     CBit, ExtraBit, ExtraCellMeta, Ice40Bel, Ice40Device, Ice40Error, Ice40Pip, TileBitsDesc,
     TileKind,
 };
-pub use emit::Ice40Emitter;
+pub use emit::{Ice40Config, Ice40Emitter};
 pub use pack::Ice40Packer;
 pub use pcf::Ice40Pcf;
 pub use stubs::ice40_primitive_stub_list;

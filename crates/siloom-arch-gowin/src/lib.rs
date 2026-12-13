@@ -12,6 +12,7 @@ mod arch;
 mod cst;
 mod device;
 mod emit;
+mod fs;
 mod legality;
 mod pack;
 mod shannon;
@@ -31,6 +32,7 @@ pub use device::{
     GowinNamesArchive, GowinPip, LoadedGowinNames, apycula_archive_digest,
 };
 pub use emit::GowinEmitter;
+pub use fs::{ConfigPin, FrameCache, GowinConfig, GowinFuseDb};
 pub use pack::{GowinPacker, promote_global_clocks};
 pub use stubs::{
     gowin_blackbox_module_names, gowin_explicit_io_pad_ports, gowin_primitive_stub_list,

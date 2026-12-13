@@ -1,4 +1,4 @@
-//! `siloom gowin`: Gowin flow emitting `gowin_pack`-compatible PNR JSON.
+//! `siloom gowin`: Gowin flow emitting native FS and/or PNR JSON.
 
 use crate::CliResult;
 use crate::args::{OptArgs, RunArgs, SourceArgs};
@@ -6,11 +6,12 @@ use crate::preflight::{Constraints, check_board};
 use crate::run::{self, ArchiveUse, Target};
 use clap::Args;
 use siloom_arch_gowin::{
-    GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter, GowinPacker,
-    apycula_archive_digest, promote_global_clocks,
+    ConfigPin, GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
+    GowinPacker, apycula_archive_digest, promote_global_clocks,
 };
 use siloom_archive::fnv1a_bytes;
 use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver};
+use siloom_pack::BitstreamEmitter;
 use siloom_physdb::DeviceView;
 use siloom_verify::verify_gowin_pnr_json;
 use std::fs;
@@ -20,7 +21,20 @@ use std::time::Instant;
 
 const APYCULA_SUFFIX: &str = ".msgpack.xz";
 
+fn config_pin(s: &str) -> Result<ConfigPin, String> {
+    match s {
+        "done" => Ok(ConfigPin::Done),
+        "ready" => Ok(ConfigPin::Ready),
+        "mspi" => Ok(ConfigPin::Mspi),
+        "sspi" => Ok(ConfigPin::Sspi),
+        _ => Err(format!(
+            "unknown configuration pin `{s}`; expected mspi, sspi, done or ready"
+        )),
+    }
+}
+
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("output").required(true).multiple(true).args(["pnr_json", "fs"])))]
 pub(crate) struct GowinArgs {
     /// Path to Gowin device DB (`.msgpack.xz` Apycula DB or `.gwdb`).
     #[arg(long)]
@@ -36,7 +50,10 @@ pub(crate) struct GowinArgs {
     cst: String,
     /// Output `gowin_pack`-compatible PNR JSON path.
     #[arg(long)]
-    pnr_json: String,
+    pnr_json: Option<String>,
+    /// Native uncompressed Gowin configuration image (supported databases and cells only).
+    #[arg(long)]
+    fs: Option<String>,
     /// Auto-promote high-fanout clock nets onto dedicated `BUFG` global spines.
     #[arg(long)]
     auto_bufg: bool,
@@ -46,6 +63,9 @@ pub(crate) struct GowinArgs {
     /// Release GW5A dual-purpose SSPI pins as GPIO (`PINCFG.SSPI`).
     #[arg(long)]
     sspi_as_gpio: bool,
+    /// Release GW2A configuration pins after boot (comma-separated names).
+    #[arg(long, requires = "fs", value_delimiter = ',', value_parser = config_pin)]
+    config_gpio: Vec<ConfigPin>,
     /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` instead of passthrough `LUT1`s.
     #[arg(long)]
     ff_d_from_sel: bool,
@@ -98,24 +118,23 @@ impl GowinArgs {
     }
 
     /// Load the device from `--db`, going through the `--archive` cache if given.
-    fn load_device(&self) -> CliResult<(LoadedDevice, ArchiveUse)> {
+    fn load_device(&self, raw: &[u8]) -> CliResult<(LoadedDevice, ArchiveUse)> {
         let is_apycula = self.db.ends_with(APYCULA_SUFFIX);
         let family = self.family_code()?;
-        let raw = fs::read(&self.db)?;
         let parse = || -> CliResult<GowinDevice> {
             Ok(if is_apycula {
-                GowinDevice::from_apycula_msgpack_xz(&raw, &family, &self.part, None)?
+                GowinDevice::from_apycula_msgpack_xz(raw, &family, &self.part, None)?
             } else {
-                GowinDevice::from_gwdb(std::str::from_utf8(&raw)?)?
+                GowinDevice::from_gwdb(std::str::from_utf8(raw)?)?
             })
         };
         let Some(path) = self.run.archive.as_deref() else {
             return Ok((LoadedDevice::Text(parse()?), ArchiveUse::TextOnly));
         };
         let digest = if is_apycula {
-            apycula_archive_digest(&raw, &family, &self.part)
+            apycula_archive_digest(raw, &family, &self.part)
         } else {
-            fnv1a_bytes(&raw)
+            fnv1a_bytes(raw)
         };
         match GowinArchivedDevice::open(path, digest) {
             Ok(dev) => Ok((LoadedDevice::Archived(dev), ArchiveUse::Hit)),
@@ -130,14 +149,44 @@ impl GowinArgs {
 
 pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     args.source.validate()?;
-    args.run
-        .validate_timing_output(&args.source, &[&args.pnr_json, &args.db, &args.cst])?;
+    let mut paths = vec![args.db.as_str(), args.cst.as_str()];
+    let names = args
+        .run
+        .archive
+        .as_deref()
+        .map(GowinArchivedDevice::names_path);
+    let fuse_path = args.run.archive.as_ref().map(|p| format!("{p}.gwfuses"));
+    for path in [names.as_deref(), fuse_path.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        args.run
+            .validate_output("--archive sidecar", path, &args.source, &paths)?;
+        paths.push(path);
+    }
+    for (flag, path) in [("--pnr-json", &args.pnr_json), ("--fs", &args.fs)] {
+        if let Some(path) = path {
+            args.run.validate_output(flag, path, &args.source, &paths)?;
+            paths.push(path);
+        }
+    }
+    args.run.validate_timing_output(&args.source, &paths)?;
     if args.opt.gpu {
         siloom_route::gpu_warmup_async();
     }
 
     let t0 = Instant::now();
-    let (loaded, archive_use) = args.load_device()?;
+    let raw = fs::read(&args.db)?;
+    let fuses = if args.fs.is_some() {
+        Some(siloom_arch_gowin::GowinFuseDb::open_cached(
+            &args.family_code()?,
+            &raw,
+            fuse_path.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let (loaded, archive_use) = args.load_device(&raw)?;
     let device = loaded.db();
     let view: &dyn DeviceView = device;
     let t_db = t0.elapsed();
@@ -168,25 +217,45 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         arch: &arch,
         lib: &lib,
         packer: &GowinPacker { device, cst: &cst },
-        emitter: &GowinEmitter { device },
     };
-    let done = run::implement(
-        &target,
-        &netlist,
-        &sdc,
-        &args.opt,
-        &args.run,
-        &args.pnr_json,
-    )?;
-    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
-    if let run::Emission::Emitted(config) = &done.emission {
-        // Verify before printing OK. The PNR JSON is already written, so a failed
-        // verdict leaves it on disk for debugging.
-        if args.run.verify {
-            let resolver = gowin_wire_resolver(device, pr);
-            let verdict = verify_gowin_pnr_json(&netlist, config, None, Some(&resolver));
-            crate::verify::report_verdict("gowin", &verdict)?;
+    let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, |legal| {
+        let emitter = GowinEmitter { device };
+        let image = if let Some(db) = &fuses {
+            let config = emitter.configure_with_gpio(view, legal, db, &args.config_gpio)?;
+            let text = config.fs()?;
+            if args.run.verify {
+                siloom_verify::gowin::check_fs(
+                    device.family_code(),
+                    &text,
+                    config.logic(),
+                    config.ram(),
+                )?;
+                eprintln!(
+                    "siloom: FS frames match configuration; checking routed JSON equivalence"
+                );
+            }
+            Some(text)
+        } else {
+            None
+        };
+        if args.pnr_json.is_some() || args.run.verify {
+            let json = emitter.emit_config(view, legal)?;
+            if args.run.verify {
+                let resolver = gowin_wire_resolver(device, legal.pr());
+                let verdict = verify_gowin_pnr_json(&netlist, &json, None, Some(&resolver));
+                crate::verify::report_verdict("gowin", &verdict)?;
+            }
+            if let Some(path) = &args.pnr_json {
+                fs::write(path, &json)?;
+            }
         }
+        if let (Some(path), Some(image)) = (&args.fs, image) {
+            fs::write(path, image)?;
+        }
+        Ok(())
+    })?;
+    let (packed, pr) = (done.outcome.packed(), done.outcome.pr());
+    if let run::Emission::Emitted = &done.emission {
         let meta = view.meta();
         run::print_summary(
             "gowin",

@@ -213,6 +213,7 @@ fn validate_bel_compatibility(
         "MUX2_LUT7" => matches!(bel_name, "MUX3" | "MUX23"),
         "MUX2_LUT8" => matches!(bel_name, "MUX7" | "MUX27"),
         "GSR" => bel_name == "GSR",
+        "PINCFG" => bel == "X88Y9/PINCFG",
         "SDP" => bel_name == "BSRAM",
         _ => false,
     };

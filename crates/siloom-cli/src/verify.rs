@@ -3,7 +3,9 @@
 use crate::CliResult;
 use clap::{Args, Subcommand};
 use siloom_ir::Netlist;
-use siloom_verify::{Ice40BitDb, Verdict, VerdictOutcome, verify_gowin_pnr_json, verify_ice40_asc};
+use siloom_verify::{
+    AscFile, Ice40BitDb, Verdict, VerdictOutcome, verify_gowin_pnr_json, verify_ice40_config,
+};
 use std::fs;
 
 #[derive(Debug, Args)]
@@ -14,12 +16,14 @@ pub(crate) struct VerifyArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum VerifyTarget {
-    /// Independently decode an iCE40 `.asc` bitstream and prove equivalence vs. Yosys JSON.
+    /// Independently decode an iCE40 `.asc` or `.bin` bitstream and prove equivalence vs. Yosys JSON.
     Ice40 {
         #[arg(long)]
         json: String,
+        #[arg(long, required_unless_present = "bin", conflicts_with = "bin")]
+        asc: Option<String>,
         #[arg(long)]
-        asc: String,
+        bin: Option<String>,
         #[arg(long)]
         chipdb: String,
         #[arg(long)]
@@ -47,15 +51,20 @@ pub(crate) fn run(args: VerifyArgs) -> CliResult<()> {
         VerifyTarget::Ice40 {
             json,
             asc,
+            bin,
             chipdb,
             pcf,
             package,
         } => {
             let reference = Netlist::from_yosys_json(&fs::read_to_string(&json)?, None)?;
-            let asc_txt = fs::read_to_string(&asc)?;
             let db = Ice40BitDb::parse(&fs::read_to_string(&chipdb)?)?;
+            let config = match (asc, bin) {
+                (Some(path), None) => AscFile::parse(&fs::read_to_string(path)?)?,
+                (None, Some(path)) => AscFile::from_bin(&fs::read(path)?, &db)?,
+                _ => return Err("specify one of --asc or --bin".into()),
+            };
             let pcf_txt = fs::read_to_string(&pcf)?;
-            let verdict = verify_ice40_asc(&reference, &asc_txt, &db, &pcf_txt, &package, None);
+            let verdict = verify_ice40_config(&reference, &config, &db, &pcf_txt, &package, None);
             report_verdict("ice40", &verdict)
         }
         VerifyTarget::Gowin {

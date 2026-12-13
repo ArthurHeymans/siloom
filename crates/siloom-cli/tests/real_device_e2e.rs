@@ -354,11 +354,24 @@ fn ice40_real_bram_verify_and_mutations() {
             let out =
                 place_route_and_refine(&device, &arch, packed, lib.clone(), &sdc, Effort::Fast, 1)
                     .expect(&what);
-            let asc = Ice40Emitter { device: &device }
-                .emit_config(&device, &out.legal)
+            let config = Ice40Emitter { device: &device }
+                .configure(&device, &out.legal)
                 .expect(&what);
+            let asc = config.asc();
+            let image = config.bin().unwrap();
+            check_icepack(&asc, &image);
             let bmap = ice40_boundary_map(&nl, out.packed(), out.pr(), &device);
             assert_eq!(bmap.ref_ram_to_site.len(), rams, "{what}: {bmap:?}");
+            let spi = siloom_verify::AscFile::from_bin(&image, &bit_db).unwrap();
+            let verdict = siloom_verify::verify_ice40_config(
+                &nl,
+                &spi,
+                &bit_db,
+                &pcf_txt,
+                package,
+                Some(&bmap),
+            );
+            assert!(verdict.is_fully_verified(), "{what} SPI: {verdict:?}");
             let verify =
                 |asc: &str| verify_ice40_asc(&nl, asc, &bit_db, &pcf_txt, package, Some(&bmap));
 
@@ -443,9 +456,23 @@ fn ice40_real_lp384_inv_and_verify() {
         1,
     )
     .expect("PnR inv_and");
-    let asc = Ice40Emitter { device: &device }
-        .emit_config(&device, &out.legal)
+    let config = Ice40Emitter { device: &device }
+        .configure(&device, &out.legal)
         .expect("emit inv_and");
+    let asc = config.asc();
+    let mut image = config.bin().unwrap();
+    check_icepack(&asc, &image);
+    let spi = siloom_verify::AscFile::from_bin(&image, &bit_db).unwrap();
+    assert!(spi.tiles == siloom_verify::AscFile::parse(&asc).unwrap().tiles);
+    assert!(siloom_verify::AscFile::from_bin(&image[..image.len() - 1], &bit_db).is_err());
+    let middle = image.len() / 2;
+    image[middle] ^= 1;
+    assert!(
+        siloom_verify::AscFile::from_bin(&image, &bit_db)
+            .unwrap_err()
+            .to_string()
+            .contains("CRC")
+    );
     let verdict = verify_ice40_asc(&nl, &asc, &bit_db, pcf_txt, "qn32", None);
     assert!(verdict.is_fully_verified(), "LP384 inv_and: {verdict:?}");
 }
@@ -632,6 +659,43 @@ fn run_with_board(args: &[&str], tmp_dir: &Path, constraints: &str) -> (bool, St
     (out.status.success(), stderr)
 }
 
+fn check_icepack(asc: &str, native: &[u8]) {
+    use std::io::Write;
+    use std::process::Stdio;
+    if !tool_in_path("icepack") || !tool_in_path("iceunpack") {
+        skip_or_fail(
+            require_real_db(),
+            "icepack and iceunpack required for SPI comparison",
+        );
+        return;
+    }
+    let run = |tool: &str, input: &[u8]| {
+        let mut child = Command::new(tool)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || stdin.write_all(input).unwrap());
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{tool} failed");
+            output.stdout
+        })
+    };
+    let reference = run("icepack", asc.as_bytes());
+    assert_eq!(native.len(), reference.len());
+    assert_eq!(
+        native.iter().zip(&reference).position(|(a, b)| a != b),
+        None,
+        "first SPI byte differing from icepack"
+    );
+    assert!(
+        run("icepack", &run("iceunpack", native)) == native,
+        "SPI round trip"
+    );
+}
+
 #[test]
 fn ice40_timing_policy_reports_before_rejecting_emission() {
     let Some(db) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
@@ -671,6 +735,8 @@ fn ice40_timing_policy_reports_before_rejecting_emission() {
                 "timing.html",
                 "--asc",
                 "out.asc",
+                "--bin",
+                "out.bin",
             ])
             .output()
             .unwrap();
@@ -688,7 +754,13 @@ fn ice40_timing_policy_reports_before_rejecting_emission() {
             dir.join("out.asc").exists(),
             "{stderr}"
         );
+        assert_eq!(output.status.success(), dir.join("out.bin").exists());
         if output.status.success() {
+            check_icepack(
+                &fs::read_to_string(dir.join("out.asc")).unwrap(),
+                &fs::read(dir.join("out.bin")).unwrap(),
+            );
+            fs::remove_file(dir.join("out.bin")).unwrap();
             fs::remove_file(dir.join("out.asc")).unwrap();
         }
         (output.status.success(), json)
@@ -1577,14 +1649,53 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let pll_nl = elaborate_for_gowin(&device, &smoke_dir.join("rpll_blink.sv"));
     let pll_cst = GowinCst::parse(&fs::read_to_string(smoke_dir.join("rpll_blink.cst")).unwrap())
         .expect("parse rpll_blink.cst");
-    GowinPacker {
+    let pll_packed = GowinPacker {
         device: &device,
         cst: &pll_cst,
     }
     .pack(&pll_nl, &device)
     .expect("pack gowin rpll_blink");
+    let pll_out = place_route_and_refine(
+        &device,
+        &GowinArch::from_device(&device),
+        pll_packed,
+        lib.clone(),
+        &SdcConstraints::default(),
+        Effort::Fast,
+        1,
+    )
+    .expect("PnR rPLL");
+    let pll_json = GowinEmitter { device: &device }
+        .emit_config(&device, &pll_out.legal)
+        .unwrap();
 
-    // 3. Tang Nano 9K UART + BSRAM hardware self-test: preflight -> SV -> PnR -> archcheck -> gowin_pack!
+    let rom_nl = elaborate_for_gowin(&device, &smoke_dir.join("init_rom.sv"));
+    let rom_cst = GowinCst::parse(
+        &fs::read_to_string(repo_root().join("benchmarks/gowin_attosoc/tangnano9k.cst")).unwrap(),
+    )
+    .unwrap();
+    let rom_packed = GowinPacker {
+        device: &device,
+        cst: &rom_cst,
+    }
+    .pack(&rom_nl, &device)
+    .unwrap();
+    let rom_out = place_route_and_refine(
+        &device,
+        &arch,
+        rom_packed,
+        lib.clone(),
+        &SdcConstraints::default(),
+        Effort::Default,
+        1,
+    )
+    .expect("PnR initialized ROM");
+    let rom_json = GowinEmitter { device: &device }
+        .emit_config(&device, &rom_out.legal)
+        .unwrap();
+    assert!(rom_json.contains("INIT_RAM_3F"));
+
+    // Tang Nano 9K UART + BSRAM hardware self-test.
     let hw_dir = repo_root().join("benchmarks/hw_selftest");
     let cst_txt = fs::read_to_string(hw_dir.join("tangnano9k_selftest.cst")).unwrap();
     let profile = BoardProfile::builtin("tangnano9k").expect("builtin tangnano9k profile");
@@ -1641,30 +1752,108 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     if tool_in_path("gowin_pack") {
         let tmp_dir = std::env::temp_dir().join(format!("siloom_gowin_e2e_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
-        let pnr_path = tmp_dir.join("selftest_pnr.json");
-        let fs_path = tmp_dir.join("selftest.fs");
-        fs::write(&pnr_path, &st_pnr_json).unwrap();
-        let pack_out = Command::new("gowin_pack")
-            .args([
-                "-d",
-                "GW1N-9C",
-                "-o",
-                &fs_path.to_string_lossy(),
-                &pnr_path.to_string_lossy(),
-            ])
-            .output()
-            .expect("run gowin_pack");
-        assert!(
-            pack_out.status.success(),
-            "gowin_pack failed: {}",
-            String::from_utf8_lossy(&pack_out.stderr)
-        );
-        assert!(
-            fs::metadata(&fs_path)
-                .map(|m| m.len() > 1024)
-                .unwrap_or(false),
-            "gowin_pack produced empty bitstream"
-        );
+        let cache = tmp_dir.join("test.gwfuses");
+        let open = || {
+            siloom_arch_gowin::GowinFuseDb::open_cached("GW1N-9C", &raw, cache.to_str()).unwrap()
+        };
+        let emit = |db: &siloom_arch_gowin::GowinFuseDb| {
+            GowinEmitter { device: &device }
+                .emit_fs(&device, &inv_out.legal, db)
+                .unwrap()
+        };
+        let reference = emit(&open());
+        let mut bytes = fs::read(&cache).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        fs::write(&cache, bytes).unwrap();
+        assert!(reference == emit(&open()), "corrupt fuse cache not rebuilt");
+        let fuses = open();
+        assert!(reference == emit(&fuses), "cached fuse image changed");
+        let mut frames = siloom_arch_gowin::FrameCache::default();
+        for (name, legal, json) in [
+            ("inv_and", &inv_out.legal, &inv_pnr_json),
+            ("rpll_blink", &pll_out.legal, &pll_json),
+            ("init_rom", &rom_out.legal, &rom_json),
+            ("selftest", &st_out.legal, &st_pnr_json),
+        ] {
+            let pnr_path = tmp_dir.join(format!("{name}_pnr.json"));
+            let fs_path = tmp_dir.join(format!("{name}.fs"));
+            let native_path = tmp_dir.join(format!("{name}.native.fs"));
+            let config = GowinEmitter { device: &device }
+                .configure(&device, legal, &fuses)
+                .unwrap();
+            let native = config.fs().expect("native FS");
+            assert!(
+                config.fs_incremental(&mut frames).unwrap() == native,
+                "{name}: incremental FS differs"
+            );
+            if name == "rpll_blink" {
+                assert!(frames.reused() > 0, "no unchanged frame reused");
+            }
+            siloom_verify::gowin::check_fs("GW1N-9C", &native, config.logic(), config.ram())
+                .unwrap();
+            if name == "inv_and" {
+                let mut damaged = native.as_bytes().to_vec();
+                let index = damaged.len() / 2;
+                damaged[index] ^= 1;
+                assert!(
+                    siloom_verify::gowin::check_fs(
+                        "GW1N-9C",
+                        std::str::from_utf8(&damaged).unwrap(),
+                        config.logic(),
+                        config.ram()
+                    )
+                    .is_err()
+                );
+            }
+            fs::write(&native_path, &native).unwrap();
+            fs::write(&pnr_path, json).unwrap();
+            let pack_out = Command::new("gowin_pack")
+                .args([
+                    "-d",
+                    "GW1N-9C",
+                    "-o",
+                    &fs_path.to_string_lossy(),
+                    &pnr_path.to_string_lossy(),
+                ])
+                .output()
+                .expect("run gowin_pack");
+            assert!(
+                pack_out.status.success(),
+                "gowin_pack failed: {}",
+                String::from_utf8_lossy(&pack_out.stderr)
+            );
+            assert!(
+                fs::metadata(&fs_path)
+                    .map(|m| m.len() > 1024)
+                    .unwrap_or(false),
+                "gowin_pack produced empty bitstream"
+            );
+            if name != "selftest" {
+                assert!(
+                    fs::read(&fs_path).unwrap() == native.as_bytes(),
+                    "{name}: FS mismatch"
+                );
+            } else {
+                // The stock 0.36 tool lacks the OF->DI register input select.
+                let check = Command::new("python3")
+                    .arg(repo_root().join("crates/siloom-cli/tests/gw1n_reference.py"))
+                    .args([
+                        &db_path,
+                        &pnr_path,
+                        &fs_path,
+                        &native_path,
+                        &tmp_dir.join("expected.fs"),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    check.status.success(),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&tmp_dir);
     } else {
         skip_or_fail(
@@ -1982,6 +2171,65 @@ fn require_ddr3_db() -> bool {
 }
 
 #[test]
+fn gowin_gw5a25a_native_shift_register() {
+    let Some(db) = find_apycula_db("GW5A-25A", "SILOOM_GOWIN_DB_GW5A25A") else {
+        skip_or_fail(require_real_db(), "GW5A-25A database unavailable");
+        return;
+    };
+    if !tool_in_path("gowin_pack") {
+        skip_or_fail(require_real_db(), "gowin_pack unavailable");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("siloom_gw5_spi_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("shift.sv"), "module top(input clk, input d, output q); reg [7:0] s; always @(posedge clk) s <= {s[6:0],d}; assign q = s[7]; endmodule\n").unwrap();
+    fs::write(
+        dir.join("shift.cst"),
+        "IO_LOC \"clk\" A1;\nIO_LOC \"d\" A10;\nIO_LOC \"q\" A11;\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_siloom"))
+        .current_dir(&dir)
+        .args(["gowin", "--db"])
+        .arg(db.canonicalize().unwrap())
+        .args([
+            "--part",
+            "GW5A-LV25MG121NC1/I0",
+            "--sv",
+            "shift.sv",
+            "--top",
+            "top",
+            "--cst",
+            "shift.cst",
+            "--fs",
+            "native.fs",
+            "--verify",
+            "--pnr-json",
+            "shift.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let status = Command::new("gowin_pack")
+        .current_dir(&dir)
+        .args(["-d", "GW5A-25A", "-o", "reference.fs", "shift.json"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let native = fs::read(dir.join("native.fs")).unwrap();
+    assert!(
+        native.len() > 1024 && native == fs::read(dir.join("reference.fs")).unwrap(),
+        "GW5A image mismatch: {}",
+        dir.display()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     let Some(db_path) = find_apycula_db("GW2A-18C", "SILOOM_GOWIN_DB_2A18C") else {
         skip_or_fail(require_ddr3_db(), "GW2A-18C.msgpack.xz not found");
@@ -2217,6 +2465,124 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
                 .unwrap_or(false),
             "gowin_pack produced empty GW2A-18C bitstream"
         );
+        let db = siloom_arch_gowin::GowinFuseDb::open("GW2A-18C", &raw).unwrap();
+        let config = GowinEmitter { device: &device }
+            .configure(&device, &out.legal, &db)
+            .unwrap();
+        let native = config.fs().expect("native DDR3 frames");
+        siloom_verify::gowin::check_fs("GW2A-18C", &native, config.logic(), config.ram()).unwrap();
+        assert!(
+            fs::read(&fs_path).unwrap() == native.as_bytes(),
+            "GW2A-18C DDR3 image differs from gowin_pack"
+        );
+
+        // Exercise the wide SDP byte enables and a real Primer 20K LED on DONE.
+        let wide_sv = tmp_dir.join("wide.sv");
+        fs::write(
+            &wide_sv,
+            r#"
+            module top(input clk, input d, output q);
+                reg [9:0] addr;
+                reg [15:0] mem [0:1023];
+                reg [15:0] word;
+                always @(posedge clk) begin
+                    addr <= addr + 1'b1;
+                    mem[addr] <= {addr, {6{d}}};
+                    word <= mem[addr ^ 10'h155];
+                end
+                assign q = ^word;
+            endmodule
+        "#,
+        )
+        .unwrap();
+        let wide = elaborate_for_gowin(&device, &wide_sv);
+        let pins =
+            GowinCst::parse("IO_LOC \"clk\" H11;\nIO_LOC \"d\" T13;\nIO_LOC \"q\" C13;\n").unwrap();
+        let packed = GowinPacker {
+            device: &device,
+            cst: &pins,
+        }
+        .pack(&wide, &device)
+        .unwrap();
+        let wide_out = place_route_and_refine(
+            &device,
+            &GowinArch::from_device(&device),
+            packed,
+            gowin_tech_library(),
+            &SdcConstraints::default(),
+            Effort::Fast,
+            1,
+        )
+        .unwrap();
+        let emitter = GowinEmitter { device: &device };
+        let sdp = wide_out
+            .packed()
+            .netlist
+            .cells_of_kind("SDP")
+            .next()
+            .expect("wide RAM was not inferred");
+        assert_eq!(
+            siloom_ir::param::parse_int(&sdp.params["BIT_WIDTH_0"]),
+            Some(16)
+        );
+        let failure = emitter.emit_fs(&device, &wide_out.legal, &db).unwrap_err();
+        assert!(
+            failure.to_string().contains("--config-gpio done"),
+            "{failure}"
+        );
+        let wide_json = emitter.emit_config(&device, &wide_out.legal).unwrap();
+        fs::write(&pnr_path, wide_json).unwrap();
+        let wide_fs = emitter
+            .configure_with_gpio(&device, &wide_out.legal, &db, &[ConfigPin::Done])
+            .unwrap()
+            .fs()
+            .unwrap();
+        assert!(
+            Command::new("gowin_pack")
+                .args(["-d", "GW2A-18C", "--done_as_gpio", "-o"])
+                .arg(&fs_path)
+                .arg(&pnr_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            wide_fs.as_bytes() == fs::read(&fs_path).unwrap(),
+            "wide SDP configuration differs from gowin_pack"
+        );
+        fs::write(&pnr_path, &pnr_json).unwrap();
+
+        // The Primer 20K NORbert build reuses these four configuration pins.
+        // Check each option separately so swapped fuse assignments cannot pass.
+        use siloom_arch_gowin::ConfigPin;
+        for (pin, flag) in [
+            (ConfigPin::Mspi, "--mspi_as_gpio"),
+            (ConfigPin::Sspi, "--sspi_as_gpio"),
+            (ConfigPin::Done, "--done_as_gpio"),
+            (ConfigPin::Ready, "--ready_as_gpio"),
+        ] {
+            let expected = Command::new("gowin_pack")
+                .args(["-d", "GW2A-18C", flag, "-o"])
+                .arg(&fs_path)
+                .arg(&pnr_path)
+                .output()
+                .unwrap();
+            assert!(
+                expected.status.success(),
+                "{flag}: {}",
+                String::from_utf8_lossy(&expected.stderr)
+            );
+            let selected = GowinEmitter { device: &device }
+                .configure_with_gpio(&device, &out.legal, &db, &[pin])
+                .unwrap()
+                .fs()
+                .unwrap();
+            assert!(selected != native, "{flag} did not change the image");
+            assert!(
+                selected.as_bytes() == fs::read(&fs_path).unwrap(),
+                "{flag} differs from gowin_pack"
+            );
+        }
     } else {
         skip_or_fail(
             require_ddr3_db() || require_real_db(),

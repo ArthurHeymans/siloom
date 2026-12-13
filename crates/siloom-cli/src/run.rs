@@ -6,7 +6,7 @@ use crate::args::{OptArgs, RunArgs, SourceArgs, TimingPolicy};
 use siloom_flow::{LutOpt, PnrOutcome, maybe_phys_remap, place_route_and_refine_with_gpu};
 use siloom_frontend::FrontendOptions;
 use siloom_ir::Netlist;
-use siloom_pack::{BitstreamEmitter, Packer};
+use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView};
 use siloom_sta::SdcConstraints;
 use siloom_synth::TechLibrary;
@@ -84,14 +84,14 @@ pub(crate) fn load_sdc(path: Option<&str>) -> CliResult<SdcConstraints> {
 
 /// Result of [`implement`].
 pub(crate) enum Emission {
-    Emitted(String),
+    Emitted,
     RejectedByTiming(String),
 }
 
 impl Emission {
     pub(crate) fn finish(self, reports: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
         match self {
-            Self::Emitted(_) => reports(),
+            Self::Emitted => reports(),
             Self::RejectedByTiming(reason) => match reports() {
                 Ok(()) => Err(reason.into()),
                 Err(err) => Err(format!("{reason}; diagnostic report failed: {err}").into()),
@@ -116,7 +116,6 @@ pub(crate) struct Target<'a> {
     pub(crate) arch: &'a dyn Arch,
     pub(crate) lib: &'a TechLibrary,
     pub(crate) packer: &'a dyn Packer,
-    pub(crate) emitter: &'a dyn BitstreamEmitter,
 }
 
 /// Evaluate the final routed design, not an intermediate refinement candidate.
@@ -161,14 +160,14 @@ fn timing_rejection(args: &RunArgs, r: &siloom_sta::TimingReport) -> CliResult<O
     Ok(None)
 }
 
-/// Pack, place, route, refine, optionally remap, then emit to `output`.
+/// Pack, place, route, refine, optionally remap, then emit only if timing permits.
 pub(crate) fn implement(
     target: &Target<'_>,
     netlist: &Netlist,
     sdc: &SdcConstraints,
     opt: &OptArgs,
     run: &RunArgs,
-    output: &str,
+    emit: impl FnOnce(&siloom_physdb::LegalDesign) -> CliResult<()>,
 ) -> CliResult<Implemented> {
     let t_pnr = Instant::now();
     let Target {
@@ -176,7 +175,6 @@ pub(crate) fn implement(
         arch,
         lib,
         packer,
-        emitter,
     } = *target;
     let packed = packer.pack(netlist, view)?;
     let effort = opt.effort.into();
@@ -212,9 +210,8 @@ pub(crate) fn implement(
     let emission = if let Some(reason) = timing_rejection(run, &outcome.report)? {
         Emission::RejectedByTiming(reason)
     } else {
-        let config = emitter.emit_config(view, &outcome.legal)?;
-        fs::write(output, &config)?;
-        Emission::Emitted(config)
+        emit(&outcome.legal)?;
+        Emission::Emitted
     };
     Ok(Implemented {
         outcome,
