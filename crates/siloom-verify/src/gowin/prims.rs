@@ -185,6 +185,34 @@ pub fn lower_gowin_alu(
             }
             return Ok(());
         }
+        // ADDSUB with constant select and one constant operand. Decode
+        // only the reduced tables with exactly the remaining data pin.
+        if parse_mode_num(mode) == Some(2)
+            && cin_nettype.is_none()
+            && i3.is_none()
+            && let Some(c) = cin
+            && let Some((a, b)) = match (val, i0, i1) {
+                (Some(0xc0c0), None, Some(b)) => Some((const_sig(false), b)),
+                (Some(0x303f), None, Some(b)) => Some((const_sig(true), b)),
+                (Some(0x3030), None, Some(b)) => {
+                    Some((const_sig(false), builder.add_inv("alu_b", b)?))
+                }
+                (Some(0xc0cf), None, Some(b)) => {
+                    Some((const_sig(true), builder.add_inv("alu_b", b)?))
+                }
+                (Some(0xa0aa), Some(a), None) => Some((a, const_sig(false))),
+                (Some(0x505a), Some(a), None) => Some((a, const_sig(true))),
+                _ => None,
+            }
+        {
+            if let Some(sum) = sum_out {
+                builder.add_xor3_to(format!("{cell_name}_sum"), a, b, c, sum)?;
+            }
+            if let Some(co) = cout_out {
+                builder.add_maj3_to(format!("{cell_name}_cout"), a, b, c, co)?;
+            }
+            return Ok(());
+        }
         return Err(VerifyError::Unsupported(format!(
             "ALU `{cell_name}` has unsupported RAW_ALU_LUT `{raw_lut}` in mode `{mode}`"
         )));
@@ -606,7 +634,8 @@ pub fn lower_gowin_reference(reference: &Netlist) -> Result<Netlist, VerifyError
             })?;
             continue;
         }
-        if is_sdp_kind(kind) || kind == siloom_synth::generic::GENERIC_SDP_RAM {
+        let ram16 = matches!(kind, "RAM16SDP4" | siloom_synth::generic::GENERIC_DIST_RAM);
+        if ram16 || is_sdp_kind(kind) || kind == siloom_synth::generic::GENERIC_SDP_RAM {
             let (is_x9, eff_kind, norm_params) = if kind == siloom_synth::generic::GENERIC_SDP_RAM {
                 let mut p = cell.params.clone();
                 let is_x9 = p.remove("IS_X9").is_some_and(|v| v == "1");
@@ -622,10 +651,11 @@ pub fn lower_gowin_reference(reference: &Netlist) -> Result<Netlist, VerifyError
             } else {
                 (kind == "SDPX9B", kind, cell.params.clone())
             };
-            let params = sdp_box_params(&cell.hier_name, eff_kind, is_x9, false, &norm_params)?;
-            let width: u32 = params["BIT_WIDTH_1"]
-                .parse()
-                .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;
+            let params = if ram16 {
+                super::bsram::ram16_params(&cell.hier_name, &norm_params, None)?
+            } else {
+                sdp_box_params(&cell.hier_name, eff_kind, is_x9, false, &norm_params)?
+            };
             let mut pins = Vec::with_capacity(cell.ports.len());
             for p in &cell.ports {
                 let conn = match p.dir {
@@ -641,7 +671,14 @@ pub fn lower_gowin_reference(reference: &Netlist) -> Result<Netlist, VerifyError
                 };
                 pins.push((reference.interner.resolve(p.port).to_owned(), conn));
             }
-            let (inputs, outputs) = sdp_box_pins(&cell.hier_name, width, false, pins)?;
+            let (inputs, outputs) = if ram16 {
+                super::bsram::ram16_pins(&cell.hier_name, false, pins)?
+            } else {
+                let width = params["BIT_WIDTH_1"]
+                    .parse()
+                    .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;
+                sdp_box_pins(&cell.hier_name, width, false, pins)?
+            };
             builder.add_box(cell.hier_name.clone(), params, &inputs, &outputs)?;
             continue;
         }

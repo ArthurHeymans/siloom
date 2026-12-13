@@ -521,6 +521,16 @@ pub fn decode_gowin_pnr_json(
             let i0 = resolve_input(cell, "I0", &mut builder, &mut bit_to_net)?;
             let i1 = resolve_input(cell, "I1", &mut builder, &mut bit_to_net)?;
             let i3 = resolve_input(cell, "I3", &mut builder, &mut bit_to_net)?;
+            if (cell.params.contains_key("RAW_ALU_LUT") || cell.attrs.contains_key("RAW_ALU_LUT"))
+                && cell.params.get("ALU_MODE").is_none_or(|mode| mode != "C2L")
+                && resolve_input(cell, "I2", &mut builder, &mut bit_to_net)?
+                    != Some(const_sig(true))
+            {
+                return Err(VerifyError::Unsupported(format!(
+                    "ALU `{}` raw table requires I2 high",
+                    cell.name
+                )));
+            }
             let cin = resolve_input(cell, "CIN", &mut builder, &mut bit_to_net)?;
             let sum_out = resolve_output(cell, "SUM", &mut builder, &mut bit_to_net)?;
             let cout_out = resolve_output(cell, "COUT", &mut builder, &mut bit_to_net)?;
@@ -606,18 +616,19 @@ pub fn decode_gowin_pnr_json(
             })?;
             continue;
         }
-        if kind == "SDP" {
-            let x9 = placed_sdp_x9(&cell.name, &cell.attrs)?;
-            let params = sdp_box_params(&cell.name, kind, x9, true, &cell.params)?;
-            let width: u32 = params["BIT_WIDTH_1"]
-                .parse()
-                .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;
+        if matches!(kind, "SDP" | "RAM16SDP4") {
+            let params = if kind == "RAM16SDP4" {
+                super::bsram::ram16_params(&cell.name, &cell.params, Some(&cell.attrs))?
+            } else {
+                let x9 = placed_sdp_x9(&cell.name, &cell.attrs)?;
+                sdp_box_params(&cell.name, kind, x9, true, &cell.params)?
+            };
             let mut pins = Vec::with_capacity(cell.connections.len());
             // `gowin_pack` reads `connections`; every one needs a direction.
             for port in cell.connections.keys() {
                 let dir = *cell.port_dirs.get(port).ok_or_else(|| {
                     VerifyError::Decode(format!(
-                        "SDP `{}` port `{port}` has no port_directions entry",
+                        "{kind} `{}` port `{port}` has no port_directions entry",
                         cell.name
                     ))
                 })?;
@@ -634,7 +645,14 @@ pub fn decode_gowin_pnr_json(
                 };
                 pins.push((port.clone(), conn));
             }
-            let (inputs, outputs) = sdp_box_pins(&cell.name, width, true, pins)?;
+            let (inputs, outputs) = if kind == "RAM16SDP4" {
+                super::bsram::ram16_pins(&cell.name, true, pins)?
+            } else {
+                let width = params["BIT_WIDTH_1"]
+                    .parse()
+                    .map_err(|_| VerifyError::Decode("non-numeric BIT_WIDTH_1".into()))?;
+                sdp_box_pins(&cell.name, width, true, pins)?
+            };
             builder.add_box(cell.name.clone(), params, &inputs, &outputs)?;
             continue;
         }

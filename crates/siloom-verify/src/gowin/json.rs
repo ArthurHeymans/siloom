@@ -215,6 +215,7 @@ fn validate_bel_compatibility(
         "GSR" => bel_name == "GSR",
         "PINCFG" => bel == "X88Y9/PINCFG",
         "SDP" => bel_name == "BSRAM",
+        "RAM16SDP4" => bel_name == "RAM16SDP4",
         _ => false,
     };
     if !ok {

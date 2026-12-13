@@ -427,19 +427,24 @@ impl BenchRow {
 impl RealBenchRow {
     fn meets_verification_floor(&self) -> bool {
         match &self.verification.outcome {
-            VerdictOutcome::Proved { coverage: RoutingCoverage::Full, unmodeled } => {
-                match (self.target, self.design.as_str()) {
-                    ("ice40", "picorv32_attosoc") => unmodeled.len() <= 4 && unmodeled.iter().all(|b| b.box_kind == "SB_RAM40_4K"),
-                    ("gowin", "tangnano9k_selftest") => unmodeled.len() <= 1 && unmodeled.iter().all(|b| b.box_kind == "SDP"),
-                    _ => unmodeled.is_empty(),
+            VerdictOutcome::Proved {
+                coverage: RoutingCoverage::Full,
+                unmodeled,
+            } => match (self.target, self.design.as_str()) {
+                ("ice40", "picorv32_attosoc") => {
+                    unmodeled.len() <= 4 && unmodeled.iter().all(|b| b.box_kind == "SB_RAM40_4K")
                 }
-            }
-            // Reference lowering stops at the distributed register file. Fail
-            // closed on other unsupported primitives and SAT budget exhaustion.
-            VerdictOutcome::Inconclusive(reason) => self.target == "gowin"
-                && self.design == "picorv32_attosoc"
-                && reason.starts_with("reference: unsupported primitive or feature: unsupported Gowin reference primitive `RAM16SDP4` ("),
-            VerdictOutcome::Proved { .. } | VerdictOutcome::Refuted(_) => false,
+                ("gowin", "tangnano9k_selftest") => {
+                    unmodeled.len() <= 1 && unmodeled.iter().all(|b| b.box_kind == "SDP")
+                }
+                ("gowin", "picorv32_attosoc") => {
+                    unmodeled.len() <= 32 && unmodeled.iter().all(|b| b.box_kind == "RAM16SDP4")
+                }
+                _ => unmodeled.is_empty(),
+            },
+            VerdictOutcome::Inconclusive(_)
+            | VerdictOutcome::Proved { .. }
+            | VerdictOutcome::Refuted(_) => false,
         }
     }
 
