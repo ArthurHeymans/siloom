@@ -150,32 +150,19 @@ impl Blaster<'_> {
         a: &[Signal],
         b: &[Signal],
     ) -> Result<Signal, FrontendError> {
-        if a.is_empty() {
-            return Ok(Signal::Const(ConstBit::Zero));
-        }
-        let mut layer: Vec<(Signal, Signal)> = Vec::with_capacity(a.len());
+        let mut layer = Vec::with_capacity(a.len());
         for (&ab, &bb) in a.iter().zip(b.iter()) {
             let eq = self.xnor2(ab, bb)?;
             let na = self.not1(ab)?;
             let lt = self.and2(na, bb)?;
             layer.push((eq, lt));
         }
-        while layer.len() > 1 {
-            let mut next = Vec::with_capacity(layer.len().div_ceil(2));
-            let mut it = layer.into_iter();
-            while let Some(lo) = it.next() {
-                if let Some(hi) = it.next() {
-                    let eq = self.and2(hi.0, lo.0)?;
-                    let t = self.and2(hi.0, lo.1)?;
-                    let lt = self.or2(hi.1, t)?;
-                    next.push((eq, lt));
-                } else {
-                    next.push(lo);
-                }
-            }
-            layer = next;
-        }
-        Ok(layer[0].1)
+        let (_, lt) = self.reduce_tree(layer, (ONE, ZERO), |s, lo, hi| {
+            let eq = s.and2(hi.0, lo.0)?;
+            let t = s.and2(hi.0, lo.1)?;
+            Ok((eq, s.or2(hi.1, t)?))
+        })?;
+        Ok(lt)
     }
 
     pub(crate) fn all_zero(bits: &[Signal]) -> bool {

@@ -1100,32 +1100,9 @@ impl<'a> Blaster<'a> {
                 }
                 Ok(cur)
             }
-            NetOp::CountOnes => {
-                let mut acc = vec![Signal::Const(ConstBit::Zero); width];
-                for &bit in arg(0) {
-                    let mut one = vec![Signal::Const(ConstBit::Zero); width];
-                    one[0] = bit;
-                    acc = self
-                        .ripple_add(&acc, &one, Signal::Const(ConstBit::Zero))?
-                        .0;
-                }
-                Ok(acc)
-            }
+            NetOp::CountOnes => self.count_ones(arg(0), width),
             NetOp::OneHot | NetOp::OneHot0 => {
-                let mut seen1 = Signal::Const(ConstBit::Zero);
-                let mut seen2 = Signal::Const(ConstBit::Zero);
-                for &bit in arg(0) {
-                    let both = self.and2(seen1, bit)?;
-                    seen2 = self.or2(seen2, both)?;
-                    seen1 = self.or2(seen1, bit)?;
-                }
-                let not2 = self.not1(seen2)?;
-                let res = if matches!(op, NetOp::OneHot) {
-                    self.and2(seen1, not2)?
-                } else {
-                    not2
-                };
-                Ok(vec![res])
+                Ok(vec![self.one_hot(arg(0), matches!(op, NetOp::OneHot0))?])
             }
             NetOp::UDiv
             | NetOp::SDiv
