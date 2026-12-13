@@ -786,6 +786,38 @@ fn compact_tt128(tt: u128, bit: usize) -> u128 {
     }
 }
 
+/// Can a selector in this operand leave room for all `other` independent
+/// inputs in both LUT4s? Complementing the operand preserves its support.
+/// A constant cofactor cannot rescue a six- or seven-input split: the
+/// opposite cofactor would still need every other variable.
+#[inline]
+fn supplies_select(cut: &CutWithTt, other: usize) -> bool {
+    let n = cut.leaves.len as usize;
+    // The two cofactors together must cover all n-1 remaining inputs.
+    if other + (n - 1).div_ceil(2) > 4 {
+        return false;
+    }
+    let mut diff = [0u64; 6];
+    let mask = truth_mask128(n) as u64;
+    let tt = cut.table as u64;
+    for (v, d) in diff[..n].iter_mut().enumerate() {
+        *d = (tt ^ (tt >> (1 << v))) & MASK6[v] & mask;
+    }
+    for (s, &lo) in MASK6[..n].iter().enumerate() {
+        let (mut low, mut high) = (other, other);
+        for (v, &d) in diff[..n].iter().enumerate() {
+            if v != s {
+                low += usize::from(d & lo != 0);
+                high += usize::from(d & !lo != 0);
+            }
+        }
+        if low <= 4 && high <= 4 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Merge two `max_k`-feasible cuts (`max_k <= MAX_CUT_LEAVES`) with O(1) truth-table
 /// composition, inline redundant-support reduction, and K=6/K=7 `MUX2_LUT5`
 /// Shannon-split filtering when wider than `model.native_k`.
@@ -808,6 +840,15 @@ fn merge_cut_with_tt(
         (a.leaves.sig | b.leaves.sig).count_ones() as usize
     };
     if min_size > max_k {
+        return None;
+    }
+    let independent = disjoint && !sa.is_empty() && !sb.is_empty();
+    if independent
+        && min_size >= 6
+        && !model.is_native(min_size)
+        && !supplies_select(a, sb.len())
+        && !supplies_select(b, sa.len())
+    {
         return None;
     }
     let (mut ia, mut ib) = (0usize, 0usize);
@@ -855,8 +896,7 @@ fn merge_cut_with_tt(
         (if inv_a { !ta } else { ta }) & (if inv_b { !tb } else { tb }) & truth_mask128(len);
     // For disjoint nonconstant operands, setting either operand to one
     // preserves every essential variable of the other.
-    let reduce = !disjoint || sa.is_empty() || sb.is_empty();
-    for bit in (0..if reduce { len } else { 0 }).rev() {
+    for bit in (0..if independent { 0 } else { len }).rev() {
         let stride = 1usize << bit;
         let check_mask = MASK7[bit] & truth_mask128(len);
         if ((table ^ (table >> stride)) & check_mask) == 0 {
@@ -868,10 +908,10 @@ fn merge_cut_with_tt(
             leaves[len] = 0;
         }
     }
-    if len == 7 && !can_split_k7_mux5(table) {
+    if !independent && len == 7 && !can_split_k7_mux5(table) {
         return None;
     }
-    if len == 6 && !model.is_native(6) && !can_split_k6_mux5(table as u64) {
+    if !independent && len == 6 && !model.is_native(6) && !can_split_k6_mux5(table as u64) {
         return None;
     }
     Some(CutWithTt {
@@ -1709,6 +1749,49 @@ fn fresh_name(names: &mut BTreeSet<String>, next: &mut usize, kind: &str) -> Str
 #[cfg(test)]
 mod truth_tests {
     use super::*;
+
+    #[test]
+    fn disjoint_mux_pruning_matches_composed_tables() {
+        let model = CutModel { native_k: 4 };
+        let operand = |n: usize, base: u32, table: u128| {
+            let mut ids = [0; MAX_CUT_LEAVES];
+            for (i, id) in ids[..n].iter_mut().enumerate() {
+                *id = base + i as u32;
+            }
+            CutWithTt {
+                leaves: CutLeaves::from_parts(n as u8, ids),
+                table,
+            }
+        };
+        for total in [6, 7] {
+            for n in 1..total {
+                let m = total - n;
+                let b = operand(m, 16, 1);
+                // Full-support functions only: all stored cuts have already
+                // had redundant inputs removed. Include sparse mux cofactors.
+                let mut seed = 42;
+                for _ in 0..512 {
+                    seed = crate::splitmix64(seed);
+                    let table = u128::from(seed) & truth_mask128(n);
+                    if (0..n)
+                        .any(|v| (table ^ (table >> (1 << v))) & MASK7[v] & truth_mask128(n) == 0)
+                    {
+                        continue;
+                    }
+                    let a = operand(n, 0, table);
+                    for inv in [false, true] {
+                        let actual = merge_cut_with_tt(&a, inv, &b, !inv, 7, model);
+                        // A signature collision forces the general overlap path
+                        // without changing the functions or their leaf IDs.
+                        let mut collision = b;
+                        collision.leaves.sig |= a.leaves.sig;
+                        let expected = merge_cut_with_tt(&a, inv, &collision, !inv, 7, model);
+                        assert!(actual == expected, "n={n} m={m} table={table:x} inv={inv}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn expansion_maps_every_row_for_each_subset_of_seven_leaves() {
