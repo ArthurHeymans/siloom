@@ -586,12 +586,29 @@ fn collect_nets(
             .map_or(max_sink, |&c| i64::from(c.min(CRITICALITY_SCALE)))
             .min(CRITICALITY_CAP);
         sinks.sort_by_key(|&(c, _, _)| Reverse(c));
-        let sink_crit: Vec<i64> = sinks.iter().map(|&(c, _, _)| c).collect();
+        let mut sink_crit: Vec<i64> = sinks.iter().map(|&(c, _, _)| c).collect();
         let edge_crit: Vec<i64> = if has_sink_crit {
             sink_crit.iter().map(|&c| c.min(CRITICALITY_CAP)).collect()
         } else {
             vec![crit; sink_crit.len()]
         };
+        // Tree seeding is independent of the congestion cost above. On a
+        // register bank every load is a capture endpoint, so 150 is a floor,
+        // not a replacement for the measured priority of a slower branch.
+        if sinks.len() > 64 {
+            let bank = !is_clock && siloom_physdb::drives_register_bank(arch, netlist, net);
+            for priority in &mut sink_crit {
+                if *priority < 750 {
+                    *priority = if is_clock {
+                        0
+                    } else if bank {
+                        (*priority).max(150)
+                    } else {
+                        150
+                    };
+                }
+            }
+        }
         let mut sink_wires = Vec::with_capacity(sinks.len());
         let mut alt_targets = Vec::with_capacity(sinks.len());
         for (_, w, alts) in sinks {
@@ -1368,16 +1385,7 @@ fn route_net<P: RoutePolicy>(
     };
     for idx in 0..spec.sinks.len() {
         let target = spec.sinks[idx];
-        let raw_sink_crit = spec.sink_crit[idx];
-        // On high-fanout non-clock nets (> 64 sinks), keep full timing-driven
-        // branching for critical sinks (`>= 750`) and a small shallow-tree
-        // delay floor (`150`) for slack-rich sinks so 1,000+-sink synchronous
-        // resets/CEs form shallow ~2–3 ns trees instead of 9+ ns daisy chains.
-        let eff_sink_crit = if spec.sinks.len() > 64 && raw_sink_crit < 750 {
-            if spec.is_clock { 0 } else { 150 }
-        } else {
-            raw_sink_crit.min(cost.crit_cap)
-        };
+        let eff_sink_crit = spec.sink_crit[idx].min(cost.crit_cap);
         let edge_crit = spec.edge_crit[idx];
         if s.nodes[target.0 as usize].tree_stamp == stamp {
             continue;

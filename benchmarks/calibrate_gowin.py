@@ -41,6 +41,9 @@ def design(work, shared):
         cst.append(f'INS_LOC "gate{i}" R{row}C{col}[0][A];')
     (work / "top.v").write_text("\n".join(rtl + ["endmodule", ""]))
     (work / "pins.cst").write_text("\n".join(cst) + "\n")
+
+
+def implement(work, args, paths, extra=()):
     (work / "clk.sdc").write_text(
         "create_clock -name clk -period 37.037 [get_ports {clk}]\n"
     )
@@ -54,6 +57,36 @@ set_option -output_base_name probe
 run syn
 run pnr
 """)
+    for tool, cmd in [
+        ("gowin", ["gw_sh", "build.tcl"]),
+        ("yosys", ["yosys", "-p", "synth_gowin -top top -json top.json", "top.v"]),
+        (
+            "siloom",
+            [
+                args.siloom.resolve(),
+                "gowin",
+                "--part",
+                PART,
+                "--db",
+                args.db.resolve(),
+                "--json",
+                "top.json",
+                "--cst",
+                "pins.cst",
+                "--sdc",
+                "clk.sdc",
+                "--pnr-json",
+                "out.json",
+                "--report-timing",
+                str(paths),
+                *extra,
+            ],
+        ),
+    ]:
+        with (work / f"{tool}.log").open("w") as log:
+            subprocess.run(
+                cmd, cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True
+            )
 
 
 def vendor(work, shared, check):
@@ -170,35 +203,7 @@ def main():
         work = args.out / f"fanout{fanout}"
         work.mkdir()
         design(work, shared)
-        for tool, cmd in [
-            ("gowin", ["gw_sh", "build.tcl"]),
-            ("yosys", ["yosys", "-p", "synth_gowin -top top -json top.json", "top.v"]),
-            (
-                "siloom",
-                [
-                    args.siloom.resolve(),
-                    "gowin",
-                    "--part",
-                    PART,
-                    "--db",
-                    args.db.resolve(),
-                    "--json",
-                    "top.json",
-                    "--cst",
-                    "pins.cst",
-                    "--sdc",
-                    "clk.sdc",
-                    "--pnr-json",
-                    "out.json",
-                    "--report-timing",
-                    "4",
-                ],
-            ),
-        ]:
-            with (work / f"{tool}.log").open("w") as log:
-                subprocess.run(
-                    cmd, cwd=work, stdout=log, stderr=subprocess.STDOUT, check=True
-                )
+        implement(work, args, 4)
         for check in ("setup", "hold"):
             for tool, parser_fn in [("gowin", vendor), ("siloom", siloom)]:
                 paths = parser_fn(work, shared, check)

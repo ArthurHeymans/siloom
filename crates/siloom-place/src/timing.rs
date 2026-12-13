@@ -314,7 +314,7 @@ impl PlacementTiming {
 
     /// Compute per-net criticalities and per-edge `(drv_cell, sink_cell, crit)`
     /// for all non-dedicated critical edges (`crit >= min_edge_crit`), including
-    /// high-fanout nets (> 64 pins) that are excluded from HPWL steering.
+    /// high-fanout nets that are excluded from HPWL steering.
     pub fn placement_critical_edges(
         &self,
         state: &PhysState,

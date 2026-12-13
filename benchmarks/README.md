@@ -54,6 +54,27 @@ routes or LUT input permutations. Gowin names the logical LUT input in its
 report while Siloom reports the physical input after pin swapping. These
 short paths do not characterize high-fanout control nets or clock skew.
 
+## High-fanout Gowin enables
+
+`fanout_gowin.py` uses the same tools as `calibrate_gowin.py`. A registered
+clock enable drives a shift register. For 32, 64, 128 and 256 loads the script
+first fixes both the driver and every sink, then frees only the driver, then
+frees all cells. At 512 and 1024 loads it runs free placement only. Only the
+fixed case compares matched placement. All runs use the same 27 MHz constraint.
+
+```sh
+python3 -B benchmarks/fanout_gowin.py --db "$SILOOM_GOWIN_DB" \
+  --out target/gowin-enables --fanout 32 64 128 256 512 1024
+```
+
+The CSV separates enable wire delay from design Fmax. Siloom verifies the
+routed netlist and reports all enable sinks. `siloom_ce_pips` counts switches
+in the enable tree, not loads: several registers can share a physical pin.
+`gowin_lw` records long-wire use from the vendor PnR report. Gowin lists only
+the 25 worst setup paths. A blank enable delay means no enable was among them,
+not that the wire had zero delay. The work directory retains the RTL, constraints,
+reports and routed JSON. Use a fresh directory for each run.
+
 ## Large Gowin designs
 
 `compare_gowin.py` takes two release binaries and one pre-synthesized Yosys

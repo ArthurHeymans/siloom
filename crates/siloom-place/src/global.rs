@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const SCALE: i64 = 1024; // sub-tile precision
 const MAX_NET_PINS: usize = 256;
+// A bank enable describes which registers should stay near the driver.
+// Bound per-move work even for these nets; larger trees retain timing edges.
+const MAX_BANK_SINKS: usize = 512;
 
 pub(crate) struct SteeringNet {
     pub id: NetId,
@@ -46,7 +49,10 @@ impl SteeringNets {
                             .resolve(nl.cells[n.users[0].cell.0 as usize].kind),
                     )
                     .is_some_and(|(in_p, _)| nl.interner.resolve(n.users[0].port) == in_p);
-            if !(2..=MAX_NET_PINS).contains(&pin_count)
+            if pin_count < 2
+                || (pin_count > MAX_NET_PINS
+                    && (n.users.len() > MAX_BANK_SINKS
+                        || !siloom_physdb::drives_register_bank(arch, nl, n)))
                 || (n.is_clock && !is_clk_buf_feed)
                 || n.driver
                     .as_ref()
