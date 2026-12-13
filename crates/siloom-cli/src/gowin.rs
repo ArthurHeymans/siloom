@@ -6,8 +6,8 @@ use crate::preflight::{Constraints, check_board};
 use crate::run::{self, ArchiveUse, Target};
 use clap::Args;
 use siloom_arch_gowin::{
-    GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter, GowinPacker,
-    apycula_archive_digest, promote_global_clocks,
+    ConfigPin, GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
+    GowinPacker, apycula_archive_digest, promote_global_clocks,
 };
 use siloom_archive::fnv1a_bytes;
 use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver};
@@ -20,6 +20,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const APYCULA_SUFFIX: &str = ".msgpack.xz";
+
+fn config_pin(s: &str) -> Result<ConfigPin, String> {
+    match s {
+        "done" => Ok(ConfigPin::Done),
+        "ready" => Ok(ConfigPin::Ready),
+        "mspi" => Ok(ConfigPin::Mspi),
+        "sspi" => Ok(ConfigPin::Sspi),
+        _ => Err(format!(
+            "unknown configuration pin `{s}`; expected mspi, sspi, done or ready"
+        )),
+    }
+}
 
 #[derive(Debug, Args)]
 #[command(group(clap::ArgGroup::new("output").required(true).multiple(true).args(["pnr_json", "fs"])))]
@@ -52,8 +64,8 @@ pub(crate) struct GowinArgs {
     #[arg(long)]
     sspi_as_gpio: bool,
     /// Release GW2A configuration pins after boot (comma-separated names).
-    #[arg(long,requires="fs",value_delimiter=',',value_parser=["mspi","sspi","done","ready"])]
-    config_gpio: Vec<String>,
+    #[arg(long, requires = "fs", value_delimiter = ',', value_parser = config_pin)]
+    config_gpio: Vec<ConfigPin>,
     /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` instead of passthrough `LUT1`s.
     #[arg(long)]
     ff_d_from_sel: bool,
@@ -209,19 +221,7 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, |legal| {
         let emitter = GowinEmitter { device };
         let image = if let Some(db) = &fuses {
-            use siloom_arch_gowin::ConfigPin;
-            let pins = args
-                .config_gpio
-                .iter()
-                .map(|s| match s.as_str() {
-                    "done" => ConfigPin::Done,
-                    "ready" => ConfigPin::Ready,
-                    "mspi" => ConfigPin::Mspi,
-                    "sspi" => ConfigPin::Sspi,
-                    _ => unreachable!("validated by clap"),
-                })
-                .collect::<Vec<_>>();
-            let config = emitter.configure_with_gpio(view, legal, db, &pins)?;
+            let config = emitter.configure_with_gpio(view, legal, db, &args.config_gpio)?;
             let text = config.fs()?;
             if args.run.verify {
                 siloom_verify::gowin::check_fs(

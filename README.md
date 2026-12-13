@@ -26,8 +26,10 @@ The experimental FS writer accepts the following Apycula `.msgpack.xz` files. It
 | Device | Database | Native coverage |
 |---|---|---|
 | GW1N-9C | 0.36 or development `925206b` | Logic, carry chains, LVCMOS pads, RAM16SDP4, initialized narrow SDP RAM, static rPLL |
-| GW2A-18C | Development `925206b` | Includes the DDR3 PHY regression with DLL, X4 DQS, paired serializers and SSTL15 pads |
+| GW2A-18C | Development `925206b` | DDR3 PHY, DHCEN clock enables, wide SDP RAM, differential SSTL15 pads and dual-purpose configuration pins |
 | GW5A-25A | 0.36 or development `925206b` | Logic, register input selection, LVCMOS pads, transposed frames. No PLL slots or BSRAM |
+
+For GW2A designs that reuse configuration pins after boot, specify the pins explicitly. NORbert on the Tang Primer 20K uses `--config-gpio mspi,sspi,done,ready` with `--fs`. The option affects only the native image. If you also emit JSON, pass the corresponding GPIO options to `gowin_pack` when comparing images.
 
 Unsupported resources and database revisions return errors. Use `--pnr-json` without `--fs` for other targets. The native writer sets the direct register input select for `OF -> DI` routes, which stock 0.36 omits. The real-device tests compare complete images and check that correction against the device tables. No hardware validation is implied by a matching image.
 

@@ -2475,6 +2475,38 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
             fs::read(&fs_path).unwrap() == native.as_bytes(),
             "GW2A-18C DDR3 image differs from gowin_pack"
         );
+
+        // The Primer 20K NORbert build reuses these four configuration pins.
+        // Check each option separately so swapped fuse assignments cannot pass.
+        use siloom_arch_gowin::ConfigPin;
+        for (pin, flag) in [
+            (ConfigPin::Mspi, "--mspi_as_gpio"),
+            (ConfigPin::Sspi, "--sspi_as_gpio"),
+            (ConfigPin::Done, "--done_as_gpio"),
+            (ConfigPin::Ready, "--ready_as_gpio"),
+        ] {
+            let expected = Command::new("gowin_pack")
+                .args(["-d", "GW2A-18C", flag, "-o"])
+                .arg(&fs_path)
+                .arg(&pnr_path)
+                .output()
+                .unwrap();
+            assert!(
+                expected.status.success(),
+                "{flag}: {}",
+                String::from_utf8_lossy(&expected.stderr)
+            );
+            let selected = GowinEmitter { device: &device }
+                .configure_with_gpio(&device, &out.legal, &db, &[pin])
+                .unwrap()
+                .fs()
+                .unwrap();
+            assert!(selected != native, "{flag} did not change the image");
+            assert!(
+                selected.as_bytes() == fs::read(&fs_path).unwrap(),
+                "{flag} differs from gowin_pack"
+            );
+        }
     } else {
         skip_or_fail(
             require_ddr3_db() || require_real_db(),
