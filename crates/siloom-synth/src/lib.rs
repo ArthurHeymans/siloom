@@ -375,11 +375,36 @@ impl Aig {
         remap
     }
 
-    /// Associative AND-tree balancing (ABC `balance` style): flattens maximal
+    /// Recognize `!(a & b) & !(!a & !b)` as XOR of signed literals.
+    /// Both products must be private so rebalancing won't duplicate them.
+    fn xor_inputs(&self, idx: usize, fanout: &[u32]) -> Option<(AigLit, AigLit)> {
+        let AigNode::And(l, r) = self.nodes[idx] else {
+            return None;
+        };
+        if !l.is_inverted()
+            || !r.is_inverted()
+            || fanout[l.node_index()] != 1
+            || fanout[r.node_index()] != 1
+        {
+            return None;
+        }
+        let (AigNode::And(a, b), AigNode::And(c, d)) =
+            (self.nodes[l.node_index()], self.nodes[r.node_index()])
+        else {
+            return None;
+        };
+        ((a == c.inv() && b == d.inv()) || (a == d.inv() && b == c.inv())).then_some((a, b))
+    }
+
+    /// Associative AND/XOR balancing: flattens maximal
     /// non-inverted single-fanout AND supergates and rebuilds them as minimum-depth
     /// binary trees, cutting logic depth on wide reductions and comparisons without
     /// duplicating shared fanout cones.
     pub fn balance(&mut self) -> Vec<Option<AigLit>> {
+        self.balance_for_cuts(true)
+    }
+
+    fn balance_for_cuts(&mut self, balance_xor: bool) -> Vec<Option<AigLit>> {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
 
@@ -395,6 +420,22 @@ impl Aig {
             fanout[po.node_index()] += 1;
         }
 
+        // Each private XOR operand feeds both product terms. Mark interior
+        // nodes once so a long chain isn't flattened at every prefix.
+        let mut interior = vec![false; n];
+        if balance_xor {
+            for i in 1..n {
+                if let Some((a, b)) = self.xor_inputs(i, &fanout) {
+                    for x in [a, b] {
+                        if fanout[x.node_index()] == 2
+                            && self.xor_inputs(x.node_index(), &fanout).is_some()
+                        {
+                            interior[x.node_index()] = true;
+                        }
+                    }
+                }
+            }
+        }
         let mut balanced = Self::default();
         let mut remap: Vec<Option<AigLit>> = vec![None; n];
         remap[0] = Some(AigLit::FALSE);
@@ -413,6 +454,42 @@ impl Aig {
                     remap[i] = Some(lit);
                 }
                 AigNode::And(a, b) => {
+                    if balance_xor
+                        && !interior[i]
+                        && let Some((l, r)) = self.xor_inputs(i, &fanout)
+                        && (interior[l.node_index()] || interior[r.node_index()])
+                    {
+                        let mut stack = vec![l, r];
+                        let mut heap = BinaryHeap::new();
+                        let mut inverted = false;
+                        while let Some(x) = stack.pop() {
+                            let idx = x.node_index();
+                            if interior[idx]
+                                && let Some((p, q)) = self.xor_inputs(idx, &fanout)
+                            {
+                                inverted ^= x.is_inverted();
+                                stack.extend([p, q]);
+                            } else {
+                                let leaf = translate(&remap, x);
+                                heap.push(Reverse((level_of(leaf, &levels), leaf)));
+                            }
+                        }
+                        while heap.len() > 1 {
+                            let Reverse((_, x)) = heap.pop().unwrap();
+                            let Reverse((_, y)) = heap.pop().unwrap();
+                            let merged = balanced.add_lut(&[x, y], 0b0110);
+                            for node in &balanced.nodes[levels.len()..] {
+                                let AigNode::And(p, q) = *node else {
+                                    unreachable!()
+                                };
+                                levels.push(1 + level_of(p, &levels).max(level_of(q, &levels)));
+                            }
+                            heap.push(Reverse((level_of(merged, &levels), merged)));
+                        }
+                        let Reverse((_, out)) = heap.pop().unwrap();
+                        remap[i] = Some(if inverted { out.inv() } else { out });
+                        continue;
+                    }
                     // Collect associative non-inverted AND supergate leaves.
                     let mut raw_leaves: Vec<AigLit> = Vec::with_capacity(8);
                     let mut stack = vec![a, b];
