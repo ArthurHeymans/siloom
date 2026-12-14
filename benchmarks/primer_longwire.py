@@ -31,14 +31,15 @@ always @(posedge clk) begin
 end
 DFF source (.CLK(clk), .D(phase[0]), .Q(ce));
 assign x[0] = ~x[256];
-// Frame a continuous status stream at 115200 8N1, without a loopback.
+// Hold TX idle for six extra bit times between 115200 8N1 frames.
+// A receiver attached mid-stream can otherwise lock onto a data edge.
 reg [7:0] divider = 0;
 reg [3:0] bit_index = 0;
 reg [9:0] frame = 10'h3ff;
 always @(posedge clk) begin
     if (divider == 233) begin
         divider <= 0;
-        if (bit_index == 9) begin
+        if (bit_index == 15) begin
             bit_index <= 0;
             frame <= {1'b1, failed ? 8'h45 : 8'h4c, 1'b0};
         end else begin
