@@ -37,4 +37,7 @@ siloom-flow.workspace = true
 workspace = true
 
 [dev-dependencies]
+crc.workspace = true
+lzma-rs.workspace = true
+rmpv.workspace = true
 siloom-testkit.workspace = true
