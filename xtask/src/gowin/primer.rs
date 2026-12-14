@@ -11,7 +11,7 @@ fn fixture(work: &Path, n: usize, col: usize, hardware: bool) -> Result<()> {
     );
     let template = if hardware {
         pins.push_str("IO_LOC \"uart_tx\" M11;\nIO_PORT \"uart_tx\" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;\n");
-        include_str!("../../../benchmarks/hw_selftest/primer_longwire.v").to_owned()
+        include_str!("../../../benchmarks/hw_selftest/primer_longwire.v.in").to_owned()
     } else {
         pins.push_str("IO_LOC \"q\" N16;\nIO_LOC \"d\" T13;\nIO_LOC \"enable\" T2;\n");
         shift_register(n)
