@@ -700,3 +700,43 @@ proptest::proptest! {
         proptest::prop_assert!(state.check_bijection());
     }
 }
+
+#[test]
+fn floorplan_region_constraint_is_enforced_by_placer_and_archcheck() {
+    use siloom_physdb::{ArchCheckError, ChipDb, MockArch, RegionConstraint, archcheck};
+
+    let db = ChipDb::mock_grid(6, 6);
+    let mut nl = Netlist::new("region_test");
+    let c0 = nl.add_cell("l0", "LUT4");
+    let c1 = nl.add_cell("l1", "LUT4");
+    let mut packed = PackedDesign::from_netlist(nl);
+    let region = RegionConstraint::new(4, 4, 5, 5);
+    packed.cell_regions.insert(c0, region);
+
+    let state = AnalyticalPlacer::default()
+        .place(&db, &MockArch, &packed, 1)
+        .unwrap();
+    let pr = state.to_placed_routed();
+    let c0_coord = db.bel_coord(pr.cell_to_bel[&c0]).unwrap();
+    assert!(
+        region.contains(c0_coord),
+        "c0 placed at {:?} outside region {:?}",
+        c0_coord,
+        region
+    );
+    archcheck(&db, &MockArch, &packed, &pr).unwrap();
+
+    // Moving `c0` to a LUT BEL outside `region` must fail `archcheck` with RegionViolation.
+    let mut bad_pr = pr.clone();
+    let outside_bel = db
+        .bels
+        .iter()
+        .find(|b| b.kind == "LUT4" && !region.contains(b.coord) && bad_pr.cell_to_bel[&c1] != b.id)
+        .unwrap()
+        .id;
+    bad_pr.cell_to_bel.insert(c0, outside_bel);
+    assert!(matches!(
+        archcheck(&db, &MockArch, &packed, &bad_pr),
+        Err(ArchCheckError::RegionViolation { cell, .. }) if cell == c0
+    ));
+}
