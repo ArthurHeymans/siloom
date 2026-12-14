@@ -115,7 +115,7 @@ pub(crate) struct Implemented {
     pub(crate) pnr_time: Duration,
 }
 
-/// Everything [`implement`] needs about the target.
+/// Device and architecture inputs for [`route`].
 pub(crate) struct Target<'a> {
     pub(crate) view: &'a dyn DeviceView,
     pub(crate) arch: &'a dyn Arch,
