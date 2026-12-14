@@ -97,18 +97,7 @@ fn port_net(nl: &Netlist, cid: CellId, port: &str) -> Option<NetId> {
 
 use crate::truth_table::{cofactor_u16 as cofactor, var_tt_u16 as var_tt};
 
-/// Strip redundant support variables from `(inputs, table)`.
-fn reduce_inputs(mut inputs: Vec<Signal>, mut table: u16) -> (Vec<Signal>, u16) {
-    for bit in (0..inputs.len()).rev() {
-        let f0 = cofactor(table, inputs.len(), bit, false);
-        let f1 = cofactor(table, inputs.len(), bit, true);
-        if f0 == f1 {
-            inputs.remove(bit);
-            table = f0;
-        }
-    }
-    (inputs, table)
-}
+use crate::lut_opt::tt::reduce_lut4_inputs;
 
 fn fresh_cell_name(nl: &Netlist, counter: &mut usize, tag: &str) -> String {
     loop {
@@ -175,7 +164,7 @@ fn rewrite_or_bypass_d_lut(
     rem_inputs: Vec<Signal>,
     rem_table: u16,
 ) -> bool {
-    let (rem_inputs, rem_table) = reduce_inputs(rem_inputs, rem_table);
+    let (rem_inputs, rem_table) = reduce_lut4_inputs(&rem_inputs, rem_table);
     // Bypass directly when the simplified expression is a single positive net.
     if rem_inputs.len() == 1
         && rem_table == 0b10
@@ -232,7 +221,7 @@ fn bypasses_to_non_pairable(
     rem_inputs: &[Signal],
     rem_table: u16,
 ) -> bool {
-    let (red_in, red_tt) = reduce_inputs(rem_inputs.to_vec(), rem_table);
+    let (red_in, red_tt) = reduce_lut4_inputs(rem_inputs, rem_table);
     if red_in.is_empty() {
         return true;
     }

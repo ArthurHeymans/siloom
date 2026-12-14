@@ -255,7 +255,7 @@ pub enum PortDir {
 }
 
 /// 4-state constant literal bit from Yosys JSON (`"0"`, `"1"`, `"x"`, `"z"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ConstBit {
     Zero,
     One,
@@ -264,7 +264,7 @@ pub enum ConstBit {
 }
 
 /// Signal attached to a cell pin or top-level module port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Signal {
     Net(NetId),
     Const(ConstBit),

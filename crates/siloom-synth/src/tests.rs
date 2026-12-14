@@ -78,6 +78,37 @@ fn mapper_absorbs_the_late_input_into_the_output_lut() {
 }
 
 #[test]
+fn balance_preserves_xor_phase_and_shared_outputs() {
+    let mut aig = Aig::default();
+    let inputs: Vec<_> = (0..6).map(|i| aig.add_pi(i)).collect();
+    let shared = aig.add_lut(&inputs[..2], 0b0110);
+    let mut parity = shared;
+    for &x in &inputs[2..] {
+        parity = aig.add_lut(&[parity.inv(), x], 0b0110);
+    }
+    aig.pos.extend([shared, parity.inv()]);
+    let expected: Vec<_> = aig
+        .pos
+        .iter()
+        .map(|&po| aig.truth_table(po, &inputs).unwrap())
+        .collect();
+    aig.balance();
+    let actual: Vec<_> = aig
+        .pos
+        .iter()
+        .map(|&po| aig.truth_table(po, &inputs).unwrap())
+        .collect();
+    assert_eq!(actual, expected);
+    let mut levels = vec![0; aig.nodes.len()];
+    for (i, &node) in aig.nodes.iter().enumerate() {
+        if let AigNode::And(a, b) = node {
+            levels[i] = 1 + levels[a.node_index()].max(levels[b.node_index()]);
+        }
+    }
+    assert_eq!(levels[aig.pos[1].node_index()], 6);
+}
+
+#[test]
 fn aig_strashes_folds_and_sweeps() {
     let mut aig = Aig::default();
     let a = aig.add_pi(0);

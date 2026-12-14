@@ -176,6 +176,10 @@ fn map(
     let remap1b = aig.fraig();
     let fam0 = remap_families(&fam, remap1b, aig.nodes().len());
     let snap0 = aig;
+    let model = CutModel::for_library(lib, &formats);
+    // Binary parity trees pack into 4-input cuts. For K=5/6 they can
+    // displace full-width cuts with groups of four, wasting LUT inputs.
+    let balance = |aig: &mut Aig| aig.balance_for_cuts(model.native_k == 4);
     // Build Snapshot 1 (unconstrained area) and Snapshot 2 (depth-balanced) in parallel.
     let ((snap1, fam1), (snap2, fam2)) = std::thread::scope(|s| {
         let h1 = s.spawn(|| {
@@ -208,7 +212,7 @@ fn map(
             fam2 = remap_families(&fam2, r, snap2.nodes().len());
             let r = snap2.refactor(false, true);
             fam2 = remap_families(&fam2, r, snap2.nodes().len());
-            let r = snap2.balance();
+            let r = balance(&mut snap2);
             fam2 = remap_families(&fam2, r, snap2.nodes().len());
             let r = snap2.resub(true);
             fam2 = remap_families(&fam2, r, snap2.nodes().len());
@@ -216,11 +220,11 @@ fn map(
             fam2 = remap_families(&fam2, r, snap2.nodes().len());
             let r = snap2.refactor(true, true);
             fam2 = remap_families(&fam2, r, snap2.nodes().len());
-            let r = snap2.balance();
+            let r = balance(&mut snap2);
             fam2 = remap_families(&fam2, r, snap2.nodes().len());
             let r = snap2.fraig();
             fam2 = remap_families(&fam2, r, snap2.nodes().len());
-            let r = snap2.balance();
+            let r = balance(&mut snap2);
             fam2 = remap_families(&fam2, r, snap2.nodes().len());
             (snap2, fam2)
         });
@@ -231,7 +235,6 @@ fn map(
         &[(&snap0, &fam0), (&snap1, &fam1), (&snap2, &fam2)],
         default_family,
     );
-    let model = CutModel::for_library(lib, &formats);
     // The wide mux only helps a four-input library.
     let max_k = if model.native_k == 4 && lib.wide_mux.emitted_mux5().is_some() {
         7

@@ -18,6 +18,21 @@ are git-ignored; the fixtures marked *checked in* below are the exceptions.
 | `gowin_attosoc/tangnano9k.cst`, `attosoc.sdc` | pins and clock for the PicoRV32 attosoc (fetched from nextpnr, synthesized by Yosys) on the Tang Nano 9K | `xtask bench --real` |
 | `hw_selftest/` | Tang Nano 9K UART + BSRAM hardware self-test ([README](hw_selftest/README.md)) | `arch_conformance`, real-device e2e, `xtask hw-selftest` |
 
+## Native synthesis
+
+Run `cargo run --release -p xtask --example synth -- 32 5` for 32-bit operands
+and five timed repetitions per expression. The optional third argument filters
+by design name. Use widths 8, 16, 32 and 64 for a sweep. Compare the same
+example on both revisions on an idle host.
+
+The CSV reports median frontend and total synthesis time in microseconds after
+one warm-up. Total includes parsing, lowering and LUT optimization, not device
+loading or placement. The probes use Gowin LUTs and a seven-bit carry threshold,
+without IO buffers or DSP inference so `soft_mul` always measures fabric logic.
+Depth counts cells, including individual carry bits, not picoseconds. Check ALUs
+and LUTs separately. `cargo test -p siloom-frontend --test arithmetic` checks
+lowered logic against integer results with and without carry inference.
+
 ## QoR baseline
 
 `qor_baseline.json` holds the expected quality of results of every design that
