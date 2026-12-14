@@ -87,7 +87,7 @@ pub(crate) fn load_sdc(path: Option<&str>) -> CliResult<SdcConstraints> {
     })
 }
 
-/// Result of [`implement`].
+/// Result of [`Routed::emit`].
 pub(crate) enum Emission {
     Emitted,
     RejectedByTiming(String),
@@ -115,7 +115,7 @@ pub(crate) struct Implemented {
     pub(crate) pnr_time: Duration,
 }
 
-/// Everything [`implement`] needs about the target.
+/// Device and architecture inputs for [`route`].
 pub(crate) struct Target<'a> {
     pub(crate) view: &'a dyn DeviceView,
     pub(crate) arch: &'a dyn Arch,
@@ -166,15 +166,19 @@ fn timing_rejection(args: &RunArgs, r: &siloom_sta::TimingReport) -> CliResult<O
     Ok(None)
 }
 
-/// Pack, place, route, refine, optionally remap, then emit only if timing permits.
-pub(crate) fn implement(
+/// Targets may refine the routed result before timing policy and emission.
+pub(crate) struct Routed {
+    pub(crate) outcome: PnrOutcome,
+    phys_remap: Option<bool>,
+    started: Instant,
+}
+
+pub(crate) fn route(
     target: &Target<'_>,
     design: &OptOutcome,
     sdc: &SdcConstraints,
     opt: &OptArgs,
-    run: &RunArgs,
-    emit: impl FnOnce(&siloom_physdb::LegalDesign) -> CliResult<()>,
-) -> CliResult<Implemented> {
+) -> CliResult<Routed> {
     let t_pnr = Instant::now();
     let Target {
         view,
@@ -240,24 +244,43 @@ pub(crate) fn implement(
         opt.threads,
         &mut outcome,
     )?;
-    for msg in &outcome.diagnostics {
-        eprintln!("siloom: {msg}");
-    }
-    for msg in &outcome.internal_errors {
-        eprintln!("siloom: internal error (please report): {msg}");
-    }
-    let emission = if let Some(reason) = timing_rejection(run, &outcome.report)? {
-        Emission::RejectedByTiming(reason)
-    } else {
-        emit(&outcome.legal)?;
-        Emission::Emitted
-    };
-    Ok(Implemented {
+    Ok(Routed {
         outcome,
         phys_remap: (design.mode.is_enabled() && effort != Effort::Fast).then_some(accepted),
-        emission,
-        pnr_time: t_pnr.elapsed(),
+        started: t_pnr,
     })
+}
+
+impl Routed {
+    pub(crate) fn emit(
+        self,
+        run: &RunArgs,
+        emit: impl FnOnce(&siloom_physdb::LegalDesign) -> CliResult<()>,
+    ) -> CliResult<Implemented> {
+        let Self {
+            outcome,
+            phys_remap,
+            started,
+        } = self;
+        for msg in &outcome.diagnostics {
+            eprintln!("siloom: {msg}");
+        }
+        for msg in &outcome.internal_errors {
+            eprintln!("siloom: internal error (please report): {msg}");
+        }
+        let emission = if let Some(reason) = timing_rejection(run, &outcome.report)? {
+            Emission::RejectedByTiming(reason)
+        } else {
+            emit(&outcome.legal)?;
+            Emission::Emitted
+        };
+        Ok(Implemented {
+            outcome,
+            phys_remap,
+            emission,
+            pnr_time: started.elapsed(),
+        })
+    }
 }
 
 /// Print the one-line `siloom <target> OK: ...` summary.

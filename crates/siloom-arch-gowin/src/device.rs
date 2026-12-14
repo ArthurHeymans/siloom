@@ -500,7 +500,14 @@ pub trait GowinDb: DeviceView {
     /// Canonical wire name (`X{x}Y{y}/{local}`).
     fn wire_name(&self, wire: WireId) -> String;
     /// `gowin_pack` PIP name (`X{x}Y{y}/{dst_local}/{src_local}`).
-    fn pip_name(&self, pip: PipId) -> String;
+    fn pip_name(&self, pip: PipId) -> String {
+        self.pip_parts(pip)
+            .map_or_else(String::new, |(tile, dst, src)| {
+                format!("X{}Y{}/{dst}/{src}", tile.x, tile.y)
+            })
+    }
+    /// Tile and local destination/source without formatting a name per PIP.
+    fn pip_parts(&self, pip: PipId) -> Option<(TileCoord, &str, &str)>;
     /// Per-speed-grade silicon cell and setup/hold timing table.
     fn timing(&self) -> &GowinTiming;
     /// Exact `(x, y)` tile of the `DQS` BEL serving `group`.
@@ -561,10 +568,9 @@ impl GowinDb for GowinDevice {
             .cloned()
             .unwrap_or_default()
     }
-    fn pip_name(&self, pip: PipId) -> String {
-        self.pips.get(pip.0 as usize).map_or_else(String::new, |p| {
-            format!("X{}Y{}/{}/{}", p.tile.x, p.tile.y, p.dst_local, p.src_local)
-        })
+    fn pip_parts(&self, pip: PipId) -> Option<(TileCoord, &str, &str)> {
+        let p = self.pips.get(pip.0 as usize)?;
+        Some((p.tile, &p.dst_local, &p.src_local))
     }
     fn timing(&self) -> &GowinTiming {
         &self.timing
@@ -1034,26 +1040,23 @@ impl GowinDb for GowinArchivedDevice {
             _ => String::new(),
         }
     }
-    fn pip_name(&self, pip: PipId) -> String {
+    fn pip_parts(&self, pip: PipId) -> Option<(TileCoord, &str, &str)> {
         let root = self.names.root();
         let i = pip.0 as usize;
-        let (Some(dst), Some(src)) = (
-            root.pip_dst_sym
-                .get(i)
-                .and_then(|s| root.strings.get(s.to_native() as usize)),
-            root.pip_src_sym
-                .get(i)
-                .and_then(|s| root.strings.get(s.to_native() as usize)),
-        ) else {
-            return String::new();
-        };
-        format!(
-            "X{}Y{}/{}/{}",
-            root.pip_x[i].to_native(),
-            root.pip_y[i].to_native(),
+        let dst = root
+            .strings
+            .get(root.pip_dst_sym.get(i)?.to_native() as usize)?;
+        let src = root
+            .strings
+            .get(root.pip_src_sym.get(i)?.to_native() as usize)?;
+        Some((
+            TileCoord {
+                x: root.pip_x[i].to_native(),
+                y: root.pip_y[i].to_native(),
+            },
             dst.as_str(),
-            src.as_str()
-        )
+            src.as_str(),
+        ))
     }
     fn timing(&self) -> &GowinTiming {
         &self.names.timing

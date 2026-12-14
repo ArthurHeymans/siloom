@@ -187,7 +187,8 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
             pcf: &pcf,
         },
     };
-    let done = run::implement(&target, &design, &sdc, &args.opt, &args.run, |legal| {
+    let routed = run::route(&target, &design, &sdc, &args.opt)?;
+    let done = routed.emit(&args.run, |legal| {
         let config = Ice40Emitter { device: &device }.configure(view, legal)?;
         let bin = args.bin.as_ref().map(|_| config.bin()).transpose()?;
         let asc = args.asc.as_ref().map(|_| config.asc());

@@ -432,11 +432,44 @@ impl GowinEmitter<'_> {
         }
         let mut driven =
             std::collections::BTreeMap::<Site, std::collections::BTreeSet<String>>::new();
-        for &id in design.pr().net_pips.values().flatten() {
-            if let Some((site, dest)) = grid.route(&mut image, &self.device.pip_name(id))?
-                && grid.layout == Layout::Gw2a18c
-            {
-                driven.entry(site).or_default().insert(dest);
+        for route in design.pr().net_pips.values() {
+            let mut spine = None;
+            let mut regions = [false; 2];
+            for &id in route {
+                let pip = self.device.pip_name(id);
+                if let Some((site, dest)) = grid.route(&mut image, &pip)?
+                    && grid.layout == Layout::Gw2a18c
+                {
+                    match pip.as_str() {
+                        "X27Y27/LWT0/UNK164" => {
+                            spine =
+                                Some(("LWT0", "LWSPINEBL0", "LWSPINETR0", "UNK1049", "LWSPINEB1R0"))
+                        }
+                        "X27Y27/LWT1/UNK157" => {
+                            spine =
+                                Some(("LWT1", "LWSPINEBL1", "LWSPINETR1", "UNK1050", "LWSPINEB1R1"))
+                        }
+                        _ if site.1 == 0 && pip.ends_with("/LT02/SS00") => regions[0] = true,
+                        _ if site.1 == 18 && pip.ends_with("/LT00/SS00") => regions[1] = true,
+                        _ => (),
+                    }
+                    driven.entry(site).or_default().insert(dest);
+                }
+            }
+            // GW2A-18C Education 1.9.11.03: isolate the opposite side and
+            // any unused left region. Only taps on this net count.
+            if let Some((src, right, left, right1, left1)) = spine {
+                for (y, opposite, gate, used) in [
+                    (0, right, left, regions[0]),
+                    (17, right1, left1, regions[1]),
+                ] {
+                    let site = (27, y);
+                    let switches = &grid.tile(site)?.data["clock_pips"];
+                    grid.set(&mut image, site, &switches[opposite][src])?;
+                    if !used {
+                        grid.set(&mut image, site, &switches[gate][src])?;
+                    }
+                }
             }
         }
         if grid.layout == Layout::Gw2a18c {
