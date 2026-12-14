@@ -789,36 +789,57 @@ fn compact_tt128(tt: u128, bit: usize) -> u128 {
     }
 }
 
-/// Can a selector in this operand leave room for all `other` independent
-/// inputs in both LUT4s? Complementing the operand preserves its support.
-/// A constant cofactor cannot rescue a six- or seven-input split: the
-/// opposite cofactor would still need every other variable.
-#[inline]
-fn supplies_select(cut: &CutWithTt, other: usize) -> bool {
-    let n = cut.leaves.len as usize;
-    // The two cofactors together must cover all n-1 remaining inputs.
-    if other + (n - 1).div_ceil(2) > 4 {
-        return false;
+/// Only retained cuts become operands. Cache the number of independent
+/// inputs that fit alongside both cofactors of the best selector. Polarity
+/// does not change support, so this is shared across all parent merges.
+#[derive(Clone, Copy)]
+struct Operand {
+    leaves: CutLeaves,
+    table: u128,
+    spare: u8,
+}
+
+impl Operand {
+    fn new(cut: CutWithTt, max_k: usize) -> Self {
+        let n = cut.leaves.len as usize;
+        // Only disjoint 6/7-input pairs consult this cache. With one or two
+        // leaves this operand cannot supply a selector; seven leaves cannot
+        // be paired with another nonempty cut.
+        let spare = if max_k > MAX_NATIVE_K && (3..=6).contains(&n) {
+            selector_capacity(cut.table as u64, n)
+        } else {
+            0
+        };
+        Self {
+            leaves: cut.leaves,
+            table: cut.table,
+            spare,
+        }
     }
+}
+
+fn selector_capacity(tt: u64, n: usize) -> u8 {
+    let mut best = 4;
     let mut diff = [0u64; 6];
     let mask = truth_mask128(n) as u64;
-    let tt = cut.table as u64;
     for (v, d) in diff[..n].iter_mut().enumerate() {
         *d = (tt ^ (tt >> (1 << v))) & MASK6[v] & mask;
     }
     for (s, &lo) in MASK6[..n].iter().enumerate() {
-        let (mut low, mut high) = (other, other);
+        let (mut low, mut high) = (0, 0);
         for (v, &d) in diff[..n].iter().enumerate() {
             if v != s {
                 low += usize::from(d & lo != 0);
                 high += usize::from(d & !lo != 0);
             }
         }
-        if low <= 4 && high <= 4 {
-            return true;
+        best = best.min(low.max(high));
+        // The two halves together cover all remaining variables.
+        if best == (n - 1).div_ceil(2) {
+            break;
         }
     }
-    false
+    (4 - best) as u8
 }
 
 /// Merge two `max_k`-feasible cuts (`max_k <= MAX_CUT_LEAVES`) with O(1) truth-table
@@ -826,9 +847,9 @@ fn supplies_select(cut: &CutWithTt, other: usize) -> bool {
 /// Shannon-split filtering when wider than `model.native_k`.
 #[inline]
 fn merge_cut_with_tt(
-    a: &CutWithTt,
+    a: &Operand,
     inv_a: bool,
-    b: &CutWithTt,
+    b: &Operand,
     inv_b: bool,
     max_k: usize,
     model: CutModel,
@@ -849,8 +870,8 @@ fn merge_cut_with_tt(
     if independent
         && min_size >= 6
         && !model.is_native(min_size)
-        && !supplies_select(a, sb.len())
-        && !supplies_select(b, sa.len())
+        && a.spare < b.leaves.len
+        && b.spare < a.leaves.len
     {
         return None;
     }
@@ -939,7 +960,7 @@ fn enumerate_cuts(
     let n = aig.nodes().len();
     let mut arrivals = vec![0i64; n];
     let mut min_area_flows = vec![0.0f64; n];
-    let mut cuts: Vec<Vec<CutWithTt>> = vec![Vec::new(); n];
+    let mut cuts: Vec<Vec<Operand>> = vec![Vec::new(); n];
     let mut choices: Vec<Vec<Cut>> = (0..n).map(|_| Vec::new()).collect();
     let mut fanout = vec![0u32; n];
     for &r in &cg.topo_reps {
@@ -1132,20 +1153,16 @@ fn enumerate_cuts(
             });
             k5_cands.truncate(16);
 
-            let mut stored_cuts: Vec<CutWithTt> =
-                Vec::with_capacity(k4_cands.len() + k5_cands.len() + 1);
+            let mut stored_cuts = Vec::with_capacity(k4_cands.len() + k5_cands.len() + 1);
             let mut node_choices: Vec<Cut> = Vec::with_capacity(k4_cands.len() + k5_cands.len());
-            for (cut, cwt) in k4_cands {
-                stored_cuts.push(cwt);
+            for (cut, cwt) in k4_cands.into_iter().chain(k5_cands) {
+                stored_cuts.push(Operand::new(cwt, max_k));
                 node_choices.push(cut);
             }
-            for (cut, cwt) in k5_cands {
-                stored_cuts.push(cwt);
-                node_choices.push(cut);
-            }
-            stored_cuts.push(CutWithTt {
+            stored_cuts.push(Operand {
                 leaves: CutLeaves::unit(i),
                 table: 0b10,
+                spare: 0,
             });
             cuts[i] = stored_cuts;
             choices[i] = node_choices;
@@ -1153,16 +1170,14 @@ fn enumerate_cuts(
             if let AigNode::Pi(net) = aig.nodes()[i] {
                 arrivals[i] = i64::from(arrivals_ps.get(&NetId(net)).copied().unwrap_or(0));
             }
-            cuts[i] = vec![if i == 0 {
-                CutWithTt {
-                    leaves: CutLeaves::empty(),
-                    table: 0,
-                }
-            } else {
-                CutWithTt {
-                    leaves: CutLeaves::unit(i),
-                    table: 0b10,
-                }
+            cuts[i] = vec![Operand {
+                leaves: if i == 0 {
+                    CutLeaves::empty()
+                } else {
+                    CutLeaves::unit(i)
+                },
+                table: if i == 0 { 0 } else { 0b10 },
+                spare: 0,
             }];
             choices[i] = Vec::new();
         }
@@ -1761,10 +1776,13 @@ mod truth_tests {
             for (i, id) in ids[..n].iter_mut().enumerate() {
                 *id = base + i as u32;
             }
-            CutWithTt {
-                leaves: CutLeaves::from_parts(n as u8, ids),
-                table,
-            }
+            Operand::new(
+                CutWithTt {
+                    leaves: CutLeaves::from_parts(n as u8, ids),
+                    table,
+                },
+                7,
+            )
         };
         for total in [6, 7] {
             for n in 1..total {
