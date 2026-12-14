@@ -147,7 +147,6 @@ def main():
                 args,
                 2 * n + 8,
                 (
-                    "--auto-bufg",
                     "--verify",
                     "--archive",
                     args.out.resolve() / "device.slmar",

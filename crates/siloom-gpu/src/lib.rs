@@ -12,7 +12,6 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
@@ -180,13 +179,18 @@ fn fnv1a_64(parts: &[&[u8]]) -> u64 {
 
 fn ptx_cache_path(arch_label: &str) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".cache"))
+        })?;
     let hash = fnv1a_64(&[KERNEL_SRC.as_bytes(), arch_label.as_bytes()]);
     Some(
         base.join("siloom")
-            .join("ptx")
+            .join("gpu")
             .join(format!("tile_la_{arch_label}_{hash:016x}.ptx")),
     )
 }
@@ -215,20 +219,6 @@ struct SharedGpuRuntime {
 }
 
 static GPU_RUNTIME: OnceLock<Result<SharedGpuRuntime, String>> = OnceLock::new();
-static WARMUP_STARTED: AtomicBool = AtomicBool::new(false);
-
-/// Start CUDA context creation and PTX compilation/loading on a background
-/// thread so driver startup overlaps with device loading and placement.
-pub fn warmup_async() {
-    if GPU_RUNTIME.get().is_some() || WARMUP_STARTED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("siloom-gpu-warmup".to_owned())
-        .spawn(|| {
-            let _ = get_runtime();
-        });
-}
 
 fn init_runtime() -> Result<SharedGpuRuntime, String> {
     // SAFETY: `is_culib_present` probes dynamic library availability without

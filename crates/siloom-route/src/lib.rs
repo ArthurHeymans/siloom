@@ -1971,13 +1971,16 @@ struct IterStep {
     max_iters: usize,
 }
 
-/// Pre-warm the CUDA context and PTX module on a background thread so GPU
-/// initialisation overlaps with earlier flow stages (packing, placement).
-///
-/// No-op when built without the `gpu` feature or when no CUDA device is present.
-pub fn gpu_warmup_async() {
-    #[cfg(feature = "gpu")]
-    siloom_gpu::warmup_async();
+/// Absolute per-user directory for disposable Siloom caches.
+pub fn cache_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let absolute = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|p| p.join(".cache")))?;
+    Some(base.join("siloom"))
 }
 
 /// Persistent router session owning reusable PathFinder buffers, A* scratch
@@ -2001,7 +2004,6 @@ pub struct RouterCtx {
     batch_wire_stamp: Vec<u32>,
     cur_batch_stamp: u32,
     pool: Option<rayon::ThreadPool>,
-    use_gpu: bool,
     last_stats: RouteStats,
     last_pin_moves: BTreeMap<SinkCritKey, String>,
 }
@@ -2065,17 +2067,9 @@ impl RouterCtx {
             batch_wire_stamp: vec![0u32; num_wires],
             cur_batch_stamp: 0,
             pool,
-            use_gpu: false,
             last_stats: RouteStats::default(),
             last_pin_moves: BTreeMap::new(),
         }
-    }
-
-    /// Enable or disable optional CUDA GPU acceleration for tile lookahead
-    /// precomputation. When built without the `gpu` feature or when no CUDA
-    /// device is available, routing falls back to the CPU transparently.
-    pub fn set_gpu(&mut self, enabled: bool) {
-        self.use_gpu = enabled;
     }
 
     /// Lazily build `uphill_graph`, static per-wire topology flags/classes, and
@@ -2110,6 +2104,11 @@ impl RouterCtx {
             tile_la: self.tile_la.as_ref(),
         };
         self.state.reroute(&env, spec, step, &mut self.scratch)
+    }
+
+    /// Tile delay fields built on CPU, built on CUDA, or read from disk.
+    pub fn lookahead_fields(&self) -> Option<(usize, usize, usize)> {
+        self.tile_la.as_ref().map(|la| la.field_counts())
     }
 
     pub fn last_stats(&self) -> RouteStats {
@@ -2224,7 +2223,7 @@ impl RouterCtx {
             &targets,
             self.max_fabric_span,
             self.pool.as_ref(),
-            self.use_gpu,
+            cfg!(feature = "gpu"),
         );
     }
 

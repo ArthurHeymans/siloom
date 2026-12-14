@@ -93,7 +93,9 @@ fn open_archive(
     match loaded {
         Ok(a) => Ok((a, ArchiveUse::Hit)),
         Err(reason) => {
-            eprintln!("siloom ice40: rebuilding archive `{path}` ({reason})");
+            if std::path::Path::new(path).exists() {
+                eprintln!("siloom ice40: rebuilding archive `{path}` ({reason})");
+            }
             let a =
                 LoadedArchive::write_cache(device, &Ice40Arch::for_device(device), digest, path)?;
             Ok((a, ArchiveUse::Rebuilt))
@@ -115,9 +117,6 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         paths.push(path);
     }
     args.run.validate_timing_output(&args.source, &paths)?;
-    if args.opt.gpu {
-        siloom_route::gpu_warmup_async();
-    }
 
     let t0 = Instant::now();
     let chipdb_raw = fs::read(&args.chipdb)?;
@@ -132,7 +131,14 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
 
     let frontend = ice40_frontend_options();
     let lib = frontend.lib.clone();
-    let netlist = run::load_design(&args.source, &args.opt, frontend)?;
+    let design = run::load_design(
+        &args.source,
+        &args.run,
+        args.opt.effort.into(),
+        frontend,
+        &[],
+    )?;
+    let netlist = &design.netlist;
     // Before the archive, which a failed check should not build.
     if let Some(board) = &args.run.board {
         let top_ports = Some(netlist.top_ports.as_slice());
@@ -140,12 +146,25 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     }
 
     let t_arch = Instant::now();
-    let (archive, archive_use) = match &args.run.archive {
-        None => (None, ArchiveUse::TextOnly),
-        Some(path) => {
-            let (a, used) = open_archive(path, fnv1a_bytes(&chipdb_raw), &device)?;
-            (Some(a), used)
+    let digest = fnv1a_bytes(&chipdb_raw);
+    let cached = match &args.run.archive {
+        Some(path) => Some(open_archive(path, digest, &device)?),
+        None => {
+            let meta = &device.meta;
+            let key = fnv1a_bytes(
+                format!(
+                    "{digest}:{}:{}:{}",
+                    meta.part, meta.package, meta.speed_grade
+                )
+                .as_bytes(),
+            );
+            run::archive_path("ice40", key)
+                .and_then(|path| open_archive(&path, digest, &device).ok())
         }
+    };
+    let (archive, archive_use) = match cached {
+        Some((a, used)) => (Some(a), used),
+        None => (None, ArchiveUse::TextOnly),
     };
     let t_arch = t_arch.elapsed();
     let view: &dyn DeviceView = match &archive {
@@ -162,22 +181,23 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         view,
         arch: &arch,
         lib: &lib,
+        buffered: None,
         packer: &Ice40Packer {
             device: &device,
             pcf: &pcf,
         },
     };
-    let done = run::implement(&target, &netlist, &sdc, &args.opt, &args.run, |legal| {
+    let done = run::implement(&target, &design, &sdc, &args.opt, &args.run, |legal| {
         let config = Ice40Emitter { device: &device }.configure(view, legal)?;
         let bin = args.bin.as_ref().map(|_| config.bin()).transpose()?;
         let asc = args.asc.as_ref().map(|_| config.asc());
         if args.run.verify {
             let bit_db = Ice40BitDb::parse(chipdb_txt)?;
-            let bmap = ice40_boundary_map(&netlist, legal.packed(), legal.pr(), view);
+            let bmap = ice40_boundary_map(netlist, legal.packed(), legal.pr(), view);
             let bmap = (!bmap.is_empty()).then_some(&bmap);
             let verify = |parsed: AscFile| {
                 let verdict =
-                    verify_ice40_config(&netlist, &parsed, &bit_db, &pcf_txt, &args.package, bmap);
+                    verify_ice40_config(netlist, &parsed, &bit_db, &pcf_txt, &args.package, bmap);
                 crate::verify::report_verdict("ice40", &verdict)
             };
             if let Some(text) = &asc {

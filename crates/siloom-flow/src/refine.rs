@@ -904,28 +904,10 @@ pub fn place_route_and_refine(
     effort: Effort,
     threads: usize,
 ) -> FlowResult<PnrOutcome> {
-    place_route_and_refine_with_gpu(view, arch, packed_base, lib, sdc, effort, threads, false)
-}
-
-/// Like [`place_route_and_refine`], with optional CUDA GPU acceleration for
-/// tile lookahead precomputation when `use_gpu` is `true` and built with
-/// `--features gpu`.
-#[allow(clippy::too_many_arguments)]
-pub fn place_route_and_refine_with_gpu(
-    view: &dyn DeviceView,
-    arch: &dyn Arch,
-    packed_base: PackedDesign,
-    lib: TechLibrary,
-    sdc: &SdcConstraints,
-    effort: Effort,
-    threads: usize,
-    use_gpu: bool,
-) -> FlowResult<PnrOutcome> {
     let placer = AnalyticalPlacer::default();
     // A single worker executes the same routing batches and seed search as many.
     let delay_table = DelayTable::build(view, arch);
     let mut router_ctx = RouterCtx::with_delay_table(view, arch, delay_table.clone(), threads);
-    router_ctx.set_gpu(use_gpu);
     let mut sta = StaEngine::default();
     let mut timings = StageTimings::default();
 
@@ -1129,7 +1111,12 @@ pub fn place_route_and_refine_with_gpu(
         .elapsed()
         .saturating_sub(seeds.fallback_place)
         .as_millis();
-    let seed_diagnostics = seeds.diagnostics;
+    let mut seed_diagnostics = seeds.diagnostics;
+    if let Some((cpu, gpu, cached)) = router_ctx.lookahead_fields() {
+        seed_diagnostics.push(format!(
+            "initial lookahead fields: cpu={cpu} gpu={gpu} cached={cached}"
+        ));
+    }
     let route_stats = router_ctx.last_stats();
 
     let t_sta = Instant::now();

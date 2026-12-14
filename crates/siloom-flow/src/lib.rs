@@ -7,7 +7,7 @@ mod refine;
 mod remap;
 
 pub use physopt::{PhysicalLutRemapper, PhysicalPinSwapper};
-pub use refine::{place_route_and_refine, place_route_and_refine_with_gpu};
+pub use refine::place_route_and_refine;
 pub use remap::maybe_phys_remap;
 
 use siloom_ir::Netlist;
@@ -70,10 +70,10 @@ pub enum VerificationFailure {
 
 pub type FlowResult<T> = Result<T, FlowError>;
 
-/// Optimization effort preset controlling how many PnR refinement passes run.
+/// Search budget for synthesis and physical refinement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Effort {
-    /// Single analytical placement + single PathFinder route + STA.
+    /// Skip care-set refinement and run a single placement and route per candidate.
     Fast,
     /// Analytical placement + PathFinder route + 1 bounded incremental
     /// timing-driven repair of critical nets (default).
@@ -104,12 +104,6 @@ impl LutOpt {
     pub const fn is_verified(self) -> bool {
         matches!(self, Self::OnVerified)
     }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct OptFlags {
-    pub lut_opt: LutOpt,
-    pub phys_remap: bool,
 }
 
 /// Result of optional pre-packing LUT optimization.
@@ -237,15 +231,15 @@ fn estimate_boundary_arrivals_ps(
     arrivals
 }
 
-impl OptFlags {
+impl LutOpt {
     pub fn optimize(&self, netlist: Netlist, lib: &TechLibrary) -> FlowResult<OptOutcome> {
-        self.optimize_with_protected(netlist, lib, &[])
+        self.optimize_with_protected(netlist, lib, &[], Effort::Default)
     }
 
     /// Optimize `netlist` while preserving any cell matching `protected_instances`
     /// (e.g. Gowin `INS_LOC` targets) from sequential FF removal or deduplication.
     ///
-    /// Note: when `self.verify` is enabled, sequential `optimize_dffs_with_protected`
+    /// Note: in verified mode, sequential `optimize_dffs_with_protected`
     /// and `simplify_dff_d_dont_cares` are skipped because `ConeEquivOracle` checks
     /// combinational equivalence across a fixed flip-flop boundary.
     pub fn optimize_with_protected(
@@ -253,6 +247,7 @@ impl OptFlags {
         mut netlist: Netlist,
         lib: &TechLibrary,
         protected_instances: &[String],
+        effort: Effort,
     ) -> FlowResult<OptOutcome> {
         let lut_count = |nl: &Netlist| {
             nl.cells
@@ -261,7 +256,7 @@ impl OptFlags {
                 .count()
         };
         let before_luts = lut_count(&netlist);
-        if !self.lut_opt.is_enabled() {
+        if !self.is_enabled() {
             return Ok(OptOutcome {
                 netlist,
                 before_luts,
@@ -269,7 +264,7 @@ impl OptFlags {
                 mode: LutOpt::Off,
             });
         }
-        let verify = self.lut_opt.is_verified();
+        let verify = self.is_verified();
         let verify_comb = |before: &Netlist, after: &Netlist| -> FlowResult<()> {
             let verdict = match ConeEquivOracle::default()
                 .with_library(lib.clone())
@@ -337,53 +332,57 @@ impl OptFlags {
         } else {
             0
         };
-        if factored > 0 || seq_after > 0 || lib.wide_mux.emitted_mux5().is_some() {
-            if factored > 0
-                && let Some(pre_factor) = pre_factor
-            {
-                let verdict = match verify_dff_factoring(&pre_factor, &netlist, lib) {
-                    EquivalenceResult::Verified => None,
-                    EquivalenceResult::NotVerified(reason) => {
-                        Some(VerificationFailure::NotVerified(reason))
-                    }
-                    EquivalenceResult::Counterexample(details) => {
-                        Some(VerificationFailure::Counterexample(details))
-                    }
-                };
-                if let Some(verdict) = verdict {
-                    return Err(FlowError::Verification {
-                        stage: "DFF control factoring",
-                        verdict,
-                    });
+        let remap = factored > 0 || seq_after > 0 || lib.wide_mux.emitted_mux5().is_some();
+        if factored > 0
+            && let Some(pre_factor) = pre_factor
+        {
+            let verdict = match verify_dff_factoring(&pre_factor, &netlist, lib) {
+                EquivalenceResult::Verified => None,
+                EquivalenceResult::NotVerified(reason) => {
+                    Some(VerificationFailure::NotVerified(reason))
                 }
+                EquivalenceResult::Counterexample(details) => {
+                    Some(VerificationFailure::Counterexample(details))
+                }
+            };
+            if let Some(verdict) = verdict {
+                return Err(FlowError::Verification {
+                    stage: "DFF control factoring",
+                    verdict,
+                });
             }
-            // Final map: merge simplified D-LUTs and emit native wide muxes (if supported).
-            let post_factor = verify.then(|| netlist.clone());
+        }
+        // Technology mapping is mandatory at every effort. Only the optional
+        // care-set search gets a larger budget, and it stops at a fixed point.
+        let rounds = match effort {
+            Effort::Fast => 0,
+            Effort::Default => 1,
+            Effort::High => 2,
+        };
+        let before_final = (verify && (remap || rounds > 0)).then(|| netlist.clone());
+        if remap {
             run_map(&mut netlist, lib)?;
-            if optimize_mfs2_with_protected(&mut netlist, lib, &protected).removed > 0 {
-                let _ = pack_luts_with_protected(&mut netlist, lib, &protected);
-            }
-            if let Some(post_factor) = post_factor {
-                verify_comb(&post_factor, &netlist)?;
-            }
-        } else {
-            let pre_mfs2 = verify.then(|| netlist.clone());
+        }
+        let mut changed = remap;
+        for _ in 0..rounds {
             let mfs2 = optimize_mfs2_with_protected(&mut netlist, lib, &protected);
+            if !mfs2.changed {
+                break;
+            }
+            changed = true;
             if mfs2.removed > 0 {
                 let _ = pack_luts_with_protected(&mut netlist, lib, &protected);
             }
-            if mfs2.changed
-                && let Some(pre_mfs2) = pre_mfs2
-            {
-                verify_comb(&pre_mfs2, &netlist)?;
-            }
+        }
+        if changed && let Some(before) = before_final {
+            verify_comb(&before, &netlist)?;
         }
         let after_luts = lut_count(&netlist);
         Ok(OptOutcome {
             netlist,
             before_luts,
             after_luts,
-            mode: self.lut_opt,
+            mode: *self,
         })
     }
 }
@@ -419,6 +418,25 @@ pub struct PnrOutcome {
 }
 
 impl PnrOutcome {
+    /// A different netlist must not win by losing timing coverage or by
+    /// introducing a setup or hold violation that strict mode would reject.
+    pub fn improves_on(&self, base: &Self) -> bool {
+        let a = &self.report;
+        let b = &base.report;
+        a.unmatched_clocks == b.unmatched_clocks
+            && a.unconstrained_endpoints <= b.unconstrained_endpoints
+            && a.whs_ps.min(0) >= b.whs_ps.min(0)
+            && a.wns_ps.min(0) >= b.wns_ps.min(0)
+            && td_candidate_better(
+                a,
+                self.pr().total_pips(),
+                self.hpwl,
+                b,
+                base.pr().total_pips(),
+                base.hpwl,
+            )
+    }
+
     pub fn packed(&self) -> &PackedDesign {
         self.legal.packed()
     }

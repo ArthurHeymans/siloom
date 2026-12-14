@@ -20,6 +20,7 @@
 mod bench;
 mod fuzz;
 mod hw_selftest;
+mod longwire;
 mod qor;
 
 use serde_json::Value;
@@ -635,7 +636,7 @@ fn run_miri() -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke | --seeds-only] [TARGET...] | bench [--fast | --real [--compare-nextpnr]] [--update-baseline] | hw-selftest <--dry-run | --port <dev>>>";
+    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke | --seeds-only] [TARGET...] | bench [--fast | --real [--compare-nextpnr]] [--update-baseline] | gowin-long-wire DB JSON CST | hw-selftest <--dry-run | --port <dev>>>";
     let Some(cmd) = args.next() else {
         eprintln!("{USAGE}");
         std::process::exit(2);
@@ -647,6 +648,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(2);
             });
             bench::run_bench(mode, &workspace_root())
+        }
+        "gowin-long-wire" => {
+            let [db, json, cst] = args.collect::<Vec<_>>().try_into().map_err(|_| USAGE)?;
+            longwire::compare(db, json, cst)
         }
         "check-workspace" => check_workspace(),
         "ci" => run_ci(),

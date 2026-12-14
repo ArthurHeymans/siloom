@@ -21,7 +21,7 @@ use siloom_arch_ice40::{
     ice40_tech_library,
 };
 use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver, ice40_frontend_options};
-use siloom_flow::{Effort, LutOpt, OptFlags, place_route_and_refine};
+use siloom_flow::{Effort, LutOpt, place_route_and_refine};
 use siloom_frontend::elaborate_sv_args;
 use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, MockPacker, Packer};
@@ -886,12 +886,7 @@ fn run_real_bench(
             let t_fe = Instant::now();
             let fe_opts = ice40_frontend_options();
             let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
-            let nl = OptFlags {
-                lut_opt: LutOpt::On,
-                phys_remap: false,
-            }
-            .optimize(raw_nl, &lib)?
-            .netlist;
+            let nl = LutOpt::On.optimize(raw_nl, &lib)?.netlist;
             let frontend_opt_ms = t_fe.elapsed().as_millis();
             let pcf_txt = fs::read_to_string(&pcf_path)?;
             let pcf = Ice40Pcf::parse(&pcf_txt)?;
@@ -1152,12 +1147,7 @@ fn run_real_bench(
                 GowinDesign::Sv(sv_path) => {
                     let raw_nl =
                         elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &fe_opts)?;
-                    let nl = OptFlags {
-                        lut_opt: LutOpt::On,
-                        phys_remap: false,
-                    }
-                    .optimize(raw_nl, &lib)?
-                    .netlist;
+                    let nl = LutOpt::On.optimize(raw_nl, &lib)?.netlist;
                     (nl, Some(sv_path))
                 }
                 GowinDesign::Yosys(nl) => (*nl, None),
