@@ -13,12 +13,11 @@ use crate::paths::{CheckKind, TimingDetails};
 use crate::reconstruct::build_worst_paths;
 use crate::sdc::{ExceptionKind, SdcConstraints};
 use crate::{
-    ClockDomainTiming, DEFAULT_HOLD_TIME_PS, EndpointKey, SinkPinKey, StaEngine, StaError,
-    SymPinKey, TimingReport,
+    ClockDomainTiming, EndpointKey, SinkPinKey, StaEngine, StaError, SymPinKey, TimingReport,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
-use siloom_physdb::{Arch, DelayPair};
+use siloom_physdb::{Arch, ClockEdge, DelayPair};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Cached topology, resolved clocks, SDC IO delays, and capture endpoints reused
@@ -104,9 +103,14 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
             }
             if is_ep {
                 mix_u64(&mut h, u64::from(arch.setup_time(kind, pname).0 as u32));
+                mix_u64(&mut h, u64::from(arch.hold_time(kind, pname).0 as u32));
+                let is_clk = arch.is_clock_port(kind, pname);
                 mix_u64(
                     &mut h,
-                    (u64::from(arch.is_clock_port(kind, pname)) << 1)
+                    (u64::from(is_clk) << 2)
+                        | (u64::from(
+                            is_clk && arch.clock_edge(netlist, cell, pname) == ClockEdge::Falling,
+                        ) << 1)
                         | u64::from(arch.is_comb_input_on_endpoint(kind, pname)),
                 );
                 if let Some(cp) = arch.pin_clock_port(kind, pname) {
@@ -261,6 +265,18 @@ fn validate_sdc(
             }
         }
     }
+    for clk_target in sdc.clock_latencies.keys() {
+        let matched = clock_infos.contains_key(clk_target)
+            || sdc.clocks.values().any(|c| &c.target == clk_target)
+            || idx
+                .resolve_typed_net(netlist, clk_target, crate::sdc::TargetKind::Any)
+                .is_some_and(|nid| net_to_clock.contains_key(&nid));
+        if !matched {
+            return Err(StaError::UnmatchedConstraint(format!(
+                "set_clock_latency references unknown clock `{clk_target}`"
+            )));
+        }
+    }
     for exc in &sdc.exceptions {
         if let ExceptionKind::MulticycleSetup(0) = exc.kind {
             return Err(StaError::UnmatchedConstraint(
@@ -333,27 +349,39 @@ fn build_topo_order(arch: &dyn Arch, netlist: &Netlist) -> Result<Vec<NetId>, St
     Ok(topo_nets)
 }
 
-fn cell_pin_clock_info(
+#[derive(Debug, Clone)]
+struct PinClockBinding {
+    info: Option<ClockInfo>,
+    edge: ClockEdge,
+    clock_pin_key: SymPinKey,
+}
+
+fn cell_pin_clock_binding(
     arch: &dyn Arch,
     netlist: &Netlist,
     net_to_clock: &FxHashMap<NetId, ClockInfo>,
     cell: &siloom_ir::Cell,
     pin_name: &str,
-) -> Option<ClockInfo> {
+) -> Option<PinClockBinding> {
     let kind = netlist.interner.resolve(cell.kind);
     let preferred_clk = arch.pin_clock_port(kind, pin_name);
-    let mut first_clk: Option<ClockInfo> = None;
+    let mut first_clk: Option<PinClockBinding> = None;
     for p in &cell.ports {
         if p.dir == PortDir::Input {
             let pname = netlist.interner.resolve(p.port);
             if arch.is_clock_port(kind, pname)
                 && let Signal::Net(nid) = p.signal
             {
+                let binding = PinClockBinding {
+                    info: net_to_clock.get(&nid).cloned(),
+                    edge: arch.clock_edge(netlist, cell, pname),
+                    clock_pin_key: (cell.id, p.port),
+                };
                 if preferred_clk == Some(pname) {
-                    return net_to_clock.get(&nid).cloned();
+                    return Some(binding);
                 }
                 if first_clk.is_none() {
-                    first_clk = net_to_clock.get(&nid).cloned();
+                    first_clk = Some(binding);
                 }
             }
         }
@@ -361,9 +389,26 @@ fn cell_pin_clock_info(
     first_clk
 }
 
+fn lookup_cell_delay(
+    arch: &dyn Arch,
+    cell_kind: &str,
+    in_port: &str,
+    out_port: &str,
+    estimated_arcs: &mut usize,
+) -> DelayPair {
+    match arch.timing_arc(cell_kind, in_port, out_port) {
+        Some(d) => d,
+        None => {
+            *estimated_arcs += 1;
+            arch.cell_delay(cell_kind, in_port, out_port)
+        }
+    }
+}
+
 struct ForwardResult {
     class_keys: Vec<ClassKey>,
     net_arrivals: Vec<Vec<(usize, ClassNetArrival)>>,
+    estimated_timing_arcs: usize,
 }
 
 struct EndpointReqSeed {
@@ -476,6 +521,7 @@ impl StaEngine {
             max_paths,
         );
 
+        let io_estimated_arcs = prep.captures.iter().filter(|c| c.io_arc_estimated).count();
         let report = TimingReport {
             wns_ps: cap_eval.wns_ps,
             fixable_wns_ps: cap_eval.fixable_wns_ps,
@@ -489,6 +535,7 @@ impl StaEngine {
             unconstrained_endpoints: cap_eval.unconstrained,
             unmatched_clocks: prep.unmatched_clocks.clone(),
             derived_clocks: prep.derived_clocks.clone(),
+            estimated_timing_arcs: fwd.estimated_timing_arcs + io_estimated_arcs,
             driver_arrival_max: self.driver_arrival_max.clone(),
             sink_arrival_max: self
                 .sink_arrival_max_sym
@@ -563,6 +610,7 @@ impl StaEngine {
         let mut net_arrivals: Vec<Vec<(usize, ClassNetArrival)>> =
             vec![Vec::new(); netlist.nets.len()];
         let mut constrained_io_nets: FxHashSet<NetId> = FxHashSet::default();
+        let mut estimated_timing_arcs: usize = 0;
 
         let seed_net = |net_arrivals: &mut [Vec<(usize, ClassNetArrival)>],
                         nid: NetId,
@@ -608,7 +656,13 @@ impl StaEngine {
                             && let Signal::Net(core_net) = p.signal
                         {
                             let out_port = netlist.interner.resolve(p.port);
-                            let cd = arch.cell_delay(iob_kind, &in_port, out_port);
+                            let cd = lookup_cell_delay(
+                                arch,
+                                iob_kind,
+                                &in_port,
+                                out_port,
+                                &mut estimated_timing_arcs,
+                            );
                             let from_matches = compute_from_matches(
                                 Some(&idelay.clock_info.name),
                                 Some(iob_id),
@@ -619,10 +673,19 @@ impl StaEngine {
                             let cid = intern_class(ClassKey {
                                 kind: LaunchKind::IoConstrained,
                                 clock: Some(idelay.clock_info.name.clone()),
+                                launch_edge: ClockEdge::Rising,
                                 from_matches,
                             });
-                            let max_v = idelay.max.map(|d| i64::from(d.0) + i64::from(cd.max.0));
-                            let min_v = idelay.min.map(|d| i64::from(d.0) + i64::from(cd.min.0));
+                            let max_v = idelay.max.map(|d| {
+                                i64::from(d.0)
+                                    + i64::from(cd.max.0)
+                                    + idelay.clock_info.late_latency_ps
+                            });
+                            let min_v = idelay.min.map(|d| {
+                                i64::from(d.0)
+                                    + i64::from(cd.min.0)
+                                    + idelay.clock_info.early_latency_ps
+                            });
                             seed_net(
                                 &mut net_arrivals,
                                 core_net,
@@ -652,7 +715,8 @@ impl StaEngine {
                 let iob = &netlist.cells[drv.cell];
                 let iob_kind = netlist.interner.resolve(iob.kind);
                 let out_port = netlist.interner.resolve(drv.port);
-                let cd = arch.cell_delay(iob_kind, "CLK", out_port);
+                let cd =
+                    lookup_cell_delay(arch, iob_kind, "CLK", out_port, &mut estimated_timing_arcs);
                 let from_matches = compute_from_matches(
                     Some(&idelay.clock_info.name),
                     Some(iob.id),
@@ -663,10 +727,15 @@ impl StaEngine {
                 let cid = intern_class(ClassKey {
                     kind: LaunchKind::IoConstrained,
                     clock: Some(idelay.clock_info.name.clone()),
+                    launch_edge: ClockEdge::Rising,
                     from_matches,
                 });
-                let max_v = idelay.max.map(|d| i64::from(d.0) + i64::from(cd.max.0));
-                let min_v = idelay.min.map(|d| i64::from(d.0) + i64::from(cd.min.0));
+                let max_v = idelay.max.map(|d| {
+                    i64::from(d.0) + i64::from(cd.max.0) + idelay.clock_info.late_latency_ps
+                });
+                let min_v = idelay.min.map(|d| {
+                    i64::from(d.0) + i64::from(cd.min.0) + idelay.clock_info.early_latency_ps
+                });
                 seed_net(
                     &mut net_arrivals,
                     pad_net,
@@ -698,10 +767,15 @@ impl StaEngine {
                 let cid = intern_class(ClassKey {
                     kind: LaunchKind::IoConstrained,
                     clock: Some(idelay.clock_info.name.clone()),
+                    launch_edge: ClockEdge::Rising,
                     from_matches,
                 });
-                let max_v = idelay.max.map(|d| i64::from(d.0));
-                let min_v = idelay.min.map(|d| i64::from(d.0));
+                let max_v = idelay
+                    .max
+                    .map(|d| i64::from(d.0) + idelay.clock_info.late_latency_ps);
+                let min_v = idelay
+                    .min
+                    .map(|d| i64::from(d.0) + idelay.clock_info.early_latency_ps);
                 seed_net(
                     &mut net_arrivals,
                     pad_net,
@@ -737,11 +811,35 @@ impl StaEngine {
                 let is_endpoint = arch.is_timing_endpoint(netlist, dcell);
                 if is_endpoint && !arch.is_comb_output_on_endpoint(dkind, out_port) {
                     if !arch.is_io_endpoint(netlist, dcell) {
-                        let clk_info =
-                            cell_pin_clock_info(arch, netlist, &prep.net_to_clock, dcell, out_port);
-                        let cd = arch.cell_delay(dkind, "CLK", out_port);
+                        let clk_binding = cell_pin_clock_binding(
+                            arch,
+                            netlist,
+                            &prep.net_to_clock,
+                            dcell,
+                            out_port,
+                        );
+                        let clk_info = clk_binding.as_ref().and_then(|b| b.info.as_ref());
+                        let launch_edge =
+                            clk_binding.as_ref().map_or(ClockEdge::Rising, |b| b.edge);
+                        let clk_wire = clk_binding
+                            .as_ref()
+                            .and_then(|b| self.sink_route_delay_sym.get(&b.clock_pin_key).copied())
+                            .unwrap_or_default();
+                        let launch_clk_max = clk_info
+                            .map_or(0i64, |c| c.late_latency_ps)
+                            .saturating_add(i64::from(clk_wire.max.0));
+                        let launch_clk_min = clk_info
+                            .map_or(0i64, |c| c.early_latency_ps)
+                            .saturating_add(i64::from(clk_wire.min.0));
+                        let cd = lookup_cell_delay(
+                            arch,
+                            dkind,
+                            "CLK",
+                            out_port,
+                            &mut estimated_timing_arcs,
+                        );
                         let from_matches = compute_from_matches(
-                            clk_info.as_ref().map(|c| c.name.as_str()),
+                            clk_info.map(|c| c.name.as_str()),
                             Some(dcell.id),
                             Some(out_port),
                             nid,
@@ -749,35 +847,45 @@ impl StaEngine {
                         );
                         let cid = intern_class(ClassKey {
                             kind: LaunchKind::Reg,
-                            clock: clk_info.as_ref().map(|c| c.name.clone()),
+                            clock: clk_info.map(|c| c.name.clone()),
+                            launch_edge,
                             from_matches,
                         });
+                        let seed_max = launch_clk_max.saturating_add(i64::from(cd.max.0));
+                        let seed_min = launch_clk_min.saturating_add(i64::from(cd.min.0));
                         seed_net(
                             &mut net_arrivals,
                             nid,
                             cid,
-                            Some(i64::from(cd.max.0)),
-                            Some(i64::from(cd.min.0)),
+                            Some(seed_max),
+                            Some(seed_min),
                             track_paths.then(|| PredArc::Startpoint {
                                 cell: Some(dcell.id),
                                 out_port: Some(out_port.to_owned()),
                                 io_net: None,
-                                delay_ps: i64::from(cd.max.0),
+                                delay_ps: seed_max,
                             }),
                             track_paths.then(|| PredArc::Startpoint {
                                 cell: Some(dcell.id),
                                 out_port: Some(out_port.to_owned()),
                                 io_net: None,
-                                delay_ps: i64::from(cd.min.0),
+                                delay_ps: seed_min,
                             }),
                         );
                     } else if !constrained_io_nets.contains(&nid) {
-                        let cd = arch.cell_delay(dkind, "CLK", out_port);
+                        let cd = lookup_cell_delay(
+                            arch,
+                            dkind,
+                            "CLK",
+                            out_port,
+                            &mut estimated_timing_arcs,
+                        );
                         let from_matches =
                             compute_from_matches(None, Some(dcell.id), Some(out_port), nid, None);
                         let cid = intern_class(ClassKey {
                             kind: LaunchKind::IoUnconstrained,
                             clock: None,
+                            launch_edge: ClockEdge::Rising,
                             from_matches,
                         });
                         seed_net(
@@ -818,7 +926,13 @@ impl StaEngine {
                             .get(&(dcell.id, p.port))
                             .copied()
                             .unwrap_or_default();
-                        let cd = arch.cell_delay(dkind, in_port, out_port);
+                        let cd = lookup_cell_delay(
+                            arch,
+                            dkind,
+                            in_port,
+                            out_port,
+                            &mut estimated_timing_arcs,
+                        );
                         for &(cid, ref in_arr) in &net_arrivals[in_nid.0 as usize] {
                             let entry = class_arrival_entry_mut(&mut updates, cid);
                             if let Some(in_max) = in_arr.max {
@@ -866,6 +980,7 @@ impl StaEngine {
                     let cid = intern_class(ClassKey {
                         kind: LaunchKind::IoUnconstrained,
                         clock: None,
+                        launch_edge: ClockEdge::Rising,
                         from_matches,
                     });
                     seed_net(
@@ -905,6 +1020,7 @@ impl StaEngine {
                 let cid = intern_class(ClassKey {
                     kind: LaunchKind::IoUnconstrained,
                     clock: None,
+                    launch_edge: ClockEdge::Rising,
                     from_matches,
                 });
                 seed_net(
@@ -932,6 +1048,7 @@ impl StaEngine {
         ForwardResult {
             class_keys,
             net_arrivals,
+            estimated_timing_arcs,
         }
     }
 
@@ -1074,24 +1191,56 @@ impl StaEngine {
                 let launch_clk_info = ck.clock.as_ref().and_then(|ln| prep.clock_infos.get(ln));
                 let is_constrained_launch =
                     ck.kind != LaunchKind::IoUnconstrained && launch_clk_info.is_some();
-                let (setup_off, hold_off) = cap.output_delay.unwrap_or((
-                    Some(cap.setup_time_ps),
-                    Some(i64::from(DEFAULT_HOLD_TIME_PS)),
-                ));
+                let (setup_off, hold_off) = cap
+                    .output_delay
+                    .unwrap_or((Some(cap.setup_time_ps), Some(cap.hold_time_ps)));
                 let io_cd_max = i64::from(cap.io_cell_delay.max.0);
                 let io_cd_min = i64::from(cap.io_cell_delay.min.0);
+                let cap_clk_wire = cap
+                    .capture_clock_pin
+                    .and_then(|ckp| self.sink_route_delay_sym.get(&ckp).copied())
+                    .unwrap_or_default();
 
                 if let Some(drv_max) = arr.max
                     && let Some(setup_off) = setup_off
                 {
                     let pin_max = drv_max.saturating_add(i64::from(route_d.max.0));
                     let arr_max = pin_max.saturating_add(io_cd_max);
-                    let eff_max = arr_max.saturating_add(setup_off);
+                    let cap_clk_early_total = cap
+                        .capture_clock
+                        .as_ref()
+                        .map_or(0i64, |c| c.early_latency_ps)
+                        .saturating_add(i64::from(cap_clk_wire.max.0));
+                    let eff_max = arr_max
+                        .saturating_sub(cap_clk_early_total)
+                        .saturating_add(setup_off);
                     worst_path_max = worst_path_max.max(eff_max);
                     let mut eff_reg_for_domain = 0i64;
                     if is_physical_reg_to_reg {
-                        let raw_reg = pin_max.saturating_add(cap.setup_time_ps);
-                        let eff_reg = if n_setup > 1 && raw_reg > 0 {
+                        let raw_reg = pin_max
+                            .saturating_sub(cap_clk_early_total)
+                            .saturating_add(cap.setup_time_ps);
+                        let eff_reg = if let (Some(l_info), Some(c_info)) =
+                            (launch_clk_info, &cap.capture_clock)
+                            && l_info.name == c_info.name
+                        {
+                            let se = setup_edge_ps(
+                                l_info,
+                                ck.launch_edge,
+                                c_info,
+                                cap.capture_edge,
+                                n_setup,
+                            )?;
+                            if se > 0 && raw_reg > 0 && se != i64::from(c_info.period_ps) {
+                                div_ceil_i128(
+                                    i128::from(raw_reg) * i128::from(c_info.period_ps),
+                                    i128::from(se),
+                                )
+                                .min(i128::from(i64::MAX)) as i64
+                            } else {
+                                raw_reg
+                            }
+                        } else if n_setup > 1 && raw_reg > 0 {
                             div_ceil_i128(i128::from(raw_reg), i128::from(n_setup))
                                 .min(i128::from(i64::MAX)) as i64
                         } else {
@@ -1104,8 +1253,16 @@ impl StaEngine {
                         if let Some(l_info) = launch_clk_info
                             && is_constrained_launch
                         {
-                            let setup_edge = setup_edge_ps(l_info, c_info, n_setup)?;
-                            let req_setup = setup_edge.saturating_sub(setup_off);
+                            let setup_edge = setup_edge_ps(
+                                l_info,
+                                ck.launch_edge,
+                                c_info,
+                                cap.capture_edge,
+                                n_setup,
+                            )?;
+                            let req_setup = setup_edge
+                                .saturating_add(cap_clk_early_total)
+                                .saturating_sub(setup_off);
                             let slack = req_setup.saturating_sub(arr_max);
 
                             worst_all_setup_slack =
@@ -1166,8 +1323,16 @@ impl StaEngine {
                                 is_same_clock: l_info.name == c_info.name,
                             });
                         } else {
-                            let setup_edge = setup_edge_ps(c_info, c_info, n_setup)?;
-                            let req_setup = setup_edge.saturating_sub(setup_off);
+                            let setup_edge = setup_edge_ps(
+                                c_info,
+                                ck.launch_edge,
+                                c_info,
+                                cap.capture_edge,
+                                n_setup,
+                            )?;
+                            let req_setup = setup_edge
+                                .saturating_add(cap_clk_early_total)
+                                .saturating_sub(setup_off);
                             let slack = req_setup.saturating_sub(arr_max);
                             worst_all_setup_slack =
                                 Some(worst_all_setup_slack.map_or(slack, |cur| cur.min(slack)));
@@ -1207,7 +1372,9 @@ impl StaEngine {
                             bare_net: cap.cell.is_none().then_some(cap.net),
                             has_clock: false,
                             req_at_sink: 0,
-                            setup_offset_at_sink: setup_off.saturating_add(io_cd_max),
+                            setup_offset_at_sink: setup_off
+                                .saturating_add(io_cd_max)
+                                .saturating_sub(cap_clk_early_total),
                             is_constrained: false,
                             is_same_clock: false,
                         });
@@ -1222,11 +1389,25 @@ impl StaEngine {
                 {
                     let pin_min = drv_min.saturating_add(i64::from(route_d.min.0));
                     let arr_min = pin_min.saturating_add(io_cd_min);
-                    let hold_edge = hold_edge_ps(l_info, c_info, n_setup, m_hold)?;
+                    let hold_edge = hold_edge_ps(
+                        l_info,
+                        ck.launch_edge,
+                        c_info,
+                        cap.capture_edge,
+                        n_setup,
+                        m_hold,
+                    )?;
+                    let cap_clk_late_total = c_info
+                        .late_latency_ps
+                        .saturating_add(i64::from(cap_clk_wire.min.0));
                     let req_hold = if cap.output_delay.is_some() {
-                        hold_edge.saturating_sub(hold_off)
+                        hold_edge
+                            .saturating_add(cap_clk_late_total)
+                            .saturating_sub(hold_off)
                     } else {
-                        hold_edge.saturating_add(hold_off)
+                        hold_edge
+                            .saturating_add(cap_clk_late_total)
+                            .saturating_add(hold_off)
                     };
                     let hold_slack = arr_min.saturating_sub(req_hold);
                     best_ep_hold_slack =
@@ -1711,7 +1892,11 @@ fn collect_capture_endpoints(
                     };
                     if let Some((od, out_port_name)) = io_od {
                         matched_output_delay_nets.insert(od.net);
-                        let io_cell_delay = arch.cell_delay(kind, pname, &out_port_name);
+                        let (io_cell_delay, io_arc_estimated) =
+                            match arch.timing_arc(kind, pname, &out_port_name) {
+                                Some(d) => (d, false),
+                                None => (arch.cell_delay(kind, pname, &out_port_name), true),
+                            };
                         captures.push(CaptureEndpoint {
                             sink_key: key,
                             sym_key: Some((cell.id, p.port)),
@@ -1721,16 +1906,27 @@ fn collect_capture_endpoints(
                             net: nid,
                             io_net: Some(od.net),
                             capture_clock: Some(od.clock_info.clone()),
+                            capture_edge: ClockEdge::Rising,
+                            capture_clock_pin: None,
                             is_io: true,
                             output_delay: Some((
                                 od.max.map(|d| i64::from(d.0)),
                                 od.min.map(|d| i64::from(d.0)),
                             )),
                             io_cell_delay,
+                            io_arc_estimated,
                             setup_time_ps: 0,
+                            hold_time_ps: 0,
                         });
                     } else {
                         let setup = i64::from(arch.setup_time(kind, pname).0);
+                        let hold = i64::from(arch.hold_time(kind, pname).0);
+                        let binding =
+                            cell_pin_clock_binding(arch, netlist, net_to_clock, cell, pname);
+                        let (capture_clock, capture_edge, capture_clock_pin) = match binding {
+                            Some(b) => (b.info, b.edge, Some(b.clock_pin_key)),
+                            None => (None, ClockEdge::Rising, None),
+                        };
                         captures.push(CaptureEndpoint {
                             sink_key: key,
                             sym_key: Some((cell.id, p.port)),
@@ -1739,17 +1935,15 @@ fn collect_capture_endpoints(
                             io_out_port: None,
                             net: nid,
                             io_net: None,
-                            capture_clock: cell_pin_clock_info(
-                                arch,
-                                netlist,
-                                net_to_clock,
-                                cell,
-                                pname,
-                            ),
+                            capture_clock,
+                            capture_edge,
+                            capture_clock_pin,
                             is_io,
                             output_delay: None,
                             io_cell_delay: DelayPair::default(),
+                            io_arc_estimated: false,
                             setup_time_ps: setup,
+                            hold_time_ps: hold,
                         });
                     }
                 }
@@ -1769,13 +1963,17 @@ fn collect_capture_endpoints(
                 net: od.net,
                 io_net: Some(od.net),
                 capture_clock: Some(od.clock_info.clone()),
+                capture_edge: ClockEdge::Rising,
+                capture_clock_pin: None,
                 is_io: true,
                 output_delay: Some((
                     od.max.map(|d| i64::from(d.0)),
                     od.min.map(|d| i64::from(d.0)),
                 )),
                 io_cell_delay: DelayPair::default(),
+                io_arc_estimated: false,
                 setup_time_ps: 0,
+                hold_time_ps: 0,
             });
         }
     }

@@ -19,8 +19,8 @@ pub use clocks::resolve_clock_periods;
 
 pub use paths::{CheckKind, DetailedTimingReport, PathStage, SourceLoc, TimingDetails, TimingPath};
 pub use sdc::{
-    ClockConstraint, ExceptionKind, GeneratedClockConstraint, IoDelayEntry, PathException,
-    PathFilter, SdcConstraints, SdcError, TargetKind,
+    ClockConstraint, ClockLatency, ExceptionKind, GeneratedClockConstraint, IoDelayEntry,
+    PathException, PathFilter, SdcConstraints, SdcError, TargetKind,
 };
 
 use rustc_hash::FxHashMap;
@@ -30,9 +30,8 @@ use siloom_physdb::{Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRo
 use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
 
-/// Default intrinsic register hold time in picoseconds.
-/// `siloom-physdb::Arch` currently exposes `setup_time` but not `hold_time`;
-/// once `Arch::hold_time` is added, STA can query it directly.
+/// Default fallback register hold time in picoseconds when an architecture
+/// returns `0` from [`Arch::hold_time`].
 pub const DEFAULT_HOLD_TIME_PS: i32 = 0;
 
 #[derive(Debug, Error)]
@@ -112,6 +111,10 @@ pub struct TimingReport {
     /// Derived / generated clocks propagated through clock-generating cells (`name -> period_ps`).
     #[serde(default)]
     pub derived_clocks: BTreeMap<String, i32>,
+    /// Number of cell timing arc lookups that fell back to an unmodeled estimate
+    /// (`Arch::timing_arc` returned `None`).
+    #[serde(default)]
+    pub estimated_timing_arcs: usize,
     /// Raw physical arrival time at each net's driver pin (max corner, ps,
     /// SDC-independent). For SDC-aware arrivals (including I/O delays and
     /// exceptions), inspect [`TimingDetails`] via `full_analyze_detailed`.

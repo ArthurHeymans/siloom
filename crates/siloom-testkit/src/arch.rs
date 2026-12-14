@@ -284,6 +284,17 @@ impl Arch for StrictTimingArch<'_> {
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
         self.inner.setup_time(cell_kind, port)
     }
+    fn hold_time(&self, cell_kind: &str, port: &str) -> DelayPs {
+        self.inner.hold_time(cell_kind, port)
+    }
+    fn clock_edge(
+        &self,
+        netlist: &Netlist,
+        cell: &Cell,
+        clock_port: &str,
+    ) -> siloom_physdb::ClockEdge {
+        self.inner.clock_edge(netlist, cell, clock_port)
+    }
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
         self.inner.bel_accepts_cell(bel_kind, cell_kind)
     }

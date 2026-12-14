@@ -2007,3 +2007,203 @@ fn incremental_sta_handles_net_rename_and_arch_metadata_change() {
     assert_eq!(inc_rename, full_rename);
     assert_eq!(inc_rename.unmatched_clocks, vec!["clk_in".to_string()]);
 }
+
+#[test]
+fn set_clock_latency_modifies_slack_and_rejects_unsupported_flags() {
+    assert!(SdcConstraints::parse_subset("set_clock_latency -rise 0.5 [get_clocks clk]").is_err());
+    assert!(SdcConstraints::parse_subset("set_clock_latency -fall 0.5 [get_clocks clk]").is_err());
+    assert!(
+        SdcConstraints::parse_subset("set_clock_latency -early -late 0.5 [get_clocks clk]")
+            .is_err()
+    );
+
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = MockArch;
+    let mut nl = Netlist::new("clk_lat");
+    let clk = nl.add_net("clk");
+    let q = nl.add_net("q");
+    let d0 = nl.add_cell("d0", "DFF");
+    let d1 = nl.add_cell("d1", "DFF");
+    nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d0, "Q", PortDir::Output, q).unwrap();
+    nl.connect(d1, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d1, "D", PortDir::Input, q).unwrap();
+
+    let packed = PackedDesign::from_netlist(nl);
+    let pr = PlacedRouted::default();
+
+    let sdc_base = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+    let sdc_lat = SdcConstraints::parse_subset(
+        "create_clock -period 10.0 clk\n\
+         set_clock_latency -early 0.5 [get_clocks clk]\n\
+         set_clock_latency -late 1.5 [get_clocks clk]\n",
+    )
+    .unwrap();
+    let sdc_unknown = SdcConstraints::parse_subset(
+        "create_clock -period 10.0 clk\n\
+         set_clock_latency 0.5 [get_clocks missing_clk]\n",
+    )
+    .unwrap();
+
+    let mut sta = StaEngine::default();
+    let r_base = sta
+        .full_analyze(&db, &arch, &packed, &pr, &sdc_base)
+        .unwrap();
+    let r_lat = sta
+        .full_analyze(&db, &arch, &packed, &pr, &sdc_lat)
+        .unwrap();
+    // Late - early = 1500 - 500 = 1000 ps skew penalty on both setup and hold.
+    assert_eq!(r_lat.wns_ps, r_base.wns_ps - 1000);
+    assert_eq!(r_lat.whs_ps, r_base.whs_ps - 1000);
+    assert!(
+        sta.full_analyze(&db, &arch, &packed, &pr, &sdc_unknown)
+            .is_err()
+    );
+}
+
+#[test]
+fn falling_edge_and_waveform_enforce_half_cycle_setup_and_hold() {
+    struct NegEdgeArch;
+    impl Arch for NegEdgeArch {
+        fn name(&self) -> &str {
+            "neg-edge-test"
+        }
+        fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
+            matches!(nl.interner.resolve(cell.kind), "DFF" | "DFFN")
+        }
+        fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
+            port == "CLK"
+        }
+        fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
+            let k = if cell_kind == "DFFN" {
+                "DFF"
+            } else {
+                cell_kind
+            };
+            MockArch.cell_delay(k, in_port, out_port)
+        }
+        fn setup_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {
+            DelayPs(100)
+        }
+        fn hold_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {
+            DelayPs(50)
+        }
+        fn clock_edge(
+            &self,
+            nl: &Netlist,
+            cell: &siloom_ir::Cell,
+            _clock_port: &str,
+        ) -> siloom_physdb::ClockEdge {
+            if nl.interner.resolve(cell.kind) == "DFFN" {
+                siloom_physdb::ClockEdge::Falling
+            } else {
+                siloom_physdb::ClockEdge::Rising
+            }
+        }
+        fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
+            MockArch.bel_accepts_cell(bel_kind, cell_kind)
+        }
+    }
+
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = NegEdgeArch;
+    let mut nl = Netlist::new("negedge_wf");
+    let clk = nl.add_net("clk");
+    let q_pos = nl.add_net("q_pos");
+    let q_neg = nl.add_net("q_neg");
+    let d_pos = nl.add_cell("d_pos", "DFF");
+    let d_neg = nl.add_cell("d_neg", "DFFN");
+    let d_pos2 = nl.add_cell("d_pos2", "DFF");
+    nl.connect(d_pos, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d_pos, "Q", PortDir::Output, q_pos).unwrap();
+    nl.connect(d_neg, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d_neg, "D", PortDir::Input, q_pos).unwrap();
+    nl.connect(d_neg, "Q", PortDir::Output, q_neg).unwrap();
+    nl.connect(d_pos2, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d_pos2, "D", PortDir::Input, q_neg).unwrap();
+
+    let packed = PackedDesign::from_netlist(nl);
+    let pr = PlacedRouted::default();
+
+    // Asymmetric waveform {0 3} on a 10 ns period:
+    // d_pos (rise=0) -> d_neg (fall=3000): setup_edge = 3000, hold_edge = -7000
+    // d_neg (fall=3000) -> d_pos2 (rise=0): setup_edge = 7000, hold_edge = -3000
+    let sdc =
+        SdcConstraints::parse_subset("create_clock -period 10.0 -waveform {0 3} clk").unwrap();
+    let mut sta = StaEngine::default();
+    let det = sta
+        .full_analyze_detailed(&db, &arch, &packed, &pr, &sdc, 4)
+        .unwrap();
+    // MockArch DFF CLK->Q is (160, 200) ps, setup = 100 ps, hold = 50 ps.
+    // Worst setup path is d_pos -> d_neg: req = 3000 - 100 = 2900, arr = 200, slack = 2700.
+    assert_eq!(det.report.wns_ps, 2700);
+    // Worst hold path is d_neg -> d_pos2: req = -3000 + 50 = -2950, arr = 160, slack = 3110.
+    assert_eq!(det.report.whs_ps, 3110);
+}
+
+#[test]
+fn arch_hold_time_and_estimated_timing_arcs_are_surfaced() {
+    struct HoldAndUnmodeledArch;
+    impl Arch for HoldAndUnmodeledArch {
+        fn name(&self) -> &str {
+            "hold-unmodeled"
+        }
+        fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
+            MockArch.is_timing_endpoint(nl, cell)
+        }
+        fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
+            MockArch.is_clock_port(cell_kind, port)
+        }
+        fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
+            let k = if cell_kind == "DFFN" {
+                "DFF"
+            } else {
+                cell_kind
+            };
+            MockArch.cell_delay(k, in_port, out_port)
+        }
+        fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
+            if cell_kind == "MYSTERY" {
+                None
+            } else {
+                Some(self.cell_delay(cell_kind, in_port, out_port))
+            }
+        }
+        fn hold_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {
+            DelayPs(300)
+        }
+        fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
+            MockArch.bel_accepts_cell(bel_kind, cell_kind)
+        }
+    }
+
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = HoldAndUnmodeledArch;
+    let mut nl = Netlist::new("hold_and_est");
+    let clk = nl.add_net("clk");
+    let q0 = nl.add_net("q0");
+    let mid = nl.add_net("mid");
+    let d0 = nl.add_cell("d0", "DFF");
+    let m0 = nl.add_cell("m0", "MYSTERY");
+    let d1 = nl.add_cell("d1", "DFF");
+    nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d0, "Q", PortDir::Output, q0).unwrap();
+    nl.connect(m0, "A", PortDir::Input, q0).unwrap();
+    nl.connect(m0, "Y", PortDir::Output, mid).unwrap();
+    nl.connect(d1, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d1, "D", PortDir::Input, mid).unwrap();
+
+    let packed = PackedDesign::from_netlist(nl);
+    let pr = PlacedRouted::default();
+    let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+    let mut sta = StaEngine::default();
+    let r = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+    assert_eq!(r.estimated_timing_arcs, 1);
+    // DFF min (160) + MYSTERY fallback min (MockArch default 160? wait: check) - hold (300)
+    // Verify hold_time actually reduces whs_ps by 300 relative to MockArch.
+    let r_mock = sta
+        .full_analyze(&db, &MockArch, &packed, &pr, &sdc)
+        .unwrap();
+    assert_eq!(r.whs_ps, r_mock.whs_ps - 300);
+    assert_eq!(r_mock.estimated_timing_arcs, 0);
+}

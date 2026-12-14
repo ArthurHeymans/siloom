@@ -779,6 +779,7 @@ fn empty_report() -> TimingReport {
         unconstrained_endpoints: 0,
         unmatched_clocks: Vec::new(),
         derived_clocks: BTreeMap::new(),
+        estimated_timing_arcs: 0,
         driver_arrival_max: BTreeMap::new(),
         sink_arrival_max: BTreeMap::new(),
         sink_arrival_min: BTreeMap::new(),
