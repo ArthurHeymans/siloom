@@ -19,8 +19,8 @@ pub use clocks::resolve_clock_periods;
 
 pub use paths::{CheckKind, DetailedTimingReport, PathStage, SourceLoc, TimingDetails, TimingPath};
 pub use sdc::{
-    ClockConstraint, ClockLatency, ExceptionKind, GeneratedClockConstraint, IoDelayEntry,
-    PathException, PathFilter, SdcConstraints, SdcError, TargetKind,
+    ClockConstraint, ClockLatency, ClockUncertainty, ExceptionKind, GeneratedClockConstraint,
+    IoDelayEntry, PathException, PathFilter, SdcConstraints, SdcError, TargetKind,
 };
 
 use rustc_hash::FxHashMap;

@@ -770,6 +770,111 @@ impl<'a> RefineSession<'a> {
         self.try_post_route_pin_swap();
     }
 
+    /// Bounded detour-routing pass to repair negative hold slack without
+    /// degrading setup WNS.
+    fn run_hold_repair(&mut self) {
+        if self.report.whs_ps >= 0 {
+            return;
+        }
+        const MAX_HOLD_FIXES: usize = 16;
+        for _ in 0..MAX_HOLD_FIXES {
+            if self.report.whs_ps >= 0 {
+                break;
+            }
+            let Ok(detailed) = self.sta.full_analyze_detailed(
+                self.view,
+                self.arch,
+                &self.best_packed,
+                &self.best_pr,
+                self.sdc,
+                0,
+            ) else {
+                break;
+            };
+            let mut violators: Vec<((CellId, String), i32)> = detailed
+                .details
+                .sink_hold_slack_ps
+                .into_iter()
+                .filter(|&(_, s)| s < 0)
+                .collect();
+            if violators.is_empty() {
+                break;
+            }
+            violators.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut improved_any = false;
+            for ((cid, port_name), hold_slack) in violators {
+                let Some(cell) = self.best_packed.netlist.cells.get(cid.0 as usize) else {
+                    continue;
+                };
+                let Some(p) = cell
+                    .ports
+                    .iter()
+                    .find(|p| self.best_packed.netlist.interner.resolve(p.port) == port_name)
+                else {
+                    continue;
+                };
+                let siloom_ir::Signal::Net(nid) = p.signal else {
+                    continue;
+                };
+                let Some(&bel) = self.best_pr.cell_to_bel.get(&cid) else {
+                    continue;
+                };
+                let Some(sink_wire) = self.view.bel_pin_wire(bel, &port_name) else {
+                    continue;
+                };
+                let setup_headroom = self
+                    .report
+                    .sink_slack_ps
+                    .get(&(cid, p.port))
+                    .copied()
+                    .unwrap_or(0)
+                    .max(0);
+                let need_ps = hold_slack.saturating_neg();
+                let mut cand_pr = self.best_pr.clone();
+                let Ok(diff) = self.router_ctx.reroute_sink_for_hold(
+                    RouteTarget::new(self.view, self.arch, &self.best_packed),
+                    &mut cand_pr,
+                    nid,
+                    sink_wire,
+                    need_ps,
+                    setup_headroom,
+                ) else {
+                    continue;
+                };
+                if diff.touched().is_empty() {
+                    continue;
+                }
+                if archcheck(self.view, self.arch, &self.best_packed, &cand_pr).is_err() {
+                    continue;
+                }
+                let Ok(cand_report) = self.sta.incremental_update(
+                    self.view,
+                    self.arch,
+                    &self.best_packed,
+                    &cand_pr,
+                    self.sdc,
+                    diff.touched(),
+                ) else {
+                    self.resync_sta("failed hold-repair STA");
+                    continue;
+                };
+                let setup_ok = primary_wns(&cand_report) >= primary_wns(&self.report).min(0);
+                if cand_report.whs_ps > self.report.whs_ps && setup_ok {
+                    self.best_pr = cand_pr;
+                    self.report = cand_report;
+                    improved_any = true;
+                    break;
+                } else {
+                    self.resync_sta("rejected hold-repair candidate");
+                }
+            }
+            if !improved_any {
+                break;
+            }
+        }
+    }
+
     fn finish(
         self,
         initial_reg_fmax: u32,
@@ -1238,6 +1343,7 @@ pub fn place_route_and_refine_with_config(
         Effort::High => session.run_high_effort(),
         Effort::Fast => unreachable!(),
     }
+    session.run_hold_repair();
 
     session.finish(initial_reg_fmax, initial_wns, t_ref, timings)
 }
@@ -1353,6 +1459,82 @@ mod seed_source_tests {
         assert_eq!(
             seeds.exhausted(failure("missing pin")).to_string(),
             "synthesis pass failed: missing pin"
+        );
+    }
+
+    #[test]
+    fn hold_repair_detours_short_path_to_fix_hold_without_breaking_setup() {
+        use siloom_ir::{Netlist, PortDir, Signal, TopPort};
+        use siloom_physdb::{ChipDb, MockArch, PackedDesign};
+        use siloom_sta::SdcConstraints;
+        use siloom_synth::TechLibrary;
+
+        let db = ChipDb::mock_grid(6, 6);
+        let arch = MockArch;
+        let mut nl = Netlist::new("hold_fix");
+        let clk = nl.add_net("clk");
+        nl.nets[clk].is_clock = true;
+        nl.top_ports.push(TopPort {
+            name: "clk".to_owned(),
+            dir: PortDir::Input,
+            bits: vec![Signal::Net(clk)],
+            range: Default::default(),
+        });
+        let clk_iob = nl.add_cell("u_clk_iob", "IOB");
+        nl.connect(clk_iob, "O", PortDir::Output, clk).unwrap();
+
+        let q0 = nl.add_net("q0");
+        let d0 = nl.add_cell("d0", "DFF");
+        let d1 = nl.add_cell("d1", "DFF");
+        nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d0, "Q", PortDir::Output, q0).unwrap();
+        nl.connect(d1, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(d1, "D", PortDir::Input, q0).unwrap();
+
+        let packed = PackedDesign::from_netlist(nl);
+        // Set hold uncertainty high enough that the direct shortest route fails hold,
+        // while a 10 ns period leaves ample setup headroom for a routed detour.
+        let sdc = SdcConstraints::parse_subset(
+            "create_clock -period 10.0 clk\n\
+             set_clock_uncertainty -hold 0.5 [get_clocks clk]\n",
+        )
+        .unwrap();
+
+        let fast = crate::place_route_and_refine(
+            &db,
+            &arch,
+            packed.clone(),
+            TechLibrary::default(),
+            &sdc,
+            crate::Effort::Fast,
+            1,
+        )
+        .unwrap();
+        let default = crate::place_route_and_refine(
+            &db,
+            &arch,
+            packed,
+            TechLibrary::default(),
+            &sdc,
+            crate::Effort::Default,
+            1,
+        )
+        .unwrap();
+        assert!(
+            fast.report.whs_ps < 0,
+            "fast path should exhibit hold violation before repair (got {} ps)",
+            fast.report.whs_ps
+        );
+        assert!(
+            default.report.whs_ps > fast.report.whs_ps,
+            "hold repair should improve whs_ps ({} -> {})",
+            fast.report.whs_ps,
+            default.report.whs_ps
+        );
+        assert!(
+            default.report.wns_ps >= 0,
+            "hold repair must not break setup (wns={} ps)",
+            default.report.wns_ps
         );
     }
 }

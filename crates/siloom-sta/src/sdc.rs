@@ -121,6 +121,13 @@ impl ClockLatency {
     }
 }
 
+/// Setup and hold clock uncertainty margins in picoseconds (non-negative).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockUncertainty {
+    pub setup_ps: i32,
+    pub hold_ps: i32,
+}
+
 /// Explicitly supported SDC subset (fail-closed on unsupported commands/flags).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdcConstraints {
@@ -133,6 +140,8 @@ pub struct SdcConstraints {
     pub output_delay_entries: Vec<IoDelayEntry>,
     #[serde(default)]
     pub clock_latencies: BTreeMap<String, ClockLatency>,
+    #[serde(default)]
+    pub clock_uncertainties: BTreeMap<String, ClockUncertainty>,
     #[serde(default)]
     pub generated_clocks: BTreeMap<String, GeneratedClockConstraint>,
     /// Each entry corresponds to one `set_clock_groups -asynchronous` command
@@ -601,6 +610,7 @@ impl SdcConstraints {
                 "set_false_path" => out.parse_false_path(&toks, &line)?,
                 "set_multicycle_path" => out.parse_multicycle_path(&toks, &line)?,
                 "set_clock_latency" => out.parse_clock_latency(&toks, &line)?,
+                "set_clock_uncertainty" => out.parse_clock_uncertainty(&toks, &line)?,
                 // Non-constraint reporting directive emitted by Gowin EDA `.sdc` files.
                 "report_timing" => validate_report_timing(&toks, &line)?,
                 other => return Err(SdcError::UnsupportedCommand(other.to_owned())),
@@ -764,6 +774,57 @@ impl SdcConstraints {
                 if apply_late {
                     entry.network_late_ps = latency_ps;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_clock_uncertainty(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+        let mut is_setup = false;
+        let mut is_hold = false;
+        let mut uncertainty_ps: Option<i32> = None;
+        let mut targets: Option<Vec<String>> = None;
+        let mut i = 1;
+        while i < toks.len() {
+            match toks[i].as_str() {
+                "-setup" => is_setup = true,
+                "-hold" => is_hold = true,
+                other if other.starts_with('-') => {
+                    return Err(SdcError::UnsupportedCommand(format!(
+                        "set_clock_uncertainty {other}"
+                    )));
+                }
+                other => {
+                    if uncertainty_ps.is_none() {
+                        let ps = parse_delay_ps(other, line)?;
+                        if ps < 0 {
+                            return Err(SdcError::Malformed(line.to_owned()));
+                        }
+                        uncertainty_ps = Some(ps);
+                    } else if targets.is_none() {
+                        let (_, names) = parse_target_list(other, &["get_clocks"], line)?;
+                        targets = Some(names);
+                    } else {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                }
+            }
+            i += 1;
+        }
+        if is_setup && is_hold {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+        let uncertainty_ps = uncertainty_ps.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let targets = targets.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let apply_setup = is_setup || !is_hold;
+        let apply_hold = is_hold || !is_setup;
+        for clk in targets {
+            let entry = self.clock_uncertainties.entry(clk).or_default();
+            if apply_setup {
+                entry.setup_ps = uncertainty_ps;
+            }
+            if apply_hold {
+                entry.hold_ps = uncertainty_ps;
             }
         }
         Ok(())

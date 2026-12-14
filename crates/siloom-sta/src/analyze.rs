@@ -277,6 +277,13 @@ fn validate_sdc(
             )));
         }
     }
+    for clk_target in sdc.clock_uncertainties.keys() {
+        if !clock_infos.contains_key(clk_target) {
+            return Err(StaError::UnmatchedConstraint(format!(
+                "set_clock_uncertainty references unknown clock `{clk_target}`"
+            )));
+        }
+    }
     for exc in &sdc.exceptions {
         if let ExceptionKind::MulticycleSetup(0) = exc.kind {
             return Err(StaError::UnmatchedConstraint(
@@ -1281,8 +1288,13 @@ impl StaEngine {
                                 cap.capture_edge,
                                 n_setup,
                             )?;
+                            let unc_setup = sdc
+                                .clock_uncertainties
+                                .get(&c_info.name)
+                                .map_or(0i64, |u| i64::from(u.setup_ps));
                             let req_setup = setup_edge
                                 .saturating_add(cap_clk_early_total)
+                                .saturating_sub(unc_setup)
                                 .saturating_sub(setup_off);
                             let slack = req_setup.saturating_sub(arr_max);
 
@@ -1354,8 +1366,13 @@ impl StaEngine {
                                 cap.capture_edge,
                                 n_setup,
                             )?;
+                            let unc_setup = sdc
+                                .clock_uncertainties
+                                .get(&c_info.name)
+                                .map_or(0i64, |u| i64::from(u.setup_ps));
                             let req_setup = setup_edge
                                 .saturating_add(cap_clk_early_total)
+                                .saturating_sub(unc_setup)
                                 .saturating_sub(setup_off);
                             let slack = req_setup.saturating_sub(arr_max);
                             worst_all_setup_slack =
@@ -1429,13 +1446,19 @@ impl StaEngine {
                     let cap_clk_late_total = c_info
                         .late_latency_ps
                         .saturating_add(i64::from(cap_clk_wire.min.0));
+                    let unc_hold = sdc
+                        .clock_uncertainties
+                        .get(&c_info.name)
+                        .map_or(0i64, |u| i64::from(u.hold_ps));
                     let req_hold = if cap.output_delay.is_some() {
                         hold_edge
                             .saturating_add(cap_clk_late_total)
+                            .saturating_add(unc_hold)
                             .saturating_sub(hold_off)
                     } else {
                         hold_edge
                             .saturating_add(cap_clk_late_total)
+                            .saturating_add(unc_hold)
                             .saturating_add(hold_off)
                     };
                     let hold_slack = arr_min.saturating_sub(req_hold);
