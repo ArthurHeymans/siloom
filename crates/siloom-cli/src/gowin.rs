@@ -324,6 +324,9 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         if let Some(path) = &args.run.summary_json {
             run::write_summary_json(path, "gowin", meta, &done, t0)?;
         }
+        if let Some(path) = &args.run.sdf {
+            fs::write(path, siloom_sta::export_sdf(view, &arch, packed, pr))?;
+        }
     }
     done.emission.finish(|| {
         if args.run.report_timing > 0 {

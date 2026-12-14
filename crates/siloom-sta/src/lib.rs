@@ -14,8 +14,10 @@ mod filters;
 pub mod paths;
 mod reconstruct;
 pub mod sdc;
+pub mod sdf;
 
 pub use clocks::resolve_clock_periods;
+pub use sdf::export_sdf;
 
 pub use paths::{CheckKind, DetailedTimingReport, PathStage, SourceLoc, TimingDetails, TimingPath};
 pub use sdc::{
