@@ -176,6 +176,56 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
     let root = workspace_root();
     let mut violations: Vec<String> = Vec::new();
 
+    // Generated reports, virtual environments and third-party checkouts under
+    // target/ are not repository tooling. Use Git's view, including new files.
+    let files = Command::new("git")
+        .current_dir(&root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()?;
+    if !files.status.success() {
+        return Err(format!("git ls-files: {}", String::from_utf8_lossy(&files.stderr)).into());
+    }
+    for name in files.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let path = Path::new(std::ffi::OsStr::new(std::str::from_utf8(name)?));
+        let full = root.join(path);
+        if !full.is_file() || full.is_symlink() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        let script = matches!(ext, "py" | "pyw" | "sh" | "bash" | "zsh" | "ksh" | "fish") || {
+            use std::io::Read;
+            let mut prefix = [0; 256];
+            let n = fs::File::open(&full)?.read(&mut prefix)?;
+            let line = prefix[..n]
+                .split(|&b| b == b'\n')
+                .next()
+                .unwrap_or_default();
+            line.starts_with(b"#!")
+                && String::from_utf8_lossy(line)
+                    .split_ascii_whitespace()
+                    .any(|token| {
+                        let tool = token.rsplit('/').next().unwrap_or_default();
+                        tool.starts_with("python")
+                            || matches!(tool, "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish")
+                    })
+        };
+        if script {
+            violations.push(format!(
+                "{}: write repository tooling in Rust under xtask, not Python or shell",
+                path.display()
+            ));
+        }
+    }
+
     // 1. Query `cargo metadata --no-deps` for authoritative workspace graph.
     let output = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1"])
@@ -636,7 +686,7 @@ fn run_miri() -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke | --seeds-only] [TARGET...] | bench [--fast | --real [--compare-nextpnr]] [--update-baseline] | gowin <longwire | primer> ... | hw-selftest <--dry-run | --port <dev>>>";
+    const USAGE: &str = "Usage: cargo xtask <ci | check-workspace | miri | fuzz [--smoke | --seeds-only] [TARGET...] | bench [--fast | --real [--compare-nextpnr]] [--update-baseline] | gowin <calibrate | fanout | compare | longwire | primer> ... | hw-selftest <--dry-run | --port <dev>>>";
     let Some(cmd) = args.next() else {
         eprintln!("{USAGE}");
         std::process::exit(2);

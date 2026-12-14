@@ -1615,6 +1615,9 @@ fn gowin_board_build_verifies_rtl_and_reuses_the_same_image() {
     fs::remove_dir_all(work).unwrap();
 }
 
+#[path = "support/gw1n_reference.rs"]
+mod gw1n_reference;
+
 #[test]
 fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
@@ -1859,21 +1862,13 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
                 );
             } else {
                 // The stock 0.36 tool lacks the OF->DI register input select.
-                let check = Command::new("python3")
-                    .arg(repo_root().join("crates/siloom-cli/tests/gw1n_reference.py"))
-                    .args([
-                        &db_path,
-                        &pnr_path,
-                        &fs_path,
-                        &native_path,
-                        &tmp_dir.join("expected.fs"),
-                    ])
-                    .output()
-                    .unwrap();
+                let expected =
+                    gw1n_reference::corrected(&raw, json, &fs::read_to_string(&fs_path).unwrap());
+                fs::write(tmp_dir.join("expected.fs"), &expected).unwrap();
                 assert!(
-                    check.status.success(),
-                    "{name}: {}",
-                    String::from_utf8_lossy(&check.stderr)
+                    native == expected,
+                    "{name}: FS mismatch in {}",
+                    tmp_dir.display()
                 );
             }
         }

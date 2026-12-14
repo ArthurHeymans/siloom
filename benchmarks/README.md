@@ -36,7 +36,7 @@ The suite requires full routing proofs, with up to four opaque `SB_RAM40_4K` blo
 
 ## Matched Gowin setup and hold paths
 
-`calibrate_gowin.py` runs Gowin Education 1.9.11.03 and Yosys + Siloom on
+`cargo xtask gowin calibrate` runs Gowin Education 1.9.11.03 and Yosys + Siloom on
 four FF → LUT4 → FF paths with either one source per path or a shared source.
 It checks that the tools used the same launch, LUT and capture sites before
 reporting clock-to-Q, routed wire, LUT and local connection delays in ps.
@@ -46,7 +46,7 @@ hold time. `total_ps` is the minimum period for setup or slack for hold.
 ```sh
 cargo build --release -p siloom-cli
 # Put gw_sh and yosys on PATH. Use a fresh output directory.
-python3 benchmarks/calibrate_gowin.py --db "$SILOOM_GOWIN_DB" --out target/gowin-paths
+cargo xtask gowin calibrate --db "$SILOOM_GOWIN_DB" --out target/gowin-paths
 ```
 
 Compare individual columns, not just Fmax. Fixing the sites does not fix
@@ -56,14 +56,14 @@ short paths do not characterize high-fanout control nets or clock skew.
 
 ## High-fanout Gowin enables
 
-`fanout_gowin.py` uses the same tools as `calibrate_gowin.py`. A registered
-clock enable drives a shift register. For 32, 64, 128 and 256 loads the script
+`cargo xtask gowin fanout` uses the same tools as the calibration benchmark. A registered
+clock enable drives a shift register. For 32, 64, 128 and 256 loads the benchmark
 first fixes both the driver and every sink, then frees only the driver, then
 frees all cells. At 512 and 1024 loads it runs free placement only. Only the
 fixed case compares matched placement. All runs use the same 27 MHz constraint.
 
 ```sh
-python3 -B benchmarks/fanout_gowin.py --db "$SILOOM_GOWIN_DB" \
+cargo xtask gowin fanout --db "$SILOOM_GOWIN_DB" \
   --out target/gowin-enables --fanout 32 64 128 256 512 1024
 ```
 
@@ -77,7 +77,7 @@ reports and routed JSON. Use a fresh directory for each run.
 
 ## Gowin long-wire characterization
 
-Run `cargo xtask gowin longwire GW1N-9C.msgpack.xz top.json pins.cst` with a fixed enable bank from `fanout_gowin.py`. The command compares fabric and LW0 for the largest eligible registered enable on C6/I5. It checks the number of routed CE0 taps, routed equivalence and native frames before ranking the results. Only fixed DFF0 sinks in the characterized left region qualify. This experiment does not enable LW0 in production builds.
+Run `cargo xtask gowin longwire GW1N-9C.msgpack.xz top.json pins.cst` with a fixed enable bank from `cargo xtask gowin fanout`. The command compares fabric and LW0 for the largest eligible registered enable on C6/I5. It checks the number of routed CE0 taps, routed equivalence and native frames before ranking the results. Only fixed DFF0 sinks in the characterized left region qualify. This experiment does not enable LW0 in production builds.
 
 For the Tang Primer 20K Dock, use the GW2A-18C database with the GW2A-LV18PG256C8/I7 part. Build `cargo build --release -p xtask -p siloom-cli` first. The sweep requires `yosys` and Gowin Education 1.9.11.03 `gw_sh` on PATH. The Rust switch check reads the Apycula database and vendor frames directly.
 
@@ -94,17 +94,17 @@ Only `hardware` generates board test images. It does not program the board. `uar
 
 ## Large Gowin designs
 
-`compare_gowin.py` takes two release binaries and one pre-synthesized Yosys
+`cargo xtask gowin compare` takes two release binaries and one pre-synthesized Yosys
 JSON. It warms a temporary device archive, times one cold lookahead fill, then
 alternates baseline and warm runs. Every Siloom run must emit byte-identical
-PNR JSON. The script also damages one real field and checks that the next run
-repairs it. Run outside CI with Python 3.9+ and several GiB of scratch space.
+PNR JSON. The benchmark also damages one real field and checks that the next run
+repairs it. Run outside CI with several GiB of scratch space.
 
 For NORbert, use the baseline `build-oss` Yosys output from the sibling tree
 (`synth_gowin -family gw5a -nolutram -nowidelut -top top`):
 
 ```sh
-python3 benchmarks/compare_gowin.py --before /tmp/siloom-before --after target/release/siloom \
+cargo xtask gowin compare --before /tmp/siloom-before --after target/release/siloom \
   --db ../apicula/apycula/GW5A-25A.msgpack.xz --part GW5A-LV25MG121NC1/I0 --gpio \
   --json ../NORbert/impl/oss/top.json --cst ../NORbert/tangprimer25k.cst \
   --sdc ../NORbert/tangprimer25k.oss.sdc

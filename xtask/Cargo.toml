@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+clap.workspace = true
+regex.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 lzma-rs.workspace = true
 rmpv.workspace = true
 serde.workspace = true

@@ -159,6 +159,8 @@ nix-shell --run 'SILOOM_REQUIRE_REAL_DB=1 cargo test --workspace --release'
 
 ### Workspace Invariants
 
+Write production code and repository tooling in Rust. Put development commands in `xtask` and keep HDL fixtures and board constraints in their native formats. `cargo xtask check-workspace` rejects Python and shell scripts. Tests and benchmarks may invoke external reference tools such as Yosys, Apycula and Gowin Education.
+
 - **Determinism**: `std::collections::HashMap` and `HashSet` are denied via `clippy.toml`; use `BTreeMap`/`BTreeSet` or `rustc_hash::FxHashMap`/`FxHashSet`.
 - **Layering**: Core crates (everything except `siloom-cli`, `xtask`, and `siloom-arch-*`) must never depend on `siloom-arch-*`; architecture crates must not depend on each other or on the frontend; `siloom-physdb`, `siloom-synth` and `siloom-testkit` depend only on `siloom-ir`.
 - **Safety**: `unsafe_code = "deny"` workspace-wide; exceptions are confined to `siloom-archive` and `siloom-gpu`.

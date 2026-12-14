@@ -1,4 +1,7 @@
 //! Gowin differential benchmarks. These commands never program hardware.
+mod calibrate;
+mod compare;
+mod fanout;
 mod longwire;
 mod primer;
 
@@ -7,12 +10,125 @@ use std::{fs, path::Path, process::Command};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[derive(clap::Parser)]
+#[command(name = "cargo xtask gowin")]
+enum Benchmark {
+    /// Compare a fixed bank on fabric and long wires.
+    Longwire {
+        db: String,
+        json: String,
+        cst: String,
+        out_dir: Option<String>,
+    },
+    /// Characterize the GW2A-18C board.
+    Primer {
+        #[arg(value_parser=["sweep","check","auto","hardware"])]
+        mode: String,
+        db: String,
+        work: std::path::PathBuf,
+    },
+    /// Compare matched setup and hold arcs on the Nano 9K.
+    Calibrate(Nano),
+    /// Compare registered enable trees at fixed and free placements.
+    Fanout {
+        #[command(flatten)]
+        nano: Nano,
+        #[arg(long,num_args=1..,default_values_t=[32usize,64,128,256])]
+        fanout: Vec<usize>,
+    },
+    /// Compare two Siloom builds with cold, warm and corrupt caches.
+    Compare(compare::Options),
+}
+
 pub fn run(args: &[String]) -> Result<()> {
-    match args {
-        [cmd,db,json,cst] | [cmd,db,json,cst,_] if cmd=="longwire" => longwire::compare(db,json,cst,args.get(4)),
-        [cmd,mode,db,work] if cmd=="primer" => primer::run(mode,db,Path::new(work)),
-        _ => Err("usage: cargo xtask gowin <longwire DB JSON CST [OUT_DIR] | primer <sweep|check|auto|hardware> DB WORK>".into()),
+    use clap::Parser;
+    match Benchmark::parse_from(std::iter::once("gowin").chain(args.iter().map(String::as_str))) {
+        Benchmark::Longwire {
+            db,
+            json,
+            cst,
+            out_dir,
+        } => longwire::compare(&db, &json, &cst, out_dir.as_ref()),
+        Benchmark::Primer { mode, db, work } => primer::run(&mode, &db, &work),
+        Benchmark::Calibrate(options) => calibrate::run(&options),
+        Benchmark::Fanout { nano, fanout } => fanout::run(&nano, &fanout),
+        Benchmark::Compare(options) => compare::run(options),
     }
+}
+
+#[derive(clap::Args)]
+struct Nano {
+    #[arg(long)]
+    db: std::path::PathBuf,
+    #[arg(long)]
+    out: std::path::PathBuf,
+    #[arg(long, default_value = "target/release/siloom")]
+    siloom: std::path::PathBuf,
+}
+
+struct Reports {
+    log: String,
+    vendor: String,
+    module: serde_json::Value,
+}
+
+impl Nano {
+    fn start(&self) -> Result<()> {
+        if let Some(parent) = self.out.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::create_dir(&self.out)?;
+        Ok(())
+    }
+    fn reports(&self, work: &Path, paths: usize, verify: bool) -> Result<Reports> {
+        implement(work, "GW1NR-9C GW1NR-LV9QN88PC6/I5", false)?;
+        let mut cmd = Command::new(self.siloom.canonicalize()?);
+        cmd.args(["gowin", "--part", "GW1NR-LV9QN88PC6/I5", "--db"])
+            .arg(self.db.canonicalize()?)
+            .args([
+                "--json",
+                "top.json",
+                "--cst",
+                "pins.cst",
+                "--sdc",
+                "clk.sdc",
+                "--pnr-json",
+                "out.json",
+                "--report-timing",
+                &paths.to_string(),
+            ]);
+        if verify {
+            cmd.args(["--verify", "--archive"])
+                .arg(self.out.canonicalize()?.join("device.slmar"));
+        }
+        let log = run_tool(work, "siloom", &mut cmd)?;
+        let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(work.join("out.json"))?)?;
+        let module = doc["modules"]
+            .as_object_mut()
+            .and_then(|m| m.values_mut().next())
+            .ok_or("missing module")?
+            .take();
+        let html = fs::read_to_string(work.join("impl/pnr/probe_tr_content.html"))?;
+        let vendor = regex::Regex::new("<[^>]*>")?
+            .replace_all(&html, " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(Reports {
+            log,
+            vendor,
+            module,
+        })
+    }
+}
+
+fn ps(ns: &str) -> Result<i64> {
+    Ok((ns.parse::<f64>()? * 1000.).round() as i64)
+}
+fn after<'a>(s: &'a str, marker: &str) -> Result<&'a str> {
+    s.split_once(marker)
+        .map(|(_, tail)| tail)
+        .ok_or_else(|| format!("missing {marker}").into())
 }
 
 fn site(i: usize) -> (usize, usize) {
