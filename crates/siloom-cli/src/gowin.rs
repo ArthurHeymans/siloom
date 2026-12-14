@@ -74,26 +74,58 @@ pub(crate) struct GowinArgs {
     pub(crate) opt: OptArgs,
 }
 
-/// Where the device database came from: parsed text or a `.slmar` cache.
-enum LoadedDevice {
-    Text(GowinDevice),
-    Archived(GowinArchivedDevice),
-}
-
-impl LoadedDevice {
-    fn db(&self) -> &dyn GowinDb {
-        match self {
-            Self::Text(d) => d,
-            Self::Archived(d) => d,
+/// Compare both feeds against the same placed fabric solution. Keep the
+/// winning graph alive for verification, bitstream encoding and reports.
+fn refine_enables(
+    base: Arc<dyn GowinDb>,
+    routed: &mut run::Routed,
+    arch: &GowinArch,
+    sdc: &siloom_sta::SdcConstraints,
+    threads: usize,
+) -> Arc<dyn GowinDb> {
+    use siloom_arch_gowin::longwire::{EnableBank, LongWireView};
+    let Some(bank) = EnableBank::placed(base.as_ref(), &routed.outcome.legal) else {
+        return base;
+    };
+    let started = Instant::now();
+    let mut best = None;
+    for &channel in bank.channels() {
+        let trial = || -> CliResult<_> {
+            let view = LongWireView::new(base.clone(), &bank, channel)?;
+            let candidate = routed
+                .outcome
+                .reroute_on(&view, arch, bank.net(), sdc, threads)?;
+            if !view.used_by(&candidate.legal, &bank) {
+                return Err("incomplete long-wire route".into());
+            }
+            Ok((view, candidate))
+        };
+        match trial() {
+            Ok((view, candidate)) => {
+                let incumbent = best
+                    .as_ref()
+                    .map(|(_, _, out)| out)
+                    .unwrap_or(&routed.outcome);
+                if candidate.improves_on(incumbent) {
+                    best = Some((channel, view, candidate));
+                }
+            }
+            Err(err) => eprintln!("siloom: {} candidate rejected: {err}", channel.name()),
         }
     }
-
-    fn into_view(self) -> Arc<dyn DeviceView> {
-        match self {
-            Self::Text(d) => Arc::new(d),
-            Self::Archived(d) => Arc::new(d),
+    let (name, device): (_, Arc<dyn GowinDb>) = match best {
+        Some((channel, view, out)) => {
+            routed.outcome = out;
+            (channel.name(), Arc::new(view))
         }
-    }
+        None => ("fabric", base),
+    };
+    routed.outcome.timings.refine_ms += started.elapsed().as_millis();
+    routed
+        .outcome
+        .diagnostics
+        .push(format!("selected {name} for {} enable sinks", bank.sinks()));
+    device
 }
 
 impl GowinArgs {
@@ -120,7 +152,7 @@ impl GowinArgs {
         db: &str,
         part: &str,
         raw: &[u8],
-    ) -> CliResult<(LoadedDevice, ArchiveUse)> {
+    ) -> CliResult<(Arc<dyn GowinDb>, ArchiveUse)> {
         let is_apycula = db.ends_with(APYCULA_SUFFIX);
         let family = self.family_code(db)?;
         let parse = || -> CliResult<GowinDevice> {
@@ -142,18 +174,18 @@ impl GowinArgs {
             .clone()
             .or_else(|| run::archive_path("gowin", digest));
         let Some(path) = path.as_deref() else {
-            return Ok((LoadedDevice::Text(parse()?), ArchiveUse::TextOnly));
+            return Ok((Arc::new(parse()?), ArchiveUse::TextOnly));
         };
         match GowinArchivedDevice::open(path, digest) {
-            Ok(dev) => Ok((LoadedDevice::Archived(dev), ArchiveUse::Hit)),
+            Ok(dev) => Ok((Arc::new(dev), ArchiveUse::Hit)),
             Err(reason) => {
                 if Path::new(path).exists() {
                     eprintln!("siloom gowin: rebuilding archive `{path}` ({reason})");
                 }
                 let parsed = parse()?;
                 match GowinArchivedDevice::write_cache(&parsed, digest, path) {
-                    Ok(dev) => Ok((LoadedDevice::Archived(dev), ArchiveUse::Rebuilt)),
-                    Err(_) if automatic => Ok((LoadedDevice::Text(parsed), ArchiveUse::TextOnly)),
+                    Ok(dev) => Ok((Arc::new(dev), ArchiveUse::Rebuilt)),
+                    Err(_) if automatic => Ok((Arc::new(parsed), ArchiveUse::TextOnly)),
                     Err(err) => Err(err.into()),
                 }
             }
@@ -241,7 +273,7 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         None
     };
     let (loaded, archive_use) = args.load_device(&db, part, &raw)?;
-    let device = loaded.db();
+    let device = loaded.as_ref();
     let view: &dyn DeviceView = device;
     let t_db = t0.elapsed();
 
@@ -278,7 +310,16 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         buffered,
         packer: &GowinPacker { device, cst: &cst },
     };
-    let done = run::implement(&target, &design, &sdc, &args.opt, &args.run, |legal| {
+    let mut routed = run::route(&target, &design, &sdc, &args.opt)?;
+    // External JSON packers lack the characterized fixed links and gate bits.
+    let loaded = if args.fs.is_some() && args.pnr_json.is_none() {
+        refine_enables(loaded, &mut routed, &arch, &sdc, args.opt.threads)
+    } else {
+        loaded
+    };
+    let device = loaded.as_ref();
+    let view: &dyn DeviceView = device;
+    let done = routed.emit(&args.run, |legal| {
         let emitter = GowinEmitter { device };
         let image = if let Some(db) = &fuses {
             let config = emitter.configure_with_gpio(view, legal, db, &args.config_gpio)?;
@@ -333,7 +374,7 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         if args.run.report_timing > 0 {
             crate::report::print_timing_paths(
                 "gowin",
-                loaded.db(),
+                loaded.as_ref(),
                 &arch,
                 packed,
                 pr,
@@ -342,14 +383,7 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
             )?;
         }
         if let Some(html_path) = &args.run.html_report {
-            crate::report::write_html_report(
-                html_path,
-                loaded.into_view(),
-                Arc::new(arch),
-                packed,
-                pr,
-                &sdc,
-            )?;
+            crate::report::write_html_report(html_path, loaded, Arc::new(arch), packed, pr, &sdc)?;
         }
         Ok(())
     })

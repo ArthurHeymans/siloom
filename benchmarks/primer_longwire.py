@@ -84,7 +84,7 @@ run pnr
 """)
 
 
-def compare_switches(db, work, n, column):
+def compare_switches(db, work, n, column, native_path):
     from apycula import bslib, chipdb
 
     channel = int(column == 28)
@@ -93,7 +93,7 @@ def compare_switches(db, work, n, column):
         return chipdb.tile_bitmap(db, bslib.read_bitstream(str(path))[0], empty=True)
 
     vendor = bitmap(work / "impl/pnr/probe.fs")
-    native = bitmap(work / f"pair/LW{channel}.fs")
+    native = bitmap(native_path)
     groups = set()
 
     def check(x, y, dest, src, enabled=True):
@@ -131,17 +131,58 @@ def compare_switches(db, work, n, column):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["sweep", "check", "hardware"])
+    parser.add_argument("mode", choices=["sweep", "check", "auto", "hardware"])
     parser.add_argument("db", type=Path)
     parser.add_argument("work", type=Path)
     args = parser.parse_args()
     cases = [(n, c) for n in (64, 128, 256) for c in (12, 28)]
-    if args.mode == "check":
+    if args.mode in ("check", "auto"):
         from apycula import chipdb
 
         db = chipdb.load_chipdb(str(args.db))
         for n, column in cases:
-            compare_switches(db, args.work / f"{n}-{column}", n, column)
+            work = args.work / f"{n}-{column}"
+            if args.mode == "check":
+                compare_switches(
+                    db, work, n, column, work / f"pair/LW{int(column == 28)}.fs"
+                )
+                continue
+            # Check production selection separately: it retains placement and
+            # considers direct clocks, unlike the forced characterization runs.
+            output = work / "automatic.fs"
+            result = subprocess.run(
+                [
+                    "target/release/siloom",
+                    "gowin",
+                    "--part",
+                    "GW2A-LV18PG256C8/I7",
+                    "--db",
+                    args.db,
+                    "--json",
+                    work / "top.json",
+                    "--cst",
+                    work / "pins.cst",
+                    "--sdc",
+                    work / "clk.sdc",
+                    "--verify",
+                    "--fs",
+                    output,
+                ],
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            expected = "LW1" if column == 28 else "LW0" if n == 256 else "fabric"
+            if (
+                result.returncode
+                or f"selected {expected} for {n} enable sinks" not in result.stdout
+            ):
+                raise ValueError(f"{work}: expected {expected}\n{result.stdout}")
+            if expected != "fabric":
+                compare_switches(db, work, n, column, output)
+            else:
+                print(f"{work}: retained fabric", flush=True)
         return
     if args.mode == "hardware":
         cases = [(256, 28)]

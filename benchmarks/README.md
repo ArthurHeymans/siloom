@@ -79,15 +79,16 @@ reports and routed JSON. Use a fresh directory for each run.
 
 Run `cargo run --release -p xtask -- gowin-long-wire GW1N-9C.msgpack.xz top.json pins.cst` with a fixed enable bank from `fanout_gowin.py`. The command compares fabric and LW0 for the largest eligible registered enable on C6/I5. It checks the number of routed CE0 taps, routed equivalence and native frames before ranking the results. Only fixed DFF0 sinks in the characterized left region qualify. This experiment does not enable LW0 in production builds.
 
-For the Tang Primer 20K Dock, use the GW2A-18C database with the GW2A-LV18PG256C8/I7 part. Build `cargo build --release -p xtask` first. The sweep requires `yosys` and Gowin Education 1.9.11.03 `gw_sh` on PATH. The independent switch check uses Python with Apycula installed.
+For the Tang Primer 20K Dock, use the GW2A-18C database with the GW2A-LV18PG256C8/I7 part. Build `cargo build --release -p xtask -p siloom-cli` first. The sweep requires `yosys` and Gowin Education 1.9.11.03 `gw_sh` on PATH. The independent switch check uses Python with Apycula installed.
 
 ```sh
 python3 benchmarks/primer_longwire.py sweep "$APYCULA_DIR/GW2A-18C.msgpack.xz" target/primer
 python3 benchmarks/primer_longwire.py check "$APYCULA_DIR/GW2A-18C.msgpack.xz" target/primer
+python3 benchmarks/primer_longwire.py auto "$APYCULA_DIR/GW2A-18C.msgpack.xz" target/primer
 python3 benchmarks/primer_longwire.py hardware "$APYCULA_DIR/GW2A-18C.msgpack.xz" target/primer
 ```
 
-The sweep compares fabric, LW0 and LW1 for 64, 128 and 256 fixed CE0 sinks. The check compares the channel chosen by Gowin at each placement against the corresponding native image. It checks selector, isolation, tap, branch and CE0 bits, not whole-image equality. The delay estimates use C8/I7 SCLK arcs. The inferred links apply only to the tested regions and are not part of production routing.
+The sweep compares fabric, LW0 and LW1 for 64, 128 and 256 fixed CE0 sinks. The check compares the channel chosen by Gowin at each placement against the corresponding native image. It checks selector, isolation, tap, branch and CE0 bits, not whole-image equality. The delay estimates use C8/I7 SCLK arcs. The `auto` run uses the production CLI and the 27 MHz constraint. It checks fabric fallback and compares selected long-wire muxes with vendor images. Production routing keeps placement fixed while it tries each alternative. Only GW2A-18C C8/I7 DFF0 enables at zero-based X9..24 and Y10..17 or Y19..26 on the Primer part qualify. The Nano experiment remains separate.
 
 Only `hardware` generates board test images. It does not program the board. `uart/pair/{fabric,LW0,LW1}.fs` use H11 for the 27 MHz clock and M11 for UART TX. A 256-stage Johnson counter shifts on alternate cycles. Its last stage must match the delayed phase counter bit every cycle. At 115200 8N1, `L` means no mismatch yet and `E` means a latched failure. Do not load the offline sweep fixtures onto a board.
 

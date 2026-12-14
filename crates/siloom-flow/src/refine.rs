@@ -1174,6 +1174,47 @@ pub fn place_route_and_refine(
     session.finish(initial_reg_fmax, initial_wns, t_ref, timings)
 }
 
+impl PnrOutcome {
+    /// Try a device-local routing alternative without disturbing the baseline.
+    /// The view must preserve all existing BEL, wire and switch IDs. A fresh
+    /// router and full STA avoid carrying topology caches across views.
+    pub fn reroute_on(
+        &self,
+        view: &dyn DeviceView,
+        arch: &dyn Arch,
+        net: NetId,
+        sdc: &SdcConstraints,
+        threads: usize,
+    ) -> FlowResult<Self> {
+        let (packed, mut pr) = self.legal.clone().into_parts();
+        let mut router = RouterCtx::new(view, arch, threads);
+        router.reroute_nets(
+            RouteTarget::new(view, arch, &packed),
+            &mut pr,
+            &[net],
+            crate::report_criticality(&self.report),
+            8,
+        )?;
+        let legal = archcheck_into(view, arch, packed, pr)?;
+        let report =
+            StaEngine::default().full_analyze(view, arch, legal.packed(), legal.pr(), sdc)?;
+        Ok(Self {
+            legal,
+            report,
+            hpwl: self.hpwl,
+            initial_reg_fmax: self.initial_reg_fmax,
+            initial_wns: self.initial_wns,
+            pin_swaps: self.pin_swaps,
+            td_place: self.td_place,
+            td_passes: self.td_passes,
+            timings: self.timings,
+            route_stats: self.route_stats,
+            diagnostics: self.diagnostics.clone(),
+            internal_errors: self.internal_errors.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod seed_source_tests {
     use super::SeedSource;

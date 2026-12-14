@@ -14,6 +14,7 @@ mod device;
 mod emit;
 mod fs;
 mod legality;
+pub mod longwire;
 mod pack;
 mod shannon;
 pub mod stubs;

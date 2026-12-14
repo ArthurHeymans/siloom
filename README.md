@@ -107,6 +107,8 @@ Options shared by `ice40` and `gowin`: `--json` or `--sv`/`-f`/`-F` (+ `--top`),
 
 Siloom maps RTL automatically and preserves technology-mapped JSON. `--verify` checks RTL mapping as well as the emitted design. Default and high effort try physical remapping of critical RTL cones. Fast skips this pass. Gowin compares direct and buffered routes for eligible clocks and keeps the better result.
 
+For native `--fs` builds of the Tang Primer 20K (`GW2A-LV18PG256C8/I7`), Siloom tries LW0 and LW1 for the largest eligible registered enable after placement. All 64 to 256 loads must be DFF0 enables in the characterized left regions. Siloom keeps fabric routing unless a legal alternative improves timing or resource use without worsening timing violations. Requesting `--pnr-json` keeps fabric routing because external packers do not model these links. See [the hardware probes](benchmarks/README.md#gowin-long-wire-characterization).
+
 With `APYCULA_DIR` pointing at the directory containing `GW1N-9C.msgpack.xz`, the Tang Nano 9K profile supplies the part and database name:
 
 ```sh
