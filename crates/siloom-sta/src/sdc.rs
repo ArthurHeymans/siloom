@@ -102,6 +102,25 @@ pub struct PathException {
     pub kind: ExceptionKind,
 }
 
+/// Early (min) and late (max) clock latency components in picoseconds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockLatency {
+    pub source_early_ps: i32,
+    pub source_late_ps: i32,
+    pub network_early_ps: i32,
+    pub network_late_ps: i32,
+}
+
+impl ClockLatency {
+    pub const fn total_early_ps(self) -> i64 {
+        self.source_early_ps as i64 + self.network_early_ps as i64
+    }
+
+    pub const fn total_late_ps(self) -> i64 {
+        self.source_late_ps as i64 + self.network_late_ps as i64
+    }
+}
+
 /// Explicitly supported SDC subset (fail-closed on unsupported commands/flags).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdcConstraints {
@@ -113,7 +132,7 @@ pub struct SdcConstraints {
     #[serde(default)]
     pub output_delay_entries: Vec<IoDelayEntry>,
     #[serde(default)]
-    pub clock_latencies_ps: BTreeMap<String, i32>,
+    pub clock_latencies: BTreeMap<String, ClockLatency>,
     #[serde(default)]
     pub generated_clocks: BTreeMap<String, GeneratedClockConstraint>,
     /// Each entry corresponds to one `set_clock_groups -asynchronous` command
@@ -683,12 +702,23 @@ impl SdcConstraints {
     }
 
     fn parse_clock_latency(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+        let mut is_source = false;
+        let mut is_early = false;
+        let mut is_late = false;
         let mut latency_ps: Option<i32> = None;
         let mut targets: Option<Vec<String>> = None;
         let mut i = 1;
         while i < toks.len() {
             match toks[i].as_str() {
-                "-source" | "-early" | "-late" | "-min" | "-max" | "-rise" | "-fall" => {}
+                "-source" => is_source = true,
+                "-early" | "-min" => is_early = true,
+                "-late" | "-max" => is_late = true,
+                "-rise" | "-fall" => {
+                    return Err(SdcError::UnsupportedCommand(format!(
+                        "set_clock_latency {}",
+                        toks[i]
+                    )));
+                }
                 other if other.starts_with('-') => {
                     return Err(SdcError::UnsupportedCommand(format!(
                         "set_clock_latency {other}"
@@ -711,10 +741,30 @@ impl SdcConstraints {
             }
             i += 1;
         }
+        if is_early && is_late {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
         let latency_ps = latency_ps.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
         let targets = targets.ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
+        let apply_early = is_early || !is_late;
+        let apply_late = is_late || !is_early;
         for clk in targets {
-            self.clock_latencies_ps.insert(clk, latency_ps);
+            let entry = self.clock_latencies.entry(clk).or_default();
+            if is_source {
+                if apply_early {
+                    entry.source_early_ps = latency_ps;
+                }
+                if apply_late {
+                    entry.source_late_ps = latency_ps;
+                }
+            } else {
+                if apply_early {
+                    entry.network_early_ps = latency_ps;
+                }
+                if apply_late {
+                    entry.network_late_ps = latency_ps;
+                }
+            }
         }
         Ok(())
     }

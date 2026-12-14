@@ -22,6 +22,7 @@ pub(crate) type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 #[derive(Debug, Parser)]
 #[command(
     name = "siloom",
+    version,
     about = "Pure-Rust FPGA synthesis, placement, routing, STA, and verification"
 )]
 struct Cli {
@@ -150,6 +151,52 @@ mod tests {
             Command::Verify(_)
         ));
         assert!(Cli::try_parse_from(["siloom"]).is_err());
+    }
+
+    #[test]
+    fn clap_parses_defines_incdirs_params_seed_and_summary_json() {
+        let cli = Cli::try_parse_from([
+            "siloom",
+            "gowin",
+            "--db",
+            "GW2A-18C.msgpack.xz",
+            "--sv",
+            "top.sv",
+            "--cst",
+            "top.cst",
+            "--pnr-json",
+            "out.json",
+            "-D",
+            "FOO=1",
+            "-I",
+            "rtl/inc",
+            "-G",
+            "WIDTH=16",
+            "--seed",
+            "7",
+            "--summary-json",
+            "summary.json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Gowin(g) => {
+                assert_eq!(
+                    g.source.sv_args(),
+                    vec![
+                        "+define+FOO=1",
+                        "+incdir+rtl/inc",
+                        "-G",
+                        "WIDTH=16",
+                        "top.sv",
+                    ]
+                );
+                assert_eq!(g.opt.seed, Some(7));
+                assert_eq!(g.run.summary_json.as_deref(), Some("summary.json"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let ver = Cli::try_parse_from(["siloom", "--version"]).unwrap_err();
+        assert_eq!(ver.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 
     #[test]

@@ -1,12 +1,12 @@
 //! Deterministic read-only analyses over a [`Design`]:
 //! design summary, timing paths + TNS, routing congestion map, and HPWL.
 
-use crate::design::Design;
+use crate::design::{DEFAULT_REPORT_PATHS, Design};
 use serde::Serialize;
-use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal, SpanId};
-use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, PlacedRouted, WireId};
-use siloom_sta::{SdcConstraints, TimingReport, resolve_clock_periods};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use siloom_ir::{NetId, Netlist, SpanId};
+use siloom_physdb::{BelId, DeviceView, PackedDesign, PlacedRouted, WireId};
+use siloom_sta::{SourceLoc, StaEngine, TimingPath};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum number of provenance spans attached to a single timing path step.
 const MAX_SPANS_PER_STEP: usize = 4;
@@ -130,7 +130,7 @@ pub fn design_summary(design: &Design) -> DesignSummary {
         .count();
     let clock = nl.nets.iter().filter(|n| n.is_clock).count();
 
-    let tns_ps = compute_endpoint_tns(&*design.arch, nl, &design.report, &design.sdc);
+    let tns_ps = design.details.setup_tns_ps;
 
     DesignSummary {
         design: nl.top_module.clone(),
@@ -210,6 +210,7 @@ pub struct CriticalPath {
     pub rank: usize,
     pub slack_ps: i32,
     pub arrival_ps: i32,
+    pub required_ps: i32,
     pub setup_ps: i32,
     pub startpoint: PinEndpoint,
     pub endpoint: PinEndpoint,
@@ -242,313 +243,6 @@ pub struct TimingReportOutput {
     pub paths: Vec<CriticalPath>,
 }
 
-/// Predecessor recorded during forward arrival propagation for one net driver.
-#[derive(Debug, Clone)]
-struct NetArrival {
-    drv_arr: i32,
-    /// For combinational drivers: `(input_port_name, input_net_id, input_sink_arr, cell_delay)`.
-    pred: Option<(String, NetId, i32, i32)>,
-}
-
-/// Endpoint in the selected constrained WNS/TNS population.
-#[derive(Debug, Clone)]
-struct ConstrainedEndpoint {
-    slack_ps: i32,
-    arrival_ps: i32,
-    setup_ps: i32,
-    cell_id: CellId,
-    port: String,
-    net_id: NetId,
-}
-
-/// Population-consistent forward arrival tables and constrained endpoints
-/// mirroring `StaEngine::build_report` so WNS, TNS, and traced paths always
-/// agree even under mixed I/O + register launches or partial constraints.
-struct TimingAnalysisState {
-    reg_only: bool,
-    selected_arrivals: Vec<Option<NetArrival>>,
-    endpoints: Vec<ConstrainedEndpoint>,
-}
-
-fn wire_delay_for_sink(
-    nl: &Netlist,
-    report: &TimingReport,
-    net_id: NetId,
-    cell_id: CellId,
-    port: &str,
-) -> i32 {
-    let full_drv = report.driver_arrival_max.get(&net_id).map_or(0, |d| d.0);
-    let full_sink = nl
-        .pin_key(cell_id, port)
-        .and_then(|key| report.sink_arrival_max.get(&key))
-        .map_or(full_drv, |d| d.0);
-    (full_sink - full_drv).max(0)
-}
-
-fn propagate_arrivals(
-    arch: &dyn Arch,
-    nl: &Netlist,
-    report: &TimingReport,
-    topo_nets: &[NetId],
-    reg_only: bool,
-) -> Vec<Option<NetArrival>> {
-    let mut arrs: Vec<Option<NetArrival>> = vec![None; nl.nets.len()];
-    for &nid in topo_nets {
-        let net = &nl.nets[nid];
-        let Some(drv) = &net.driver else {
-            if !reg_only {
-                arrs[nid.0 as usize] = Some(NetArrival {
-                    drv_arr: report.driver_arrival_max.get(&nid).map_or(0, |d| d.0),
-                    pred: None,
-                });
-            }
-            continue;
-        };
-        let dcell = &nl.cells[drv.cell];
-        let dkind = nl.interner.resolve(dcell.kind);
-        let out_port = nl.interner.resolve(drv.port);
-        if arch.is_timing_endpoint(nl, dcell) {
-            if reg_only && arch.is_io_endpoint(nl, dcell) {
-                continue;
-            }
-            let drv_arr = if reg_only {
-                arch.cell_delay(dkind, "CLK", out_port).max.0
-            } else {
-                report
-                    .driver_arrival_max
-                    .get(&nid)
-                    .map_or_else(|| arch.cell_delay(dkind, "CLK", out_port).max.0, |d| d.0)
-            };
-            arrs[nid.0 as usize] = Some(NetArrival {
-                drv_arr,
-                pred: None,
-            });
-            continue;
-        }
-
-        if reg_only {
-            let mut best: Option<(i32, String, NetId, i32, i32)> = None;
-            for p in &dcell.ports {
-                if p.dir == PortDir::Input
-                    && let Signal::Net(in_nid) = p.signal
-                    && let Some(in_info) = &arrs[in_nid.0 as usize]
-                {
-                    let in_port = nl.interner.resolve(p.port);
-                    let wire_d = wire_delay_for_sink(nl, report, in_nid, dcell.id, in_port);
-                    let in_sink_arr = in_info.drv_arr + wire_d;
-                    let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
-                    let cand = in_sink_arr + cd;
-                    let better = match &best {
-                        None => true,
-                        Some((best_arr, best_port, _, _, _)) => {
-                            cand > *best_arr || (cand == *best_arr && in_port < best_port.as_str())
-                        }
-                    };
-                    if better {
-                        best = Some((cand, in_port.to_owned(), in_nid, in_sink_arr, cd));
-                    }
-                }
-            }
-            if let Some((drv_arr, in_port, in_nid, in_sink_arr, cd)) = best {
-                arrs[nid.0 as usize] = Some(NetArrival {
-                    drv_arr,
-                    pred: Some((in_port, in_nid, in_sink_arr, cd)),
-                });
-            }
-        } else {
-            // Unrestricted fallback mirrors `StaEngine::compute_driver_arrival`:
-            // uses STA's recorded arrivals and 0-floored combinational max.
-            let recorded_drv = report.driver_arrival_max.get(&nid).map_or(0, |d| d.0);
-            let mut best: Option<(i32, String, NetId, i32)> = None;
-            for p in &dcell.ports {
-                if p.dir == PortDir::Input
-                    && let Signal::Net(in_nid) = p.signal
-                {
-                    let in_port = nl.interner.resolve(p.port);
-                    let in_sink_arr = report
-                        .sink_arrival_max
-                        .get(&(dcell.id, p.port))
-                        .map_or(0, |d| d.0);
-                    let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
-                    let cand = in_sink_arr + cd;
-                    let better = match &best {
-                        None => true,
-                        Some((best_arr, best_port, _, _)) => {
-                            cand > *best_arr || (cand == *best_arr && in_port < best_port.as_str())
-                        }
-                    };
-                    if better {
-                        best = Some((cand, in_port.to_owned(), in_nid, in_sink_arr));
-                    }
-                }
-            }
-            let pred = best.filter(|(cand, _, _, _)| *cand >= recorded_drv).map(
-                |(_, in_port, in_nid, in_sink_arr)| {
-                    (in_port, in_nid, in_sink_arr, recorded_drv - in_sink_arr)
-                },
-            );
-            arrs[nid.0 as usize] = Some(NetArrival {
-                drv_arr: recorded_drv,
-                pred,
-            });
-        }
-    }
-    arrs
-}
-
-fn analyze_constrained_endpoints(
-    arch: &dyn Arch,
-    nl: &Netlist,
-    report: &TimingReport,
-    sdc: &SdcConstraints,
-) -> TimingAnalysisState {
-    let clock_periods = resolve_clock_periods(arch, nl, sdc);
-    let n_nets = nl.nets.len();
-
-    let mut indeg = vec![0u32; n_nets];
-    let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
-    for net in &nl.nets {
-        for u in &net.users {
-            let ucell = &nl.cells[u.cell];
-            if arch.is_timing_endpoint(nl, ucell) {
-                continue;
-            }
-            for p in &ucell.ports {
-                if p.dir == PortDir::Output
-                    && let Signal::Net(on) = p.signal
-                {
-                    net_succs[net.id.0 as usize].push(on);
-                    indeg[on.0 as usize] += 1;
-                }
-            }
-        }
-    }
-    let mut q = VecDeque::new();
-    for (i, &deg) in indeg.iter().enumerate() {
-        if deg == 0 {
-            q.push_back(NetId(i as u32));
-        }
-    }
-    let mut topo_nets = Vec::with_capacity(n_nets);
-    while let Some(nid) = q.pop_front() {
-        topo_nets.push(nid);
-        for &succ in &net_succs[nid.0 as usize] {
-            indeg[succ.0 as usize] -= 1;
-            if indeg[succ.0 as usize] == 0 {
-                q.push_back(succ);
-            }
-        }
-    }
-
-    let reg_arrs = propagate_arrivals(arch, nl, report, &topo_nets, true);
-    let all_arrs = propagate_arrivals(arch, nl, report, &topo_nets, false);
-
-    let mut reg_endpoints: Vec<ConstrainedEndpoint> = Vec::new();
-    let mut all_endpoints: Vec<ConstrainedEndpoint> = Vec::new();
-
-    for cell in &nl.cells {
-        if !arch.is_timing_endpoint(nl, cell) {
-            continue;
-        }
-        let kind = nl.interner.resolve(cell.kind);
-        let is_io = arch.is_io_endpoint(nl, cell);
-
-        let cell_clk_net = cell.ports.iter().find_map(|p| {
-            if p.dir == PortDir::Input {
-                let pname = nl.interner.resolve(p.port);
-                if arch.is_clock_port(kind, pname)
-                    && let Signal::Net(nid) = p.signal
-                {
-                    return Some(nid);
-                }
-            }
-            None
-        });
-        let Some(period) = cell_clk_net.and_then(|nid| clock_periods.get(&nid).copied()) else {
-            continue;
-        };
-
-        for p in &cell.ports {
-            if p.dir != PortDir::Input {
-                continue;
-            }
-            let pname = nl.interner.resolve(p.port);
-            if arch.is_clock_port(kind, pname) {
-                continue;
-            }
-            let Signal::Net(nid) = p.signal else {
-                continue;
-            };
-            let setup = arch.setup_time(kind, pname).0;
-            let wire_d = wire_delay_for_sink(nl, report, nid, cell.id, pname);
-
-            if !is_io && let Some(reg_info) = &reg_arrs[nid.0 as usize] {
-                let arrival_ps = reg_info.drv_arr + wire_d;
-                let slack_ps = period - (arrival_ps + setup);
-                reg_endpoints.push(ConstrainedEndpoint {
-                    slack_ps,
-                    arrival_ps,
-                    setup_ps: setup,
-                    cell_id: cell.id,
-                    port: pname.to_owned(),
-                    net_id: nid,
-                });
-            }
-
-            let arrival_ps = report
-                .sink_arrival_max
-                .get(&(cell.id, p.port))
-                .map_or(0, |d| d.0);
-            let slack_ps = period - (arrival_ps + setup);
-            all_endpoints.push(ConstrainedEndpoint {
-                slack_ps,
-                arrival_ps,
-                setup_ps: setup,
-                cell_id: cell.id,
-                port: pname.to_owned(),
-                net_id: nid,
-            });
-        }
-    }
-
-    // Mirror `StaEngine::build_report`: if any constrained register-to-register
-    // endpoint exists, WNS/TNS/paths come from the reg-to-reg population.
-    let (reg_only, selected_arrivals, mut endpoints) = if !reg_endpoints.is_empty() {
-        (true, reg_arrs, reg_endpoints)
-    } else {
-        (false, all_arrs, all_endpoints)
-    };
-
-    endpoints.sort_by(|a, b| {
-        a.slack_ps
-            .cmp(&b.slack_ps)
-            .then(a.cell_id.cmp(&b.cell_id))
-            .then(a.port.cmp(&b.port))
-    });
-
-    TimingAnalysisState {
-        reg_only,
-        selected_arrivals,
-        endpoints,
-    }
-}
-
-/// Total Negative Slack (TNS) across all constrained capture endpoints in the
-/// selected WNS population, before any top-N truncation.
-pub fn compute_endpoint_tns(
-    arch: &dyn Arch,
-    nl: &Netlist,
-    report: &TimingReport,
-    sdc: &SdcConstraints,
-) -> i64 {
-    analyze_constrained_endpoints(arch, nl, report, sdc)
-        .endpoints
-        .into_iter()
-        .filter(|ep| ep.slack_ps < 0)
-        .map(|ep| i64::from(ep.slack_ps))
-        .sum()
-}
-
 fn resolve_spans(nl: &Netlist, span_ids: &[SpanId]) -> Vec<ResolvedSpan> {
     span_ids
         .iter()
@@ -566,153 +260,118 @@ fn resolve_spans(nl: &Netlist, span_ids: &[SpanId]) -> Vec<ResolvedSpan> {
         .collect()
 }
 
-/// Reconstruct the launch-to-capture path ending at `ep` using the same
-/// population arrival/predecessor table that produced `ep.slack_ps`.
-fn backtrace_path(
-    design: &Design,
-    state: &TimingAnalysisState,
-    rank: usize,
-    ep: &ConstrainedEndpoint,
-) -> CriticalPath {
-    let db = &*design.db;
-    let arch = &*design.arch;
-    let pr = &design.pr;
-    let report = &design.report;
-    let nl = &design.packed.netlist;
-    let arrivals = &state.selected_arrivals;
+fn resolve_source_locs(sources: &[SourceLoc]) -> Vec<ResolvedSpan> {
+    sources
+        .iter()
+        .take(MAX_SPANS_PER_STEP)
+        .map(|loc| ResolvedSpan {
+            file: loc.file.clone(),
+            start_line: loc.start_line,
+            start_col: loc.start_col,
+            end_line: loc.end_line,
+            end_col: loc.end_col,
+        })
+        .collect()
+}
 
-    let end_cell = &nl.cells[ep.cell_id];
-    let endpoint = PinEndpoint {
-        cell_id: ep.cell_id.0,
-        cell: end_cell.hier_name.clone(),
-        port: ep.port.clone(),
+fn convert_timing_path(design: &Design, rank: usize, path: &TimingPath) -> CriticalPath {
+    let db = &*design.db;
+    let pr = &design.pr;
+    let nl = &design.packed.netlist;
+
+    let mut steps: Vec<PathStep> = Vec::new();
+    let mut tiles: Vec<(u16, u16)> = Vec::new();
+
+    for stage in &path.stages {
+        if let Some(cid) = stage.cell
+            && let Some(c) = pr.cell_to_bel.get(&cid).and_then(|&b| db.bel_coord(b))
+            && tiles.last().copied() != Some((c.x, c.y))
+        {
+            tiles.push((c.x, c.y));
+        }
+    }
+
+    let startpoint = match path.stages.first() {
+        Some(start) => PinEndpoint {
+            cell_id: start.cell.map_or(u32::MAX, |c| c.0),
+            cell: start.cell_name.clone(),
+            port: start.out_port.clone().unwrap_or_default(),
+        },
+        None => PinEndpoint {
+            cell_id: u32::MAX,
+            cell: String::new(),
+            port: String::new(),
+        },
+    };
+    let endpoint = match path.stages.last() {
+        Some(end) => PinEndpoint {
+            cell_id: end.cell.map_or(u32::MAX, |c| c.0),
+            cell: end.cell_name.clone(),
+            port: end.in_port.clone().unwrap_or_default(),
+        },
+        None => startpoint.clone(),
     };
 
-    let mut rev_steps: Vec<PathStep> = Vec::new();
-    let mut rev_tiles: Vec<(u16, u16)> = Vec::new();
-    if let Some(c) = pr
-        .cell_to_bel
-        .get(&ep.cell_id)
-        .and_then(|&b| db.bel_coord(b))
+    if let Some(start) = path.stages.first()
+        && start.cell.is_some()
     {
-        rev_tiles.push((c.x, c.y));
-    }
-
-    let mut cur_net_id = ep.net_id;
-    let mut cur_sink_cell = ep.cell_id;
-    let mut cur_sink_port = ep.port.clone();
-    let mut cur_sink_arr = ep.arrival_ps;
-    let mut startpoint = endpoint.clone();
-    let max_hops = nl.cells.len().max(1);
-
-    for _ in 0..max_hops {
-        let net = &nl.nets[cur_net_id];
-        let Some(net_info) = &arrivals[cur_net_id.0 as usize] else {
-            break;
-        };
-        let wire_d = if state.reg_only {
-            wire_delay_for_sink(nl, report, cur_net_id, cur_sink_cell, &cur_sink_port)
-        } else {
-            cur_sink_arr - net_info.drv_arr
-        };
-        rev_steps.push(PathStep {
-            kind: "net",
-            name: net.hier_name.clone(),
-            cell_kind: None,
-            from_port: None,
-            to_port: Some(cur_sink_port.clone()),
-            delay_ps: wire_d,
-            arrival_ps: cur_sink_arr,
-            fanout: Some(net.users.len()),
-            spans: resolve_spans(nl, nl.provenance.net_spans(cur_net_id)),
+        steps.push(PathStep {
+            kind: "cell",
+            name: start.cell_name.clone(),
+            cell_kind: Some(start.cell_kind.clone()),
+            from_port: start.in_port.clone(),
+            to_port: start.out_port.clone(),
+            delay_ps: start.cell_delay_ps,
+            arrival_ps: start.arrival_ps,
+            fanout: None,
+            spans: resolve_source_locs(&start.sources),
         });
+    }
 
-        let Some(drv) = &net.driver else {
-            break;
+    for i in 1..path.stages.len() {
+        let s = &path.stages[i];
+        let is_last = i + 1 == path.stages.len();
+        let net_id: Option<NetId> = if is_last {
+            s.net
+        } else {
+            path.stages[i - 1].net
         };
-        let drv_cell_id = drv.cell;
-        let drv_cell = &nl.cells[drv_cell_id];
-        let drv_kind = nl.interner.resolve(drv_cell.kind);
-        let drv_out_port = nl.interner.resolve(drv.port).to_owned();
-
-        if let Some(c) = pr
-            .cell_to_bel
-            .get(&drv_cell_id)
-            .and_then(|&b| db.bel_coord(b))
-            && rev_tiles.last().copied() != Some((c.x, c.y))
-        {
-            rev_tiles.push((c.x, c.y));
-        }
-
-        if arch.is_timing_endpoint(nl, drv_cell) {
-            rev_steps.push(PathStep {
-                kind: "cell",
-                name: drv_cell.hier_name.clone(),
-                cell_kind: Some(drv_kind.to_owned()),
-                from_port: Some("CLK".to_owned()),
-                to_port: Some(drv_out_port.clone()),
-                delay_ps: net_info.drv_arr,
-                arrival_ps: net_info.drv_arr,
-                fanout: None,
-                spans: resolve_spans(nl, nl.provenance.cell_spans(drv_cell_id)),
+        if let Some(nid) = net_id {
+            let net = &nl.nets[nid];
+            let net_arr = s.arrival_ps.saturating_sub(s.cell_delay_ps);
+            steps.push(PathStep {
+                kind: "net",
+                name: net.hier_name.clone(),
+                cell_kind: None,
+                from_port: None,
+                to_port: s.in_port.clone(),
+                delay_ps: s.wire_delay_ps,
+                arrival_ps: net_arr,
+                fanout: Some(net.users.len()),
+                spans: resolve_spans(nl, nl.provenance.net_spans(nid)),
             });
-            startpoint = PinEndpoint {
-                cell_id: drv_cell_id.0,
-                cell: drv_cell.hier_name.clone(),
-                port: drv_out_port,
-            };
-            break;
         }
-
-        match &net_info.pred {
-            Some((in_port, in_nid, in_sink_arr, cell_delay)) => {
-                rev_steps.push(PathStep {
-                    kind: "cell",
-                    name: drv_cell.hier_name.clone(),
-                    cell_kind: Some(drv_kind.to_owned()),
-                    from_port: Some(in_port.clone()),
-                    to_port: Some(drv_out_port),
-                    delay_ps: *cell_delay,
-                    arrival_ps: net_info.drv_arr,
-                    fanout: None,
-                    spans: resolve_spans(nl, nl.provenance.cell_spans(drv_cell_id)),
-                });
-                cur_net_id = *in_nid;
-                cur_sink_cell = drv_cell_id;
-                cur_sink_port = in_port.clone();
-                cur_sink_arr = *in_sink_arr;
-            }
-            None => {
-                rev_steps.push(PathStep {
-                    kind: "cell",
-                    name: drv_cell.hier_name.clone(),
-                    cell_kind: Some(drv_kind.to_owned()),
-                    from_port: None,
-                    to_port: Some(drv_out_port.clone()),
-                    delay_ps: net_info.drv_arr,
-                    arrival_ps: net_info.drv_arr,
-                    fanout: None,
-                    spans: resolve_spans(nl, nl.provenance.cell_spans(drv_cell_id)),
-                });
-                startpoint = PinEndpoint {
-                    cell_id: drv_cell_id.0,
-                    cell: drv_cell.hier_name.clone(),
-                    port: drv_out_port,
-                };
-                break;
-            }
+        if !is_last || s.cell_delay_ps != 0 {
+            steps.push(PathStep {
+                kind: "cell",
+                name: s.cell_name.clone(),
+                cell_kind: Some(s.cell_kind.clone()),
+                from_port: s.in_port.clone(),
+                to_port: s.out_port.clone(),
+                delay_ps: s.cell_delay_ps,
+                arrival_ps: s.arrival_ps,
+                fanout: None,
+                spans: resolve_source_locs(&s.sources),
+            });
         }
     }
 
-    rev_steps.reverse();
-    rev_tiles.reverse();
-
-    let logic_delay_ps: i32 = rev_steps
+    let logic_delay_ps: i32 = steps
         .iter()
         .filter(|s| s.kind == "cell")
         .map(|s| s.delay_ps)
         .sum();
-    let route_delay_ps: i32 = rev_steps
+    let route_delay_ps: i32 = steps
         .iter()
         .filter(|s| s.kind == "net")
         .map(|s| s.delay_ps)
@@ -720,36 +379,48 @@ fn backtrace_path(
 
     CriticalPath {
         rank,
-        slack_ps: ep.slack_ps,
-        arrival_ps: ep.arrival_ps,
-        setup_ps: ep.setup_ps,
+        slack_ps: path.slack_ps,
+        arrival_ps: path.arrival_ps,
+        required_ps: path.required_ps,
+        setup_ps: path.setup_ps,
         startpoint,
         endpoint,
         logic_delay_ps,
         route_delay_ps,
-        steps: rev_steps,
-        tiles: rev_tiles,
+        steps,
+        tiles,
     }
 }
 
-/// Build the structured timing report with endpoint TNS and top-`top_n` critical paths.
+/// Build the structured timing report with endpoint TNS and top-`top_n` critical paths
+/// directly from [`StaEngine::full_analyze_detailed`].
 pub fn timing_report(design: &Design, top_n: usize) -> TimingReportOutput {
-    let nl = &design.packed.netlist;
     let report = &design.report;
-    let state = analyze_constrained_endpoints(&*design.arch, nl, report, &design.sdc);
-    let tns_ps: i64 = state
-        .endpoints
-        .iter()
-        .filter(|ep| ep.slack_ps < 0)
-        .map(|ep| i64::from(ep.slack_ps))
-        .sum();
+    let extra_details = if top_n > DEFAULT_REPORT_PATHS
+        && design.details.setup_paths.len() >= DEFAULT_REPORT_PATHS
+    {
+        StaEngine::default()
+            .full_analyze_detailed(
+                &*design.db,
+                &*design.arch,
+                &design.packed,
+                &design.pr,
+                &design.sdc,
+                top_n,
+            )
+            .ok()
+            .map(|d| d.details)
+    } else {
+        None
+    };
+    let details = extra_details.as_ref().unwrap_or(&design.details);
 
-    let paths = state
-        .endpoints
+    let paths = details
+        .setup_paths
         .iter()
         .take(top_n)
         .enumerate()
-        .map(|(rank, ep)| backtrace_path(design, &state, rank, ep))
+        .map(|(rank, path)| convert_timing_path(design, rank, path))
         .collect();
 
     let derived_clocks = report
@@ -763,7 +434,7 @@ pub fn timing_report(design: &Design, top_n: usize) -> TimingReportOutput {
 
     TimingReportOutput {
         wns_ps: report.wns_ps,
-        tns_ps,
+        tns_ps: details.setup_tns_ps,
         whs_ps: report.whs_ps,
         fmax_mhz: report.fmax_mhz,
         reg_to_reg_fmax_mhz: report.reg_to_reg_fmax_mhz,

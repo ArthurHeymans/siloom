@@ -6,7 +6,7 @@ use crate::sdc::{IoDelayEntry, PathFilter, TargetKind};
 use crate::{EndpointKey, StaError, SymPinKey};
 use rustc_hash::FxHashMap;
 use siloom_ir::{CellId, NetId, Netlist, PortDir};
-use siloom_physdb::{DelayPair, DelayPs};
+use siloom_physdb::{ClockEdge, DelayPair, DelayPs};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -20,6 +20,7 @@ pub(crate) enum LaunchKind {
 pub(crate) struct ClassKey {
     pub(crate) kind: LaunchKind,
     pub(crate) clock: Option<String>,
+    pub(crate) launch_edge: ClockEdge,
     /// Sorted `(exception_idx, matched_from_specificity)` pairs for this launch.
     pub(crate) from_matches: Vec<(u32, u8)>,
 }
@@ -28,6 +29,7 @@ pub(crate) struct ClassKey {
 pub(crate) enum PredArc {
     Startpoint {
         cell: Option<CellId>,
+        clock_port: Option<String>,
         out_port: Option<String>,
         io_net: Option<NetId>,
         delay_ps: i64,
@@ -69,13 +71,17 @@ pub(crate) struct CaptureEndpoint {
     /// Optional pad/port net when `set_output_delay` targeted an `IOB`'s pad net.
     pub(crate) io_net: Option<NetId>,
     pub(crate) capture_clock: Option<ClockInfo>,
+    pub(crate) capture_edge: ClockEdge,
+    pub(crate) capture_clock_pin: Option<SymPinKey>,
     pub(crate) is_io: bool,
     /// `Some((max_offset, min_offset))` for constrained outputs, where a `None`
     /// offset skips that corner's check; `None` for registers or unconstrained I/O.
     pub(crate) output_delay: Option<(Option<i64>, Option<i64>)>,
     /// Output buffer cell delay (to `Arch::io_pad_port` or the pad-side port) for constrained I/O.
     pub(crate) io_cell_delay: DelayPair,
+    pub(crate) io_arc_estimated: bool,
     pub(crate) setup_time_ps: i64,
+    pub(crate) hold_time_ps: i64,
 }
 
 pub(crate) struct PathCandidate {
@@ -83,6 +89,7 @@ pub(crate) struct PathCandidate {
     pub(crate) slack_ps: i64,
     pub(crate) arrival_ps: i64,
     pub(crate) required_ps: i64,
+    pub(crate) setup_ps: i64,
     pub(crate) sink_key: EndpointKey,
     pub(crate) endpoint_cell: Option<CellId>,
     pub(crate) endpoint_port: Option<String>,

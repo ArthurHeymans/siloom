@@ -96,6 +96,7 @@ pub(crate) fn reconstruct_path(
         match pred {
             PredArc::Startpoint {
                 cell,
+                clock_port,
                 out_port,
                 io_net,
                 delay_ps,
@@ -114,7 +115,7 @@ pub(crate) fn reconstruct_path(
                     cell: *cell,
                     cell_name: cname,
                     cell_kind: ckind,
-                    in_port: None,
+                    in_port: clock_port.clone(),
                     out_port: out_port.clone(),
                     net: Some(cur_net),
                     net_name: Some(cur_net_name),
@@ -162,6 +163,7 @@ pub(crate) fn reconstruct_path(
         arrival_ps: clamp_i64_to_i32(cand.arrival_ps),
         required_ps: clamp_i64_to_i32(cand.required_ps),
         slack_ps: clamp_i64_to_i32(cand.slack_ps),
+        setup_ps: clamp_i64_to_i32(cand.setup_ps),
         stages: rev_stages,
     }
 }

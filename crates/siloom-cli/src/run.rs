@@ -4,7 +4,8 @@
 use crate::CliResult;
 use crate::args::{OptArgs, RunArgs, SourceArgs, TimingPolicy};
 use siloom_flow::{
-    Effort, LutOpt, OptOutcome, PnrOutcome, maybe_phys_remap, place_route_and_refine,
+    Effort, FlowConfig, LutOpt, OptOutcome, PnrOutcome, maybe_phys_remap,
+    place_route_and_refine_with_config,
 };
 use siloom_frontend::FrontendOptions;
 use siloom_ir::Netlist;
@@ -188,16 +189,16 @@ pub(crate) fn route(
         buffered,
     } = *target;
     let effort = Effort::from(opt.effort);
+    let flow_cfg = FlowConfig::from_effort(effort, opt.threads).with_seed(opt.seed);
     let route = |nl: &Netlist| -> CliResult<PnrOutcome> {
         let packed = packer.pack(nl, view)?;
-        Ok(place_route_and_refine(
+        Ok(place_route_and_refine_with_config(
             view,
             arch,
             packed,
             lib.clone(),
             sdc,
-            effort,
-            opt.threads,
+            flow_cfg,
         )?)
     };
     let mut netlist = &design.netlist;
@@ -343,4 +344,47 @@ pub(crate) fn print_summary(
         run.pnr_time.as_millis(),
         started.elapsed().as_millis()
     );
+}
+
+pub(crate) fn write_summary_json(
+    path: &str,
+    target: &str,
+    meta: &siloom_physdb::DeviceMeta,
+    run: &Implemented,
+    started: Instant,
+) -> CliResult<()> {
+    let o = &run.outcome;
+    let r = &o.report;
+    let summary = serde_json::json!({
+        "target": target,
+        "part": meta.part,
+        "package": meta.package,
+        "speed_grade": meta.speed_grade,
+        "cells": o.packed().netlist.cells.len(),
+        "nets": o.packed().netlist.nets.len(),
+        "pips": o.pr().total_pips(),
+        "hpwl": o.hpwl,
+        "pin_swaps": o.pin_swaps,
+        "td_place": o.td_place,
+        "td_passes": o.td_passes,
+        "phys_remap": run.phys_remap,
+        "wns_ps": r.wns_ps,
+        "whs_ps": r.whs_ps,
+        "fmax_mhz": r.fmax_mhz,
+        "reg_to_reg_fmax_mhz": r.reg_to_reg_fmax_mhz,
+        "initial_reg_fmax_mhz": o.initial_reg_fmax,
+        "initial_wns_ps": o.initial_wns,
+        "unconstrained_endpoints": r.unconstrained_endpoints,
+        "unmatched_clocks": r.unmatched_clocks,
+        "estimated_timing_arcs": r.estimated_timing_arcs,
+        "place_ms": o.timings.place_ms,
+        "route_ms": o.timings.route_ms,
+        "sta_ms": o.timings.sta_ms,
+        "refine_ms": o.timings.refine_ms,
+        "pnr_ms": run.pnr_time.as_millis(),
+        "total_ms": started.elapsed().as_millis(),
+    });
+    let json = serde_json::to_string_pretty(&summary)?;
+    std::fs::write(path, json)?;
+    Ok(())
 }

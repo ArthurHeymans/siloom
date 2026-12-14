@@ -1,9 +1,12 @@
 //! Immutable placed-and-routed design snapshot for reporting.
 
 use siloom_physdb::{Arch, ArchCheckError, DeviceView, PackedDesign, PlacedRouted, archcheck};
-use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingReport};
+use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingDetails, TimingReport};
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Default maximum number of setup/hold paths cached in [`Design::details`].
+pub(crate) const DEFAULT_REPORT_PATHS: usize = 64;
 
 /// Errors returned when constructing or validating a [`Design`].
 #[derive(Debug, Error)]
@@ -24,6 +27,7 @@ pub struct Design {
     pub pr: PlacedRouted,
     pub sdc: SdcConstraints,
     pub report: TimingReport,
+    pub details: TimingDetails,
 }
 
 impl Design {
@@ -37,14 +41,16 @@ impl Design {
     ) -> Result<Self, DesignError> {
         archcheck(&*db, &*arch, &packed, &pr)?;
         let mut sta = StaEngine::default();
-        let report = sta.full_analyze(&*db, &*arch, &packed, &pr, &sdc)?;
+        let detailed =
+            sta.full_analyze_detailed(&*db, &*arch, &packed, &pr, &sdc, DEFAULT_REPORT_PATHS)?;
         Ok(Self {
             db,
             arch,
             packed,
             pr,
             sdc,
-            report,
+            report: detailed.report,
+            details: detailed.details,
         })
     }
 }

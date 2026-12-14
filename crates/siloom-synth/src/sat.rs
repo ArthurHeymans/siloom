@@ -175,8 +175,12 @@ impl Solver {
         let mut index = self.trail.len();
         let mut p: Option<u32> = None;
         loop {
-            let lits = self.clauses[conflict].clone();
-            for &q in lits.iter().filter(|&&q| Some(q) != p) {
+            let clause_len = self.clauses[conflict].len();
+            for idx in 0..clause_len {
+                let q = self.clauses[conflict][idx];
+                if Some(q) == p {
+                    continue;
+                }
                 let v = var(q);
                 if !self.seen[v] && self.level[v] > 0 {
                     self.seen[v] = true;

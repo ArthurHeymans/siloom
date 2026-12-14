@@ -509,6 +509,28 @@ impl Arch for GowinArch {
             DelayPs(0)
         }
     }
+    fn hold_time(&self, cell_kind: &str, port: &str) -> DelayPs {
+        if siloom_synth::generic::GenericDff::parse(cell_kind).is_some()
+            && matches!(port, "D" | "RESET" | "SET" | "CE")
+        {
+            DelayPs(self.timing.dff_hold_ps)
+        } else {
+            DelayPs(0)
+        }
+    }
+    fn clock_edge(
+        &self,
+        netlist: &Netlist,
+        cell: &siloom_ir::Cell,
+        _clock_port: &str,
+    ) -> siloom_physdb::ClockEdge {
+        let kind = netlist.interner.resolve(cell.kind);
+        if siloom_synth::generic::GenericDff::parse(kind).is_some_and(|ff| ff.negedge) {
+            siloom_physdb::ClockEdge::Falling
+        } else {
+            siloom_physdb::ClockEdge::Rising
+        }
+    }
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
         self.arc_delay(cell_kind, in_port, out_port)
             .unwrap_or_else(|guess| guess)

@@ -19,6 +19,36 @@ use siloom_synth::TechLibrary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+/// Configuration for [`place_route_and_refine_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowConfig {
+    pub effort: Effort,
+    pub threads: usize,
+    /// Optional starting placement seed (`None` starts at seed `1`).
+    pub seed: Option<u64>,
+    /// Cell count below which multi-seed placement uses a single seed.
+    pub single_seed_cell_threshold: usize,
+    /// Maximum cell count eligible for auto-tighten virtual-clock refinement.
+    pub auto_tighten_max_cells: usize,
+}
+
+impl FlowConfig {
+    pub const fn from_effort(effort: Effort, threads: usize) -> Self {
+        Self {
+            effort,
+            threads,
+            seed: None,
+            single_seed_cell_threshold: 64,
+            auto_tighten_max_cells: 4000,
+        }
+    }
+
+    pub const fn with_seed(mut self, seed: Option<u64>) -> Self {
+        self.seed = seed;
+        self
+    }
+}
+
 /// A timing-driven re-placement of the best design, not yet routed.
 struct TdCandidate {
     state: PhysState,
@@ -48,6 +78,7 @@ struct RefineSession<'a> {
     td_passes: usize,
     diagnostics: Vec<String>,
     internal_errors: Vec<String>,
+    auto_tighten_max_cells: usize,
 }
 
 impl<'a> RefineSession<'a> {
@@ -467,14 +498,15 @@ impl<'a> RefineSession<'a> {
         const MAX_INCREMENTAL_DIRTY_NETS: usize = 2048;
 
         if primary_wns(&self.report) < 0
-            || (self.report.worst_reg_period_ps > 0 && self.best_packed.netlist.cells.len() <= 4000)
+            || (self.report.worst_reg_period_ps > 0
+                && self.best_packed.netlist.cells.len() <= self.auto_tighten_max_cells)
         {
             self.run_incremental_repair();
         }
 
         let auto_tighten = self.report.worst_reg_period_ps > 0
             && !self.report.net_criticality.is_empty()
-            && self.best_packed.netlist.cells.len() <= 4000;
+            && self.best_packed.netlist.cells.len() <= self.auto_tighten_max_cells;
         let tight_margin = self.report.worst_reg_period_ps > 0
             && !self.report.net_criticality.is_empty()
             && primary_wns(&self.report) < TIGHT_MARGIN_PIN_SWAP_PS;
@@ -748,9 +780,14 @@ impl<'a> RefineSession<'a> {
         let route_stats = self.router_ctx.last_stats();
         timings.refine_ms = t_ref.elapsed().as_millis();
         let legal = archcheck_into(self.view, self.arch, self.best_packed, self.best_pr)?;
+        let one_hop_delay_ps = self.delay_table.est_delay_ps(
+            siloom_physdb::TileCoord { x: 0, y: 0 },
+            siloom_physdb::TileCoord { x: 1, y: 1 },
+        );
         Ok(PnrOutcome {
             legal,
             hpwl: self.best_hpwl,
+            one_hop_delay_ps,
             report: self.report,
             initial_reg_fmax,
             initial_wns,
@@ -779,6 +816,7 @@ fn empty_report() -> TimingReport {
         unconstrained_endpoints: 0,
         unmatched_clocks: Vec::new(),
         derived_clocks: BTreeMap::new(),
+        estimated_timing_arcs: 0,
         driver_arrival_max: BTreeMap::new(),
         sink_arrival_max: BTreeMap::new(),
         sink_arrival_min: BTreeMap::new(),
@@ -904,6 +942,28 @@ pub fn place_route_and_refine(
     effort: Effort,
     threads: usize,
 ) -> FlowResult<PnrOutcome> {
+    place_route_and_refine_with_config(
+        view,
+        arch,
+        packed_base,
+        lib,
+        sdc,
+        FlowConfig::from_effort(effort, threads),
+    )
+}
+
+/// Run placement, routing, and effort-scheduled timing refinement using explicit [`FlowConfig`].
+pub fn place_route_and_refine_with_config(
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    packed_base: PackedDesign,
+    lib: TechLibrary,
+    sdc: &SdcConstraints,
+    config: FlowConfig,
+) -> FlowResult<PnrOutcome> {
+    let effort = config.effort;
+    let threads = config.threads;
+    let base_seed = config.seed.unwrap_or(1);
     let placer = AnalyticalPlacer::default();
     // A single worker executes the same routing batches and seed search as many.
     let delay_table = DelayTable::build(view, arch);
@@ -915,7 +975,7 @@ pub fn place_route_and_refine(
     let clock_periods = siloom_sta::resolve_clock_periods(arch, &best_packed.netlist, sdc);
 
     let t_place = Instant::now();
-    let num_seeds: usize = if best_packed.netlist.cells.len() < 64 {
+    let num_seeds: usize = if best_packed.netlist.cells.len() < config.single_seed_cell_threshold {
         1
     } else if effort == Effort::Fast {
         2
@@ -927,7 +987,7 @@ pub fn place_route_and_refine(
             view,
             arch,
             &best_packed,
-            1,
+            base_seed,
             &BTreeMap::new(),
             &clock_periods,
             &delay_table,
@@ -957,7 +1017,9 @@ pub fn place_route_and_refine(
             Ok((seed, st, wns, worst_reg, hpwl))
         };
         let mut results = Vec::with_capacity(num_seeds);
-        let seeds: Vec<_> = (1..=num_seeds as u64).collect();
+        let seeds: Vec<_> = (0..num_seeds as u64)
+            .map(|offset| base_seed.wrapping_add(offset))
+            .collect();
         for batch in seeds.chunks(threads.max(1)) {
             std::thread::scope(|s| {
                 let handles: Vec<_> = batch[1..]
@@ -1126,9 +1188,14 @@ pub fn place_route_and_refine(
 
     if effort == Effort::Fast {
         let legal = archcheck_into(view, arch, best_packed, best_pr)?;
+        let one_hop_delay_ps = delay_table.est_delay_ps(
+            siloom_physdb::TileCoord { x: 0, y: 0 },
+            siloom_physdb::TileCoord { x: 1, y: 1 },
+        );
         return Ok(PnrOutcome {
             legal,
             hpwl: best_hpwl,
+            one_hop_delay_ps,
             report: initial,
             initial_reg_fmax,
             initial_wns,
@@ -1163,6 +1230,7 @@ pub fn place_route_and_refine(
         td_passes: 0,
         diagnostics: seed_diagnostics,
         internal_errors,
+        auto_tighten_max_cells: config.auto_tighten_max_cells,
     };
 
     match effort {
@@ -1202,6 +1270,7 @@ impl PnrOutcome {
             legal,
             report,
             hpwl: self.hpwl,
+            one_hop_delay_ps: self.one_hop_delay_ps,
             initial_reg_fmax: self.initial_reg_fmax,
             initial_wns: self.initial_wns,
             pin_swaps: self.pin_swaps,

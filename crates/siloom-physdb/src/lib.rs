@@ -529,6 +529,16 @@ pub fn drives_register_bank(arch: &dyn Arch, nl: &Netlist, net: &siloom_ir::Net)
         })
 }
 
+/// Active clock edge polarity for a sequential cell pin.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum ClockEdge {
+    #[default]
+    Rising,
+    Falling,
+}
+
 /// Architecture-specific timing & legality hooks implemented per FPGA family.
 pub trait Arch: Send + Sync {
     fn name(&self) -> &str;
@@ -621,6 +631,19 @@ pub trait Arch: Send + Sync {
     /// Setup time required at capture pin `port` of `cell_kind` (default 0 ps).
     fn setup_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {
         DelayPs(0)
+    }
+    /// Hold time required at capture pin `port` of `cell_kind` (default 0 ps).
+    fn hold_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {
+        DelayPs(0)
+    }
+    /// Active clock edge polarity of `clock_port` on `cell` (default [`ClockEdge::Rising`]).
+    fn clock_edge(
+        &self,
+        _netlist: &Netlist,
+        _cell: &siloom_ir::Cell,
+        _clock_port: &str,
+    ) -> ClockEdge {
+        ClockEdge::Rising
     }
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool;
     /// Maximum Manhattan span (tiles) of a general-purpose fabric routing PIP

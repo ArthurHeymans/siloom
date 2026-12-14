@@ -452,6 +452,34 @@ impl Arch for Ice40Arch {
         DelayPs(ps)
     }
 
+    fn clock_edge(
+        &self,
+        netlist: &Netlist,
+        cell: &siloom_ir::Cell,
+        clock_port: &str,
+    ) -> siloom_physdb::ClockEdge {
+        let kind = netlist.interner.resolve(cell.kind);
+        match kind {
+            "ICESTORM_LC" if cell.params.get("NEG_CLK").is_some_and(|v| v == "1") => {
+                siloom_physdb::ClockEdge::Falling
+            }
+            k if k.starts_with("SB_DFFN") => siloom_physdb::ClockEdge::Falling,
+            "ICESTORM_RAM" => {
+                let neg = matches!(clock_port, "RCLKN" | "WCLKN")
+                    || (clock_port == "RCLK"
+                        && cell.params.get("NEG_CLK_R").is_some_and(|v| v == "1"))
+                    || (clock_port == "WCLK"
+                        && cell.params.get("NEG_CLK_W").is_some_and(|v| v == "1"));
+                if neg {
+                    siloom_physdb::ClockEdge::Falling
+                } else {
+                    siloom_physdb::ClockEdge::Rising
+                }
+            }
+            _ => siloom_physdb::ClockEdge::Rising,
+        }
+    }
+
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
         bel_kind == cell_kind
     }

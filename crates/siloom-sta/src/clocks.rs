@@ -1,10 +1,10 @@
 //! Clock resolution, generated-clock propagation, and setup/hold edge math.
 
 use crate::StaError;
-use crate::sdc::{SdcConstraints, TargetKind};
+use crate::sdc::{ClockLatency, SdcConstraints, TargetKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
-use siloom_physdb::Arch;
+use siloom_physdb::{Arch, ClockEdge};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -119,21 +119,46 @@ pub(crate) struct ClockInfo {
     /// Exact period in picoseconds as a reduced rational `period_num / period_den`.
     pub(crate) period_num: u128,
     pub(crate) period_den: u128,
+    /// Exact rising-edge offset in `[0, period_num)` over `period_den`.
+    pub(crate) rise_num: u128,
+    /// Exact falling-edge offset in `[0, period_num)` over `period_den`.
+    pub(crate) fall_num: u128,
     /// Rounded/clamped integer period in picoseconds (for reporting & `derived_clocks`).
     pub(crate) period_ps: i32,
     /// Clock name used for async-group matching (arch-derived clocks inherit
     /// their master's group name; explicit SDC clocks use their own name).
     pub(crate) group_name: String,
+    /// Early (min) SDC clock latency in picoseconds (source + network).
+    pub(crate) early_latency_ps: i64,
+    /// Late (max) SDC clock latency in picoseconds (source + network).
+    pub(crate) late_latency_ps: i64,
 }
 
 impl ClockInfo {
-    pub(crate) fn from_primary(name: String, period_ps: i32) -> Self {
+    pub(crate) fn from_primary(
+        name: String,
+        period_ps: i32,
+        waveform_ps: Option<(i32, i32)>,
+        latency: Option<ClockLatency>,
+    ) -> Self {
+        let (period_num, period_den, rise_num, fall_num) = match waveform_ps {
+            Some((rise, fall)) => (period_ps as u128, 1u128, rise as u128, fall as u128),
+            None if period_ps % 2 == 0 => {
+                (period_ps as u128, 1u128, 0u128, (period_ps / 2) as u128)
+            }
+            None => ((period_ps as u128) * 2, 2u128, 0u128, period_ps as u128),
+        };
+        let lat = latency.unwrap_or_default();
         Self {
             group_name: name.clone(),
             name,
-            period_num: period_ps as u128,
-            period_den: 1,
+            period_num,
+            period_den,
+            rise_num,
+            fall_num,
             period_ps,
+            early_latency_ps: lat.total_early_ps(),
+            late_latency_ps: lat.total_late_ps(),
         }
     }
 
@@ -143,6 +168,7 @@ impl ClockInfo {
         den: u64,
         name: String,
         group_name: String,
+        latency: Option<ClockLatency>,
     ) -> Option<Self> {
         if mul == 0 || den == 0 {
             return None;
@@ -150,16 +176,55 @@ impl ClockInfo {
         let raw_num = self.period_num.checked_mul(u128::from(den))?;
         let raw_den = self.period_den.checked_mul(u128::from(mul))?;
         let g = gcd_u128(raw_num, raw_den);
-        let period_num = raw_num / g;
-        let period_den = raw_den / g;
+        let mut period_num = raw_num / g;
+        let mut period_den = raw_den / g;
         let period_ps = (period_num / period_den).clamp(1, i32::MAX as u128) as i32;
+
+        // Preserve 50% duty cycle; align rising edge to master's rising edge (mod new period).
+        if !period_num.is_multiple_of(2) {
+            period_num = period_num.checked_mul(2)?;
+            period_den = period_den.checked_mul(2)?;
+        }
+        let rise_num = if self.rise_num == 0 {
+            0
+        } else {
+            let d = lcm_u128(self.period_den, period_den)?;
+            let scale_new = d / period_den;
+            let scale_old = d / self.period_den;
+            period_num = period_num.checked_mul(scale_new)?;
+            period_den = d;
+            let r = self.rise_num.checked_mul(scale_old)?;
+            r % period_num
+        };
+        let half = period_num / 2;
+        let fall_num = (rise_num + half) % period_num;
+        let g_all = gcd_u128(
+            gcd_u128(period_num, period_den),
+            gcd_u128(rise_num, fall_num),
+        );
+        let (early_latency_ps, late_latency_ps) = match latency {
+            Some(lat) => (lat.total_early_ps(), lat.total_late_ps()),
+            None => (self.early_latency_ps, self.late_latency_ps),
+        };
         Some(Self {
             name,
-            period_num,
-            period_den,
+            period_num: period_num / g_all,
+            period_den: period_den / g_all,
+            rise_num: rise_num / g_all,
+            fall_num: fall_num / g_all,
             period_ps,
             group_name,
+            early_latency_ps,
+            late_latency_ps,
         })
+    }
+
+    #[inline]
+    pub(crate) fn edge_offset_num(&self, edge: ClockEdge) -> u128 {
+        match edge {
+            ClockEdge::Rising => self.rise_num,
+            ClockEdge::Falling => self.fall_num,
+        }
     }
 
     /// Compare two rational periods (`self < other`).
@@ -174,11 +239,14 @@ impl ClockInfo {
     }
 }
 
-/// Exact conservative setup edge (floor to ps) between ideal rising zero-phase clocks.
-/// Fails closed if exact rational edge arithmetic overflows `u128`/`i64`.
+/// Exact conservative setup edge (floor to ps) between two clocks with waveform
+/// offsets and active launch/capture edge polarities.
+/// Fails closed if exact rational edge arithmetic overflows `u128`/`i128`/`i64`.
 pub(crate) fn setup_edge_ps(
     launch: &ClockInfo,
+    launch_edge: ClockEdge,
     capture: &ClockInfo,
+    capture_edge: ClockEdge,
     n_setup: u32,
 ) -> Result<i64, StaError> {
     let overflow = || {
@@ -188,15 +256,34 @@ pub(crate) fn setup_edge_ps(
         ))
     };
     let d = lcm_u128(launch.period_den, capture.period_den).ok_or_else(overflow)?;
+    let l_scale = d / launch.period_den;
+    let c_scale = d / capture.period_den;
     let l_num = launch
         .period_num
-        .checked_mul(d / launch.period_den)
+        .checked_mul(l_scale)
         .ok_or_else(overflow)?;
     let c_num = capture
         .period_num
-        .checked_mul(d / capture.period_den)
+        .checked_mul(c_scale)
         .ok_or_else(overflow)?;
-    let base_num = gcd_u128(l_num, c_num);
+    let l_off = launch
+        .edge_offset_num(launch_edge)
+        .checked_mul(l_scale)
+        .ok_or_else(overflow)?;
+    let c_off = capture
+        .edge_offset_num(capture_edge)
+        .checked_mul(c_scale)
+        .ok_or_else(overflow)?;
+
+    let g = gcd_u128(l_num, c_num);
+    let g_i = i128::try_from(g).map_err(|_| overflow())?;
+    let l_off_i = i128::try_from(l_off).map_err(|_| overflow())?;
+    let c_off_i = i128::try_from(c_off).map_err(|_| overflow())?;
+    let diff_mod = c_off_i
+        .checked_sub(l_off_i)
+        .ok_or_else(overflow)?
+        .rem_euclid(g_i);
+    let base_num = if diff_mod == 0 { g } else { diff_mod as u128 };
     let extra = u128::from(n_setup.saturating_sub(1))
         .checked_mul(c_num)
         .ok_or_else(overflow)?;
@@ -204,11 +291,14 @@ pub(crate) fn setup_edge_ps(
     i64::try_from(edge_num / d).map_err(|_| overflow())
 }
 
-/// Exact conservative hold edge (ceil to ps) between ideal rising zero-phase clocks.
+/// Exact conservative hold edge (ceil to ps) between two clocks with waveform
+/// offsets and active launch/capture edge polarities.
 /// Fails closed if exact rational edge arithmetic overflows `i128`/`i64`.
 pub(crate) fn hold_edge_ps(
     launch: &ClockInfo,
+    launch_edge: ClockEdge,
     capture: &ClockInfo,
+    capture_edge: ClockEdge,
     n_setup: u32,
     m_hold: u32,
 ) -> Result<i64, StaError> {
@@ -219,22 +309,47 @@ pub(crate) fn hold_edge_ps(
         ))
     };
     let d = lcm_u128(launch.period_den, capture.period_den).ok_or_else(overflow)?;
+    let l_scale = d / launch.period_den;
+    let c_scale = d / capture.period_den;
     let l_num = launch
         .period_num
-        .checked_mul(d / launch.period_den)
+        .checked_mul(l_scale)
         .ok_or_else(overflow)?;
     let c_num = capture
         .period_num
-        .checked_mul(d / capture.period_den)
+        .checked_mul(c_scale)
         .ok_or_else(overflow)?;
+    let l_off = launch
+        .edge_offset_num(launch_edge)
+        .checked_mul(l_scale)
+        .ok_or_else(overflow)?;
+    let c_off = capture
+        .edge_offset_num(capture_edge)
+        .checked_mul(c_scale)
+        .ok_or_else(overflow)?;
+
+    let g = gcd_u128(l_num, c_num);
     let d_i = i128::try_from(d).map_err(|_| overflow())?;
     let l_i = i128::try_from(l_num).map_err(|_| overflow())?;
     let c_i = i128::try_from(c_num).map_err(|_| overflow())?;
+    let g_i = i128::try_from(g).map_err(|_| overflow())?;
+    let l_off_i = i128::try_from(l_off).map_err(|_| overflow())?;
+    let c_off_i = i128::try_from(c_off).map_err(|_| overflow())?;
+    let diff_mod = c_off_i
+        .checked_sub(l_off_i)
+        .ok_or_else(overflow)?
+        .rem_euclid(g_i);
+    let setup_base_i = if diff_mod == 0 { g_i } else { diff_mod };
+    let hold_base_i = setup_base_i.checked_sub(g_i).ok_or_else(overflow)?;
+
     let term_c = i128::from(n_setup.saturating_sub(1))
         .checked_mul(c_i)
         .ok_or_else(overflow)?;
     let term_l = i128::from(m_hold).checked_mul(l_i).ok_or_else(overflow)?;
-    let num = term_c.checked_sub(term_l).ok_or_else(overflow)?;
+    let num = hold_base_i
+        .checked_add(term_c)
+        .and_then(|v| v.checked_sub(term_l))
+        .ok_or_else(overflow)?;
     i64::try_from(div_ceil_i128(num, d_i)).map_err(|_| overflow())
 }
 
@@ -269,7 +384,13 @@ pub(crate) fn resolve_clocks_internal(
             }
             continue;
         }
-        let info = ClockInfo::from_primary(clk.name.clone(), clk.period_ps);
+        let latency = sdc
+            .clock_latencies
+            .get(&clk.name)
+            .or_else(|| sdc.clock_latencies.get(&clk.target))
+            .copied();
+        let info =
+            ClockInfo::from_primary(clk.name.clone(), clk.period_ps, clk.waveform_ps, latency);
         clock_name_to_info.insert(clk.name.clone(), info.clone());
         let kind = sdc
             .clock_target_kinds
@@ -433,7 +554,9 @@ pub(crate) fn resolve_clocks_internal(
                 continue;
             }
             let cand_info = if let Some(gen_name) = explicit_name {
-                let Some(scaled) = base_info.scaled(*mul, *den, gen_name.clone(), gen_name.clone())
+                let lat = sdc.clock_latencies.get(gen_name).copied();
+                let Some(scaled) =
+                    base_info.scaled(*mul, *den, gen_name.clone(), gen_name.clone(), lat)
                 else {
                     if first_error.is_none() {
                         first_error = Some(StaError::InvalidClock(format!(
@@ -446,8 +569,9 @@ pub(crate) fn resolve_clocks_internal(
             } else if *is_arch_gen {
                 let out_net_name = &netlist.nets[out_n].hier_name;
                 let derived_name = format!("{}->{out_net_name}", base_info.name);
+                let lat = sdc.clock_latencies.get(&derived_name).copied();
                 let Some(scaled) =
-                    base_info.scaled(*mul, *den, derived_name, base_info.group_name.clone())
+                    base_info.scaled(*mul, *den, derived_name, base_info.group_name.clone(), lat)
                 else {
                     continue;
                 };
