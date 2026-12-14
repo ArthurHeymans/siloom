@@ -75,6 +75,10 @@ the 25 worst setup paths. A blank enable delay means no enable was among them,
 not that the wire had zero delay. The work directory retains the RTL, constraints,
 reports and routed JSON. Use a fresh directory for each run.
 
+## Gowin LW0 characterization
+
+Run `cargo run --release -p xtask -- gowin-long-wire GW1N-9C.msgpack.xz top.json pins.cst` with a fixed enable bank from `fanout_gowin.py`. The command compares fabric and LW0 for the largest eligible registered enable on C6/I5. It checks the number of routed CE0 taps, routed equivalence and native frames before ranking the results. Only fixed DFF0 sinks in the characterized left region qualify. This experiment does not enable LW0 in production builds.
+
 ## Large Gowin designs
 
 `compare_gowin.py` takes two release binaries and one pre-synthesized Yosys
@@ -98,7 +102,7 @@ For VTR `stereovision1` use its Gowin synthesis JSON and matching wrapper CST,
 supply `--sdc` only if available. Unconstrained Fmax is an estimate, not timing
 closure. `--nextpnr nextpnr-himbaechel` adds a reference run with the same
 netlist and constraints. Pass `--chipdb PATH` for an uninstalled nextpnr build.
-`--gpu` requests CUDA on both Siloom binaries. Run the strict GPU test first.
+Build both binaries with `--features gpu` to compare CUDA builds. Run the strict GPU test first.
 
 JSON lines report wall, place, route and PnR in ms, slack in ps and Fmax in
 MHz. Wall time includes loading and emission but excludes synthesis. Compare

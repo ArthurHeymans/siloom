@@ -229,6 +229,22 @@ impl<'a> Grid<'a> {
             self.set(image, site, &hclk[dest][src])?;
             return Ok(Some((site, dest.to_owned())));
         }
+        // GW1N-9C quadrant disables are active high. The characterized
+        // left LW0 feed needs the opposite spine isolated (Education 1.9.11.03).
+        if self.layout == Layout::Gw1n9c && src == "UNK159" {
+            let right = match (site, dest) {
+                ((27, 9), "LWT0") => Some(((27, 0), "LWSPINETR0")),
+                ((28, 9), "LWB0") => Some(((27, 28), "LWSPINEB1R0")),
+                _ => None,
+            };
+            if let Some((gate, wire)) = right {
+                self.set(
+                    image,
+                    gate,
+                    &self.tile(gate)?.data["clock_pips"][wire][dest],
+                )?;
+            }
+        }
         // LWSPINE destinations can have both regular and clock sources.
         if !tile["clock_pips"][dest][src].is_nil() {
             if self.layout.is_5a() && !matches!(dest, "GT00" | "GT10") {
