@@ -37,19 +37,39 @@ pub(crate) struct SourceArgs {
     /// SystemVerilog relative filelist (`-F`, repeatable).
     #[arg(short = 'F')]
     pub(crate) rel_filelist: Vec<String>,
+    /// SystemVerilog preprocessor macro definition (`-D NAME` or `-D NAME=VAL`, repeatable).
+    #[arg(short = 'D', long = "define")]
+    pub(crate) defines: Vec<String>,
+    /// SystemVerilog include search directory (`-I DIR`, repeatable).
+    #[arg(short = 'I', long = "incdir")]
+    pub(crate) incdirs: Vec<String>,
+    /// Top-level SystemVerilog parameter override (`-G NAME=VAL`, repeatable).
+    #[arg(short = 'G', long = "param")]
+    pub(crate) params: Vec<String>,
     /// Explicit top-level module name for `--sv`.
     #[arg(long)]
     pub(crate) top: Option<String>,
 }
 
 impl SourceArgs {
-    /// `svlang` driver arguments (`-f`/`-F` filelists, then source files).
+    /// `svlang` driver arguments (`+define+`, `+incdir+`, `-G`, `-f`/`-F` filelists, then source files).
     pub(crate) fn sv_args(&self) -> Vec<String> {
+        let defines = self.defines.iter().map(|d| format!("+define+{d}"));
+        let incdirs = self.incdirs.iter().map(|i| format!("+incdir+{i}"));
+        let params = self
+            .params
+            .iter()
+            .flat_map(|p| ["-G".to_owned(), p.clone()]);
         let filelists = self.filelist.iter().map(|f| ("-f", f));
         let rel_filelists = self.rel_filelist.iter().map(|f| ("-F", f));
-        filelists
-            .chain(rel_filelists)
-            .flat_map(|(flag, f)| [flag.to_owned(), f.clone()])
+        defines
+            .chain(incdirs)
+            .chain(params)
+            .chain(
+                filelists
+                    .chain(rel_filelists)
+                    .flat_map(|(flag, f)| [flag.to_owned(), f.clone()]),
+            )
             .chain(self.sv.iter().cloned())
             .collect()
     }
@@ -75,6 +95,9 @@ pub(crate) struct OptArgs {
     /// Worker limit for placement and routing. Does not change the seed budget.
     #[arg(long, default_value_t = 4)]
     pub(crate) threads: usize,
+    /// Starting placement seed (defaults to 1).
+    #[arg(long)]
+    pub(crate) seed: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -101,6 +124,9 @@ pub(crate) struct RunArgs {
     /// Write the final STA summary even when strict timing rejects the design.
     #[arg(long)]
     pub(crate) timing_json: Option<String>,
+    /// Write a machine-readable JSON compile summary (cells, pips, timing, runtime).
+    #[arg(long)]
+    pub(crate) summary_json: Option<String>,
     /// Print the N worst setup/hold timing paths with HDL provenance (0 = off).
     #[arg(long, default_value_t = 0)]
     pub(crate) report_timing: usize,
@@ -118,10 +144,13 @@ impl RunArgs {
         source: &SourceArgs,
         target_paths: &[&str],
     ) -> CliResult<()> {
-        let Some(path) = self.timing_json.as_deref() else {
-            return Ok(());
-        };
-        self.validate_output("--timing-json", path, source, target_paths)
+        if let Some(path) = self.timing_json.as_deref() {
+            self.validate_output("--timing-json", path, source, target_paths)?;
+        }
+        if let Some(path) = self.summary_json.as_deref() {
+            self.validate_output("--summary-json", path, source, target_paths)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_output(

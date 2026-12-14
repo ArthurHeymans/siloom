@@ -230,6 +230,9 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
             archive_use,
             t0,
         );
+        if let Some(path) = &args.run.summary_json {
+            run::write_summary_json(path, "ice40", view.meta(), &done, t0)?;
+        }
     }
     done.emission.finish(|| {
         if args.run.report_timing > 0 {

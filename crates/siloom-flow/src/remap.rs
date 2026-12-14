@@ -12,8 +12,8 @@ use siloom_sta::SdcConstraints;
 use siloom_synth::{ConeEquivOracle, EquivalenceResult, LUT_INPUTS, TechLibrary};
 
 /// Estimate a device-calibrated LUT + local interconnect stage delay (ps) for
-/// critical-cone cut mapping from `arch` cell arcs and `DelayTable`.
-fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &TechLibrary) -> i32 {
+/// critical-cone cut mapping from `arch` cell arcs and the precomputed 1-hop delay.
+fn estimate_lut_stage_delay_ps(arch: &dyn Arch, lib: &TechLibrary, one_hop_delay_ps: i32) -> i32 {
     let Some(spec) = lib.luts.iter().max_by_key(|s| s.arity) else {
         return 800;
     };
@@ -26,12 +26,7 @@ fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &Tec
         .map(|p| i64::from(arch.cell_delay(spec.kind, p, spec.output_port).max.0))
         .sum::<i64>()
         / (n as i64);
-    let dt = siloom_physdb::DelayTable::build(view, arch);
-    let hop_ps = i64::from(dt.est_delay_ps(
-        siloom_physdb::TileCoord { x: 0, y: 0 },
-        siloom_physdb::TileCoord { x: 1, y: 1 },
-    ));
-    let total = avg_lut_ps + hop_ps;
+    let total = avg_lut_ps + i64::from(one_hop_delay_ps);
     if total > 0 { total as i32 } else { 800 }
 }
 
@@ -73,7 +68,7 @@ pub fn maybe_phys_remap(
     {
         return Ok(false);
     }
-    let stage_delay_ps = estimate_lut_stage_delay_ps(view, arch, lib);
+    let stage_delay_ps = estimate_lut_stage_delay_ps(arch, lib, outcome.one_hop_delay_ps);
     let mut remapped_nl = orig_nl.clone();
     // Packing may renumber cells. Carry fixed placements back by instance
     // name so a remap cannot remove a constrained LUT.
@@ -208,6 +203,7 @@ mod tests {
             unconstrained_endpoints: 0,
             unmatched_clocks: Vec::new(),
             derived_clocks: Default::default(),
+            estimated_timing_arcs: 0,
             driver_arrival_max: Default::default(),
             sink_arrival_max: Default::default(),
             sink_arrival_min: Default::default(),

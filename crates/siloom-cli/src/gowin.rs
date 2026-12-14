@@ -69,7 +69,7 @@ pub(crate) struct GowinArgs {
     #[command(flatten)]
     pub(crate) source: SourceArgs,
     #[command(flatten)]
-    run: RunArgs,
+    pub(crate) run: RunArgs,
     #[command(flatten)]
     pub(crate) opt: OptArgs,
 }
@@ -369,6 +369,9 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
             archive_use,
             t0,
         );
+        if let Some(path) = &args.run.summary_json {
+            run::write_summary_json(path, "gowin", meta, &done, t0)?;
+        }
     }
     done.emission.finish(|| {
         if args.run.report_timing > 0 {

@@ -7,7 +7,7 @@ mod refine;
 mod remap;
 
 pub use physopt::{PhysicalLutRemapper, PhysicalPinSwapper};
-pub use refine::place_route_and_refine;
+pub use refine::{FlowConfig, place_route_and_refine, place_route_and_refine_with_config};
 pub use remap::maybe_phys_remap;
 
 use siloom_ir::Netlist;
@@ -399,6 +399,9 @@ pub struct PnrOutcome {
     /// Proof-carrying placed & routed design validated by [`siloom_physdb::archcheck_into`].
     pub legal: LegalDesign,
     pub hpwl: u64,
+    /// Calibrated 1-hop diagonal interconnect delay estimate (`(0,0) -> (1,1)`) in ps,
+    /// reused by post-placement physical remapping without rebuilding [`siloom_physdb::DelayTable`].
+    pub one_hop_delay_ps: i32,
     pub report: TimingReport,
     pub initial_reg_fmax: u32,
     pub initial_wns: i32,

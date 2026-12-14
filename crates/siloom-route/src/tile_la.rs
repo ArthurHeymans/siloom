@@ -15,10 +15,53 @@ use crate::graph::{UphillGraph, WIRE_FLAG_HAS_DOWNHILL, WireState};
 use crate::heap::{HeapEntry, MinHeap4};
 use siloom_physdb::{FastRouterGraph, TileCoord, WireId};
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::{fs, io};
+
+/// Deterministic 64-bit FNV-1a hasher for stable on-disk cache keys and checksums
+/// across Rust releases and target architectures.
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    const fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_u16(&mut self, v: u16) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_i32(&mut self, v: i32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, v: i64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    const fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 const NO_CLASS: u16 = u16::MAX;
 const NO_SLOT: u32 = u32::MAX;
@@ -77,27 +120,37 @@ impl FieldCache {
         let root = crate::cache_dir()?.join("lookahead");
         // Fingerprint the actual graph rather than a part name or archive path.
         // Congestion and design-specific state never enter compute_field_into.
-        let mut h = DefaultHasher::new();
-        (la.width, la.height, la.num_dense, span).hash(&mut h);
-        la.cls.hash(&mut h);
+        let mut h = Fnv1a64::new();
+        h.write_i32(la.width);
+        h.write_i32(la.height);
+        h.write_u64(la.num_dense as u64);
+        h.write_i64(span);
+        h.write_u64(la.cls.len() as u64);
+        for &c in &la.cls {
+            h.write_u16(c);
+        }
         for (i, w) in wires.iter().enumerate() {
-            (w.coord.x, w.coord.y).hash(&mut h);
+            h.write_u16(w.coord.x);
+            h.write_u16(w.coord.y);
             let edges = uphill.uphill(WireId(i as u32));
-            edges.len().hash(&mut h);
+            h.write_u64(edges.len() as u64);
             for e in edges {
-                (e.dst.0, e.delay_max, e.is_clock()).hash(&mut h);
+                h.write_u32(e.dst.0);
+                h.write_i32(e.delay_max);
+                h.write_bytes(&[u8::from(e.is_clock())]);
             }
         }
         let graph = h.finish();
-        let dir = root.join(format!("v1-{graph:016x}"));
+        let dir = root.join(format!("v2-{graph:016x}"));
         fs::create_dir_all(&dir).ok()?;
         Some(Self { dir, graph })
     }
 
     fn checksum(&self, rep: WireId, data: &[u8]) -> [u8; 8] {
-        let mut h = DefaultHasher::new();
-        (self.graph, rep.0).hash(&mut h);
-        h.write(data);
+        let mut h = Fnv1a64::new();
+        h.write_u64(self.graph);
+        h.write_u32(rep.0);
+        h.write_bytes(data);
         h.finish().to_le_bytes()
     }
 
