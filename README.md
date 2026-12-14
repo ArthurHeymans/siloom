@@ -57,11 +57,11 @@ Unsupported resources and database revisions return errors. Use `--pnr-json` wit
 
 ## Reusing routing lookahead
 
-Set `SILOOM_LOOKAHEAD_CACHE` to a writable directory to reuse tile delay fields across runs on the same routing graph. This is separate from `--archive` and works with CPU or CUDA. Missing or damaged entries are recomputed. The first run pays for hashing and writing the fields. There is no eviction policy. Remove old graph directories to reclaim space. See [large-design benchmarks](benchmarks/README.md#large-gowin-designs).
+Siloom automatically caches device archives and routing delay fields under `$XDG_CACHE_HOME/siloom` or `~/.cache/siloom`. It recomputes missing or damaged entries and can run without a writable cache. Use `--archive PATH` to manage a specific device archive yourself. Siloom does not evict old entries. Remove unused cache directories to reclaim space. See [large-design benchmarks](benchmarks/README.md#large-gowin-designs).
 
 ## Optional CUDA routing lookahead
 
-Build with `cargo build --release -p siloom-cli --features gpu` and pass `--gpu` to `gowin` or `ice40`. Only the tile delay tables use CUDA. Missing driver or NVRTC libraries, or a failed GPU computation, cause a CPU fallback. To check parity on an NVIDIA machine without accepting fallback, run `SILOOM_REQUIRE_GPU=1 cargo test -p siloom-route --features gpu gpu_tile_lookahead`.
+Build with `cargo build --release -p siloom-cli --features gpu` to try CUDA automatically for uncached tile delay tables. Missing driver or NVRTC libraries, or a failed GPU computation, cause a CPU fallback. To check parity on an NVIDIA machine without accepting fallback, run `SILOOM_REQUIRE_GPU=1 cargo test -p siloom-route --features gpu gpu_tile_lookahead`.
 
 ## Quickstart
 
@@ -103,7 +103,16 @@ cargo run -p siloom-cli -- verify ice40 --json design.json --asc out.asc --chipd
 cargo run -p siloom-cli -- verify gowin --json design.json --pnr-json out_pnr.json
 ```
 
-Options shared by `ice40` and `gowin`: `--json` or `--sv`/`-f`/`-F` (+ `--top`), `--sdc`, `--archive <cache.slmar>`, `--board`, `--report-timing <N>`, `--html-report <path>`, `--verify`, `--opt`, `--verify-opt`, `--phys-remap`, `--effort fast|default|high`, `--threads <N>`. Run `siloom <command> --help` for the full list.
+Options shared by `ice40` and `gowin`: `--json` or `--sv`/`-f`/`-F` (+ `--top`), `--sdc`, `--archive <cache.slmar>`, `--board`, `--report-timing <N>`, `--html-report <path>`, `--verify`, `--effort fast|default|high`, `--threads <N>`. Run `siloom <command> --help` for the full list.
+
+Siloom maps RTL automatically and preserves technology-mapped JSON. `--verify` checks RTL mapping as well as the emitted design. Default and high effort try physical remapping of critical RTL cones. Fast skips this pass. Gowin compares direct and buffered routes for eligible clocks and keeps the better result.
+
+With `APYCULA_DIR` pointing at the directory containing `GW1N-9C.msgpack.xz`, the Tang Nano 9K profile supplies the part and database name:
+
+```sh
+siloom gowin --board tang-nano-9k --sv benchmarks/gowin_smoke/inv_and.v \
+  --cst benchmarks/gowin_smoke/tangnano9k.cst --fs inv_and.fs --verify
+```
 
 ### Timing in CI
 

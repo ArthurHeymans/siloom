@@ -3,7 +3,9 @@
 
 use crate::CliResult;
 use crate::args::{OptArgs, RunArgs, SourceArgs, TimingPolicy};
-use siloom_flow::{LutOpt, PnrOutcome, maybe_phys_remap, place_route_and_refine_with_gpu};
+use siloom_flow::{
+    Effort, LutOpt, OptOutcome, PnrOutcome, maybe_phys_remap, place_route_and_refine,
+};
 use siloom_frontend::FrontendOptions;
 use siloom_ir::Netlist;
 use siloom_pack::Packer;
@@ -33,22 +35,14 @@ impl std::fmt::Display for ArchiveUse {
 
 /// Load the design from Yosys JSON or SystemVerilog and run LUT optimization.
 ///
-/// SystemVerilog input is always optimized (the frontend emits unmapped
-/// logic); Yosys JSON only with `--opt` / `--verify-opt`.
+/// Map RTL, but preserve technology-mapped JSON as supplied.
 pub(crate) fn load_design(
     src: &SourceArgs,
-    opt: &OptArgs,
-    frontend: FrontendOptions,
-) -> CliResult<Netlist> {
-    load_design_with_protected(src, opt, frontend, &[])
-}
-
-pub(crate) fn load_design_with_protected(
-    src: &SourceArgs,
-    opt: &OptArgs,
+    run: &RunArgs,
+    effort: Effort,
     frontend: FrontendOptions,
     protected_instances: &[String],
-) -> CliResult<Netlist> {
+) -> CliResult<OptOutcome> {
     let lib = frontend.lib.clone();
     let raw = match &src.json {
         Some(path) => Netlist::from_yosys_json(&fs::read_to_string(path)?, None)?,
@@ -60,18 +54,29 @@ pub(crate) fn load_design_with_protected(
             siloom_frontend::elaborate_sv_args(src.sv_args(), &opts)?
         }
     };
-    let mut flags = opt.opt_flags();
-    if src.json.is_none() && !flags.lut_opt.is_enabled() {
-        flags.lut_opt = LutOpt::On;
-    }
-    let out = flags.optimize_with_protected(raw, &lib, protected_instances)?;
-    if flags.lut_opt.is_enabled() {
+    let mode = match (&src.json, run.verify) {
+        (Some(_), _) => LutOpt::Off,
+        (None, true) => LutOpt::OnVerified,
+        (None, false) => LutOpt::On,
+    };
+    let out = mode.optimize_with_protected(raw, &lib, protected_instances, effort)?;
+    if mode.is_enabled() {
         if out.mode.is_verified() {
             println!("siloom: LUT optimization equivalence verified");
         }
         println!("siloom: LUT count {} → {}", out.before_luts, out.after_luts);
     }
-    Ok(out.netlist)
+    Ok(out)
+}
+
+/// Explicit archives are user outputs. Implicit caches are best effort.
+pub(crate) fn archive_path(target: &str, digest: u64) -> Option<String> {
+    let dir = siloom_route::cache_dir()?.join("devices");
+    fs::create_dir_all(&dir).ok()?;
+    dir.join(format!("{target}-{digest:016x}.slmar"))
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 /// Parse `--sdc`, or use empty constraints.
@@ -102,7 +107,7 @@ impl Emission {
 
 pub(crate) struct Implemented {
     pub(crate) outcome: PnrOutcome,
-    /// `Some(accepted)` when `--phys-remap` ran.
+    /// Whether a physical remap won, if considered.
     pub(crate) phys_remap: Option<bool>,
     /// Keep a rejected design available for the requested path and HTML reports.
     pub(crate) emission: Emission,
@@ -116,6 +121,7 @@ pub(crate) struct Target<'a> {
     pub(crate) arch: &'a dyn Arch,
     pub(crate) lib: &'a TechLibrary,
     pub(crate) packer: &'a dyn Packer,
+    pub(crate) buffered: Option<&'a Netlist>,
 }
 
 /// Evaluate the final routed design, not an intermediate refinement candidate.
@@ -163,7 +169,7 @@ fn timing_rejection(args: &RunArgs, r: &siloom_sta::TimingReport) -> CliResult<O
 /// Pack, place, route, refine, optionally remap, then emit only if timing permits.
 pub(crate) fn implement(
     target: &Target<'_>,
-    netlist: &Netlist,
+    design: &OptOutcome,
     sdc: &SdcConstraints,
     opt: &OptArgs,
     run: &RunArgs,
@@ -175,20 +181,53 @@ pub(crate) fn implement(
         arch,
         lib,
         packer,
+        buffered,
     } = *target;
-    let packed = packer.pack(netlist, view)?;
-    let effort = opt.effort.into();
-    let mut outcome = place_route_and_refine_with_gpu(
-        view,
-        arch,
-        packed,
-        lib.clone(),
-        sdc,
-        effort,
-        opt.threads,
-        opt.gpu,
-    )?;
-    let flags = opt.opt_flags();
+    let effort = Effort::from(opt.effort);
+    let route = |nl: &Netlist| -> CliResult<PnrOutcome> {
+        let packed = packer.pack(nl, view)?;
+        Ok(place_route_and_refine(
+            view,
+            arch,
+            packed,
+            lib.clone(),
+            sdc,
+            effort,
+            opt.threads,
+        )?)
+    };
+    let mut netlist = &design.netlist;
+    let mut baseline = route(netlist);
+    // Clock-capable pads can already reach global spines directly. Compare
+    // actual routes rather than forcing a quadrant buffer based on fanout.
+    if let Some(alt) = buffered {
+        match route(alt) {
+            Ok(mut candidate) => {
+                if baseline
+                    .as_ref()
+                    .ok()
+                    .is_none_or(|base| candidate.improves_on(base))
+                {
+                    match baseline {
+                        Ok(base) => candidate.internal_errors.extend(base.internal_errors),
+                        Err(err) => candidate
+                            .diagnostics
+                            .push(format!("unbuffered clock route failed: {err}")),
+                    }
+                    candidate
+                        .diagnostics
+                        .push("selected buffered global clocks".into());
+                    netlist = alt;
+                    baseline = Ok(candidate);
+                } else if let Ok(base) = &mut baseline {
+                    base.internal_errors.extend(candidate.internal_errors);
+                    base.diagnostics.push("kept direct clock routing".into());
+                }
+            }
+            Err(err) => eprintln!("siloom: buffered clock candidate failed: {err}"),
+        }
+    }
+    let mut outcome = baseline?;
     let accepted = maybe_phys_remap(
         view,
         arch,
@@ -196,7 +235,7 @@ pub(crate) fn implement(
         netlist,
         lib,
         sdc,
-        &flags,
+        design.mode,
         effort,
         opt.threads,
         &mut outcome,
@@ -215,7 +254,7 @@ pub(crate) fn implement(
     };
     Ok(Implemented {
         outcome,
-        phys_remap: flags.phys_remap.then_some(accepted),
+        phys_remap: (design.mode.is_enabled() && effort != Effort::Fast).then_some(accepted),
         emission,
         pnr_time: t_pnr.elapsed(),
     })

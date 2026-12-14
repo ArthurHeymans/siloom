@@ -23,7 +23,7 @@ def run(cmd, env):
 
 def compare(args, work):
     env = os.environ.copy()
-    env.pop('SILOOM_LOOKAHEAD_CACHE', None)
+    env['XDG_CACHE_HOME'] = str(work.resolve() / 'before-cache')
     common = ['--json', args.json]
     if args.sdc:
         common += ['--sdc', args.sdc]
@@ -33,14 +33,13 @@ def compare(args, work):
              '--threads', str(args.threads), '--effort', 'fast', '--pnr-json', pnr]
     if args.gpio:
         flags += ['--i2c-as-gpio', '--sspi-as-gpio']
-    if args.gpu:
-        flags += ['--gpu']
     # Build the device archive outside the timed runs and pin the expected output.
     run([args.before, *flags], env)
     reference = hashlib.sha256(pnr.read_bytes()).hexdigest()
-    cache = work / 'fields'
+    root = work.resolve() / 'after-cache'
+    cache = root / 'siloom' / 'lookahead'
     cases = [('before', args.before, env),
-             ('warm', args.after, {**env, 'SILOOM_LOOKAHEAD_CACHE': str(cache)})]
+             ('warm', args.after, {**env, 'XDG_CACHE_HOME': str(root)})]
     fields = {}
     for i in range(args.repeat + 1):
         # Alternate order to distribute thermal drift between the two runs.
@@ -97,7 +96,6 @@ if __name__ == '__main__':
     for name in ['sdc', 'nextpnr', 'chipdb']:
         parser.add_argument('--' + name)
     parser.add_argument('--gpio', action='store_true', help='release SSPI and I2C pins')
-    parser.add_argument('--gpu', action='store_true')
     parser.add_argument('--threads', type=int, default=16)
     parser.add_argument('--repeat', type=int, default=3)
     with tempfile.TemporaryDirectory() as directory:

@@ -23,7 +23,7 @@ use siloom_board::{
 use siloom_cli::targets::{
     gowin_frontend_options, gowin_wire_resolver, ice40_boundary_map, ice40_frontend_options,
 };
-use siloom_flow::{Effort, LutOpt, OptFlags, place_route_and_refine};
+use siloom_flow::{Effort, LutOpt, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
@@ -204,13 +204,10 @@ fn ice40_real_verify_internal_registers() {
               endmodule\n";
     let raw = elaborate_sv_source("parity_counter.v", sv, &ice40_frontend_options())
         .expect("elaborate parity counter");
-    let nl = OptFlags {
-        lut_opt: LutOpt::On,
-        phys_remap: false,
-    }
-    .optimize(raw, &lib)
-    .expect("optimize parity counter")
-    .netlist;
+    let nl = LutOpt::On
+        .optimize(raw, &lib)
+        .expect("optimize parity counter")
+        .netlist;
     let pcf_txt = "set_io clk 35\nset_io en 6\nset_io y 9\n";
     let pcf = Ice40Pcf::parse(pcf_txt).unwrap();
     let packed = Ice40Packer {
@@ -337,13 +334,7 @@ fn ice40_real_bram_verify_and_mutations() {
         }
         for (design, frontend, raw, rams) in designs {
             let what = format!("{design} {frontend} {code}");
-            let nl = OptFlags {
-                lut_opt: LutOpt::On,
-                phys_remap: false,
-            }
-            .optimize(raw, &lib)
-            .expect(&what)
-            .netlist;
+            let nl = LutOpt::On.optimize(raw, &lib).expect(&what).netlist;
             let packed = Ice40Packer {
                 device: &device,
                 pcf: &pcf,
@@ -498,10 +489,7 @@ fn ice40_real_pnr_verify_and_preflight_agree_on_pcf_port_binding() {
     let elaborate = |name: &str| {
         let path = smoke_dir.join(name).to_string_lossy().into_owned();
         let raw = elaborate_sv_args(&[path], &ice40_frontend_options()).expect(name);
-        let flags = OptFlags {
-            lut_opt: LutOpt::On,
-            phys_remap: false,
-        };
+        let flags = LutOpt::On;
         flags.optimize(raw, &lib).expect(name).netlist
     };
     let inv_and = elaborate("inv_and.v");
@@ -907,16 +895,14 @@ fn ice40_real_pcf_names_hdl_port_bits_like_nextpnr() {
         };
         to_verilog("nextpnr.asc", "nextpnr.v");
 
-        let from_sv = OptFlags {
-            lut_opt: LutOpt::On,
-            phys_remap: false,
-        }
-        .optimize(
-            elaborate_sv_args(&[sv.to_string()], &ice40_frontend_options()).expect("elaborate SV"),
-            &lib,
-        )
-        .expect("optimize SV")
-        .netlist;
+        let from_sv = LutOpt::On
+            .optimize(
+                elaborate_sv_args(&[sv.to_string()], &ice40_frontend_options())
+                    .expect("elaborate SV"),
+                &lib,
+            )
+            .expect("optimize SV")
+            .netlist;
         let from_json = Netlist::from_yosys_json(
             &fs::read_to_string(tmp_dir.join("yosys.json")).unwrap(),
             None,
@@ -986,16 +972,13 @@ fn ice40_real_sdc_get_ports_names_hdl_port_bits() {
         .join("port_ranges.v")
         .to_string_lossy()
         .into_owned();
-    let nl = OptFlags {
-        lut_opt: LutOpt::On,
-        phys_remap: false,
-    }
-    .optimize(
-        elaborate_sv_args(&[sv], &ice40_frontend_options()).expect("elaborate port_ranges.v"),
-        &lib,
-    )
-    .expect("optimize port_ranges.v")
-    .netlist;
+    let nl = LutOpt::On
+        .optimize(
+            elaborate_sv_args(&[sv], &ice40_frontend_options()).expect("elaborate port_ranges.v"),
+            &lib,
+        )
+        .expect("optimize port_ranges.v")
+        .netlist;
     let pcf_txt = fs::read_to_string(smoke_dir.join("port_ranges.pcf")).unwrap();
     let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse port_ranges.pcf");
     let packed = Ice40Packer {
@@ -1083,16 +1066,14 @@ fn ice40_real_sdc_get_nets_names_hdl_register_bits() {
         .join("port_ranges_reg.sv")
         .to_string_lossy()
         .into_owned();
-    let nl = OptFlags {
-        lut_opt: LutOpt::On,
-        phys_remap: false,
-    }
-    .optimize(
-        elaborate_sv_args(&[sv], &ice40_frontend_options()).expect("elaborate port_ranges_reg.sv"),
-        &lib,
-    )
-    .expect("optimize port_ranges_reg.sv")
-    .netlist;
+    let nl = LutOpt::On
+        .optimize(
+            elaborate_sv_args(&[sv], &ice40_frontend_options())
+                .expect("elaborate port_ranges_reg.sv"),
+            &lib,
+        )
+        .expect("optimize port_ranges_reg.sv")
+        .netlist;
     let pcf_txt = fs::read_to_string(smoke_dir.join("port_ranges_reg.pcf")).unwrap();
     let pcf = Ice40Pcf::parse(&pcf_txt).expect("parse port_ranges_reg.pcf");
     let packed = Ice40Packer {
@@ -1291,13 +1272,10 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         &c12_sv_opts,
     )
     .expect("elaborate counter12.v for iCE40");
-    let c12_sv_nl = OptFlags {
-        lut_opt: LutOpt::On,
-        phys_remap: false,
-    }
-    .optimize(c12_sv_raw, &lib)
-    .expect("optimize counter12.v for iCE40")
-    .netlist;
+    let c12_sv_nl = LutOpt::On
+        .optimize(c12_sv_raw, &lib)
+        .expect("optimize counter12.v for iCE40")
+        .netlist;
     let c12_pcf_txt = fs::read_to_string(smoke_dir.join("counter12.pcf")).unwrap();
     let c12_pcf = Ice40Pcf::parse(&c12_pcf_txt).unwrap();
     let c12_sdc =
@@ -1541,13 +1519,10 @@ fn elaborate_for_gowin(device: &GowinDevice, sv_path: &Path) -> Netlist {
     let opts = gowin_frontend_options(Some(view));
     let raw = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate SV for Gowin");
-    OptFlags {
-        lut_opt: LutOpt::On,
-        phys_remap: false,
-    }
-    .optimize(raw, &gowin_tech_library())
-    .expect("optimize Gowin netlist")
-    .netlist
+    LutOpt::On
+        .optimize(raw, &gowin_tech_library())
+        .expect("optimize Gowin netlist")
+        .netlist
 }
 
 /// `siloom gowin --board` checks each pin with its port's direction: output
@@ -1590,6 +1565,54 @@ fn gowin_real_board_preflight_rejects_output_on_board_driven_pin() {
         "y on pin 18:\n{stderr}"
     );
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn gowin_board_build_verifies_rtl_and_reuses_the_same_image() {
+    let Some(db) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
+        skip_or_fail(require_real_db(), "GW1N-9C.msgpack.xz not found");
+        return;
+    };
+    let work = std::env::temp_dir().join(format!("siloom_board_cache_{}", std::process::id()));
+    fs::create_dir(&work).unwrap();
+    let run = |image: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_siloom"))
+            .current_dir(repo_root().join("benchmarks/hw_selftest"))
+            .env("APYCULA_DIR", db.parent().unwrap().canonicalize().unwrap())
+            .env("XDG_CACHE_HOME", &work)
+            .args([
+                "gowin",
+                "--board",
+                "tang-nano-9k",
+                "--sv",
+                "tangnano9k_selftest.sv",
+                "--cst",
+                "tangnano9k_selftest.cst",
+                "--sdc",
+                "tangnano9k_selftest.sdc",
+                "--verify",
+                "--fs",
+            ])
+            .arg(work.join(image))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            log.contains("LUT optimization equivalence verified")
+                && log.contains("siloom verify gowin OK"),
+            "{log}"
+        );
+        log
+    };
+    assert!(run("cold.fs").contains("device=archive-rebuilt"));
+    assert!(run("warm.fs").contains("device=archive-hit"));
+    assert!(fs::read(work.join("cold.fs")).unwrap() == fs::read(work.join("warm.fs")).unwrap());
+    fs::remove_dir_all(work).unwrap();
 }
 
 #[test]
@@ -2380,13 +2403,10 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
     };
     let raw_nl = elaborate_sv_args(&[sv_path.to_string_lossy().into_owned()], &opts)
         .expect("elaborate ddr3_phy_smoke.sv");
-    let nl = OptFlags {
-        lut_opt: LutOpt::On,
-        phys_remap: false,
-    }
-    .optimize(raw_nl, &lib)
-    .expect("optimize ddr3_phy_smoke.sv")
-    .netlist;
+    let nl = LutOpt::On
+        .optimize(raw_nl, &lib)
+        .expect("optimize ddr3_phy_smoke.sv")
+        .netlist;
 
     let packed = GowinPacker {
         device: &device,

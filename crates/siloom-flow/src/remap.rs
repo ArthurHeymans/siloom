@@ -1,10 +1,9 @@
-//! Post-placement physical remapping (`--phys-remap`).
+//! Post-placement physical remapping.
 
 use crate::physopt::PhysicalLutRemapper;
 use crate::sta_rejects_candidate;
 use crate::{
-    Effort, FlowError, FlowResult, OptFlags, PnrOutcome, VerificationFailure,
-    place_route_and_refine, td_candidate_better,
+    Effort, FlowError, FlowResult, LutOpt, PnrOutcome, VerificationFailure, place_route_and_refine,
 };
 use siloom_ir::Netlist;
 use siloom_pack::Packer;
@@ -13,7 +12,7 @@ use siloom_sta::SdcConstraints;
 use siloom_synth::{ConeEquivOracle, EquivalenceResult, LUT_INPUTS, TechLibrary};
 
 /// Estimate a device-calibrated LUT + local interconnect stage delay (ps) for
-/// `--phys-remap` cut mapping from `arch` cell arcs and `DelayTable`.
+/// critical-cone cut mapping from `arch` cell arcs and `DelayTable`.
 fn estimate_lut_stage_delay_ps(view: &dyn DeviceView, arch: &dyn Arch, lib: &TechLibrary) -> i32 {
     let Some(spec) = lib.luts.iter().max_by_key(|s| s.arity) else {
         return 800;
@@ -48,7 +47,7 @@ fn is_independent_check_failure(err: &FlowError) -> bool {
     }
 }
 
-/// Optional post-PnR critical-cone physical LUT remapping (`--phys-remap`).
+/// Try critical-cone remapping only for synthesized designs with a refinement budget.
 #[allow(clippy::too_many_arguments)]
 pub fn maybe_phys_remap(
     view: &dyn DeviceView,
@@ -57,25 +56,50 @@ pub fn maybe_phys_remap(
     orig_nl: &Netlist,
     lib: &TechLibrary,
     sdc: &SdcConstraints,
-    opt: &OptFlags,
+    opt: LutOpt,
     effort: Effort,
     threads: usize,
     outcome: &mut PnrOutcome,
 ) -> FlowResult<bool> {
-    if !opt.phys_remap {
+    if !opt.is_enabled() || effort == Effort::Fast {
+        return Ok(false);
+    }
+    const THRESHOLD: u32 = 900;
+    if !outcome
+        .report
+        .net_criticality
+        .values()
+        .any(|&crit| crit >= THRESHOLD)
+    {
         return Ok(false);
     }
     let stage_delay_ps = estimate_lut_stage_delay_ps(view, arch, lib);
     let mut remapped_nl = orig_nl.clone();
+    // Packing may renumber cells. Carry fixed placements back by instance
+    // name so a remap cannot remove a constrained LUT.
+    let packed = outcome.packed();
+    let fixed = packed
+        .fixed_bels
+        .keys()
+        .map(|&id| packed.netlist.cells[id].hier_name.clone())
+        .collect::<Vec<_>>();
+    let protected = siloom_synth::ProtectedCells::new(&fixed);
+    for cell in &orig_nl.cells {
+        if protected.is_protected_cell(orig_nl, cell.id) {
+            remapped_nl.cells[cell.id]
+                .attrs
+                .insert("keep".into(), "1".into());
+        }
+    }
     let changed = PhysicalLutRemapper::default()
         .with_library(lib.clone())
-        .with_threshold(900)
+        .with_threshold(THRESHOLD)
         .with_lut_delay_ps(stage_delay_ps)
         .remap_critical_cones(&mut remapped_nl, &outcome.report)?;
     if !changed {
         return Ok(false);
     }
-    if opt.lut_opt.is_verified() {
+    if opt.is_verified() {
         match ConeEquivOracle::default()
             .with_library(lib.clone())
             .check_combinational(orig_nl, &remapped_nl)
@@ -147,14 +171,7 @@ pub fn maybe_phys_remap(
         ));
         return Ok(false);
     }
-    if td_candidate_better(
-        &cand_outcome.report,
-        cand_outcome.pr().total_pips(),
-        cand_outcome.hpwl,
-        &outcome.report,
-        outcome.pr().total_pips(),
-        outcome.hpwl,
-    ) {
+    if cand_outcome.improves_on(outcome) {
         let mut prior_diag = std::mem::take(&mut outcome.diagnostics);
         prior_diag.extend(cand_outcome.diagnostics);
         cand_outcome.diagnostics = prior_diag;
@@ -171,6 +188,7 @@ pub fn maybe_phys_remap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::td_candidate_better;
     use siloom_ir::PortDir;
     use siloom_pack::MockPacker;
     use siloom_physdb::{ChipDb, MockArch};

@@ -56,6 +56,8 @@ pub(crate) struct TileLookahead {
     /// Flat per-slot tables: `slot * (num_tiles * A) + (y * width + x) * A + a` delay in ps.
     tables: Vec<u16>,
     total_bytes: usize,
+    pub(super) cached_fields: usize,
+    pub(super) gpu_fields: usize,
 }
 
 /// Each entry is one representative's little-endian delay field followed by a
@@ -72,7 +74,7 @@ impl FieldCache {
         wires: &[WireState],
         span: i64,
     ) -> Option<Self> {
-        let root = std::env::var_os("SILOOM_LOOKAHEAD_CACHE").filter(|p| !p.is_empty())?;
+        let root = crate::cache_dir()?.join("lookahead");
         // Fingerprint the actual graph rather than a part name or archive path.
         // Congestion and design-specific state never enter compute_field_into.
         let mut h = DefaultHasher::new();
@@ -87,7 +89,7 @@ impl FieldCache {
             }
         }
         let graph = h.finish();
-        let dir = PathBuf::from(root).join(format!("v1-{graph:016x}"));
+        let dir = root.join(format!("v1-{graph:016x}"));
         fs::create_dir_all(&dir).ok()?;
         Some(Self { dir, graph })
     }
@@ -382,6 +384,8 @@ impl TileLookahead {
             reps: Vec::new(),
             tables: Vec::new(),
             total_bytes: 0,
+            cached_fields: 0,
+            gpu_fields: 0,
         })
     }
 
@@ -450,7 +454,12 @@ impl TileLookahead {
         }
 
         let dims = (self.width as usize, self.num_tiles, self.num_dense);
-        let cache = FieldCache::open(self, uphill, wires, max_fabric_span);
+        // Unit tests compare independent CPU and GPU computations, never cached fields.
+        let cache = if cfg!(test) {
+            None
+        } else {
+            FieldCache::open(self, uphill, wires, max_fabric_span)
+        };
         let table_len = field_bytes / 2;
         // Slot IDs are private. Append hits first, keeping the class mapping in
         // lockstep, so the remaining misses still form one contiguous batch.
@@ -461,6 +470,7 @@ impl TileLookahead {
                     return true;
                 }
                 self.record_slot(c, wires[rep.0 as usize].coord);
+                self.cached_fields += 1;
                 false
             });
             if new_classes.is_empty() {
@@ -491,6 +501,7 @@ impl TileLookahead {
         };
 
         if let Some(flat) = gpu_built {
+            self.gpu_fields += new_classes.len();
             if self.tables.is_empty() {
                 self.tables = flat;
             } else {
@@ -532,6 +543,14 @@ impl TileLookahead {
             }
             self.record_slot(c, wires[rep.0 as usize].coord);
         }
+    }
+
+    pub(super) fn field_counts(&self) -> (usize, usize, usize) {
+        (
+            self.reps.len() - self.cached_fields - self.gpu_fields,
+            self.gpu_fields,
+            self.cached_fields,
+        )
     }
 
     fn record_slot(&mut self, class: u32, rc: TileCoord) {

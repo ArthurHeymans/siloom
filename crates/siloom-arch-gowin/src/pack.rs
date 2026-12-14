@@ -1473,9 +1473,6 @@ impl Packer for GowinPacker<'_> {
         // every build profile rather than at a debug assert downstream.
         st.nl.check_consistency()?;
 
-        // Auto-BUFG promotion stays opt-in (`--auto-bufg` / `promote_global_clocks`)
-        // because Gowin clock-capable IOBs already drive global clock spines directly
-        // and forcing a quadrant BUFG can detour clock routing.
         let mut pd = PackedDesign::from_netlist(st.nl);
         pd.fixed_bels = st.fixed_bels;
         pd.clusters = st.clusters;
@@ -1483,7 +1480,7 @@ impl Packer for GowinPacker<'_> {
     }
 }
 
-/// Opt-in automatic insertion of `BUFG` cells on high-fanout clock nets
+/// Build a candidate with `BUFG` cells on high-fanout clock nets
 /// (`>= 4` clock-pin users) when spare `BUFG` BELs exist on the device, skipping
 /// nets already driven by or feeding a `BUFG` (matching `nextpnr-himbaechel`).
 pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<usize, PackError> {

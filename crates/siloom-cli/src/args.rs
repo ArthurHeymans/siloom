@@ -2,7 +2,7 @@
 
 use crate::CliResult;
 use clap::{Args, ValueEnum};
-use siloom_flow::{Effort, LutOpt, OptFlags};
+use siloom_flow::Effort;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum EffortArg {
@@ -69,41 +69,12 @@ impl SourceArgs {
 /// Synthesis and place-and-route tuning.
 #[derive(Debug, Args)]
 pub(crate) struct OptArgs {
-    /// Enable AIG LUT optimization before packing.
-    #[arg(long)]
-    pub(crate) opt: bool,
-    /// Enable AIG LUT optimization and formally verify equivalence.
-    #[arg(long)]
-    pub(crate) verify_opt: bool,
-    /// Run post-PnR critical-cone physical LUT remapping.
-    #[arg(long)]
-    pub(crate) phys_remap: bool,
-    /// PnR optimization effort preset.
+    /// Search budget. Fast skips physical LUT remapping.
     #[arg(long, value_enum, default_value_t = EffortArg::Default)]
     pub(crate) effort: EffortArg,
     /// Worker limit for placement and routing. Does not change the seed budget.
     #[arg(long, default_value_t = 4)]
     pub(crate) threads: usize,
-    /// Enable optional CUDA GPU acceleration for tile lookahead precomputation
-    /// (requires building with `--features gpu`; falls back to CPU if unavailable).
-    #[arg(long)]
-    pub(crate) gpu: bool,
-}
-
-impl OptArgs {
-    pub(crate) fn opt_flags(&self) -> OptFlags {
-        let lut_opt = if self.verify_opt {
-            LutOpt::OnVerified
-        } else if self.opt {
-            LutOpt::On
-        } else {
-            LutOpt::Off
-        };
-        OptFlags {
-            lut_opt,
-            phys_remap: self.phys_remap,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -136,7 +107,7 @@ pub(crate) struct RunArgs {
     /// Optional path to write a self-contained HTML floorplan/timing report.
     #[arg(long)]
     pub(crate) html_report: Option<String>,
-    /// Independently decode the emitted configuration and prove functional equivalence.
+    /// Check synthesis transformations and independently verify the emitted configuration.
     #[arg(long)]
     pub(crate) verify: bool,
 }

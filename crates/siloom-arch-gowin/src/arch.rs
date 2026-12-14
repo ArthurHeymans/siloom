@@ -115,6 +115,14 @@ pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
         ("DPX9B", 800),
         ("pROM", 800),
     ];
+    // LUT mapping preserves carry cells and hard macros. Check their
+    // identity, parameters and every input at the equivalence boundary.
+    lib.boxes.extend([
+        "ALU",
+        siloom_synth::generic::GENERIC_SDP_RAM,
+        siloom_synth::generic::GENERIC_DIST_RAM,
+        siloom_synth::generic::GENERIC_MUL,
+    ]);
     lib.carry_chain_timing = Some(siloom_synth::tech::CarryChainTiming {
         cell_kind: "ALU",
         cin_port: "CIN",
