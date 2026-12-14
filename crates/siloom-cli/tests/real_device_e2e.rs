@@ -1991,6 +1991,44 @@ fn gowin_real_archive_and_text_device_emit_identical_attosoc_pnr_json() {
         (json, out.report)
     };
     let (text_json, timing) = pnr_json(&text, 4);
+    // Use the real register file: both its data and the broadcast address
+    // must be checked, even though its internal state is opaque.
+    let verify = |json: &str| verify_gowin_pnr_json(&nl, json, None, None);
+    let good = verify(&text_json);
+    assert!(good.is_verified(), "{good:?}");
+    let mut doc: serde_json::Value = serde_json::from_str(&text_json).unwrap();
+    let module = doc["modules"].as_object().unwrap().values().next().unwrap();
+    if let Some((name, _)) = module["cells"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, c)| c["type"] == "RAM16SDP4")
+    {
+        let name = name.clone();
+        let module = doc["modules"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        let cell = &mut module["cells"][&name];
+        let init = cell["parameters"]["INIT_0"].as_str().unwrap();
+        let flipped = format!("{:016b}", u16::from_str_radix(init, 2).unwrap() ^ 1);
+        let mut bad_init = cell.clone();
+        bad_init["parameters"]["INIT_0"] = flipped.into();
+        let original = std::mem::replace(cell, bad_init);
+        assert!(!verify(&doc.to_string()).is_verified());
+        let module = doc["modules"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        let cell = &mut module["cells"][&name];
+        *cell = original;
+        cell["connections"]["RAD0_3"] = serde_json::json!(["0"]);
+        assert!(!verify(&doc.to_string()).is_verified());
+    }
     assert!(
         text_json.contains("\"MUX2_LUT5\""),
         "attosoc must map onto MUX2_LUT5 wide muxes"

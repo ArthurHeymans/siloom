@@ -252,6 +252,7 @@ pub(super) fn infer_gowin_wide_muxes(
     }
     // Never promote or absorb `INS_LOC`-locked cells or leaves already owned by
     // pre-existing `MUX2_LUT5..8` cells (e.g. from native K=5 AIG mapping).
+    keep_overflow_on_carry_chain(nl, locked_cells, &top_port_nets)?;
     let mut claimed: FxHashSet<CellId> = locked_cells.clone();
     for cell in &nl.cells {
         if matches!(
@@ -637,6 +638,85 @@ fn optimize_alu_mode2(nl: &mut Netlist, consts: &ConstNets, alu: CellId) {
     }
 }
 
+/// Signed overflow is CIN XOR COUT, or equivalently equal operand signs
+/// and a different result sign. Using SUM avoids a fabric exit and re-entry
+/// when the overflow detector is the only other consumer of an internal carry.
+fn keep_overflow_on_carry_chain(
+    nl: &mut Netlist,
+    locked: &FxHashSet<CellId>,
+    top: &FxHashSet<NetId>,
+) -> Result<(), PackError> {
+    for i in 0..nl.cells.len() {
+        let alu = CellId(i as u32);
+        let cell = &nl.cells[alu];
+        if nl.cell_kind(alu) != "ALU"
+            || cell
+                .params
+                .get("ALU_MODE")
+                .and_then(|v| siloom_ir::param::parse_int(v))
+                != Some(2)
+            || cell.params.contains_key("RAW_ALU_LUT")
+            || cell.attrs.contains_key("RAW_ALU_LUT")
+            || locked.contains(&alu)
+            || siloom_synth::is_keep_attr(cell)
+        {
+            continue;
+        }
+        let [
+            Some(cin),
+            Some(cout),
+            Some(sum),
+            Some(a),
+            Some(b),
+            Some(add),
+        ] = ["CIN", "COUT", "SUM", "I0", "I1", "I3"].map(|p| nl.port_net(alu, p))
+        else {
+            continue;
+        };
+        let users = &nl.nets[cin].users;
+        if users.len() != 2 || top.contains(&cin) || net_driven_by(nl, cin, "ALU", "COUT").is_none()
+        {
+            continue;
+        }
+        let Some(lut) = users.iter().find(|u| u.cell != alu).map(|u| u.cell) else {
+            continue;
+        };
+        if nl.cell_kind(lut) != "LUT2"
+            || locked.contains(&lut)
+            || siloom_synth::is_keep_attr(&nl.cells[lut])
+        {
+            continue;
+        }
+        let [Some(x), Some(y)] = ["I0", "I1"].map(|p| nl.port_net(lut, p)) else {
+            continue;
+        };
+        if (x, y) != (cin, cout) && (x, y) != (cout, cin) {
+            continue;
+        }
+        let invert = match nl.cells[lut].params.get("INIT").map(String::as_str) {
+            Some("0110") => false,
+            Some("1001") => true,
+            _ => continue,
+        };
+        // ADDSUB inverts B for subtraction. LUT input order: A,B,ADD,SUM.
+        let init: String = (0..16)
+            .rev()
+            .map(|row| {
+                let sign_a = row & 1 != 0;
+                let sign_b = (row & 2 != 0) ^ (row & 4 == 0);
+                let overflow = sign_a == sign_b && sign_a != (row & 8 != 0);
+                if overflow ^ invert { '1' } else { '0' }
+            })
+            .collect();
+        nl.cells[lut].kind = nl.interner.intern("LUT4");
+        nl.cells[lut].params.insert("INIT".into(), init);
+        for (port, net) in [("I0", a), ("I1", b), ("I2", add), ("I3", sum)] {
+            rewire_port(nl, lut, port, PortDir::Input, net)?;
+        }
+    }
+    Ok(())
+}
+
 /// Pack `ALU` carry chains into `RelativeCluster`s rooted at a carry-in block
 /// on `ALU0` (mirrors nextpnr `GowinPacker::pack_alus` for chips without
 /// `CIN_MUX`, e.g. GW1N-9C). Returns the per-ALU chain positions.
@@ -848,6 +928,43 @@ mod tests {
         }
         nl.connect(c, "F", PortDir::Output, out).unwrap();
         c
+    }
+
+    #[test]
+    fn overflow_tap_preserves_add_and_sub_for_both_polarities() {
+        for (init, invert) in [("0110", false), ("1001", true)] {
+            let mut nl = Netlist::new("overflow");
+            let [a, b, add, cin, cout, sum, out] =
+                ["a", "b", "add", "cin", "cout", "sum", "out"].map(|s| nl.add_net(s));
+            let low = nl.add_cell("low", "ALU");
+            nl.connect(low, "COUT", PortDir::Output, cin).unwrap();
+            let high = nl.add_cell("high", "ALU");
+            nl.cells[high].params.insert("ALU_MODE".into(), "10".into());
+            for (p, n) in [("I0", a), ("I1", b), ("I3", add), ("CIN", cin)] {
+                nl.connect(high, p, PortDir::Input, n).unwrap();
+            }
+            nl.connect(high, "COUT", PortDir::Output, cout).unwrap();
+            nl.connect(high, "SUM", PortDir::Output, sum).unwrap();
+            let lut = add_lut(&mut nl, "flag", "LUT2", &[cout, cin], out, init);
+            let empty = FxHashSet::default();
+            keep_overflow_on_carry_chain(&mut nl, &[lut].into_iter().collect(), &empty).unwrap();
+            assert_eq!(nl.nets[cin].users.len(), 2);
+            keep_overflow_on_carry_chain(&mut nl, &FxHashSet::default(), &empty).unwrap();
+            assert_eq!(nl.nets[cin].users.len(), 1);
+            assert_eq!(
+                ["I0", "I1", "I2", "I3"].map(|p| nl.port_net(lut, p).unwrap()),
+                [a, b, add, sum]
+            );
+            let table = u16::from_str_radix(&nl.cells[lut].params["INIT"], 2).unwrap();
+            for row in 0..16 {
+                let a = row & 1;
+                let b = (row >> 1 & 1) ^ usize::from(row & 4 == 0);
+                let carry = row >> 3;
+                let total = a + b + carry;
+                let index = (row & 7) | ((total & 1) << 3);
+                assert_eq!((table >> index) & 1 != 0, (carry != total >> 1) ^ invert);
+            }
+        }
     }
 
     #[test]

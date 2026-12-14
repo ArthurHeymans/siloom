@@ -47,7 +47,7 @@ baseline was not measured. See [`xtask/src/qor.rs`](../xtask/src/qor.rs).
 
 `cargo xtask bench --real` reports a `verification` verdict for each emitted design, including the proof contract. A proved result lists routing coverage and any hard blocks whose pins and configuration were checked without modeling their contents. An inconclusive result gives the reason in `details`.
 
-The suite requires full routing proofs, with up to four opaque `SB_RAM40_4K` blocks on iCE40 PicoRV32 and one `SDP` on the Tang Nano self-test. Gowin PicoRV32 has one known gap: reference lowering cannot yet model the `RAM16SDP4` register file. That specific inconclusive verdict does not count as a proof. Other inconclusive results, refutations and endpoint-only checks fail even with `--update-baseline`.
+The suite requires full routing proofs. It permits up to four opaque `SB_RAM40_4K` blocks on iCE40 PicoRV32, 32 `RAM16SDP4` register-file blocks on Gowin PicoRV32 and one `SDP` on the Tang Nano self-test. The verifier checks the distributed RAM initializers and all four physical copies of each read address bit. It does not model memory contents. Inconclusive results, refutations and endpoint-only checks fail even with `--update-baseline`.
 
 ## Matched Gowin setup and hold paths
 

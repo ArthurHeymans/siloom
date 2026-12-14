@@ -1,4 +1,4 @@
-use crate::cone::{Gate, lower_gate, parse_gate, parse_lut, signal_lit, topological};
+use crate::cone::{Gate, parse_gate, parse_lut, signal_lit, topological};
 use crate::{Aig, AigLit, AigNode, EquivalenceResult, TechLibrary};
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -219,7 +219,27 @@ impl Circuit {
             nets.entry(net).or_insert_with(|| aig.add_pi(i as u32));
         }
         for i in topological(&self.gates, net_count)? {
-            lower_gate(aig, &self.gates[i], &mut nets)?;
+            // Pin swaps change Shannon decomposition order. Sort by shared
+            // AIG literal, moving the truth table axes with their pins, so
+            // identical LUTs hash together before spending the SAT budget.
+            let gate = &self.gates[i];
+            let mut pins = gate
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(pin, &signal)| Ok((signal_lit(signal, &nets)?, pin)))
+                .collect::<Result<Vec<_>, String>>()?;
+            pins.sort_unstable();
+            let mut table = 0u64;
+            for row in 0..1usize << pins.len() {
+                let mut old = 0;
+                for (i, &(_, pin)) in pins.iter().enumerate() {
+                    old |= ((row >> i) & 1) << pin;
+                }
+                table |= ((gate.table >> old) & 1) << row;
+            }
+            let inputs: Vec<_> = pins.into_iter().map(|(lit, _)| lit).collect();
+            nets.insert(gate.output, aig.add_lut(&inputs, table));
         }
         self.outputs
             .values()

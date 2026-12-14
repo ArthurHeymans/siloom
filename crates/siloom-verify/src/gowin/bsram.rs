@@ -39,7 +39,7 @@ pub(crate) fn is_sdp_kind(kind: &str) -> bool {
 /// Number of `INIT_RAM_*` rows in an 18 Kbit block.
 const INIT_ROWS: u32 = 64;
 
-/// Attributes allowed on a placed `SDP` cell (location and provenance only).
+/// Attributes allowed on placed memories (location and provenance only).
 const PLACED_ATTRS: &[&str] = &[
     "NEXTPNR_BEL",
     "BEL_STRENGTH",
@@ -50,6 +50,105 @@ const PLACED_ATTRS: &[&str] = &[
     "hdlname",
     "module_not_derived",
 ];
+
+/// RAM16SDP4 has four independent 16-bit initializers. Missing rows default
+/// to zero in the logical netlist, but the emitter must provide all four.
+pub(crate) fn ram16_params(
+    name: &str,
+    params: &BTreeMap<String, String>,
+    placed: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, VerifyError> {
+    let bad = |msg: &str| VerifyError::Unsupported(format!("RAM16SDP4 `{name}`: {msg}"));
+    if let Some(attrs) = placed
+        && let Some(key) = attrs.keys().find(|k| !PLACED_ATTRS.contains(&k.as_str()))
+    {
+        return Err(bad(&format!("unexpected attribute `{key}`")));
+    }
+    let mut config = params.clone();
+    for i in 0..4 {
+        let key = format!("INIT_{i}");
+        if placed.is_none() {
+            config.entry(key.clone()).or_insert_with(|| "0".repeat(16));
+        }
+        if !config
+            .get(&key)
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| matches!(b, b'0' | b'1')))
+        {
+            return Err(bad(&format!("missing or malformed `{key}`")));
+        }
+    }
+    if config.len() != 4 {
+        return Err(bad("unexpected parameter"));
+    }
+    config.insert("PRIM".into(), "RAM16SDP4".into());
+    Ok(config)
+}
+
+/// The physical read address is broadcast to four LUTs. Check every copy
+/// against its siblings before collapsing them to the logical RAD input.
+pub(crate) fn ram16_pins(
+    name: &str,
+    physical: bool,
+    pins: Vec<(String, PinConn)>,
+) -> Result<BoxPins, VerifyError> {
+    let bad = |pin: &str| {
+        VerifyError::Decode(format!(
+            "RAM16SDP4 `{name}`: missing, inconsistent or unexpected pin `{pin}`"
+        ))
+    };
+    let mut unique = BTreeMap::new();
+    for (pin, conn) in pins {
+        if unique.insert(pin.clone(), conn).is_some() {
+            return Err(bad(&pin));
+        }
+    }
+    let mut inputs = vec![];
+    let mut outputs = vec![];
+    let mut input = |pin: &str| match unique.remove(pin) {
+        Some(PinConn::In(sig)) => Ok(sig),
+        _ => Err(bad(pin)),
+    };
+    let indexed = |port: &str, i| {
+        if physical {
+            format!("{port}{i}")
+        } else {
+            format!("{port}[{i}]")
+        }
+    };
+    for pin in ["CLK", "WRE"] {
+        inputs.push((pin.into(), input(pin)?));
+    }
+    for i in 0..4 {
+        for port in ["DI", "WAD"] {
+            inputs.push((format!("{port}{i}"), input(&indexed(port, i))?));
+        }
+        let addr = if physical {
+            let first = input(&format!("RAD{i}_0"))?;
+            for lane in 1..4 {
+                let pin = format!("RAD{i}_{lane}");
+                if input(&pin)? != first {
+                    return Err(bad(&pin));
+                }
+            }
+            first
+        } else {
+            input(&indexed("RAD", i))?
+        };
+        inputs.push((format!("RAD{i}"), addr));
+    }
+    for i in 0..4 {
+        let pin = indexed("DO", i);
+        match unique.remove(&pin) {
+            Some(PinConn::Out(net)) => outputs.push((format!("DO{i}"), net)),
+            None => {}
+            _ => return Err(bad(&pin)),
+        }
+    }
+    if let Some(pin) = unique.keys().next() {
+        return Err(bad(pin));
+    }
+    Ok((inputs, outputs))
+}
 
 /// Validate a placed `SDP` cell's attributes; returns whether it is the x9
 /// (`SDPX9B`) flavour.
