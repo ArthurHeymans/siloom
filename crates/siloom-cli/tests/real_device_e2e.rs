@@ -1881,6 +1881,112 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
     }
 }
 
+#[test]
+fn gowin_lw0_matches_vendor_enable_switches() {
+    use siloom_arch_gowin::longwire::{EnableBank, LongWireView};
+    use std::sync::Arc;
+
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
+        skip_or_fail(require_real_db(), "GW1N-9C.msgpack.xz not found");
+        return;
+    };
+    if !tool_in_path("yosys") {
+        skip_or_fail(require_real_db(), "yosys not in PATH");
+        return;
+    }
+    let raw = fs::read(db_path).unwrap();
+    let device: Arc<dyn siloom_arch_gowin::GowinDb> = Arc::new(
+        GowinDevice::from_apycula_msgpack_xz(&raw, "GW1N-9C", "GW1NR-LV9QN88PC6/I5", None).unwrap(),
+    );
+    let dir = std::env::temp_dir().join(format!("siloom_lw0_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut rtl = String::from(
+        "module top(input clk, input d, input enable, output q);\nwire [256:0] x; wire ce; assign x[0]=d; assign q=x[256];\nDFF source (.CLK(clk),.D(enable),.Q(ce));\n",
+    );
+    let mut pins = String::from(
+        "IO_LOC \"clk\" 52;\nIO_LOC \"q\" 10;\nIO_LOC \"d\" 3;\nIO_LOC \"enable\" 4;\nINS_LOC \"source\" R18C27[1][A];\n",
+    );
+    for i in 0..256 {
+        let row = i / 16;
+        let col = if row % 2 == 0 {
+            10 + i % 16
+        } else {
+            25 - i % 16
+        };
+        let row = if row < 8 { 11 + row } else { 12 + row };
+        rtl.push_str(&format!(
+            "DFFE sink{i} (.CLK(clk),.CE(ce),.D(x[{i}]),.Q(x[{}]));\n",
+            i + 1
+        ));
+        pins.push_str(&format!("INS_LOC \"sink{i}\" R{row}C{col}[0][A];\n"));
+    }
+    rtl.push_str("endmodule\n");
+    fs::write(dir.join("top.v"), rtl).unwrap();
+    let status = Command::new("yosys")
+        .current_dir(&dir)
+        .args(["-qp", "synth_gowin -top top -json top.json", "top.v"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut nl =
+        Netlist::from_yosys_json(&fs::read_to_string(dir.join("top.json")).unwrap(), None).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    promote_global_clocks(device.as_ref(), &mut nl).unwrap();
+    let cst = GowinCst::parse(&pins).unwrap();
+    let packed = GowinPacker {
+        device: device.as_ref(),
+        cst: &cst,
+    }
+    .pack(&nl, device.as_ref())
+    .unwrap();
+    let bank = EnableBank::fixed(device.as_ref(), &packed).expect("GW1N-9C enable bank");
+    let view = LongWireView::new(device.clone(), &bank, bank.channels()[0]).unwrap();
+    let arch = GowinArch::from_device(&view);
+    let out = place_route_and_refine(
+        &view,
+        &arch,
+        packed,
+        gowin_tech_library(),
+        &SdcConstraints::default(),
+        Effort::Default,
+        4,
+    )
+    .unwrap();
+    assert!(view.used_by(&out.legal, &bank));
+    let emitter = GowinEmitter { device: &view };
+    let json = emitter.emit_config(&view, &out.legal).unwrap();
+    let resolver = gowin_wire_resolver(&view, out.pr());
+    let verdict = verify_gowin_pnr_json(&nl, &json, None, Some(&resolver));
+    assert!(verdict.is_fully_verified(), "{verdict:?}");
+    let fuses = siloom_arch_gowin::GowinFuseDb::open("GW1N-9C", &raw).unwrap();
+    let config = emitter.configure(&view, &out.legal, &fuses).unwrap();
+    // Independently decoded from Education 1.9.11.03, not from the
+    // router graph: central selectors, quadrant gates, top/bottom taps,
+    // row branches and CE0 at opposite corners of the sink rectangle.
+    let logic = config.logic();
+    for (r, c) in [
+        (245, 1670),
+        (245, 1677),
+        (245, 1705),
+        (245, 1698),
+        (24, 1687),
+        (704, 1687),
+        (26, 472),
+        (704, 459),
+        (704, 463),
+        (706, 472),
+        (268, 485),
+        (656, 1445),
+        (246, 549),
+        (247, 551),
+        (634, 1449),
+        (635, 1451),
+    ] {
+        assert!(logic[r][c], "missing LW0 fuse ({r},{c})");
+    }
+    assert!(!logic[23][1686] && !logic[703][1686]);
+}
+
 /// The `.slmar` archive backing must pack, place, route, and emit exactly what
 /// the text backing does. Yosys `synth_gowin` maps PicoRV32 attosoc onto
 /// `MUX2_LUT5..8` roots that feed DFFs, which pair through `OF -> DI` only when
