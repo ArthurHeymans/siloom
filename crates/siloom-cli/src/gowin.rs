@@ -74,60 +74,6 @@ pub(crate) struct GowinArgs {
     pub(crate) opt: OptArgs,
 }
 
-/// Compare both feeds against the same placed fabric solution. Keep the
-/// winning graph alive for verification, bitstream encoding and reports.
-fn refine_enables(
-    base: Arc<dyn GowinDb>,
-    routed: &mut run::Routed,
-    arch: &GowinArch,
-    sdc: &siloom_sta::SdcConstraints,
-    threads: usize,
-) -> Arc<dyn GowinDb> {
-    use siloom_arch_gowin::longwire::{EnableBank, LongWireView};
-    let Some(bank) = EnableBank::placed(base.as_ref(), &routed.outcome.legal) else {
-        return base;
-    };
-    let started = Instant::now();
-    let mut best = None;
-    for &channel in bank.channels() {
-        let trial = || -> CliResult<_> {
-            let view = LongWireView::new(base.clone(), &bank, channel)?;
-            let candidate = routed
-                .outcome
-                .reroute_on(&view, arch, bank.net(), sdc, threads)?;
-            if !view.used_by(&candidate.legal, &bank) {
-                return Err("incomplete long-wire route".into());
-            }
-            Ok((view, candidate))
-        };
-        match trial() {
-            Ok((view, candidate)) => {
-                let incumbent = best
-                    .as_ref()
-                    .map(|(_, _, out)| out)
-                    .unwrap_or(&routed.outcome);
-                if candidate.improves_on(incumbent) {
-                    best = Some((channel, view, candidate));
-                }
-            }
-            Err(err) => eprintln!("siloom: {} candidate rejected: {err}", channel.name()),
-        }
-    }
-    let (name, device): (_, Arc<dyn GowinDb>) = match best {
-        Some((channel, view, out)) => {
-            routed.outcome = out;
-            (channel.name(), Arc::new(view))
-        }
-        None => ("fabric", base),
-    };
-    routed.outcome.timings.refine_ms += started.elapsed().as_millis();
-    routed
-        .outcome
-        .diagnostics
-        .push(format!("selected {name} for {} enable sinks", bank.sinks()));
-    device
-}
-
 impl GowinArgs {
     /// Family code: `--family`, else the Apycula DB file name, else `GW1N-9C`.
     fn family_code(&self, db: &str) -> CliResult<String> {
@@ -313,7 +259,13 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     let mut routed = run::route(&target, &design, &sdc, &args.opt)?;
     // External JSON packers lack the characterized fixed links and gate bits.
     let loaded = if args.fs.is_some() && args.pnr_json.is_none() {
-        refine_enables(loaded, &mut routed, &arch, &sdc, args.opt.threads)
+        siloom_cli::targets::refine_gowin_enables(
+            loaded,
+            &mut routed.outcome,
+            &arch,
+            &sdc,
+            args.opt.threads,
+        )
     } else {
         loaded
     };

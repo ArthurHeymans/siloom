@@ -2,16 +2,20 @@
 //! vendor-neutral frontend and verifier.
 
 use siloom_arch_gowin::{
-    GowinDb, gowin_explicit_io_pad_ports, gowin_primitive_stub_list, gowin_tech_library,
+    GowinArch, GowinDb, gowin_explicit_io_pad_ports, gowin_primitive_stub_list, gowin_tech_library,
 };
 use siloom_arch_ice40::{ice40_primitive_stub_list, ice40_tech_library};
+use siloom_flow::PnrOutcome;
 use siloom_frontend::{Budget, DspBudget, FrontendOptions, TargetCapabilities};
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use siloom_physdb::{BelId, DeviceView, PackedDesign, PlacedRouted};
+use siloom_sta::SdcConstraints;
 use siloom_synth::generic::GenericDff;
 use siloom_verify::{BoundaryMap, MapWireResolver};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Instant;
 
 fn owned_stubs(stubs: &[(&str, &str)]) -> Vec<(String, String)> {
     stubs
@@ -201,4 +205,57 @@ pub fn ice40_boundary_map(
         }
     }
     map
+}
+
+/// Compare Gowin long-wire enable feeds against the same placed fabric solution.
+/// Returns the winning device view to keep alive for verification, bitstream
+/// emission, and reporting.
+pub fn refine_gowin_enables(
+    base: Arc<dyn GowinDb>,
+    outcome: &mut PnrOutcome,
+    arch: &GowinArch,
+    sdc: &SdcConstraints,
+    threads: usize,
+) -> Arc<dyn GowinDb> {
+    use siloom_arch_gowin::longwire::{EnableBank, LongWireView};
+    let Some(bank) = EnableBank::placed(base.as_ref(), &outcome.legal) else {
+        return base;
+    };
+    let started = Instant::now();
+    let mut best = None;
+    for &channel in bank.channels() {
+        let trial = || -> Result<_, Box<dyn std::error::Error>> {
+            let view = LongWireView::new(base.clone(), &bank, channel)?;
+            let candidate = outcome.reroute_on(&view, arch, bank.net(), sdc, threads)?;
+            if !view.used_by(&candidate.legal, &bank) {
+                return Err("incomplete long-wire route".into());
+            }
+            Ok((view, candidate))
+        };
+        match trial() {
+            Ok((view, candidate)) => {
+                let incumbent = best.as_ref().map(|(_, _, out)| out).unwrap_or(outcome);
+                if candidate.improves_on(incumbent) {
+                    best = Some((channel, view, candidate));
+                }
+            }
+            Err(err) => {
+                outcome
+                    .diagnostics
+                    .push(format!("{} candidate rejected: {err}", channel.name()));
+            }
+        }
+    }
+    let (name, device): (_, Arc<dyn GowinDb>) = match best {
+        Some((channel, view, out)) => {
+            *outcome = out;
+            (channel.name(), Arc::new(view))
+        }
+        None => ("fabric", base),
+    };
+    outcome.timings.refine_ms += started.elapsed().as_millis();
+    outcome
+        .diagnostics
+        .push(format!("selected {name} for {} enable sinks", bank.sinks()));
+    device
 }

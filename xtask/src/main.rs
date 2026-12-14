@@ -361,7 +361,8 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 3. `unsafe_code` quarantine: only `crates/siloom-archive/src/lib.rs` may allow unsafe_code.
+    // 3. `unsafe_code` quarantine: only `crates/siloom-archive/src/lib.rs` and
+    //    `crates/siloom-gpu/src/lib.rs` may allow unsafe_code.
     let mut all_rs = Vec::new();
     collect_rs_files(&root.join("crates"), &mut all_rs)?;
     collect_rs_files(&root.join("xtask/src"), &mut all_rs)?;
