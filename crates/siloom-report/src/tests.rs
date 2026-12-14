@@ -241,7 +241,7 @@ fn timing_report_handles_mixed_io_reg_launch_and_unconstrained_endpoints() {
     assert_eq!(p.startpoint.cell, "u_dff_src");
     assert_eq!(p.slack_ps, report.wns_ps);
     assert_eq!(p.logic_delay_ps + p.route_delay_ps, p.arrival_ps);
-    assert_eq!(5000 - (p.arrival_ps + p.setup_ps), p.slack_ps);
+    assert_eq!(p.required_ps - p.arrival_ps, p.slack_ps);
 }
 
 #[test]
@@ -576,4 +576,65 @@ fn html_report_is_self_contained_xss_safe_and_uses_strict_csp_hashes() {
     let end = html[start..].find("</script>").expect("data script end") + start;
     let parsed: Value = serde_json::from_str(&html[start..end]).expect("valid embedded JSON");
     assert_eq!(parsed["paths"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn timing_report_honors_sdc_exceptions_and_matches_sta_engine() {
+    let db = Arc::new(ChipDb::mock_grid(6, 6));
+    let arch: Arc<dyn siloom_physdb::Arch> = Arc::new(MockArch);
+
+    let mut nl = Netlist::new("sdc_exc_report");
+    let clk = nl.add_net("clk");
+    nl.nets[clk].is_clock = true;
+    nl.top_ports.push(TopPort {
+        name: "clk".to_owned(),
+        dir: PortDir::Input,
+        bits: vec![Signal::Net(clk)],
+        range: Default::default(),
+    });
+    let clk_iob = nl.add_cell("u_clk_iob", "IOB");
+    nl.connect(clk_iob, "O", PortDir::Output, clk).unwrap();
+    let q0 = nl.add_net("q0");
+    let mid = nl.add_net("mid");
+    let d_src = nl.add_cell("u_src", "DFF");
+    let lut = nl.add_cell("u_lut", "LUT4");
+    let d_fast = nl.add_cell("u_fast", "DFF");
+    let d_false = nl.add_cell("u_false", "DFF");
+    nl.connect(d_src, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d_src, "Q", PortDir::Output, q0).unwrap();
+    nl.connect(lut, "I0", PortDir::Input, q0).unwrap();
+    nl.connect(lut, "F", PortDir::Output, mid).unwrap();
+    nl.connect(d_fast, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d_fast, "D", PortDir::Input, q0).unwrap();
+    nl.connect(d_false, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d_false, "D", PortDir::Input, mid).unwrap();
+
+    let packed = MockPacker.pack(&nl, &*db).unwrap();
+    let state = BaselinePlacer.place(&*db, &*arch, &packed, 1).unwrap();
+    let mut pr = state.to_placed_routed();
+    let mut router = RouterCtx::new(&*db, &*arch, 1);
+    router
+        .route(
+            RouteTarget::new(&*db, &*arch, &packed),
+            &mut pr,
+            Criticality::NONE,
+            RouteOptions::new(64),
+        )
+        .unwrap();
+
+    let sdc = SdcConstraints::parse_subset(
+        "create_clock -period 0.5 clk\n\
+         set_false_path -from [get_cells u_src] -to [get_cells u_false]\n",
+    )
+    .unwrap();
+    let design = Design::new(db, arch, packed, pr, sdc).unwrap();
+    let summary = design_summary(&design);
+    let rep = timing_report(&design, 10);
+
+    // `u_false` is excluded by `set_false_path`, so only `u_fast` remains.
+    assert_eq!(rep.paths.len(), 1);
+    assert_eq!(rep.paths[0].endpoint.cell, "u_fast");
+    assert_eq!(rep.wns_ps, design.report.wns_ps);
+    assert_eq!(rep.tns_ps, design.details.setup_tns_ps);
+    assert_eq!(summary.timing.tns_ps, design.details.setup_tns_ps);
 }

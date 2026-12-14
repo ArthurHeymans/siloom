@@ -57,12 +57,18 @@ pub struct TimingPath {
     pub arrival_ps: i32,
     pub required_ps: i32,
     pub slack_ps: i32,
+    /// Intrinsic setup/output-delay offset at the capture endpoint (ps).
+    #[serde(default)]
+    pub setup_ps: i32,
     pub stages: Vec<PathStage>,
 }
 
 /// Extended hold-time metrics and critical/hold paths with HDL provenance.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimingDetails {
+    /// Total negative setup slack across constrained endpoints (ps; `<= 0`).
+    #[serde(default)]
+    pub setup_tns_ps: i64,
     /// Signed worst hold slack across constrained endpoints (ps; 0 if no hold checks).
     /// Matches `TimingReport::whs_ps`.
     pub hold_wns_ps: i32,

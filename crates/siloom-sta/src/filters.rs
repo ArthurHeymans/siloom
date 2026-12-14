@@ -29,6 +29,7 @@ pub(crate) struct ClassKey {
 pub(crate) enum PredArc {
     Startpoint {
         cell: Option<CellId>,
+        clock_port: Option<String>,
         out_port: Option<String>,
         io_net: Option<NetId>,
         delay_ps: i64,
@@ -88,6 +89,7 @@ pub(crate) struct PathCandidate {
     pub(crate) slack_ps: i64,
     pub(crate) arrival_ps: i64,
     pub(crate) required_ps: i64,
+    pub(crate) setup_ps: i64,
     pub(crate) sink_key: EndpointKey,
     pub(crate) endpoint_cell: Option<CellId>,
     pub(crate) endpoint_port: Option<String>,

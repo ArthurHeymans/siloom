@@ -430,6 +430,7 @@ struct CaptureEval {
     worst_reg_max: i64,
     worst_all_setup_slack: Option<i64>,
     wns_ps: i32,
+    setup_tns_ps: i64,
     fixable_wns_ps: i32,
     same_clock_wns_ps: i32,
     same_clock_tns_ps: i64,
@@ -552,6 +553,7 @@ impl StaEngine {
             net_criticality: bwd.net_criticality,
         };
         let details = TimingDetails {
+            setup_tns_ps: cap_eval.setup_tns_ps,
             hold_wns_ps: cap_eval.hold_wns_ps,
             hold_tns_ps: cap_eval.hold_tns_ps,
             sink_hold_slack_ps: cap_eval.sink_hold_slack_ps,
@@ -694,12 +696,14 @@ impl StaEngine {
                                 min_v,
                                 max_v.map(|d| PredArc::Startpoint {
                                     cell: Some(iob_id),
+                                    clock_port: Some(in_port.clone()),
                                     out_port: Some(out_port.to_owned()),
                                     io_net: Some(pad_net),
                                     delay_ps: d,
                                 }),
                                 min_v.map(|d| PredArc::Startpoint {
                                     cell: Some(iob_id),
+                                    clock_port: Some(in_port.clone()),
                                     out_port: Some(out_port.to_owned()),
                                     io_net: Some(pad_net),
                                     delay_ps: d,
@@ -744,12 +748,14 @@ impl StaEngine {
                     min_v,
                     max_v.map(|d| PredArc::Startpoint {
                         cell: Some(iob.id),
+                        clock_port: None,
                         out_port: Some(out_port.to_owned()),
                         io_net: Some(pad_net),
                         delay_ps: d,
                     }),
                     min_v.map(|d| PredArc::Startpoint {
                         cell: Some(iob.id),
+                        clock_port: None,
                         out_port: Some(out_port.to_owned()),
                         io_net: Some(pad_net),
                         delay_ps: d,
@@ -784,12 +790,14 @@ impl StaEngine {
                     min_v,
                     max_v.map(|d| PredArc::Startpoint {
                         cell: None,
+                        clock_port: None,
                         out_port: None,
                         io_net: Some(pad_net),
                         delay_ps: d,
                     }),
                     min_v.map(|d| PredArc::Startpoint {
                         cell: None,
+                        clock_port: None,
                         out_port: None,
                         io_net: Some(pad_net),
                         delay_ps: d,
@@ -853,6 +861,9 @@ impl StaEngine {
                         });
                         let seed_max = launch_clk_max.saturating_add(i64::from(cd.max.0));
                         let seed_min = launch_clk_min.saturating_add(i64::from(cd.min.0));
+                        let clock_port_name = clk_binding
+                            .as_ref()
+                            .map(|b| netlist.interner.resolve(b.clock_pin_key.1).to_owned());
                         seed_net(
                             &mut net_arrivals,
                             nid,
@@ -861,12 +872,14 @@ impl StaEngine {
                             Some(seed_min),
                             track_paths.then(|| PredArc::Startpoint {
                                 cell: Some(dcell.id),
+                                clock_port: clock_port_name.clone(),
                                 out_port: Some(out_port.to_owned()),
                                 io_net: None,
                                 delay_ps: seed_max,
                             }),
                             track_paths.then(|| PredArc::Startpoint {
                                 cell: Some(dcell.id),
+                                clock_port: clock_port_name,
                                 out_port: Some(out_port.to_owned()),
                                 io_net: None,
                                 delay_ps: seed_min,
@@ -896,12 +909,14 @@ impl StaEngine {
                             Some(i64::from(cd.min.0)),
                             track_paths.then(|| PredArc::Startpoint {
                                 cell: Some(dcell.id),
+                                clock_port: None,
                                 out_port: Some(out_port.to_owned()),
                                 io_net: None,
                                 delay_ps: i64::from(cd.max.0),
                             }),
                             track_paths.then(|| PredArc::Startpoint {
                                 cell: Some(dcell.id),
+                                clock_port: None,
                                 out_port: Some(out_port.to_owned()),
                                 io_net: None,
                                 delay_ps: i64::from(cd.min.0),
@@ -991,12 +1006,14 @@ impl StaEngine {
                         Some(0),
                         track_paths.then(|| PredArc::Startpoint {
                             cell: Some(dcell.id),
+                            clock_port: None,
                             out_port: Some(out_port.to_owned()),
                             io_net: None,
                             delay_ps: 0,
                         }),
                         track_paths.then(|| PredArc::Startpoint {
                             cell: Some(dcell.id),
+                            clock_port: None,
                             out_port: Some(out_port.to_owned()),
                             io_net: None,
                             delay_ps: 0,
@@ -1031,12 +1048,14 @@ impl StaEngine {
                     Some(0),
                     track_paths.then_some(PredArc::Startpoint {
                         cell: None,
+                        clock_port: None,
                         out_port: None,
                         io_net: None,
                         delay_ps: 0,
                     }),
                     track_paths.then_some(PredArc::Startpoint {
                         cell: None,
+                        clock_port: None,
                         out_port: None,
                         io_net: None,
                         delay_ps: 0,
@@ -1151,6 +1170,7 @@ impl StaEngine {
         let mut worst_hold_slack: Option<i64> = None;
         let mut unconstrained = 0usize;
 
+        let mut ep_setup_slack_i64: BTreeMap<EndpointKey, i64> = BTreeMap::new();
         let mut ep_hold_slack_i64: BTreeMap<EndpointKey, i64> = BTreeMap::new();
         let mut setup_candidates: Vec<PathCandidate> = Vec::new();
         let mut hold_candidates: Vec<PathCandidate> = Vec::new();
@@ -1176,6 +1196,7 @@ impl StaEngine {
 
             let mut any_arriving = false;
             let mut any_non_cut = false;
+            let mut best_ep_setup_slack: Option<i64> = None;
             let mut best_ep_hold_slack: Option<i64> = None;
             let mut ep_same_clk_worst: Option<(&str, i64, i64, i64)> = None;
 
@@ -1270,6 +1291,8 @@ impl StaEngine {
                             worst_constrained_setup_slack = Some(
                                 worst_constrained_setup_slack.map_or(slack, |cur| cur.min(slack)),
                             );
+                            best_ep_setup_slack =
+                                Some(best_ep_setup_slack.map_or(slack, |b| b.min(slack)));
                             let min_clk_period = i64::from(l_info.period_ps.min(c_info.period_ps));
                             let is_fixable_clock_pair =
                                 l_info.name == c_info.name || setup_edge >= min_clk_period / 10;
@@ -1300,6 +1323,7 @@ impl StaEngine {
                                     slack_ps: slack,
                                     arrival_ps: arr_max,
                                     required_ps: req_setup,
+                                    setup_ps: setup_off,
                                     sink_key: cap.sink_key.clone(),
                                     endpoint_cell: cap.cell,
                                     endpoint_port: cap.in_port.clone(),
@@ -1336,12 +1360,17 @@ impl StaEngine {
                             let slack = req_setup.saturating_sub(arr_max);
                             worst_all_setup_slack =
                                 Some(worst_all_setup_slack.map_or(slack, |cur| cur.min(slack)));
+                            if !has_constrained_setup_paths {
+                                best_ep_setup_slack =
+                                    Some(best_ep_setup_slack.map_or(slack, |b| b.min(slack)));
+                            }
                             if !has_constrained_setup_paths && max_paths > 0 {
                                 setup_candidates.push(PathCandidate {
                                     check: CheckKind::Setup,
                                     slack_ps: slack,
                                     arrival_ps: arr_max,
                                     required_ps: req_setup,
+                                    setup_ps: setup_off,
                                     sink_key: cap.sink_key.clone(),
                                     endpoint_cell: cap.cell,
                                     endpoint_port: cap.in_port.clone(),
@@ -1418,6 +1447,7 @@ impl StaEngine {
                             slack_ps: hold_slack,
                             arrival_ps: arr_min,
                             required_ps: req_hold,
+                            setup_ps: hold_off,
                             sink_key: cap.sink_key.clone(),
                             endpoint_cell: cap.cell,
                             endpoint_port: cap.in_port.clone(),
@@ -1452,6 +1482,14 @@ impl StaEngine {
                     entry.tns_ps = entry.tns_ps.saturating_add(ep_slack);
                 }
                 entry.endpoints += 1;
+            }
+            if let Some(ss) = best_ep_setup_slack
+                && need_details
+            {
+                ep_setup_slack_i64
+                    .entry(cap.sink_key.clone())
+                    .and_modify(|cur| *cur = (*cur).min(ss))
+                    .or_insert(ss);
             }
             if let Some(hs) = best_ep_hold_slack {
                 worst_hold_slack = Some(worst_hold_slack.map_or(hs, |cur| cur.min(hs)));
@@ -1499,6 +1537,14 @@ impl StaEngine {
             .values()
             .fold(0i64, |acc, d| acc.saturating_add(d.tns_ps));
 
+        let setup_tns_ps: i64 = if need_details {
+            ep_setup_slack_i64
+                .values()
+                .filter(|&&s| s < 0)
+                .fold(0i64, |acc, &s| acc.saturating_add(s))
+        } else {
+            0
+        };
         let hold_wns_ps = clamp_i64_to_i32(worst_hold_slack.unwrap_or(0));
         let hold_tns_ps: i64 = if need_details {
             ep_hold_slack_i64
@@ -1524,6 +1570,7 @@ impl StaEngine {
             worst_reg_max,
             worst_all_setup_slack,
             wns_ps,
+            setup_tns_ps,
             fixable_wns_ps,
             same_clock_wns_ps,
             same_clock_tns_ps,
