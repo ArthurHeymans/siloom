@@ -138,6 +138,7 @@ impl<'a> PlacementTiming<'a> {
         for net in &nl.nets {
             let ni = net.id.0 as usize;
             let drv_kind = net.driver.as_ref().map(|d| nl.cell_kind(d.cell));
+            let drv_port = net.driver.as_ref().map(|d| nl.interner.resolve(d.port));
             if let Some(drv) = &net.driver {
                 let dcell = &nl.cells[drv.cell];
                 let dkind = nl.interner.resolve(dcell.kind);
@@ -182,7 +183,9 @@ impl<'a> PlacementTiming<'a> {
                             let in_drv_ref = nl.nets[in_nid].driver.as_ref();
                             let in_drv = in_drv_ref.map(|d| d.cell);
                             let in_drv_kind = in_drv_ref.map(|d| nl.cell_kind(d.cell));
-                            let dedicated = arch.is_dedicated_wire(in_drv_kind, dkind, in_port);
+                            let in_drv_port = in_drv_ref.map(|d| nl.interner.resolve(d.port));
+                            let dedicated =
+                                arch.is_dedicated_wire(in_drv_kind, in_drv_port, dkind, in_port);
                             comb_fanin[ni].push(CombFanin {
                                 in_net: in_nid,
                                 in_drv,
@@ -225,7 +228,7 @@ impl<'a> PlacementTiming<'a> {
                 } else {
                     None
                 };
-                let dedicated = arch.is_dedicated_wire(drv_kind, ukind, uport);
+                let dedicated = arch.is_dedicated_wire(drv_kind, drv_port, ukind, uport);
                 if is_reg_ep {
                     cell_reg_inputs[u.cell.0 as usize].push(RegInputArc {
                         in_net: net.id,

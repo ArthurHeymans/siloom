@@ -569,7 +569,13 @@ impl Arch for GowinArch {
     fn max_fabric_pip_span(&self) -> u16 {
         8
     }
-    fn is_dedicated_wire(&self, drv_kind: Option<&str>, sink_kind: &str, sink_port: &str) -> bool {
+    fn is_dedicated_wire(
+        &self,
+        drv_kind: Option<&str>,
+        _drv_port: Option<&str>,
+        sink_kind: &str,
+        sink_port: &str,
+    ) -> bool {
         sink_port == "CIN"
             || (sink_kind.starts_with("MUX2_LUT") && matches!(sink_port, "I0" | "I1"))
             || (sink_port == "D"

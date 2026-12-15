@@ -1003,6 +1003,10 @@ fn timing_tables_per_speed_grade_and_stubs_consistency() {
             > up.cell_delay("SB_MAC16", "CLK", "O_0").max.0
     );
     assert_eq!(up.cell_delay("ICESTORM_RAM", "CLK", "RDATA_0").max.0, 1179);
+    assert!(hx.is_dedicated_wire(Some("ICESTORM_LC"), Some("COUT"), "ICESTORM_LC", "I3"));
+    assert!(hx.is_dedicated_wire(Some("ICESTORM_LC"), Some("LO"), "ICESTORM_LC", "I3"));
+    assert!(!hx.is_dedicated_wire(Some("ICESTORM_LC"), Some("O"), "ICESTORM_LC", "I3"));
+    assert!(!hx.is_dedicated_wire(Some("ICESTORM_LC"), Some("COUT"), "ICESTORM_LC", "I2"));
 
     // Interconnect PIP timing: explicit HX vs LP on 1k, plus span12_horz, fabout, and hard-IP clk.
     let pip_chipdb = "\

@@ -652,12 +652,13 @@ pub trait Arch: Send + Sync {
     fn max_fabric_pip_span(&self) -> u16 {
         8
     }
-    /// Whether the connection `(drv_kind -> sink_kind.sink_port)` traverses a
+    /// Whether the connection `(drv_kind.drv_port -> sink_kind.sink_port)` traverses a
     /// dedicated zero-fabric-hop intra-slice/carry wire for placement timing estimation.
     /// The default treats the generic `ALU` carry input (`CIN`) as dedicated.
     fn is_dedicated_wire(
         &self,
         _drv_kind: Option<&str>,
+        _drv_port: Option<&str>,
         _sink_kind: &str,
         sink_port: &str,
     ) -> bool {
