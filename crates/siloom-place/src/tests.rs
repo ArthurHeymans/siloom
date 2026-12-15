@@ -538,6 +538,66 @@ fn multi_clock_placement_timing_prioritizes_tighter_failing_domain() {
 }
 
 #[test]
+fn multi_clock_fast_to_slow_launch_uses_tighter_period() {
+    use siloom_ir::PortDir;
+    use siloom_physdb::{ChipDb, MockArch};
+
+    let db = ChipDb::mock_grid(4, 2);
+    let mut nl = Netlist::new("fast_to_slow");
+    let clk_fast = nl.add_net("clk_fast");
+    let clk_slow = nl.add_net("clk_slow");
+    let x_q = nl.add_net("x_q");
+    let x_l = nl.add_net("x_l");
+    let s_q = nl.add_net("s_q");
+    let s_l1 = nl.add_net("s_l1");
+    let s_l2 = nl.add_net("s_l2");
+
+    // Cross-clock path: launched on fast clock (1000 ps), captured on slow clock (10000 ps).
+    let f0 = nl.add_cell("f0", "DFF");
+    let xl = nl.add_cell("xl", "LUT4");
+    let s_cap = nl.add_cell("s_cap", "DFF");
+    nl.connect(f0, "CLK", PortDir::Input, clk_fast).unwrap();
+    nl.connect(f0, "Q", PortDir::Output, x_q).unwrap();
+    nl.connect(xl, "I0", PortDir::Input, x_q).unwrap();
+    nl.connect(xl, "F", PortDir::Output, x_l).unwrap();
+    nl.connect(s_cap, "CLK", PortDir::Input, clk_slow).unwrap();
+    nl.connect(s_cap, "D", PortDir::Input, x_l).unwrap();
+
+    // Pure slow-clock path (10000 ps): 2 LUTs (longer raw delay, but passing).
+    let s0 = nl.add_cell("s0", "DFF");
+    let sl1 = nl.add_cell("sl1", "LUT4");
+    let sl2 = nl.add_cell("sl2", "LUT4");
+    let s1 = nl.add_cell("s1", "DFF");
+    nl.connect(s0, "CLK", PortDir::Input, clk_slow).unwrap();
+    nl.connect(s0, "Q", PortDir::Output, s_q).unwrap();
+    nl.connect(sl1, "I0", PortDir::Input, s_q).unwrap();
+    nl.connect(sl1, "F", PortDir::Output, s_l1).unwrap();
+    nl.connect(sl2, "I0", PortDir::Input, s_l1).unwrap();
+    nl.connect(sl2, "F", PortDir::Output, s_l2).unwrap();
+    nl.connect(s1, "CLK", PortDir::Input, clk_slow).unwrap();
+    nl.connect(s1, "D", PortDir::Input, s_l2).unwrap();
+
+    let packed = PackedDesign::from_netlist(nl);
+    let mut clock_periods = BTreeMap::new();
+    clock_periods.insert(clk_fast, 1000);
+    clock_periods.insert(clk_slow, 10000);
+
+    let state = AnalyticalPlacer::default()
+        .place_with_options(&db, &MockArch, &packed, 1, &BTreeMap::new(), &clock_periods)
+        .unwrap();
+    let crits =
+        placement_net_criticality_with_clocks(&db, &MockArch, &packed, &state, &clock_periods);
+    assert_eq!(
+        crits[&x_l], 1000,
+        "fast-to-slow cross-clock path must be evaluated against the tighter launch period"
+    );
+    assert!(
+        crits.get(&s_l2).copied().unwrap_or(0) < crits[&x_l],
+        "slow-to-slow path must rank below tighter fast-to-slow path"
+    );
+}
+
+#[test]
 fn pure_combinational_anneal_restores_costs_when_timing_is_empty() {
     use siloom_ir::PortDir;
     use siloom_physdb::{ChipDb, MockArch};
