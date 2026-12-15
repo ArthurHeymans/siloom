@@ -282,6 +282,36 @@ fn routed_aware_pin_swap_moves_late_routed_net_to_fastest_pin_and_improves_wns()
         .signal;
     assert_eq!(i3_sig, Signal::Net(q_nets[0]));
 
+    // Undoing the winning swap would put the late signal back on a slow
+    // input. Reject it and check the LUT, backlinks and exact routed design.
+    let saved = packed.netlist.clone();
+    let routes = pr.net_pips.clone();
+    let arch = fast_i3_arch();
+    let reverse = LutSwapCandidate {
+        cell_id: lut_id,
+        out_crit: 1000,
+        gain_ps: 0,
+        init_key: "INIT",
+        width: 16,
+        table: u64::from_str_radix(&saved.cells[lut_id].params["INIT"], 2).unwrap(),
+        swaps: vec![(3, 0)],
+    };
+    let rejected = try_routed_swaps(
+        &db,
+        &arch,
+        &mut packed,
+        &mut pr,
+        &sdc,
+        &after,
+        &[reverse],
+        &mut RouterCtx::new(&db, &arch, 1),
+    )
+    .unwrap();
+    assert!(rejected.is_none());
+    assert_eq!(packed.netlist.cells, saved.cells);
+    assert_eq!(packed.netlist.nets, saved.nets);
+    assert_eq!(pr.net_pips, routes);
+
     // Truth-table permutation must be formally equivalent to the original netlist.
     assert_eq!(
         ConeEquivOracle::default().check_combinational(&original_nl, &packed.netlist),

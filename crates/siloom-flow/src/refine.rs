@@ -332,44 +332,34 @@ impl<'a> RefineSession<'a> {
         let mut post_packed = self.best_packed.clone();
         let mut post_pr = self.best_pr.clone();
         let mut post_sta = StaEngine::default();
-        match self.pin_swapper.run_routed_aware_with_ctx(
+        let mut post_report = self.report.clone();
+        match self.pin_swapper.refine_analyzed(
             self.view,
             self.arch,
             &mut post_packed,
             &mut post_pr,
             self.sdc,
             &mut post_sta,
+            &mut post_report,
             self.router_ctx,
         ) {
-            Ok(routed_swaps) if routed_swaps > 0 => {
-                if let Err(err) = archcheck(self.view, self.arch, &post_packed, &post_pr) {
-                    self.internal(format_args!(
-                        "post-route pin swap produced a design that failed archcheck ({err})"
-                    ));
-                    return false;
-                }
-                match post_sta.full_analyze(self.view, self.arch, &post_packed, &post_pr, self.sdc)
-                {
-                    Ok(post_report)
-                        if td_candidate_better(
-                            &post_report,
-                            post_pr.total_pips(),
-                            self.best_hpwl,
-                            &self.report,
-                            self.best_pr.total_pips(),
-                            self.best_hpwl,
-                        ) =>
-                    {
-                        self.best_packed = post_packed;
-                        self.best_pr = post_pr;
-                        self.report = post_report;
-                        *self.sta = post_sta;
-                        self.best_pin_swaps += routed_swaps;
-                        return true;
-                    }
-                    Ok(_) => {}
-                    Err(err) => self.candidate_sta_failed("a legal post-route pin swap", &err),
-                }
+            Ok(routed_swaps)
+                if routed_swaps > 0
+                    && td_candidate_better(
+                        &post_report,
+                        post_pr.total_pips(),
+                        self.best_hpwl,
+                        &self.report,
+                        self.best_pr.total_pips(),
+                        self.best_hpwl,
+                    ) =>
+            {
+                self.best_packed = post_packed;
+                self.best_pr = post_pr;
+                self.report = post_report;
+                *self.sta = post_sta;
+                self.best_pin_swaps += routed_swaps;
+                return true;
             }
             Ok(_) => {}
             Err(err) => self.candidate_step_failed("post-route pin swap", &err),
@@ -642,47 +632,17 @@ impl<'a> RefineSession<'a> {
                         <= self.report.worst_reg_period_ps
                             + (self.report.worst_reg_period_ps / 8).max(1_000);
                 if self.best_pin_swaps > 0 && within_strike {
-                    match self.pin_swapper.run_routed_aware_with_ctx(
+                    match self.pin_swapper.refine_analyzed(
                         self.view,
                         self.arch,
                         &mut cand.packed,
                         &mut cand.pr,
                         self.sdc,
                         &mut cand_sta,
+                        &mut cand_report,
                         self.router_ctx,
                     ) {
-                        Ok(rs) if rs > 0 => {
-                            if let Err(err) =
-                                archcheck(self.view, self.arch, &cand.packed, &cand.pr)
-                            {
-                                cand_valid = false;
-                                self.internal(format_args!(
-                                    "TD refine pin swap produced a design that failed \
-                                     archcheck ({err})"
-                                ));
-                            } else {
-                                match cand_sta.full_analyze(
-                                    self.view,
-                                    self.arch,
-                                    &cand.packed,
-                                    &cand.pr,
-                                    self.sdc,
-                                ) {
-                                    Ok(swapped_rep) => {
-                                        cand_swaps += rs;
-                                        cand_report = swapped_rep;
-                                    }
-                                    Err(err) => {
-                                        cand_valid = false;
-                                        self.candidate_sta_failed(
-                                            "a legal TD refine pin swap",
-                                            &err,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Ok(_) => {}
+                        Ok(rs) => cand_swaps = rs,
                         Err(err) => {
                             cand_valid = false;
                             self.candidate_step_failed("TD refine pin swap", &err);
