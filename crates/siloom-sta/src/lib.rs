@@ -164,6 +164,11 @@ pub struct StaEngine {
     primed: bool,
 }
 
+enum Update<'a> {
+    Full,
+    Dirty(&'a [NetId]),
+}
+
 impl StaEngine {
     /// Run a full analysis and return the summary [`TimingReport`].
     pub fn full_analyze(
@@ -174,15 +179,13 @@ impl StaEngine {
         pr: &PlacedRouted,
         sdc: &SdcConstraints,
     ) -> Result<TimingReport, StaError> {
-        self.clear_state();
-        let all_nets: Vec<NetId> = packed.netlist.nets.iter().map(|n| n.id).collect();
-        self.update_physical_cone(db, arch, packed, pr, &all_nets)?;
-        let (report, _) = self.analyze_with_cache(arch, &packed.netlist, sdc, 0, false)?;
-        self.primed = true;
-        Ok(report)
+        Ok(self
+            .analyze(db, arch, packed, pr, sdc, Update::Full, None)?
+            .report)
     }
 
-    /// Incrementally update arrival times starting from `dirty_nets`.
+    /// Incrementally update arrival times starting from `dirty_nets`. Include every
+    /// net whose routing, placement or physical pin assignments changed.
     pub fn incremental_update(
         &mut self,
         db: &dyn DeviceView,
@@ -192,12 +195,9 @@ impl StaEngine {
         sdc: &SdcConstraints,
         dirty_nets: &[NetId],
     ) -> Result<TimingReport, StaError> {
-        if !self.primed {
-            return Err(StaError::NotInitialized);
-        }
-        self.update_physical_cone(db, arch, packed, pr, dirty_nets)?;
-        let (report, _) = self.analyze_with_cache(arch, &packed.netlist, sdc, 0, false)?;
-        Ok(report)
+        Ok(self
+            .analyze(db, arch, packed, pr, sdc, Update::Dirty(dirty_nets), None)?
+            .report)
     }
 
     /// Run a full analysis and return both the summary [`TimingReport`] and
@@ -212,13 +212,7 @@ impl StaEngine {
         sdc: &SdcConstraints,
         max_paths: usize,
     ) -> Result<DetailedTimingReport, StaError> {
-        self.clear_state();
-        let all_nets: Vec<NetId> = packed.netlist.nets.iter().map(|n| n.id).collect();
-        self.update_physical_cone(db, arch, packed, pr, &all_nets)?;
-        let (report, details) =
-            self.analyze_with_cache(arch, &packed.netlist, sdc, max_paths, true)?;
-        self.primed = true;
-        Ok(DetailedTimingReport { report, details })
+        self.analyze(db, arch, packed, pr, sdc, Update::Full, Some(max_paths))
     }
 
     /// Incrementally update from `dirty_nets` and return both summary and
@@ -234,23 +228,64 @@ impl StaEngine {
         dirty_nets: &[NetId],
         max_paths: usize,
     ) -> Result<DetailedTimingReport, StaError> {
-        if !self.primed {
-            return Err(StaError::NotInitialized);
-        }
-        self.update_physical_cone(db, arch, packed, pr, dirty_nets)?;
-        let (report, details) =
-            self.analyze_with_cache(arch, &packed.netlist, sdc, max_paths, true)?;
-        Ok(DetailedTimingReport { report, details })
+        self.analyze(
+            db,
+            arch,
+            packed,
+            pr,
+            sdc,
+            Update::Dirty(dirty_nets),
+            Some(max_paths),
+        )
     }
 
-    fn clear_state(&mut self) {
-        self.driver_arrival_max.clear();
-        self.driver_arrival_min.clear();
-        self.sink_arrival_max_sym.clear();
-        self.sink_arrival_min_sym.clear();
-        self.sink_route_delay_sym.clear();
-        self.cached_prep = None;
-        self.primed = false;
+    #[allow(clippy::too_many_arguments)]
+    fn analyze(
+        &mut self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &PackedDesign,
+        pr: &PlacedRouted,
+        sdc: &SdcConstraints,
+        update: Update<'_>,
+        detail_paths: Option<usize>,
+    ) -> Result<DetailedTimingReport, StaError> {
+        let netlist = &packed.netlist;
+        match update {
+            Update::Full => self.primed = false,
+            Update::Dirty(_) if !self.primed => return Err(StaError::NotInitialized),
+            Update::Dirty(_) => {}
+        }
+        // Only publish the prepared graph after a successful analysis. A failed
+        // trial may have partially changed the physical cache, so rebuild on retry.
+        let (prep, update) = match (update, self.cached_prep.take()) {
+            (Update::Dirty(nets), Some(prep)) if prep.matches(arch, netlist, sdc) => {
+                (prep, Update::Dirty(nets))
+            }
+            _ => {
+                self.driver_arrival_max.clear();
+                self.driver_arrival_min.clear();
+                self.sink_arrival_max_sym.clear();
+                self.sink_arrival_min_sym.clear();
+                self.sink_route_delay_sym.clear();
+                (
+                    analyze::PreparedSta::build(arch, netlist, sdc)?,
+                    Update::Full,
+                )
+            }
+        };
+        self.update_physical_cone(db, arch, packed, pr, &prep.topology, update)?;
+        let (report, details) = self.analyze_with_prep(
+            arch,
+            netlist,
+            sdc,
+            &prep,
+            detail_paths.unwrap_or(0),
+            detail_paths.is_some(),
+        )?;
+        self.cached_prep = Some(prep);
+        self.primed = true;
+        Ok(DetailedTimingReport { report, details })
     }
 
     fn routed_wire_delays(
@@ -383,137 +418,87 @@ impl StaEngine {
         arch: &dyn Arch,
         packed: &PackedDesign,
         pr: &PlacedRouted,
-        dirty_nets: &[NetId],
+        topology: &analyze::Topology,
+        update: Update<'_>,
     ) -> Result<(), StaError> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Refresh {
+            Clean,
+            Arrival,
+            Route,
+        }
         let netlist = &packed.netlist;
-        let n_nets = netlist.nets.len();
-
-        let mut in_cone = vec![false; n_nets];
-        let mut cone_list: Vec<NetId> = Vec::with_capacity(dirty_nets.len());
-        let mut bfs = VecDeque::new();
-        for &n in dirty_nets {
-            let idx = n.0 as usize;
-            if idx < n_nets && !in_cone[idx] {
-                in_cone[idx] = true;
-                cone_list.push(n);
-                bfs.push_back(n);
-            }
-        }
-        while let Some(nid) = bfs.pop_front() {
-            for user in &netlist.nets[nid].users {
-                let cell = &netlist.cells[user.cell];
-                let kind = netlist.interner.resolve(cell.kind);
-                let uport = netlist.interner.resolve(user.port);
-                let is_ep = arch.is_timing_endpoint(netlist, cell);
-                for p in &cell.ports {
-                    if p.dir == PortDir::Output
-                        && let Signal::Net(out_net) = p.signal
-                    {
-                        if is_ep
-                            && !arch.is_comb_arc_on_endpoint(
-                                kind,
-                                uport,
-                                netlist.interner.resolve(p.port),
-                            )
-                        {
-                            continue;
-                        }
-                        let oi = out_net.0 as usize;
-                        if !in_cone[oi] {
-                            in_cone[oi] = true;
-                            cone_list.push(out_net);
-                            bfs.push_back(out_net);
-                        }
+        let mut pending = match update {
+            Update::Full => vec![Refresh::Route; netlist.nets.len()],
+            Update::Dirty(nets) => {
+                let mut pending = vec![Refresh::Clean; netlist.nets.len()];
+                for &n in nets {
+                    if let Some(state) = pending.get_mut(n.0 as usize) {
+                        *state = Refresh::Route;
                     }
                 }
+                pending
             }
-        }
-
-        let mut indegree = vec![0u32; n_nets];
-        let mut edges: FxHashMap<NetId, Vec<NetId>> =
-            FxHashMap::with_capacity_and_hasher(cone_list.len(), Default::default());
-        for &nid in &cone_list {
-            for user in &netlist.nets[nid].users {
-                let cell = &netlist.cells[user.cell];
-                let kind = netlist.interner.resolve(cell.kind);
-                let uport = netlist.interner.resolve(user.port);
-                let is_ep = arch.is_timing_endpoint(netlist, cell);
-                for p in &cell.ports {
-                    if p.dir == PortDir::Output
-                        && let Signal::Net(out_net) = p.signal
-                        && in_cone[out_net.0 as usize]
-                    {
-                        if is_ep
-                            && !arch.is_comb_arc_on_endpoint(
-                                kind,
-                                uport,
-                                netlist.interner.resolve(p.port),
-                            )
-                        {
-                            continue;
-                        }
-                        edges.entry(nid).or_default().push(out_net);
-                        indegree[out_net.0 as usize] += 1;
-                    }
+        };
+        // Each successor follows all its drivers. Propagate arrivals once without
+        // rebuilding the cone or overwriting an explicitly changed route.
+        for &nid in &topology.order {
+            let idx = nid.0 as usize;
+            match pending[idx] {
+                Refresh::Clean => continue,
+                Refresh::Route => self.refresh_wire_delays(db, packed, pr, nid)?,
+                Refresh::Arrival => {}
+            }
+            for &next in &topology.successors[idx] {
+                let state = &mut pending[next.0 as usize];
+                if *state == Refresh::Clean {
+                    *state = Refresh::Arrival;
                 }
             }
-        }
-
-        let mut ready: VecDeque<NetId> = cone_list
-            .iter()
-            .copied()
-            .filter(|&n| indegree[n.0 as usize] == 0)
-            .collect();
-        let mut topo = Vec::with_capacity(cone_list.len());
-        while let Some(n) = ready.pop_front() {
-            topo.push(n);
-            if let Some(outs) = edges.get(&n) {
-                for &o in outs {
-                    let deg = &mut indegree[o.0 as usize];
-                    *deg -= 1;
-                    if *deg == 0 {
-                        ready.push_back(o);
-                    }
-                }
-            }
-        }
-        if topo.len() != cone_list.len() {
-            let loop_net = (0..n_nets)
-                .find_map(|i| (in_cone[i] && indegree[i] > 0).then_some(NetId(i as u32)))
-                .unwrap();
-            return Err(StaError::CombinationalLoop(loop_net));
-        }
-
-        for nid in topo {
             let drv_d = self.compute_driver_arrival(arch, netlist, nid);
             self.driver_arrival_max.insert(nid, drv_d.max);
             self.driver_arrival_min.insert(nid, drv_d.min);
 
-            let wire_delays = Self::routed_wire_delays(db, packed, pr, nid)?;
-            // A driverless net (an off-chip pad net) has no routing to sink pins.
-            let routed = netlist.nets[nid].driver.is_some();
             for user in &netlist.nets[nid].users {
-                let pport = packed.physical_pin(user.cell, user.port);
-                let route_d = if routed && let Some(&u_bel) = pr.cell_to_bel.get(&user.cell) {
-                    let u_wire =
-                        db.bel_pin_wire(u_bel, pport)
-                            .ok_or_else(|| StaError::MissingBelPin {
-                                cell: user.cell,
-                                pin: pport.to_owned(),
-                            })?;
-                    wire_delays.get(&u_wire).copied().unwrap_or_default()
-                } else {
-                    DelayPair::default()
-                };
+                let sym_key = (user.cell, user.port);
+                let route_d = self.sink_route_delay_sym[&sym_key];
                 let arr_max = DelayPs(drv_d.max.0.saturating_add(route_d.max.0));
                 let arr_min = DelayPs(drv_d.min.0.saturating_add(route_d.min.0));
-                let sym_key = (user.cell, user.port);
-                self.sink_route_delay_sym.insert(sym_key, route_d);
                 self.sink_arrival_max_sym.insert(sym_key, arr_max);
                 self.sink_arrival_min_sym.insert(sym_key, arr_min);
             }
         }
+        Ok(())
+    }
 
+    fn refresh_wire_delays(
+        &mut self,
+        db: &dyn DeviceView,
+        packed: &PackedDesign,
+        pr: &PlacedRouted,
+        nid: NetId,
+    ) -> Result<(), StaError> {
+        let delays = Self::routed_wire_delays(db, packed, pr, nid)?;
+        let net = &packed.netlist.nets[nid];
+        for user in &net.users {
+            // Driverless off-chip pad nets have no route to their sinks.
+            let delay = if net.driver.is_some()
+                && let Some(&bel) = pr.cell_to_bel.get(&user.cell)
+            {
+                let pin = packed.physical_pin(user.cell, user.port);
+                let wire = db
+                    .bel_pin_wire(bel, pin)
+                    .ok_or_else(|| StaError::MissingBelPin {
+                        cell: user.cell,
+                        pin: pin.to_owned(),
+                    })?;
+                delays.get(&wire).copied().unwrap_or_default()
+            } else {
+                DelayPair::default()
+            };
+            self.sink_route_delay_sym
+                .insert((user.cell, user.port), delay);
+        }
         Ok(())
     }
 }

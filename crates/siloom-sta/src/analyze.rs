@@ -31,7 +31,7 @@ pub(crate) struct PreparedSta {
     unmatched_clocks: Vec<String>,
     derived_clocks: BTreeMap<String, i32>,
     input_delays: Vec<ResolvedIoDelay>,
-    topo_nets: Vec<NetId>,
+    pub(super) topology: Topology,
     captures: Vec<CaptureEndpoint>,
     sink_to_net: FxHashMap<SymPinKey, NetId>,
 }
@@ -199,11 +199,15 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
 }
 
 impl PreparedSta {
-    fn matches(&self, arch: &dyn Arch, netlist: &Netlist, sdc: &SdcConstraints) -> bool {
+    pub(super) fn matches(&self, arch: &dyn Arch, netlist: &Netlist, sdc: &SdcConstraints) -> bool {
         self.sdc == *sdc && self.topology_sig == compute_topology_sig(arch, netlist)
     }
 
-    fn build(arch: &dyn Arch, netlist: &Netlist, sdc: &SdcConstraints) -> Result<Self, StaError> {
+    pub(super) fn build(
+        arch: &dyn Arch,
+        netlist: &Netlist,
+        sdc: &SdcConstraints,
+    ) -> Result<Self, StaError> {
         let topology_sig = compute_topology_sig(arch, netlist);
         let idx = NameIndex::build(netlist);
         let clk_res = resolve_clocks_internal(arch, netlist, sdc, &idx);
@@ -221,7 +225,7 @@ impl PreparedSta {
         let output_delays =
             resolve_io_delays(&sdc.output_delay_entries, &idx, &clock_infos, false)?;
 
-        let topo_nets = build_topo_order(arch, netlist)?;
+        let topology = build_topology(arch, netlist)?;
         let captures =
             collect_capture_endpoints(arch, netlist, &input_delays, &output_delays, &net_to_clock);
 
@@ -240,7 +244,7 @@ impl PreparedSta {
             unmatched_clocks,
             derived_clocks,
             input_delays,
-            topo_nets,
+            topology,
             captures,
             sink_to_net,
         })
@@ -300,7 +304,13 @@ fn validate_sdc(
     Ok(())
 }
 
-fn build_topo_order(arch: &dyn Arch, netlist: &Netlist) -> Result<Vec<NetId>, StaError> {
+#[derive(Debug)]
+pub(super) struct Topology {
+    pub(super) order: Vec<NetId>,
+    pub(super) successors: Vec<Vec<NetId>>,
+}
+
+fn build_topology(arch: &dyn Arch, netlist: &Netlist) -> Result<Topology, StaError> {
     let n_nets = netlist.nets.len();
     let mut indeg = vec![0u32; n_nets];
     let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
@@ -353,7 +363,10 @@ fn build_topo_order(arch: &dyn Arch, netlist: &Netlist) -> Result<Vec<NetId>, St
             .unwrap();
         return Err(StaError::CombinationalLoop(loop_net));
     }
-    Ok(topo_nets)
+    Ok(Topology {
+        order: topo_nets,
+        successors: net_succs,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -458,26 +471,7 @@ struct BackwardResult {
 }
 
 impl StaEngine {
-    pub(crate) fn analyze_with_cache(
-        &mut self,
-        arch: &dyn Arch,
-        netlist: &Netlist,
-        sdc: &SdcConstraints,
-        max_paths: usize,
-        need_details: bool,
-    ) -> Result<(TimingReport, TimingDetails), StaError> {
-        let reuse = self
-            .cached_prep
-            .as_ref()
-            .is_some_and(|p| p.matches(arch, netlist, sdc));
-        if !reuse {
-            self.cached_prep = Some(PreparedSta::build(arch, netlist, sdc)?);
-        }
-        let prep = self.cached_prep.as_ref().expect("cached_prep populated");
-        self.analyze_with_prep(arch, netlist, sdc, prep, max_paths, need_details)
-    }
-
-    fn analyze_with_prep(
+    pub(super) fn analyze_with_prep(
         &self,
         arch: &dyn Arch,
         netlist: &Netlist,
@@ -817,7 +811,7 @@ impl StaEngine {
         // 2. Seed registers, unconstrained I/O endpoints, and 0-input sources,
         // and propagate forward along `topo_nets`.
         let mut updates: Vec<(usize, ClassNetArrival)> = Vec::new();
-        for &nid in &prep.topo_nets {
+        for &nid in &prep.topology.order {
             let net = &netlist.nets[nid];
             if let Some(drv) = &net.driver {
                 let dcell = &netlist.cells[drv.cell];
@@ -1687,7 +1681,7 @@ impl StaEngine {
             }
         }
 
-        for &nid in prep.topo_nets.iter().rev() {
+        for &nid in prep.topology.order.iter().rev() {
             let net = &netlist.nets[nid];
             let arrivals = &fwd.net_arrivals[nid.0 as usize];
             if arrivals.is_empty() {
