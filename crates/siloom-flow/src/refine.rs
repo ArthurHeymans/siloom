@@ -13,7 +13,7 @@ use siloom_place::{
     AnalyticalPlacer, PhysState, placement_sink_criticality_with_clocks_and_delay,
     placement_wns_and_period_with_delay,
 };
-use siloom_route::{Criticality, FreePinAlts, RouteOptions, RouteTarget, RouterCtx};
+use siloom_route::{Criticality, FreePinAlts, RouteDiff, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingReport};
 use siloom_synth::TechLibrary;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +55,43 @@ struct TdCandidate {
     packed: PackedDesign,
     pr: PlacedRouted,
     free_pins: FreePinAlts,
+}
+
+/// The routes are rolled back immediately, but the timing cache still describes
+/// the last trial. The next update must include both that trial and the new one.
+/// A net present in both lists is visited once by STA's dirty mask.
+#[derive(Default)]
+struct TrialNets(Vec<NetId>);
+
+impl TrialNets {
+    fn include(&mut self, diff: &RouteDiff) -> &[NetId] {
+        self.0.extend_from_slice(diff.touched());
+        &self.0
+    }
+
+    fn accept(&mut self) {
+        self.0.clear();
+    }
+
+    fn reject(&mut self, mut diff: RouteDiff, pr: &mut PlacedRouted) {
+        diff.rollback(pr);
+        self.0.clear();
+        self.0.extend_from_slice(diff.touched());
+    }
+
+    /// No deferred invalidations may outlive a repair pass.
+    fn finish(
+        self,
+        sta: &mut StaEngine,
+        target: RouteTarget<'_>,
+        pr: &PlacedRouted,
+        sdc: &SdcConstraints,
+    ) -> Result<(), StaError> {
+        if !self.0.is_empty() {
+            sta.incremental_update(target.db, target.arch, target.packed, pr, sdc, &self.0)?;
+        }
+        Ok(())
+    }
 }
 
 /// Shared state for post-route timing-driven refinement passes.
@@ -128,11 +165,12 @@ impl<'a> RefineSession<'a> {
         packed: &PackedDesign,
         pr: &mut PlacedRouted,
         report: &mut TimingReport,
+        pending: &mut TrialNets,
         reroute_fn: impl FnOnce(
             &mut RouterCtx,
             &mut PlacedRouted,
             &TimingReport,
-        ) -> Result<siloom_route::RouteDiff, siloom_route::RouteError>,
+        ) -> Result<RouteDiff, siloom_route::RouteError>,
     ) -> bool {
         let prev_pips_count = pr.total_pips();
         let Ok(mut diff) = reroute_fn(self.router_ctx, pr, report) else {
@@ -156,7 +194,7 @@ impl<'a> RefineSession<'a> {
             packed,
             pr,
             self.sdc,
-            diff.touched(),
+            pending.include(&diff),
         ) {
             Ok(cand_report)
                 if td_candidate_better(
@@ -169,21 +207,13 @@ impl<'a> RefineSession<'a> {
                 ) =>
             {
                 *report = cand_report;
+                pending.accept();
                 return true;
             }
             Ok(_) => {}
             Err(err) => self.candidate_sta_failed("a legal incremental reroute", &err),
         }
-        diff.rollback(pr);
-        // Restore STA's cached physical cone for every net touched by the trial.
-        if let Err(err) =
-            self.sta
-                .incremental_update(self.view, self.arch, packed, pr, self.sdc, diff.touched())
-        {
-            self.internal(format_args!(
-                "STA failed restoring the design after a rejected reroute ({err})"
-            ));
-        }
+        pending.reject(diff, pr);
         false
     }
 
@@ -207,6 +237,7 @@ impl<'a> RefineSession<'a> {
         }
         let stop_when_met = primary_wns(report) < 0;
         let mut total_accepted = 0usize;
+        let mut pending = TrialNets::default();
 
         for _pass in 0..MAX_PASSES {
             let mut crit_nets: Vec<(u32, NetId)> = report
@@ -227,7 +258,7 @@ impl<'a> RefineSession<'a> {
             // Tier 1: reroute all critical candidates as a single batch.
             let view = self.view;
             let arch = self.arch;
-            if self.try_dirty_reroute(packed, pr, report, |rctx, pr_mut, rep| {
+            if self.try_dirty_reroute(packed, pr, report, &mut pending, |rctx, pr_mut, rep| {
                 rctx.reroute_nets(
                     RouteTarget::new(view, arch, packed),
                     pr_mut,
@@ -247,7 +278,7 @@ impl<'a> RefineSession<'a> {
             let mut pass_accepted = 0usize;
             for &nid in dirty.iter().take(MAX_FALLBACK_NETS) {
                 let single = [nid];
-                if self.try_dirty_reroute(packed, pr, report, |rctx, pr_mut, rep| {
+                if self.try_dirty_reroute(packed, pr, report, &mut pending, |rctx, pr_mut, rep| {
                     rctx.reroute_nets(
                         RouteTarget::new(view, arch, packed),
                         pr_mut,
@@ -291,7 +322,7 @@ impl<'a> RefineSession<'a> {
         let view = self.view;
         let arch = self.arch;
         for (_, nid, sink_wire) in hf_sinks.into_iter().take(4) {
-            if self.try_dirty_reroute(packed, pr, report, |rctx, pr_mut, rep| {
+            if self.try_dirty_reroute(packed, pr, report, &mut pending, |rctx, pr_mut, rep| {
                 rctx.reroute_sink_branch(
                     RouteTarget::new(view, arch, packed),
                     pr_mut,
@@ -308,6 +339,13 @@ impl<'a> RefineSession<'a> {
             }
         }
 
+        if let Err(err) =
+            pending.finish(self.sta, RouteTarget::new(view, arch, packed), pr, self.sdc)
+        {
+            self.internal(format_args!(
+                "STA failed restoring the design after a rejected reroute ({err})"
+            ));
+        }
         total_accepted
     }
 
@@ -750,6 +788,7 @@ impl<'a> RefineSession<'a> {
             return;
         };
         let mut details = initial.details;
+        let mut pending = TrialNets::default();
         'repair: for _ in 0..MAX_HOLD_FIXES {
             if self.report.whs_ps >= 0 {
                 break;
@@ -815,11 +854,10 @@ impl<'a> RefineSession<'a> {
                     &self.best_packed,
                     &self.best_pr,
                     self.sdc,
-                    diff.touched(),
+                    pending.include(&diff),
                     0,
                 ) else {
-                    diff.rollback(&mut self.best_pr);
-                    self.resync_sta("failed hold-repair STA");
+                    pending.reject(diff, &mut self.best_pr);
                     continue;
                 };
                 let setup_ok = candidate.report.wns_ps >= self.report.wns_ps.min(0)
@@ -830,25 +868,19 @@ impl<'a> RefineSession<'a> {
                 if setup_ok && improves_hold {
                     self.report = candidate.report;
                     details = candidate.details;
+                    pending.accept();
                     continue 'repair;
                 }
-                diff.rollback(&mut self.best_pr);
-                if self
-                    .sta
-                    .incremental_update(
-                        self.view,
-                        self.arch,
-                        &self.best_packed,
-                        &self.best_pr,
-                        self.sdc,
-                        diff.touched(),
-                    )
-                    .is_err()
-                {
-                    self.resync_sta("rejected hold-repair candidate");
-                }
+                pending.reject(diff, &mut self.best_pr);
             }
             break;
+        }
+        let target = RouteTarget::new(self.view, self.arch, &self.best_packed);
+        if pending
+            .finish(self.sta, target, &self.best_pr, self.sdc)
+            .is_err()
+        {
+            self.resync_sta("rejected hold-repair candidate");
         }
     }
 
