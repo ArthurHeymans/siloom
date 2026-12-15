@@ -169,6 +169,14 @@ enum Update<'a> {
     Dirty(&'a [NetId]),
 }
 
+/// Shared work list for physical delays and per-launch-class arrival times.
+#[derive(Clone, Copy, PartialEq)]
+enum Refresh {
+    Clean,
+    Arrival,
+    Route,
+}
+
 impl StaEngine {
     /// Run a full analysis and return the summary [`TimingReport`].
     pub fn full_analyze(
@@ -258,7 +266,7 @@ impl StaEngine {
         }
         // Only publish the prepared graph after a successful analysis. A failed
         // trial may have partially changed the physical cache, so rebuild on retry.
-        let (prep, update) = match (update, self.cached_prep.take()) {
+        let (mut prep, update) = match (update, self.cached_prep.take()) {
             (Update::Dirty(nets), Some(prep)) if prep.matches(arch, netlist, sdc) => {
                 (prep, Update::Dirty(nets))
             }
@@ -274,15 +282,9 @@ impl StaEngine {
                 )
             }
         };
-        self.update_physical_cone(db, arch, packed, pr, &prep.topology, update)?;
-        let (report, details) = self.analyze_with_prep(
-            arch,
-            netlist,
-            sdc,
-            &prep,
-            detail_paths.unwrap_or(0),
-            detail_paths.is_some(),
-        )?;
+        let cone = self.update_physical_cone(db, arch, packed, pr, &prep.topology, update)?;
+        let (report, details) =
+            self.analyze_with_prep(arch, netlist, sdc, &mut prep, &cone, detail_paths)?;
         self.cached_prep = Some(prep);
         self.primed = true;
         Ok(DetailedTimingReport { report, details })
@@ -420,13 +422,7 @@ impl StaEngine {
         pr: &PlacedRouted,
         topology: &analyze::Topology,
         update: Update<'_>,
-    ) -> Result<(), StaError> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Refresh {
-            Clean,
-            Arrival,
-            Route,
-        }
+    ) -> Result<Vec<Refresh>, StaError> {
         let netlist = &packed.netlist;
         let mut pending = match update {
             Update::Full => vec![Refresh::Route; netlist.nets.len()],
@@ -468,7 +464,7 @@ impl StaEngine {
                 self.sink_arrival_min_sym.insert(sym_key, arr_min);
             }
         }
-        Ok(())
+        Ok(pending)
     }
 
     fn refresh_wire_delays(

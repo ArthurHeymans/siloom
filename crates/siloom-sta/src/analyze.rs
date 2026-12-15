@@ -13,10 +13,11 @@ use crate::paths::{CheckKind, TimingDetails};
 use crate::reconstruct::build_worst_paths;
 use crate::sdc::{ExceptionKind, SdcConstraints};
 use crate::{
-    ClockDomainTiming, EndpointKey, SinkPinKey, StaEngine, StaError, SymPinKey, TimingReport,
+    ClockDomainTiming, EndpointKey, Refresh, SinkPinKey, StaEngine, StaError, SymPinKey,
+    TimingReport,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
+use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal, SymId};
 use siloom_physdb::{Arch, ClockEdge, DelayPair};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -34,6 +35,7 @@ pub(crate) struct PreparedSta {
     pub(super) topology: Topology,
     captures: Vec<CaptureEndpoint>,
     sink_to_net: FxHashMap<SymPinKey, NetId>,
+    arrivals: Option<ForwardResult>,
 }
 
 /// Zero-allocation 64-bit FNV-1a fingerprint covering netlist connectivity,
@@ -102,6 +104,12 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
                 Signal::Const(c) => mix_u64(&mut h, (c as u64) << 1),
             }
             if is_ep {
+                if p.dir == PortDir::Output {
+                    mix_u64(
+                        &mut h,
+                        u64::from(arch.is_comb_output_on_endpoint(kind, pname)),
+                    );
+                }
                 mix_u64(&mut h, u64::from(arch.setup_time(kind, pname).0 as u32));
                 mix_u64(&mut h, u64::from(arch.hold_time(kind, pname).0 as u32));
                 let is_clk = arch.is_clock_port(kind, pname);
@@ -136,6 +144,16 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
                         if op.dir != PortDir::Input {
                             let opname = netlist.interner.resolve(op.port);
                             let cd = arch.cell_delay(kind, pname, opname);
+                            if let Some(arc) = arch.timing_arc(kind, pname, opname) {
+                                mix_u64(&mut h, 1);
+                                mix_u64(
+                                    &mut h,
+                                    (u64::from(arc.min.0 as u32) << 32)
+                                        | u64::from(arc.max.0 as u32),
+                                );
+                            } else {
+                                mix_u64(&mut h, 0);
+                            }
                             mix_u64(
                                 &mut h,
                                 (u64::from(cd.min.0 as u32) << 32) | u64::from(cd.max.0 as u32),
@@ -200,7 +218,13 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
 
 impl PreparedSta {
     pub(super) fn matches(&self, arch: &dyn Arch, netlist: &Netlist, sdc: &SdcConstraints) -> bool {
-        self.sdc == *sdc && self.topology_sig == compute_topology_sig(arch, netlist)
+        self.sdc == *sdc
+            && self.topology_sig == compute_topology_sig(arch, netlist)
+            && self
+                .topology
+                .arcs
+                .iter()
+                .all(|(arc, delays)| arc.delays(arch, netlist) == *delays)
     }
 
     pub(super) fn build(
@@ -247,6 +271,7 @@ impl PreparedSta {
             topology,
             captures,
             sink_to_net,
+            arrivals: None,
         })
     }
 }
@@ -304,22 +329,66 @@ fn validate_sdc(
     Ok(())
 }
 
+/// Two speed grades can share an architecture name and netlist. Check each
+/// distinct arc once before reusing its delays. None means clock-to-output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CellArc {
+    kind: SymId,
+    input: Option<SymId>,
+    output: SymId,
+}
+
+impl CellArc {
+    fn delays(self, arch: &dyn Arch, nl: &Netlist) -> (DelayPair, Option<DelayPair>) {
+        let kind = nl.interner.resolve(self.kind);
+        let input = self.input.map_or("CLK", |p| nl.interner.resolve(p));
+        let output = nl.interner.resolve(self.output);
+        (
+            arch.cell_delay(kind, input, output),
+            arch.timing_arc(kind, input, output),
+        )
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Topology {
     pub(super) order: Vec<NetId>,
     pub(super) successors: Vec<Vec<NetId>>,
+    arcs: FxHashMap<CellArc, (DelayPair, Option<DelayPair>)>,
+    clock_inputs: Vec<bool>,
 }
 
 fn build_topology(arch: &dyn Arch, netlist: &Netlist) -> Result<Topology, StaError> {
     let n_nets = netlist.nets.len();
     let mut indeg = vec![0u32; n_nets];
     let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
+    let mut arcs = FxHashMap::default();
+    let mut remember = |arc: CellArc| {
+        arcs.entry(arc).or_insert_with(|| arc.delays(arch, netlist));
+    };
+    let mut clock_inputs = vec![false; n_nets];
     for net in &netlist.nets {
+        if let Some(driver) = &net.driver {
+            let cell = &netlist.cells[driver.cell];
+            if arch.is_timing_endpoint(netlist, cell)
+                && !arch.is_comb_output_on_endpoint(
+                    netlist.interner.resolve(cell.kind),
+                    netlist.interner.resolve(driver.port),
+                )
+            {
+                remember(CellArc {
+                    kind: cell.kind,
+                    input: None,
+                    output: driver.port,
+                });
+            }
+        }
         for u in &net.users {
             let ucell = &netlist.cells[u.cell];
             let ukind = netlist.interner.resolve(ucell.kind);
             let uport = netlist.interner.resolve(u.port);
             let is_ep = arch.is_timing_endpoint(netlist, ucell);
+            clock_inputs[net.id.0 as usize] |= arch.is_clock_port(ukind, uport);
             for p in &ucell.ports {
                 if p.dir == PortDir::Output
                     && let Signal::Net(on) = p.signal
@@ -333,6 +402,11 @@ fn build_topology(arch: &dyn Arch, netlist: &Netlist) -> Result<Topology, StaErr
                     {
                         continue;
                     }
+                    remember(CellArc {
+                        kind: ucell.kind,
+                        input: Some(u.port),
+                        output: p.port,
+                    });
                     net_succs[net.id.0 as usize].push(on);
                     indeg[on.0 as usize] += 1;
                 }
@@ -366,6 +440,8 @@ fn build_topology(arch: &dyn Arch, netlist: &Netlist) -> Result<Topology, StaErr
     Ok(Topology {
         order: topo_nets,
         successors: net_succs,
+        arcs,
+        clock_inputs,
     })
 }
 
@@ -425,7 +501,9 @@ fn lookup_cell_delay(
     }
 }
 
+#[derive(Debug)]
 struct ForwardResult {
+    track_paths: bool,
     class_keys: Vec<ClassKey>,
     net_arrivals: Vec<Vec<(usize, ClassNetArrival)>>,
     estimated_timing_arcs: usize,
@@ -476,14 +554,33 @@ impl StaEngine {
         arch: &dyn Arch,
         netlist: &Netlist,
         sdc: &SdcConstraints,
-        prep: &PreparedSta,
-        max_paths: usize,
-        need_details: bool,
+        prep: &mut PreparedSta,
+        cone: &[Refresh],
+        detail_paths: Option<usize>,
     ) -> Result<(TimingReport, TimingDetails), StaError> {
+        let max_paths = detail_paths.unwrap_or(0);
+        let need_details = detail_paths.is_some();
         let track_paths = max_paths > 0;
         let exc_idx = (!sdc.exceptions.is_empty()).then(|| NameIndex::build(netlist));
 
-        let fwd = self.forward_propagate(arch, netlist, sdc, prep, exc_idx.as_ref(), track_paths);
+        // Clock routes affect launch and capture even across sequential cuts.
+        let clock_changed = cone
+            .iter()
+            .zip(&prep.topology.clock_inputs)
+            .any(|(&work, &clock)| clock && work == Refresh::Route);
+        let previous = prep
+            .arrivals
+            .take()
+            .filter(|prev| !clock_changed && prev.track_paths == track_paths);
+        let fwd = self.forward_propagate(
+            arch,
+            netlist,
+            sdc,
+            prep,
+            exc_idx.as_ref(),
+            track_paths,
+            previous.map(|prev| (prev, cone)),
+        );
         let cap_eval = self.evaluate_captures(
             netlist,
             sdc,
@@ -561,9 +658,11 @@ impl StaEngine {
             setup_paths,
             hold_paths,
         };
+        prep.arrivals = Some(fwd);
         Ok((report, details))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_propagate(
         &self,
         arch: &dyn Arch,
@@ -572,9 +671,33 @@ impl StaEngine {
         prep: &PreparedSta,
         exc_idx: Option<&NameIndex<'_>>,
         track_paths: bool,
+        previous: Option<(ForwardResult, &[Refresh])>,
     ) -> ForwardResult {
-        let mut class_keys: Vec<ClassKey> = Vec::new();
-        let mut class_map: BTreeMap<ClassKey, usize> = BTreeMap::new();
+        // A data-route edit changes arrival values but cannot create or remove
+        // a launch class. Clear affected entries before seeding so shorter paths
+        // and different predecessors can replace the previous worst path.
+        let (mut class_keys, mut net_arrivals, work, previous_estimates) = match previous {
+            Some((mut prev, work)) => {
+                for (entries, &refresh) in prev.net_arrivals.iter_mut().zip(work) {
+                    if refresh != Refresh::Clean {
+                        entries.clear();
+                    }
+                }
+                (
+                    prev.class_keys,
+                    prev.net_arrivals,
+                    Some(work),
+                    Some(prev.estimated_timing_arcs),
+                )
+            }
+            None => (Vec::new(), vec![Vec::new(); netlist.nets.len()], None, None),
+        };
+        let mut class_map: BTreeMap<ClassKey, usize> = class_keys
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, k)| (k, i))
+            .collect();
         let mut intern_class = |key: ClassKey| -> usize {
             if let Some(&id) = class_map.get(&key) {
                 return id;
@@ -610,8 +733,6 @@ impl StaEngine {
             m
         };
 
-        let mut net_arrivals: Vec<Vec<(usize, ClassNetArrival)>> =
-            vec![Vec::new(); netlist.nets.len()];
         let mut constrained_io_nets: FxHashSet<NetId> = FxHashSet::default();
         let mut estimated_timing_arcs: usize = 0;
 
@@ -812,6 +933,9 @@ impl StaEngine {
         // and propagate forward along `topo_nets`.
         let mut updates: Vec<(usize, ClassNetArrival)> = Vec::new();
         for &nid in &prep.topology.order {
+            if work.is_some_and(|mask| mask[nid.0 as usize] == Refresh::Clean) {
+                continue;
+            }
             let net = &netlist.nets[nid];
             if let Some(drv) = &net.driver {
                 let dcell = &netlist.cells[drv.cell];
@@ -1066,9 +1190,11 @@ impl StaEngine {
         }
 
         ForwardResult {
+            track_paths,
             class_keys,
             net_arrivals,
-            estimated_timing_arcs,
+            // The arc model and the set of connected pins are unchanged.
+            estimated_timing_arcs: previous_estimates.unwrap_or(estimated_timing_arcs),
         }
     }
 

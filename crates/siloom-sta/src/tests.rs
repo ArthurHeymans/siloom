@@ -259,6 +259,22 @@ fn branched_route_gives_sink_specific_delays_and_inc_matches_full_on_inc_and_dec
         .full_analyze_detailed(&db, &arch, &packed, &pr, &sdc, 4)
         .unwrap();
     assert_eq!(inc_inc, full_inc);
+
+    // A speed-grade change need not change the architecture name or any PIPs.
+    let slower =
+        siloom_testkit::arch::TestArch::new(arch.name()).with_cell_delay(|kind, input, output| {
+            let mut d = MockArch.cell_delay(kind, input, output);
+            d.max.0 += 250;
+            d
+        });
+    let inc = sta
+        .incremental_update_detailed(&db, &slower, &packed, &pr, &sdc, &[], 4)
+        .unwrap();
+    let full = StaEngine::default()
+        .full_analyze_detailed(&db, &slower, &packed, &pr, &sdc, 4)
+        .unwrap();
+    assert_ne!(inc.report.wns_ps, full_inc.report.wns_ps);
+    assert_eq!(inc, full);
 }
 
 #[test]
