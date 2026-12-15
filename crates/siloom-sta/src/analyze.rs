@@ -1615,7 +1615,8 @@ impl StaEngine {
         } else {
             cap_eval.worst_path_max.max(1)
         };
-        let mut class_sink_req: FxHashMap<(usize, SymPinKey), i64> = FxHashMap::default();
+        let mut class_sink_req: FxHashMap<(usize, SymPinKey), i64> =
+            FxHashMap::with_capacity_and_hasher(prep.sink_to_net.len(), Default::default());
         let mut bare_net_req: FxHashMap<(usize, NetId), i64> = FxHashMap::default();
         let mut constrained_endpoint_keys: FxHashSet<(usize, SymPinKey)> = FxHashSet::default();
         let mut constrained_bare_keys: FxHashSet<(usize, NetId)> = FxHashSet::default();
@@ -1692,23 +1693,24 @@ impl StaEngine {
                 let mut best_same_req: Option<i64> = None;
                 for u in &net.users {
                     let skey = (u.cell, u.port);
-                    let wire_d = if class_sink_req.contains_key(&(cid, skey))
-                        || (has_mixed_clock_domains
-                            && same_clock_sink_req.contains_key(&(cid, skey)))
-                    {
-                        self.sink_route_delay_sym
-                            .get(&skey)
-                            .map_or(0i64, |d| i64::from(d.max.0))
+                    let req = class_sink_req.get(&(cid, skey));
+                    let same_req = if has_mixed_clock_domains {
+                        same_clock_sink_req.get(&(cid, skey))
                     } else {
-                        continue;
+                        None
                     };
-                    if let Some(&sreq) = class_sink_req.get(&(cid, skey)) {
+                    if req.is_none() && same_req.is_none() {
+                        continue;
+                    }
+                    let wire_d = self
+                        .sink_route_delay_sym
+                        .get(&skey)
+                        .map_or(0i64, |d| i64::from(d.max.0));
+                    if let Some(&sreq) = req {
                         let cand = sreq.saturating_sub(wire_d);
                         best_req = Some(best_req.map_or(cand, |cur| cur.min(cand)));
                     }
-                    if has_mixed_clock_domains
-                        && let Some(&sreq) = same_clock_sink_req.get(&(cid, skey))
-                    {
+                    if let Some(&sreq) = same_req {
                         let cand = sreq.saturating_sub(wire_d);
                         best_same_req = Some(best_same_req.map_or(cand, |cur| cur.min(cand)));
                     }
@@ -1761,7 +1763,7 @@ impl StaEngine {
             }
         }
 
-        let mut sink_slack_sym: FxHashMap<SymPinKey, i64> =
+        let mut sink_slack_sym: FxHashMap<SymPinKey, (NetId, i64)> =
             FxHashMap::with_capacity_and_hasher(class_sink_req.len(), Default::default());
         let mut same_clock_slack_sym: FxHashMap<SymPinKey, i64> = FxHashMap::default();
         let mut bare_out_slack: FxHashMap<NetId, i64> = FxHashMap::default();
@@ -1809,8 +1811,8 @@ impl StaEngine {
             }
             sink_slack_sym
                 .entry(skey)
-                .and_modify(|cur| *cur = (*cur).min(slack))
-                .or_insert(slack);
+                .and_modify(|(_, cur)| *cur = (*cur).min(slack))
+                .or_insert((in_nid, slack));
         }
 
         if has_mixed_clock_domains {
@@ -1855,42 +1857,34 @@ impl StaEngine {
         };
         let compute_crit = |slack: i64| -> u32 { compute_crit_for(slack, slack_floor) };
 
-        let mut sink_crit_sym: FxHashMap<SymPinKey, u32> =
-            FxHashMap::with_capacity_and_hasher(sink_slack_sym.len(), Default::default());
-        let mut sink_criticality: BTreeMap<SinkPinKey, u32> = BTreeMap::new();
-        let mut sink_slack_ps: BTreeMap<SinkPinKey, i32> = BTreeMap::new();
-        for (skey, slack) in sink_slack_sym {
+        // Both public maps have the same ordering. Sort the pins once, and
+        // accumulate each net's maximum while its sink is already in hand.
+        let mut net_max = vec![0u32; netlist.nets.len()];
+        let mut pins = Vec::with_capacity(sink_slack_sym.len());
+        for (skey, (net, slack)) in sink_slack_sym {
             let mut crit = compute_crit(slack);
             if let (Some(same_floor), Some(&same_slack)) =
                 (min_same_clock_slack, same_clock_slack_sym.get(&skey))
             {
                 crit = crit.max(compute_crit_for(same_slack, same_floor));
             }
-            sink_crit_sym.insert(skey, crit);
-            sink_criticality.insert(skey, crit);
-            sink_slack_ps.insert(skey, clamp_i64_to_i32(slack));
+            let max = &mut net_max[net.0 as usize];
+            *max = (*max).max(crit);
+            pins.push((skey, clamp_i64_to_i32(slack), crit));
         }
-
-        let mut net_criticality: BTreeMap<NetId, u32> = BTreeMap::new();
-        for net in &netlist.nets {
-            let mut max_c = 0u32;
-            for u in &net.users {
-                if let Some(&c) = sink_crit_sym.get(&(u.cell, u.port)) {
-                    max_c = max_c.max(c);
-                }
-            }
-            if let Some(&bslack) = bare_out_slack.get(&net.id) {
-                max_c = max_c.max(compute_crit(bslack));
-            }
-            if max_c > 0 {
-                net_criticality.insert(net.id, max_c);
-            }
+        for (id, slack) in bare_out_slack {
+            let max = &mut net_max[id.0 as usize];
+            *max = (*max).max(compute_crit(slack));
         }
-
+        pins.sort_unstable_by_key(|&(key, _, _)| key);
         BackwardResult {
-            sink_slack_ps,
-            sink_criticality,
-            net_criticality,
+            sink_slack_ps: pins.iter().map(|&(key, slack, _)| (key, slack)).collect(),
+            sink_criticality: pins.into_iter().map(|(key, _, crit)| (key, crit)).collect(),
+            net_criticality: net_max
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, crit)| (crit > 0).then_some((NetId(i as u32), crit)))
+                .collect(),
         }
     }
 }
