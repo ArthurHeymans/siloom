@@ -829,10 +829,9 @@ impl<'a> RefineSession<'a> {
                     .unwrap_or(0)
                     .max(0);
                 let need_ps = hold_slack.saturating_neg();
-                let mut cand_pr = self.best_pr.clone();
-                let Ok(diff) = self.router_ctx.reroute_sink_for_hold(
+                let Ok(mut diff) = self.router_ctx.reroute_sink_for_hold(
                     RouteTarget::new(self.view, self.arch, &self.best_packed),
-                    &mut cand_pr,
+                    &mut self.best_pr,
                     nid,
                     sink_wire,
                     need_ps,
@@ -840,21 +839,23 @@ impl<'a> RefineSession<'a> {
                 ) else {
                     continue;
                 };
-                if diff.touched().is_empty() {
+                if diff.is_empty() {
                     continue;
                 }
-                if archcheck(self.view, self.arch, &self.best_packed, &cand_pr).is_err() {
+                if archcheck(self.view, self.arch, &self.best_packed, &self.best_pr).is_err() {
+                    diff.rollback(&mut self.best_pr);
                     continue;
                 }
                 let Ok(candidate) = self.sta.incremental_update_detailed(
                     self.view,
                     self.arch,
                     &self.best_packed,
-                    &cand_pr,
+                    &self.best_pr,
                     self.sdc,
                     diff.touched(),
                     0,
                 ) else {
+                    diff.rollback(&mut self.best_pr);
                     self.resync_sta("failed hold-repair STA");
                     continue;
                 };
@@ -864,12 +865,25 @@ impl<'a> RefineSession<'a> {
                 let improves_hold = (candidate.report.whs_ps, candidate.details.hold_tns_ps)
                     > (self.report.whs_ps, details.hold_tns_ps);
                 if setup_ok && improves_hold {
-                    self.best_pr = cand_pr;
                     self.report = candidate.report;
                     details = candidate.details;
                     continue 'repair;
                 }
-                self.resync_sta("rejected hold-repair candidate");
+                diff.rollback(&mut self.best_pr);
+                if self
+                    .sta
+                    .incremental_update(
+                        self.view,
+                        self.arch,
+                        &self.best_packed,
+                        &self.best_pr,
+                        self.sdc,
+                        diff.touched(),
+                    )
+                    .is_err()
+                {
+                    self.resync_sta("rejected hold-repair candidate");
+                }
             }
             break;
         }

@@ -223,16 +223,18 @@ pub struct RouteStats {
     pub nets_routed: usize,
 }
 
-/// Delta returned by incremental routing ([`RouterCtx::reroute_nets`] and
-/// [`RouterCtx::reroute_sink_branch`]).
-///
-/// Captures every net whose route changed (both the requested dirty nets and
-/// any neighboring nets displaced by congestion) along with the prior PIP map
-/// for O(1) exact rollback.
+/// Every changed net, including neighbors displaced by congestion, and the
+/// previous routes needed to undo the trial.
 #[derive(Debug, Default, Clone)]
 pub struct RouteDiff {
     touched: Vec<NetId>,
-    prev_pips: Option<BTreeMap<NetId, Vec<PipId>>>,
+    undo: Option<RouteUndo>,
+}
+
+#[derive(Debug, Clone)]
+enum RouteUndo {
+    Negotiated(BTreeMap<NetId, Vec<PipId>>),
+    Detour(NetId, Vec<PipId>),
 }
 
 impl RouteDiff {
@@ -245,10 +247,14 @@ impl RouteDiff {
         self.touched.is_empty()
     }
 
-    /// Restore `pr.net_pips` to the exact pre-reroute state in O(1) pointer swap.
+    /// Restore the previous routes once. The touched list remains available for STA.
     pub fn rollback(&mut self, pr: &mut PlacedRouted) {
-        if let Some(prev) = self.prev_pips.take() {
-            pr.net_pips = prev;
+        match self.undo.take() {
+            Some(RouteUndo::Negotiated(routes)) => pr.net_pips = routes,
+            Some(RouteUndo::Detour(net, pips)) => {
+                pr.net_pips.insert(net, pips);
+            }
+            None => {}
         }
     }
 }
@@ -2730,7 +2736,7 @@ impl RouterCtx {
                     };
                     return Ok(RouteDiff {
                         touched: changed_nets.into_iter().collect(),
-                        prev_pips: Some(prev_pips),
+                        undo: Some(RouteUndo::Negotiated(prev_pips)),
                     });
                 }
                 pres_fac_fp = pres_fac_fp.saturating_mul(2);
@@ -2950,7 +2956,7 @@ impl RouterCtx {
                 let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
                 return Ok(RouteDiff {
                     touched: changed_nets.into_iter().collect(),
-                    prev_pips: Some(prev_pips),
+                    undo: Some(RouteUndo::Negotiated(prev_pips)),
                 });
             }
 
@@ -2987,7 +2993,7 @@ impl RouterCtx {
                     let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
                     return Ok(RouteDiff {
                         touched: changed_nets.into_iter().collect(),
-                        prev_pips: Some(prev_pips),
+                        undo: Some(RouteUndo::Negotiated(prev_pips)),
                     });
                 }
                 pf = pf.saturating_mul(2);
@@ -3022,7 +3028,7 @@ impl RouterCtx {
         if min_delay_increase_ps <= 0 || packed.netlist.nets[net_id].is_clock {
             return Ok(RouteDiff::default());
         }
-        let Some(existing_pips) = pr.net_pips.get(&net_id).cloned() else {
+        let Some(existing_pips) = pr.net_pips.get(&net_id) else {
             return Ok(RouteDiff::default());
         };
         let net = &packed.netlist.nets[net_id];
@@ -3064,7 +3070,7 @@ impl RouterCtx {
         let mut parent_pip: BTreeMap<WireId, (WireId, PipId)> = BTreeMap::new();
         let mut out_deg: BTreeMap<WireId, usize> = BTreeMap::new();
         let mut full_adj: BTreeMap<WireId, Vec<(WireId, PipId)>> = BTreeMap::new();
-        for &pid in &existing_pips {
+        for &pid in existing_pips {
             let (Some(u), Some(v)) = (db.pip_src(pid), db.pip_dst(pid)) else {
                 continue;
             };
@@ -3134,22 +3140,22 @@ impl RouterCtx {
             }
         }
 
-        let mut occupied: BTreeSet<WireId> = BTreeSet::new();
+        let mut occupied = vec![false; db.num_wires()];
         for (&other_nid, pips) in &pr.net_pips {
             if other_nid == net_id {
                 continue;
             }
             for &pid in pips {
                 if let Some(u) = db.pip_src(pid) {
-                    occupied.insert(u);
+                    occupied[u.0 as usize] = true;
                 }
                 if let Some(v) = db.pip_dst(pid) {
-                    occupied.insert(v);
+                    occupied[v.0 as usize] = true;
                 }
             }
         }
         for &w in kept_wires.keys() {
-            occupied.insert(w);
+            occupied[w.0 as usize] = true;
         }
 
         let target_min_ps = cur_min_ps.saturating_add(min_delay_increase_ps);
@@ -3244,7 +3250,7 @@ impl RouterCtx {
                 let Some(v) = db.pip_dst(pid) else {
                     continue;
                 };
-                if v != target_sink && occupied.contains(&v) {
+                if v != target_sink && occupied[v.0 as usize] {
                     continue;
                 }
                 let dp = db.pip_delay(pid).unwrap_or_default();
@@ -3316,12 +3322,13 @@ impl RouterCtx {
         let mut new_net_pips = kept_pips;
         new_net_pips.extend(detour_pips);
 
-        let mut new_pips = pr.net_pips.clone();
-        new_pips.insert(net_id, new_net_pips);
-        let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
+        let previous = pr
+            .net_pips
+            .insert(net_id, new_net_pips)
+            .expect("routed net");
         Ok(RouteDiff {
             touched: vec![net_id],
-            prev_pips: Some(prev_pips),
+            undo: Some(RouteUndo::Detour(net_id, previous)),
         })
     }
 }
