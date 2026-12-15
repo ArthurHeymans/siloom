@@ -233,6 +233,13 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
         if let Some(path) = &args.run.summary_json {
             run::write_summary_json(path, "ice40", view.meta(), &done, t0)?;
         }
+        if let Some(path) = &args.run.sdf {
+            fs::write(path, siloom_sta::export_sdf(view, &arch, packed, pr))?;
+        }
+        if let Some(path) = &args.run.checkpoint_out {
+            siloom_flow::DesignCheckpoint::capture(&done.outcome.legal, &sdc, &done.outcome.report)
+                .save(path)?;
+        }
     }
     done.emission.finish(|| {
         if args.run.report_timing > 0 {

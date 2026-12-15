@@ -259,6 +259,22 @@ fn branched_route_gives_sink_specific_delays_and_inc_matches_full_on_inc_and_dec
         .full_analyze_detailed(&db, &arch, &packed, &pr, &sdc, 4)
         .unwrap();
     assert_eq!(inc_inc, full_inc);
+
+    // A speed-grade change need not change the architecture name or any PIPs.
+    let slower =
+        siloom_testkit::arch::TestArch::new(arch.name()).with_cell_delay(|kind, input, output| {
+            let mut d = MockArch.cell_delay(kind, input, output);
+            d.max.0 += 250;
+            d
+        });
+    let inc = sta
+        .incremental_update_detailed(&db, &slower, &packed, &pr, &sdc, &[], 4)
+        .unwrap();
+    let full = StaEngine::default()
+        .full_analyze_detailed(&db, &slower, &packed, &pr, &sdc, 4)
+        .unwrap();
+    assert_ne!(inc.report.wns_ps, full_inc.report.wns_ps);
+    assert_eq!(inc, full);
 }
 
 #[test]
@@ -2206,4 +2222,55 @@ fn arch_hold_time_and_estimated_timing_arcs_are_surfaced() {
         .unwrap();
     assert_eq!(r.whs_ps, r_mock.whs_ps - 300);
     assert_eq!(r_mock.estimated_timing_arcs, 0);
+}
+
+#[test]
+fn set_clock_uncertainty_tightens_setup_and_hold_and_rejects_bad_flags() {
+    assert!(
+        SdcConstraints::parse_subset("set_clock_uncertainty -setup -hold 0.2 [get_clocks clk]")
+            .is_err()
+    );
+    assert!(SdcConstraints::parse_subset("set_clock_uncertainty -0.2 [get_clocks clk]").is_err());
+    assert!(SdcConstraints::parse_subset("set_clock_uncertainty -from clk -to clk 0.2").is_err());
+
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = MockArch;
+    let mut nl = Netlist::new("clk_unc");
+    let clk = nl.add_net("clk");
+    let q = nl.add_net("q");
+    let d0 = nl.add_cell("d0", "DFF");
+    let d1 = nl.add_cell("d1", "DFF");
+    nl.connect(d0, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d0, "Q", PortDir::Output, q).unwrap();
+    nl.connect(d1, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(d1, "D", PortDir::Input, q).unwrap();
+
+    let packed = PackedDesign::from_netlist(nl);
+    let pr = PlacedRouted::default();
+    let sdc_base = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+    let sdc_unc = SdcConstraints::parse_subset(
+        "create_clock -period 10.0 clk\n\
+         set_clock_uncertainty -setup 0.3 [get_clocks clk]\n\
+         set_clock_uncertainty -hold 0.2 [get_clocks clk]\n",
+    )
+    .unwrap();
+    let sdc_unknown = SdcConstraints::parse_subset(
+        "create_clock -period 10.0 clk\n\
+         set_clock_uncertainty 0.2 [get_clocks nope]\n",
+    )
+    .unwrap();
+
+    let mut sta = StaEngine::default();
+    let r_base = sta
+        .full_analyze(&db, &arch, &packed, &pr, &sdc_base)
+        .unwrap();
+    let r_unc = sta
+        .full_analyze(&db, &arch, &packed, &pr, &sdc_unc)
+        .unwrap();
+    assert_eq!(r_unc.wns_ps, r_base.wns_ps - 300);
+    assert_eq!(r_unc.whs_ps, r_base.whs_ps - 200);
+    assert!(
+        sta.full_analyze(&db, &arch, &packed, &pr, &sdc_unknown)
+            .is_err()
+    );
 }

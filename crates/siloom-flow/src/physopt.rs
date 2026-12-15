@@ -3,11 +3,11 @@
 //! ([`PhysicalLutRemapper`]).
 
 use crate::{FlowError, FlowResult, sta_rejects_candidate};
-use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal};
+use siloom_ir::{Cell, CellId, NetId, Netlist, PinKey, PortDir, Signal, StringInterner, SymId};
 use siloom_physdb::{
     Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileCoord, WireId, archcheck,
 };
-use siloom_route::{Criticality, FreePinAlts, RouteTarget, RouterCtx};
+use siloom_route::{Criticality, FreePinAlts, RouteDiff, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, TimingReport};
 use siloom_synth::{
     AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut_partial,
@@ -507,13 +507,30 @@ impl PhysicalPinSwapper {
         sta: &mut StaEngine,
         router_ctx: &mut RouterCtx,
     ) -> FlowResult<usize> {
+        let mut report = sta.full_analyze(db, arch, packed, pr, sdc)?;
+        self.refine_analyzed(db, arch, packed, pr, sdc, sta, &mut report, router_ctx)
+    }
+
+    /// Use the caller's current report and replace it and the engine together
+    /// only when an independently checked swap improves timing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refine_analyzed(
+        &self,
+        db: &dyn DeviceView,
+        arch: &dyn Arch,
+        packed: &mut PackedDesign,
+        pr: &mut PlacedRouted,
+        sdc: &SdcConstraints,
+        sta: &mut StaEngine,
+        report: &mut TimingReport,
+        router_ctx: &mut RouterCtx,
+    ) -> FlowResult<usize> {
         const ROUTED_CRIT_THRESHOLD: u32 = 700;
         const MAX_SWAP_NET_FANOUT: usize = 64;
         const MAX_BATCH_LUTS: usize = 32;
         const MAX_FALLBACK_LUTS: usize = 6;
         const MAX_PASSES: usize = 2;
 
-        let mut report = sta.full_analyze(db, arch, packed, pr, sdc)?;
         let stop_when_met = report.wns_ps < 0;
 
         let clustered = clustered_cells_mask(arch, packed);
@@ -608,7 +625,6 @@ impl PhysicalPinSwapper {
                     continue;
                 }
                 candidates.push(LutSwapCandidate {
-                    cell_idx: idx,
                     cell_id: id,
                     out_crit,
                     gain_ps,
@@ -626,13 +642,11 @@ impl PhysicalPinSwapper {
             candidates.truncate(MAX_BATCH_LUTS);
 
             // Tier 1: apply all critical candidates in one batch + single partial reroute.
-            if let Some((cand_packed, cand_pr, cand_report, next_sta, swaps)) =
-                try_routed_swaps(db, arch, packed, pr, sdc, &report, &candidates, router_ctx)?
+            if let Some((cand_report, next_sta, swaps)) =
+                try_routed_swaps(db, arch, packed, pr, sdc, report, &candidates, router_ctx)?
             {
-                *packed = cand_packed;
-                *pr = cand_pr;
                 *sta = next_sta;
-                report = cand_report;
+                *report = cand_report;
                 total_accepted += swaps;
                 if stop_when_met && report.wns_ps >= 0 {
                     break;
@@ -645,21 +659,17 @@ impl PhysicalPinSwapper {
             let mut pass_accepted = 0;
             if candidates.len() > 1 {
                 for cand in candidates.iter().take(MAX_FALLBACK_LUTS) {
-                    if let Some((cand_packed, cand_pr, cand_report, next_sta, swaps)) =
-                        try_routed_swaps(
-                            db,
-                            arch,
-                            packed,
-                            pr,
-                            sdc,
-                            &report,
-                            std::slice::from_ref(cand),
-                            router_ctx,
-                        )?
-                    {
-                        *packed = cand_packed;
-                        *pr = cand_pr;
-                        report = cand_report;
+                    if let Some((cand_report, next_sta, swaps)) = try_routed_swaps(
+                        db,
+                        arch,
+                        packed,
+                        pr,
+                        sdc,
+                        report,
+                        std::slice::from_ref(cand),
+                        router_ctx,
+                    )? {
+                        *report = cand_report;
                         *sta = next_sta;
                         pass_accepted += swaps;
                     }
@@ -916,7 +926,6 @@ impl PhysicalPinSwapper {
 }
 
 struct LutSwapCandidate {
-    cell_idx: usize,
     cell_id: CellId,
     out_crit: u32,
     gain_ps: i64,
@@ -1048,17 +1057,13 @@ fn apply_candidate_swaps(
                 applied += 1;
             }
             (Some(pin_a), None) => {
-                let target_sym = packed.netlist.interner.intern(INPUTS[b]);
-                packed.netlist.cells[cand.cell_id].ports[pin_a.slot].port = target_sym;
-                packed.netlist.nets[pin_a.net].users[pin_a.user].port = target_sym;
+                move_input_port(&mut packed.netlist, cand.cell_id, pin_a, INPUTS[b]);
                 table = swap_table(table, cand.width, a, b);
                 dirty_nets.insert(pin_a.net);
                 applied += 1;
             }
             (None, Some(pin_b)) => {
-                let target_sym = packed.netlist.interner.intern(INPUTS[a]);
-                packed.netlist.cells[cand.cell_id].ports[pin_b.slot].port = target_sym;
-                packed.netlist.nets[pin_b.net].users[pin_b.user].port = target_sym;
+                move_input_port(&mut packed.netlist, cand.cell_id, pin_b, INPUTS[a]);
                 table = swap_table(table, cand.width, a, b);
                 dirty_nets.insert(pin_b.net);
                 applied += 1;
@@ -1068,18 +1073,63 @@ fn apply_candidate_swaps(
     }
     if applied > 0 {
         let width = cand.width;
-        packed.netlist.cells[cand.cell_idx]
+        packed.netlist.cells[cand.cell_id]
             .params
             .insert(cand.init_key.into(), format!("{table:0width$b}"));
     }
     applied
 }
 
-/// An accepted routed pin-swap batch: `(packed, pr, report, sta, swaps)`.
-type RoutedSwapTrial = (PackedDesign, PlacedRouted, TimingReport, StaEngine, usize);
+/// Pin swaps preserve port and user order. Snapshot just the LUTs and their
+/// input backlinks, plus the interner if a move can introduce a new symbol.
+struct PinUndo {
+    cells: Vec<Cell>,
+    users: Vec<(NetId, usize, SymId)>,
+    interner: Option<StringInterner>,
+    routes: RouteDiff,
+}
 
-/// Apply `cands` to copies of the design, reroute the swapped nets, and keep the
-/// result only if routed timing improves.
+impl PinUndo {
+    fn save(nl: &Netlist, cands: &[LutSwapCandidate]) -> Self {
+        let mut users = Vec::new();
+        let mut cells = Vec::with_capacity(cands.len());
+        let mut interner = None;
+        for cand in cands {
+            cells.push(nl.cells[cand.cell_id].clone());
+            for &(a, b) in &cand.swaps {
+                for name in [INPUTS[a], INPUTS[b]] {
+                    if let Some(pin) = InputPin::find(nl, cand.cell_id, name) {
+                        users.push((pin.net, pin.user, nl.nets[pin.net].users[pin.user].port));
+                    } else if interner.is_none() && nl.interner.get(name).is_none() {
+                        interner = Some(nl.interner.clone());
+                    }
+                }
+            }
+        }
+        Self {
+            cells,
+            users,
+            interner,
+            routes: RouteDiff::default(),
+        }
+    }
+
+    fn restore(mut self, nl: &mut Netlist, pr: &mut PlacedRouted) {
+        self.routes.rollback(pr);
+        for cell in self.cells {
+            let id = cell.id;
+            nl.cells[id] = cell;
+        }
+        for (net, user, port) in self.users {
+            nl.nets[net].users[user].port = port;
+        }
+        if let Some(interner) = self.interner {
+            nl.interner = interner;
+        }
+    }
+}
+
+/// Apply `cands` in place and roll back every edit on rejection or error.
 ///
 /// Returns `Ok(None)` for an ordinary rejection (illegal swap, unroutable, a
 /// pin selector the swap invalidates, or no gain) and [`FlowError::Internal`] when the router reports success on a design
@@ -1088,87 +1138,88 @@ type RoutedSwapTrial = (PackedDesign, PlacedRouted, TimingReport, StaEngine, usi
 fn try_routed_swaps(
     db: &dyn DeviceView,
     arch: &dyn Arch,
-    packed: &PackedDesign,
-    pr: &PlacedRouted,
+    packed: &mut PackedDesign,
+    pr: &mut PlacedRouted,
     sdc: &SdcConstraints,
     prev_report: &TimingReport,
     cands: &[LutSwapCandidate],
     router_ctx: &mut RouterCtx,
-) -> FlowResult<Option<RoutedSwapTrial>> {
-    let mut cand_packed = packed.clone();
-    let mut cand_pr = pr.clone();
-    let mut dirty_nets = BTreeSet::new();
-    let mut remapped_sink_crit = prev_report.sink_criticality.clone();
-    let mut total_swaps = 0;
-    for cand in cands {
-        let applied = apply_candidate_swaps(&mut cand_packed, cand, &mut dirty_nets);
-        if applied > 0 {
-            for &(a, b) in &cand.swaps {
-                // Both names are interned: the swap only touches existing ports.
-                let (Some(ka), Some(kb)) = (
-                    cand_packed.netlist.pin_key(cand.cell_id, INPUTS[a]),
-                    cand_packed.netlist.pin_key(cand.cell_id, INPUTS[b]),
-                ) else {
-                    continue;
-                };
-                let va = remapped_sink_crit.remove(&ka);
-                let vb = remapped_sink_crit.remove(&kb);
-                if let Some(v) = va {
-                    remapped_sink_crit.insert(kb, v);
-                }
-                if let Some(v) = vb {
-                    remapped_sink_crit.insert(ka, v);
+) -> FlowResult<Option<(TimingReport, StaEngine, usize)>> {
+    let mut undo = PinUndo::save(&packed.netlist, cands);
+    let result = (|| {
+        let mut dirty_nets = BTreeSet::new();
+        let mut remapped_sink_crit = prev_report.sink_criticality.clone();
+        let mut total_swaps = 0;
+        for cand in cands {
+            let applied = apply_candidate_swaps(packed, cand, &mut dirty_nets);
+            if applied > 0 {
+                for &(a, b) in &cand.swaps {
+                    // Both names are interned: the swap only touches existing ports.
+                    let (Some(ka), Some(kb)) = (
+                        packed.netlist.pin_key(cand.cell_id, INPUTS[a]),
+                        packed.netlist.pin_key(cand.cell_id, INPUTS[b]),
+                    ) else {
+                        continue;
+                    };
+                    let va = remapped_sink_crit.remove(&ka);
+                    let vb = remapped_sink_crit.remove(&kb);
+                    if let Some(v) = va {
+                        remapped_sink_crit.insert(kb, v);
+                    }
+                    if let Some(v) = vb {
+                        remapped_sink_crit.insert(ka, v);
+                    }
                 }
             }
+            total_swaps += applied;
         }
-        total_swaps += applied;
-    }
-    if total_swaps == 0 || dirty_nets.is_empty() {
-        return Ok(None);
-    }
-    if arch
-        .check_placement_legality(db, &cand_packed, &cand_pr.cell_to_bel)
-        .is_err()
-    {
-        return Ok(None);
-    }
-    let dirty_vec: Vec<NetId> = dirty_nets.into_iter().collect();
-    if router_ctx
-        .reroute_nets(
-            RouteTarget::new(db, arch, &cand_packed),
-            &mut cand_pr,
+        if total_swaps == 0 || dirty_nets.is_empty() {
+            return Ok(None);
+        }
+        if arch
+            .check_placement_legality(db, packed, &pr.cell_to_bel)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let dirty_vec: Vec<NetId> = dirty_nets.into_iter().collect();
+        let Ok(routes) = router_ctx.reroute_nets(
+            RouteTarget::new(db, arch, packed),
+            pr,
             &dirty_vec,
             Criticality::new(&prev_report.net_criticality, &remapped_sink_crit),
             8,
+        ) else {
+            return Ok(None);
+        };
+        undo.routes = routes;
+        archcheck(db, arch, packed, pr).map_err(|err| {
+            FlowError::Internal(format!(
+                "pin-swap reroute reported success but failed archcheck ({err})"
+            ))
+        })?;
+        let mut trial_sta = StaEngine::default();
+        let cand_report = match trial_sta.full_analyze(db, arch, packed, pr, sdc) {
+            Ok(report) => report,
+            Err(err) if sta_rejects_candidate(&err) => return Ok(None),
+            Err(err) => {
+                return Err(FlowError::Internal(format!(
+                    "STA failed on a legal pin-swap reroute ({err})"
+                )));
+            }
+        };
+        Ok(
+            routed_timing_improved(&cand_report, prev_report).then_some((
+                cand_report,
+                trial_sta,
+                total_swaps,
+            )),
         )
-        .is_err()
-    {
-        return Ok(None);
+    })();
+    if !matches!(result, Ok(Some(_))) {
+        undo.restore(&mut packed.netlist, pr);
     }
-    archcheck(db, arch, &cand_packed, &cand_pr).map_err(|err| {
-        FlowError::Internal(format!(
-            "pin-swap reroute reported success but failed archcheck ({err})"
-        ))
-    })?;
-    let mut trial_sta = StaEngine::default();
-    let cand_report = match trial_sta.full_analyze(db, arch, &cand_packed, &cand_pr, sdc) {
-        Ok(report) => report,
-        Err(err) if sta_rejects_candidate(&err) => return Ok(None),
-        Err(err) => {
-            return Err(FlowError::Internal(format!(
-                "STA failed on a legal pin-swap reroute ({err})"
-            )));
-        }
-    };
-    Ok(
-        routed_timing_improved(&cand_report, prev_report).then_some((
-            cand_packed,
-            cand_pr,
-            cand_report,
-            trial_sta,
-            total_swaps,
-        )),
-    )
+    result
 }
 
 fn worst_arrival(report: &TimingReport) -> i32 {

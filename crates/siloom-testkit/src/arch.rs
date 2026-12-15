@@ -301,8 +301,15 @@ impl Arch for StrictTimingArch<'_> {
     fn max_fabric_pip_span(&self) -> u16 {
         self.inner.max_fabric_pip_span()
     }
-    fn is_dedicated_wire(&self, drv_kind: Option<&str>, sink_kind: &str, sink_port: &str) -> bool {
-        self.inner.is_dedicated_wire(drv_kind, sink_kind, sink_port)
+    fn is_dedicated_wire(
+        &self,
+        drv_kind: Option<&str>,
+        drv_port: Option<&str>,
+        sink_kind: &str,
+        sink_port: &str,
+    ) -> bool {
+        self.inner
+            .is_dedicated_wire(drv_kind, drv_port, sink_kind, sink_port)
     }
     fn dedicated_wire_zero_delay_reach(&self) -> (u16, u16) {
         self.inner.dedicated_wire_zero_delay_reach()

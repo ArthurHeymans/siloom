@@ -65,6 +65,87 @@ impl Default for AnalyticalPlacer {
     }
 }
 
+/// Reusable immutable placement context, timing graph, steering nets, and
+/// relocation index for a fixed `(DeviceView, Arch, PackedDesign, clock_periods, DelayTable)`.
+///
+/// Build once before multi-seed placement so every seed shares the device tile
+/// index, BEL compatibility tables, timing DAG, and steering nets.
+pub struct PreparedPlacement<'a> {
+    ctx: PlacementCtx<'a>,
+    pt: timing::PlacementTiming<'a>,
+    nets: global::SteeringNets,
+    reloc: refine::RelocData,
+    delay_table: &'a DelayTable,
+}
+
+impl<'a> PreparedPlacement<'a> {
+    pub fn new(
+        db: &'a dyn DeviceView,
+        arch: &'a dyn Arch,
+        packed: &'a PackedDesign,
+        clock_periods: &BTreeMap<NetId, i32>,
+        delay_table: &'a DelayTable,
+    ) -> Self {
+        let ctx = PlacementCtx::new(db, arch, packed);
+        let pt = timing::PlacementTiming::with_clock_periods_and_delay(
+            arch,
+            &packed.netlist,
+            clock_periods,
+            delay_table,
+        );
+        let nets = global::SteeringNets::new(arch, &packed.netlist, &BTreeMap::new());
+        let reloc = refine::RelocData::new(&ctx, &nets, delay_table);
+        Self {
+            ctx,
+            pt,
+            nets,
+            reloc,
+            delay_table,
+        }
+    }
+
+    /// Run `placer` with `seed`, reusing all prebuilt placement structures.
+    pub fn place(&self, placer: &AnalyticalPlacer, seed: u64) -> Result<PhysState, PlaceError> {
+        let empty = BTreeMap::new();
+        placer.place_with_prepared(
+            &self.ctx,
+            &self.pt,
+            &self.nets,
+            &self.reloc,
+            self.delay_table,
+            seed,
+            &empty,
+        )
+    }
+
+    /// Estimate `(min_constrained_slack_ps, worst_reg_period_ps)` directly from
+    /// a placed design, reusing the prebuilt timing graph and BEL coordinates.
+    pub fn wns_and_period(&self, state: &PhysState) -> (Option<i32>, i32) {
+        let (_, _, snap) =
+            self.pt
+                .placement_critical_edges_with_snapshot(state, &self.ctx.coords, 1000);
+        (snap.min_constrained_slack, snap.worst_reg)
+    }
+
+    /// Estimate per-net and per-sink criticalities (`0..=1000`) for a potentially
+    /// pin-swapped `packed` design, reusing the prebuilt BEL coordinates and delay table.
+    #[allow(clippy::type_complexity)]
+    pub fn sink_criticality_with_packed(
+        &self,
+        packed: &PackedDesign,
+        state: &PhysState,
+        clock_periods: &BTreeMap<NetId, i32>,
+    ) -> (BTreeMap<NetId, u32>, BTreeMap<siloom_ir::PinKey, u32>) {
+        timing::PlacementTiming::with_clock_periods_and_delay(
+            self.ctx.arch,
+            &packed.netlist,
+            clock_periods,
+            self.delay_table,
+        )
+        .placement_criticality_with_sinks(state, &self.ctx.coords)
+    }
+}
+
 impl AnalyticalPlacer {
     /// Place with per-net criticalities in thousandths. Critical nets receive
     /// quadratic weighting `1 + (crit/1000)^2 * 10` (attenuated by `1/sqrt(fanout)`
@@ -123,17 +204,32 @@ impl AnalyticalPlacer {
             arch,
             &packed.netlist,
             clock_periods,
-            delay_table.clone(),
+            delay_table,
         );
         let nets = global::SteeringNets::new(arch, &packed.netlist, net_weights);
-        let timing_opt = net_weights.is_empty().then_some(&pt);
-        let positions = global::relax(&ctx, &nets, self.iterations, timing_opt, seed, None, None);
+        let reloc = refine::RelocData::new(&ctx, &nets, delay_table);
+        self.place_with_prepared(&ctx, &pt, &nets, &reloc, delay_table, seed, net_weights)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_with_prepared(
+        &self,
+        ctx: &PlacementCtx<'_>,
+        pt: &timing::PlacementTiming<'_>,
+        nets: &global::SteeringNets,
+        reloc: &refine::RelocData,
+        delay_table: &DelayTable,
+        seed: u64,
+        net_weights: &BTreeMap<NetId, u32>,
+    ) -> Result<PhysState, PlaceError> {
+        let timing_opt = net_weights.is_empty().then_some(pt);
+        let positions = global::relax(ctx, nets, self.iterations, timing_opt, seed, None, None);
         let mut state = if self.iterations > 0
             && let Some(mut macro_state) = ctx.legalize_macros(&positions)?
         {
             let stage2_pos = global::relax(
-                &ctx,
-                &nets,
+                ctx,
+                nets,
                 (self.iterations / 2).max(10),
                 timing_opt,
                 seed,
@@ -147,12 +243,12 @@ impl AnalyticalPlacer {
         } else {
             ctx.legalize(Some(&positions))?
         };
-        refine::RelocCtx::new(&ctx, &nets, delay_table.clone()).run(
+        refine::RelocCtx::new(ctx, nets, reloc, delay_table).run(
             &mut state,
             self.anneal_moves_per_unit,
             self.refine_passes,
             seed,
-            Some(&pt),
+            Some(pt),
             net_weights,
         )?;
         Ok(state)
@@ -180,9 +276,10 @@ impl AnalyticalPlacer {
             arch,
             &packed.netlist,
             clock_periods,
-            delay_table.clone(),
+            delay_table,
         );
         let nets = global::SteeringNets::new(arch, &packed.netlist, net_crits);
+        let reloc = refine::RelocData::new(&ctx, &nets, delay_table);
         // Extract per-edge critical pairs `(drv_cell, sink_cell, crit)` directly
         // from routed STA `sink_crits` (including >64-pin high-fanout nets).
         let mut ext_edges: Vec<(CellId, CellId, u32)> = Vec::new();
@@ -202,7 +299,7 @@ impl AnalyticalPlacer {
             }
         }
         let mut refined = state.clone();
-        refine::RelocCtx::new(&ctx, &nets, delay_table.clone()).run_incremental_timing(
+        refine::RelocCtx::new(&ctx, &nets, &reloc, delay_table).run_incremental_timing(
             &mut refined,
             seed,
             &pt,
@@ -231,7 +328,7 @@ pub fn placement_net_criticality_with_clocks(
         arch,
         &packed.netlist,
         clock_periods,
-        delay_table,
+        &delay_table,
     )
     .placement_criticality(state, &coords)
 }
@@ -255,7 +352,7 @@ pub fn placement_sink_criticality_with_clocks_and_delay(
         arch,
         &packed.netlist,
         clock_periods,
-        delay_table.clone(),
+        delay_table,
     )
     .placement_criticality_with_sinks(state, &coords)
 }
@@ -278,7 +375,7 @@ pub fn placement_wns_and_period_with_delay(
         arch,
         &packed.netlist,
         clock_periods,
-        delay_table.clone(),
+        delay_table,
     );
     let (_, _, snap) = pt.placement_critical_edges_with_snapshot(state, &coords, 1000);
     (snap.min_constrained_slack, snap.worst_reg)

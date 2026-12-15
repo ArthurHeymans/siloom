@@ -652,12 +652,13 @@ pub trait Arch: Send + Sync {
     fn max_fabric_pip_span(&self) -> u16 {
         8
     }
-    /// Whether the connection `(drv_kind -> sink_kind.sink_port)` traverses a
+    /// Whether the connection `(drv_kind.drv_port -> sink_kind.sink_port)` traverses a
     /// dedicated zero-fabric-hop intra-slice/carry wire for placement timing estimation.
     /// The default treats the generic `ALU` carry input (`CIN`) as dedicated.
     fn is_dedicated_wire(
         &self,
         _drv_kind: Option<&str>,
+        _drv_port: Option<&str>,
         _sink_kind: &str,
         sink_port: &str,
     ) -> bool {
@@ -779,12 +780,52 @@ pub struct RelativeCluster {
     pub members: Vec<(CellId, i16, i16, i16)>,
 }
 
-/// Typed output of packing, carrying fixed BEL locks, relative clusters, and
-/// logical-to-physical pin bindings alongside the packed netlist.
+/// Rectangular inclusive tile floorplan region (pblock) constraint `[x0..=x1] x [y0..=y1]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RegionConstraint {
+    pub x0: u16,
+    pub y0: u16,
+    pub x1: u16,
+    pub y1: u16,
+}
+
+impl RegionConstraint {
+    pub const fn new(x0: u16, y0: u16, x1: u16, y1: u16) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+
+    pub const fn contains(self, coord: TileCoord) -> bool {
+        coord.x >= self.x0 && coord.x <= self.x1 && coord.y >= self.y0 && coord.y <= self.y1
+    }
+
+    pub const fn clamp(self, coord: TileCoord) -> TileCoord {
+        let x = if coord.x < self.x0 {
+            self.x0
+        } else if coord.x > self.x1 {
+            self.x1
+        } else {
+            coord.x
+        };
+        let y = if coord.y < self.y0 {
+            self.y0
+        } else if coord.y > self.y1 {
+            self.y1
+        } else {
+            coord.y
+        };
+        TileCoord { x, y }
+    }
+}
+
+/// Typed output of packing, carrying fixed BEL locks, floorplan regions,
+/// relative clusters, and logical-to-physical pin bindings alongside the packed netlist.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackedDesign {
     pub netlist: Netlist,
     pub fixed_bels: BTreeMap<CellId, BelId>,
+    /// Optional rectangular tile region (pblock) constraints per cell.
+    #[serde(default)]
+    pub cell_regions: BTreeMap<CellId, RegionConstraint>,
     pub clusters: Vec<RelativeCluster>,
     /// Optional logical-port -> physical-BEL-pin overrides per cell, keyed by
     /// `(cell, interned logical port)` in `netlist`'s interner.
@@ -796,6 +837,7 @@ impl PackedDesign {
         Self {
             netlist,
             fixed_bels: BTreeMap::new(),
+            cell_regions: BTreeMap::new(),
             clusters: Vec::new(),
             pin_map: BTreeMap::new(),
         }
@@ -957,6 +999,20 @@ pub enum ArchCheckError {
         expected: BelId,
         actual: BelId,
     },
+    #[error(
+        "cell {cell:?} placed at ({}, {}) outside region ({}, {})..=({}, {})",
+        actual.x,
+        actual.y,
+        region.x0,
+        region.y0,
+        region.x1,
+        region.y1
+    )]
+    RegionViolation {
+        cell: CellId,
+        region: RegionConstraint,
+        actual: TileCoord,
+    },
     #[error("cell {cell:?} (`{cell_kind}`) placed on incompatible BEL {bel:?} (`{bel_kind}`)")]
     IncompatibleBel {
         cell: CellId,
@@ -1028,6 +1084,18 @@ pub fn archcheck(
                 expected,
                 actual: bel_id,
             });
+        }
+        if let Some(&region) = packed.cell_regions.get(&cell.id) {
+            let coord = db
+                .bel_coord(bel_id)
+                .ok_or(ArchCheckError::InvalidBel(bel_id))?;
+            if !region.contains(coord) {
+                return Err(ArchCheckError::RegionViolation {
+                    cell: cell.id,
+                    region,
+                    actual: coord,
+                });
+            }
         }
         if let Some(&prev) = bel_owner.get(&bel_id) {
             return Err(ArchCheckError::BelConflict(bel_id, prev, cell.id));

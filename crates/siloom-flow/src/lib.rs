@@ -1,11 +1,13 @@
 //! Reusable PnR + STA flow orchestration shared by CLI, benchmarks, and embedding callers.
 
+pub mod checkpoint;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 mod physopt;
 mod refine;
 mod remap;
 
+pub use checkpoint::{CHECKPOINT_VERSION, CheckpointError, DesignCheckpoint};
 pub use physopt::{PhysicalLutRemapper, PhysicalPinSwapper};
 pub use refine::{FlowConfig, place_route_and_refine, place_route_and_refine_with_config};
 pub use remap::maybe_phys_remap;

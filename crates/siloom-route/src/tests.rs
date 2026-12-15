@@ -667,6 +667,25 @@ fn reroute_nets_updates_only_dirty_nets_and_stays_legal() {
             .iter()
             .any(|&pid| db.pip_dst(pid) == Some(i3_wire))
     );
+
+    // A rejected hold trial must restore the exact route, including the pin edit.
+    let before = pr.net_pips.clone();
+    let mut ctx = RouterCtx::new(&db, &arch, 1);
+    let mut diff = ctx
+        .reroute_sink_for_hold(
+            RouteTarget::new(&db, &arch, &packed),
+            &mut pr,
+            n2,
+            i3_wire,
+            100,
+            5_000,
+        )
+        .unwrap();
+    assert_eq!(diff.touched(), &[n2]);
+    assert_ne!(pr.net_pips[&n2], before[&n2]);
+    archcheck(&db, &arch, &packed, &pr).unwrap();
+    diff.rollback(&mut pr);
+    assert_eq!(pr.net_pips, before);
 }
 
 #[test]

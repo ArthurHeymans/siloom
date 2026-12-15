@@ -223,16 +223,12 @@ pub struct RouteStats {
     pub nets_routed: usize,
 }
 
-/// Delta returned by incremental routing ([`RouterCtx::reroute_nets`] and
-/// [`RouterCtx::reroute_sink_branch`]).
-///
-/// Captures every net whose route changed (both the requested dirty nets and
-/// any neighboring nets displaced by congestion) along with the prior PIP map
-/// for O(1) exact rollback.
+/// A routing trial can touch a net without changing its PIPs. Keep the full
+/// invalidation set for STA, but save only changed routes for rollback.
 #[derive(Debug, Default, Clone)]
 pub struct RouteDiff {
     touched: Vec<NetId>,
-    prev_pips: Option<BTreeMap<NetId, Vec<PipId>>>,
+    previous: Vec<(NetId, Option<Vec<PipId>>)>,
 }
 
 impl RouteDiff {
@@ -241,14 +237,20 @@ impl RouteDiff {
         &self.touched
     }
 
+    /// True if no route edits are outstanding. Even then, callers that changed
+    /// placement or pins must invalidate the nets returned by [`Self::touched`].
     pub fn is_empty(&self) -> bool {
-        self.touched.is_empty()
+        self.previous.is_empty()
     }
 
-    /// Restore `pr.net_pips` to the exact pre-reroute state in O(1) pointer swap.
+    /// Restore the previous routes once. The touched list remains available for STA.
     pub fn rollback(&mut self, pr: &mut PlacedRouted) {
-        if let Some(prev) = self.prev_pips.take() {
-            pr.net_pips = prev;
+        for (net, old) in self.previous.drain(..) {
+            if let Some(pips) = old {
+                pr.net_pips.insert(net, pips);
+            } else {
+                pr.net_pips.remove(&net);
+            }
         }
     }
 }
@@ -1145,7 +1147,7 @@ fn compute_keep(graph: &FastRouterGraph<'_>, state: &RouteState, spec: &NetSpec)
         return None;
     }
     let ws = state.net_wires(spec.id)?;
-    let pips = state.staged_pips.get(spec.id.0 as usize)?.as_ref()?;
+    let pips = &state.staged_pips.get(spec.id.0 as usize)?.as_ref()?.pips;
     const NONE: u32 = u32::MAX;
     let n = ws.len();
     let index = |w: WireId| ws.binary_search(&w).ok();
@@ -1612,6 +1614,12 @@ fn net_used_wires(graph: &FastRouterGraph<'_>, drv: WireId, pips: &[PipId]) -> V
     used
 }
 
+/// The driver occupies a wire even for an empty PIP list.
+struct StagedRoute {
+    driver: WireId,
+    pips: Vec<PipId>,
+}
+
 /// Shared negotiated-congestion state (reusable across routing calls).
 struct RouteState {
     wires: Vec<WireState>,
@@ -1620,7 +1628,7 @@ struct RouteState {
     overused: Vec<WireId>,
     history_touched: Vec<WireId>,
     net_wires: Vec<Option<Vec<WireId>>>,
-    staged_pips: Vec<Option<Vec<PipId>>>,
+    staged_pips: Vec<Option<StagedRoute>>,
     touched_nets: Vec<NetId>,
 }
 
@@ -1663,8 +1671,8 @@ impl RouteState {
         let mut out = BTreeMap::new();
         for &nid in &self.touched_nets {
             let idx = nid.0 as usize;
-            if let Some(pips) = self.staged_pips.get_mut(idx).and_then(Option::take) {
-                out.insert(nid, pips);
+            if let Some(route) = self.staged_pips.get_mut(idx).and_then(Option::take) {
+                out.insert(nid, route.pips);
             }
         }
         out
@@ -1796,6 +1804,10 @@ impl RouteState {
                 *slot = None;
             }
         }
+        self.clear_history();
+    }
+
+    fn clear_history(&mut self) {
         for w in self.history_touched.drain(..) {
             self.wires[w.0 as usize].history_fp = 0;
         }
@@ -1817,10 +1829,11 @@ impl RouteState {
 
     fn commit(&mut self, graph: &FastRouterGraph<'_>, spec: &NetSpec, pips: Vec<PipId>) {
         let used = net_used_wires(graph, spec.drv, &pips);
-        self.commit_with_wires(spec.id, used, pips);
+        self.commit_with_wires(spec, used, pips);
     }
 
-    fn commit_with_wires(&mut self, net_id: NetId, used: Vec<WireId>, pips: Vec<PipId>) {
+    fn commit_with_wires(&mut self, spec: &NetSpec, used: Vec<WireId>, pips: Vec<PipId>) {
+        let net_id = spec.id;
         for &w in &used {
             let slot = &mut self.wires[w.0 as usize].present_use;
             *slot = slot.saturating_add(1);
@@ -1837,7 +1850,82 @@ impl RouteState {
             self.touched_nets.push(net_id);
         }
         self.net_wires[idx] = Some(used);
-        self.staged_pips[idx] = Some(pips);
+        self.staged_pips[idx] = Some(StagedRoute {
+            driver: spec.drv,
+            pips,
+        });
+    }
+
+    /// Reconcile the previous trial with the caller's routes. The caller may
+    /// have rolled back, changed pins, or supplied a different design. Only
+    /// identical drivers and PIPs imply identical wire occupancy.
+    fn seed_trial(
+        &mut self,
+        graph: &FastRouterGraph<'_>,
+        nets: &[NetSpec],
+        pr: &PlacedRouted,
+        dirty: &BTreeSet<NetId>,
+    ) {
+        // A full route drains the staging slots. A failed trial can leave
+        // unresolved conflicts or a ripped-up net. Start cold in either case.
+        if !self.overused.is_empty()
+            || self.touched_nets.len() != nets.len()
+            || nets.iter().any(|spec| {
+                let i = spec.id.0 as usize;
+                self.net_wires(spec.id).is_none() || self.staged_pips[i].is_none()
+            })
+        {
+            self.clear();
+        } else {
+            self.clear_history();
+        }
+        for spec in nets {
+            let id = spec.id;
+            if dirty.contains(&id) {
+                self.rip_up(id);
+                continue;
+            }
+            let Some(pips) = pr.net_pips.get(&id) else {
+                self.rip_up(id);
+                continue;
+            };
+            let cached = self.staged_pips.get(id.0 as usize).and_then(Option::as_ref);
+            if !cached.is_some_and(|r| r.driver == spec.drv && r.pips == *pips) {
+                self.rip_up(id);
+                self.commit(graph, spec, pips.clone());
+            }
+            // Avoid displacing a whole clock, constant or global reset for a local edit.
+            if spec.sinks.len() > 64 {
+                self.penalize_net_history(id, COST_SCALE * 256);
+            }
+        }
+    }
+
+    /// Publish only after negotiation has converged. The staged routes stay
+    /// available for the next trial, independent of the caller's rollback.
+    fn publish_trial(&self, pr: &mut PlacedRouted, mut touched: BTreeSet<NetId>) -> RouteDiff {
+        let mut previous = Vec::new();
+        for &id in &touched {
+            if self.net_wires(id).is_some()
+                && let Some(route) = &self.staged_pips[id.0 as usize]
+                && pr.net_pips.get(&id) != Some(&route.pips)
+            {
+                previous.push((id, pr.net_pips.insert(id, route.pips.clone())));
+            }
+        }
+        // A pin or netlist edit can remove the last sink of a routed net.
+        pr.net_pips.retain(|&id, pips| {
+            if self.net_wires(id).is_some() {
+                return true;
+            }
+            touched.insert(id);
+            previous.push((id, Some(std::mem::take(pips))));
+            false
+        });
+        RouteDiff {
+            touched: touched.into_iter().collect(),
+            previous,
+        }
     }
 
     fn cost<'a>(
@@ -2565,7 +2653,7 @@ impl RouterCtx {
                         for &w in &used {
                             self.batch_wire_stamp[w.0 as usize] = stamp_now;
                         }
-                        self.state.commit_with_wires(spec.id, used, pips);
+                        self.state.commit_with_wires(spec, used, pips);
                     }
                 }
             }
@@ -2645,26 +2733,11 @@ impl RouterCtx {
             )?;
             nets.sort_by_key(route_order);
             let dirty_set: BTreeSet<NetId> = dirty_nets.iter().copied().collect();
-            self.state.clear();
             self.ensure_graph_meta(&graph);
             self.ensure_tile_lookahead(db, &graph, &nets);
             self.scratch.heap_pops = 0;
             self.scratch.edges_relaxed = 0;
-
-            // Protect high-fanout non-dirty nets (clocks, constants, global resets) from
-            // being bumped during bounded incremental repair: bumping a 3,000-sink net
-            // single-threaded would turn a millisecond repair into a full-chip reroute.
-            const PROTECTED_FANOUT: usize = 64;
-            for spec in &nets {
-                if !dirty_set.contains(&spec.id)
-                    && let Some(existing_pips) = pr.net_pips.get(&spec.id)
-                {
-                    self.state.commit(&graph, spec, existing_pips.clone());
-                    if spec.sinks.len() > PROTECTED_FANOUT {
-                        self.state.penalize_net_history(spec.id, COST_SCALE * 256);
-                    }
-                }
-            }
+            self.state.seed_trial(&graph, &nets, pr, &dirty_set);
 
             // Start with a moderate present-congestion penalty (`4x`) so `crit >= 950`
             // dirty nets can step onto low-criticality occupants' local wires while
@@ -2715,23 +2788,13 @@ impl RouterCtx {
                     }
                 }
                 if self.state.update_history(iter) == 0 {
-                    let new_pips = self.state.take_staged_pips();
-                    for &old_nid in pr.net_pips.keys() {
-                        if !new_pips.contains_key(&old_nid) {
-                            changed_nets.insert(old_nid);
-                        }
-                    }
-                    let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
                     self.last_stats = RouteStats {
                         iterations: iter + 1,
                         heap_pops: self.scratch.heap_pops,
                         edges_relaxed: self.scratch.edges_relaxed,
                         nets_routed: routed_count,
                     };
-                    return Ok(RouteDiff {
-                        touched: changed_nets.into_iter().collect(),
-                        prev_pips: Some(prev_pips),
-                    });
+                    return Ok(self.state.publish_trial(pr, changed_nets));
                 }
                 pres_fac_fp = pres_fac_fp.saturating_mul(2);
             }
@@ -2866,23 +2929,12 @@ impl RouterCtx {
                 }
             }
 
-            self.state.clear();
             self.ensure_graph_meta(&graph);
             self.scratch.heap_pops = 0;
             self.scratch.edges_relaxed = 0;
-
-            const PROTECTED_FANOUT: usize = 64;
-            for spec in &nets {
-                if spec.id == net_id {
-                    self.state
-                        .commit_with_wires(net_id, tree_wires.clone(), kept_pips.clone());
-                } else if let Some(ep) = pr.net_pips.get(&spec.id) {
-                    self.state.commit(&graph, spec, ep.clone());
-                    if spec.sinks.len() > PROTECTED_FANOUT {
-                        self.state.penalize_net_history(spec.id, COST_SCALE * 256);
-                    }
-                }
-            }
+            let mut changed_nets = BTreeSet::from([net_id]);
+            self.state.seed_trial(&graph, &nets, pr, &changed_nets);
+            self.state.commit(&graph, target_spec, kept_pips.clone());
 
             // Route ONLY `target_sink` from the pruned tree with high timing priority.
             let pres_fac_fp: i64 = COST_SCALE * 4;
@@ -2937,21 +2989,8 @@ impl RouterCtx {
             self.state.rip_up(net_id);
             self.state.commit(&graph, target_spec, kept_pips);
 
-            let mut changed_nets: BTreeSet<NetId> = BTreeSet::new();
-            changed_nets.insert(net_id);
-
             if self.state.update_history(0) == 0 {
-                let new_pips = self.state.take_staged_pips();
-                for &old_nid in pr.net_pips.keys() {
-                    if !new_pips.contains_key(&old_nid) {
-                        changed_nets.insert(old_nid);
-                    }
-                }
-                let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
-                return Ok(RouteDiff {
-                    touched: changed_nets.into_iter().collect(),
-                    prev_pips: Some(prev_pips),
-                });
+                return Ok(self.state.publish_trial(pr, changed_nets));
             }
 
             // Resolve only bumped non-target nets so `net_id`'s new fast branch stays intact.
@@ -2978,17 +3017,7 @@ impl RouterCtx {
                     }
                 }
                 if self.state.update_history(iter) == 0 {
-                    let new_pips = self.state.take_staged_pips();
-                    for &old_nid in pr.net_pips.keys() {
-                        if !new_pips.contains_key(&old_nid) {
-                            changed_nets.insert(old_nid);
-                        }
-                    }
-                    let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
-                    return Ok(RouteDiff {
-                        touched: changed_nets.into_iter().collect(),
-                        prev_pips: Some(prev_pips),
-                    });
+                    return Ok(self.state.publish_trial(pr, changed_nets));
                 }
                 pf = pf.saturating_mul(2);
             }
@@ -2996,6 +3025,334 @@ impl RouterCtx {
         })();
         self.owned_graph = owned;
         res
+    }
+
+    /// Bounded, conflict-free detour reroute for a single hold-violating sink
+    /// branch (`target_sink` on `net_id`).
+    ///
+    /// Preserves the shared trunk and all other sinks of `net_id`, never bumps
+    /// any other net, and searches for a longer min-corner path (`>= cur_min +
+    /// min_delay_increase_ps`) whose max-corner delay stays within
+    /// `cur_max + max_setup_budget_ps`. Returns an empty [`RouteDiff`] if no
+    /// improving legal detour exists.
+    pub fn reroute_sink_for_hold(
+        &mut self,
+        target: RouteTarget<'_>,
+        pr: &mut PlacedRouted,
+        net_id: NetId,
+        target_sink: WireId,
+        min_delay_increase_ps: i32,
+        max_setup_budget_ps: i32,
+    ) -> Result<RouteDiff, RouteError> {
+        use std::cmp::Reverse;
+        use std::collections::{BinaryHeap, VecDeque};
+
+        let RouteTarget { db, packed, .. } = target;
+        if min_delay_increase_ps <= 0 || packed.netlist.nets[net_id].is_clock {
+            return Ok(RouteDiff::default());
+        }
+        let Some(existing_pips) = pr.net_pips.get(&net_id) else {
+            return Ok(RouteDiff::default());
+        };
+        let net = &packed.netlist.nets[net_id];
+        let Some(drv) = &net.driver else {
+            return Ok(RouteDiff::default());
+        };
+        let Some(&drv_bel) = pr.cell_to_bel.get(&drv.cell) else {
+            return Ok(RouteDiff::default());
+        };
+        let drv_port = packed.netlist.interner.resolve(drv.port);
+        let Some(drv_wire) = db.bel_pin_wire(drv_bel, drv_port) else {
+            return Ok(RouteDiff::default());
+        };
+        if drv_wire == target_sink {
+            return Ok(RouteDiff::default());
+        }
+
+        // Collect all other sink wires on `net_id` so we never prune shared branches.
+        let mut other_sinks: BTreeSet<WireId> = BTreeSet::new();
+        let mut has_target_sink = false;
+        for u in &net.users {
+            if let Some(&bel) = pr.cell_to_bel.get(&u.cell) {
+                let port = packed.netlist.interner.resolve(u.port);
+                if let Some(w) = db.bel_pin_wire(bel, port) {
+                    if w == target_sink {
+                        has_target_sink = true;
+                    } else {
+                        other_sinks.insert(w);
+                    }
+                }
+            }
+        }
+        if !has_target_sink {
+            return Ok(RouteDiff::default());
+        }
+
+        // Build parent map & out-degree for `net_id`'s existing tree, then prune
+        // only the exclusive tail leading to `target_sink`.
+        let mut parent_pip: BTreeMap<WireId, (WireId, PipId)> = BTreeMap::new();
+        let mut out_deg: BTreeMap<WireId, usize> = BTreeMap::new();
+        let mut full_adj: BTreeMap<WireId, Vec<(WireId, PipId)>> = BTreeMap::new();
+        for &pid in existing_pips {
+            let (Some(u), Some(v)) = (db.pip_src(pid), db.pip_dst(pid)) else {
+                continue;
+            };
+            parent_pip.insert(v, (u, pid));
+            *out_deg.entry(u).or_insert(0) += 1;
+            full_adj.entry(u).or_default().push((v, pid));
+        }
+
+        // Compute current (min, max) delay at `target_sink` on the existing tree.
+        let mut existing_delay: BTreeMap<WireId, (i32, i32)> = BTreeMap::new();
+        existing_delay.insert(drv_wire, (0, 0));
+        let mut q = VecDeque::from([drv_wire]);
+        while let Some(u) = q.pop_front() {
+            let (u_min, u_max) = existing_delay[&u];
+            if let Some(edges) = full_adj.get(&u) {
+                for &(v, pid) in edges {
+                    let dp = db.pip_delay(pid).unwrap_or_default();
+                    let next = (
+                        u_min.saturating_add(dp.min.0),
+                        u_max.saturating_add(dp.max.0),
+                    );
+                    if let std::collections::btree_map::Entry::Vacant(e) = existing_delay.entry(v) {
+                        e.insert(next);
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+        let Some(&(cur_min_ps, cur_max_ps)) = existing_delay.get(&target_sink) else {
+            return Ok(RouteDiff::default());
+        };
+
+        let mut removed: BTreeSet<PipId> = BTreeSet::new();
+        let mut cur = target_sink;
+        while cur != drv_wire {
+            if other_sinks.contains(&cur) || out_deg.get(&cur).copied().unwrap_or(0) > 0 {
+                break;
+            }
+            let Some(&(u, pid)) = parent_pip.get(&cur) else {
+                break;
+            };
+            removed.insert(pid);
+            if let Some(d) = out_deg.get_mut(&u) {
+                *d = d.saturating_sub(1);
+            }
+            cur = u;
+        }
+        if removed.is_empty() {
+            return Ok(RouteDiff::default());
+        }
+
+        let kept_pips: Vec<PipId> = existing_pips
+            .iter()
+            .copied()
+            .filter(|p| !removed.contains(p))
+            .collect();
+
+        // Collect all wires in the kept tree (roots for the detour) and all
+        // wires occupied by other nets (forbidden so we never introduce conflicts).
+        let mut kept_wires: BTreeMap<WireId, (i32, i32)> = BTreeMap::new();
+        kept_wires.insert(drv_wire, (0, 0));
+        for &pid in &kept_pips {
+            if let Some(v) = db.pip_dst(pid)
+                && let Some(&d) = existing_delay.get(&v)
+            {
+                kept_wires.insert(v, d);
+            }
+        }
+
+        let mut occupied = vec![false; db.num_wires()];
+        for (&other_nid, pips) in &pr.net_pips {
+            if other_nid == net_id {
+                continue;
+            }
+            for &pid in pips {
+                if let Some(u) = db.pip_src(pid) {
+                    occupied[u.0 as usize] = true;
+                }
+                if let Some(v) = db.pip_dst(pid) {
+                    occupied[v.0 as usize] = true;
+                }
+            }
+        }
+        for &w in kept_wires.keys() {
+            occupied[w.0 as usize] = true;
+        }
+
+        let target_min_ps = cur_min_ps.saturating_add(min_delay_increase_ps);
+        let max_allowed_ps = cur_max_ps.saturating_add(max_setup_budget_ps.max(0));
+        let sink_coord = db.wire_coord(target_sink);
+
+        // Node arena for cycle-free path reconstruction.
+        struct Node {
+            wire: WireId,
+            parent: Option<usize>,
+            pip: Option<PipId>,
+            min_ps: i32,
+            max_ps: i32,
+        }
+        let mut nodes: Vec<Node> = Vec::new();
+        // Priority: maximize achieved min delay (capped at target_min_ps), then
+        // minimize max delay, then minimize Manhattan distance to sink, then WireId.
+        type HoldKey = (i32, Reverse<i32>, Reverse<u32>, Reverse<u32>, usize);
+        let mut heap: BinaryHeap<HoldKey> = BinaryHeap::new();
+
+        let mut sorted_roots: Vec<(WireId, (i32, i32))> = kept_wires.into_iter().collect();
+        sorted_roots.sort_by_key(|(w, _)| w.0);
+        for (w, (min_ps, max_ps)) in sorted_roots {
+            let idx = nodes.len();
+            nodes.push(Node {
+                wire: w,
+                parent: None,
+                pip: None,
+                min_ps,
+                max_ps,
+            });
+            let dist = match (db.wire_coord(w), sink_coord) {
+                (Some(a), Some(b)) => u32::from(a.x.abs_diff(b.x) + a.y.abs_diff(b.y)),
+                _ => 0,
+            };
+            heap.push((
+                min_ps.min(target_min_ps),
+                Reverse(max_ps),
+                Reverse(dist),
+                Reverse(w.0),
+                idx,
+            ));
+        }
+
+        // Per-wire best (achieved_min, max_ps) to bound search while allowing
+        // longer detours to supersede shorter paths when needed for hold.
+        let mut best_wire: BTreeMap<WireId, (i32, i32)> = BTreeMap::new();
+        let mut best_sink_node: Option<(i32, i32, usize)> = None; // (min_ps, max_ps, node_idx)
+        const MAX_POPS: usize = 4096;
+        let mut pops = 0usize;
+
+        while let Some((_, _, _, _, idx)) = heap.pop() {
+            if pops >= MAX_POPS {
+                break;
+            }
+            pops += 1;
+            let u = nodes[idx].wire;
+            let u_min = nodes[idx].min_ps;
+            let u_max = nodes[idx].max_ps;
+
+            if u == target_sink {
+                if u_min > cur_min_ps && u_max <= max_allowed_ps {
+                    let better = match best_sink_node {
+                        None => true,
+                        Some((b_min, b_max, _)) => {
+                            let u_meets = u_min >= target_min_ps;
+                            let b_meets = b_min >= target_min_ps;
+                            match (u_meets, b_meets) {
+                                (true, false) => true,
+                                (false, true) => false,
+                                (true, true) => u_max < b_max,
+                                (false, false) => {
+                                    u_min > b_min || (u_min == b_min && u_max < b_max)
+                                }
+                            }
+                        }
+                    };
+                    if better {
+                        best_sink_node = Some((u_min, u_max, idx));
+                        if u_min >= target_min_ps {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let Some(pips) = db.wire_downhill_pips(u) else {
+                continue;
+            };
+            for &pid in pips {
+                let Some(v) = db.pip_dst(pid) else {
+                    continue;
+                };
+                if v != target_sink && occupied[v.0 as usize] {
+                    continue;
+                }
+                let dp = db.pip_delay(pid).unwrap_or_default();
+                let next_min = u_min.saturating_add(dp.min.0);
+                let next_max = u_max.saturating_add(dp.max.0);
+                if next_max > max_allowed_ps {
+                    continue;
+                }
+                // Prevent cycles along the current candidate path.
+                let mut anc = Some(idx);
+                let mut cycle = false;
+                while let Some(ai) = anc {
+                    if nodes[ai].wire == v {
+                        cycle = true;
+                        break;
+                    }
+                    anc = nodes[ai].parent;
+                }
+                if cycle {
+                    continue;
+                }
+
+                let achieved = next_min.min(target_min_ps);
+                if v != target_sink {
+                    if let Some(&(old_ach, old_max)) = best_wire.get(&v)
+                        && (achieved < old_ach || (achieved == old_ach && next_max >= old_max))
+                    {
+                        continue;
+                    }
+                    best_wire.insert(v, (achieved, next_max));
+                }
+
+                let next_idx = nodes.len();
+                nodes.push(Node {
+                    wire: v,
+                    parent: Some(idx),
+                    pip: Some(pid),
+                    min_ps: next_min,
+                    max_ps: next_max,
+                });
+                let dist = match (db.wire_coord(v), sink_coord) {
+                    (Some(a), Some(b)) => u32::from(a.x.abs_diff(b.x) + a.y.abs_diff(b.y)),
+                    _ => 0,
+                };
+                heap.push((
+                    achieved,
+                    Reverse(next_max),
+                    Reverse(dist),
+                    Reverse(v.0),
+                    next_idx,
+                ));
+            }
+        }
+
+        let Some((_, _, sink_idx)) = best_sink_node else {
+            return Ok(RouteDiff::default());
+        };
+
+        let mut detour_pips = Vec::new();
+        let mut cur_idx = Some(sink_idx);
+        while let Some(i) = cur_idx {
+            if let Some(pid) = nodes[i].pip {
+                detour_pips.push(pid);
+            }
+            cur_idx = nodes[i].parent;
+        }
+        detour_pips.reverse();
+
+        let mut new_net_pips = kept_pips;
+        new_net_pips.extend(detour_pips);
+
+        let previous = pr
+            .net_pips
+            .insert(net_id, new_net_pips)
+            .expect("routed net");
+        Ok(RouteDiff {
+            touched: vec![net_id],
+            previous: vec![(net_id, Some(previous))],
+        })
     }
 }
 

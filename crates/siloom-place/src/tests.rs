@@ -310,14 +310,12 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         assert_eq!(state.hpwl(&db, &packed.netlist), 4);
         let ctx = PlacementCtx::new(&db, &MockArch, &packed);
         let nets = SteeringNets::new(&MockArch, &packed.netlist, &BTreeMap::new());
+        let delay = siloom_physdb::DelayTable::build(ctx.db, ctx.arch);
+        let reloc = crate::refine::RelocData::new(&ctx, &nets, &delay);
         // No post-anneal refinement: only an SA swap can improve this fixture.
-        RelocCtx::new(
-            &ctx,
-            &nets,
-            siloom_physdb::DelayTable::build(ctx.db, ctx.arch),
-        )
-        .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
-        .unwrap();
+        RelocCtx::new(&ctx, &nets, &reloc, &delay)
+            .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
+            .unwrap();
         assert_eq!(state.hpwl(&db, &packed.netlist), 2);
         assert_eq!(state.bel_of(a), Some(bel(1, 0)));
         assert_eq!(state.bel_of(b), Some(bel(2, 0)));
@@ -540,6 +538,66 @@ fn multi_clock_placement_timing_prioritizes_tighter_failing_domain() {
 }
 
 #[test]
+fn multi_clock_fast_to_slow_launch_uses_tighter_period() {
+    use siloom_ir::PortDir;
+    use siloom_physdb::{ChipDb, MockArch};
+
+    let db = ChipDb::mock_grid(4, 2);
+    let mut nl = Netlist::new("fast_to_slow");
+    let clk_fast = nl.add_net("clk_fast");
+    let clk_slow = nl.add_net("clk_slow");
+    let x_q = nl.add_net("x_q");
+    let x_l = nl.add_net("x_l");
+    let s_q = nl.add_net("s_q");
+    let s_l1 = nl.add_net("s_l1");
+    let s_l2 = nl.add_net("s_l2");
+
+    // Cross-clock path: launched on fast clock (1000 ps), captured on slow clock (10000 ps).
+    let f0 = nl.add_cell("f0", "DFF");
+    let xl = nl.add_cell("xl", "LUT4");
+    let s_cap = nl.add_cell("s_cap", "DFF");
+    nl.connect(f0, "CLK", PortDir::Input, clk_fast).unwrap();
+    nl.connect(f0, "Q", PortDir::Output, x_q).unwrap();
+    nl.connect(xl, "I0", PortDir::Input, x_q).unwrap();
+    nl.connect(xl, "F", PortDir::Output, x_l).unwrap();
+    nl.connect(s_cap, "CLK", PortDir::Input, clk_slow).unwrap();
+    nl.connect(s_cap, "D", PortDir::Input, x_l).unwrap();
+
+    // Pure slow-clock path (10000 ps): 2 LUTs (longer raw delay, but passing).
+    let s0 = nl.add_cell("s0", "DFF");
+    let sl1 = nl.add_cell("sl1", "LUT4");
+    let sl2 = nl.add_cell("sl2", "LUT4");
+    let s1 = nl.add_cell("s1", "DFF");
+    nl.connect(s0, "CLK", PortDir::Input, clk_slow).unwrap();
+    nl.connect(s0, "Q", PortDir::Output, s_q).unwrap();
+    nl.connect(sl1, "I0", PortDir::Input, s_q).unwrap();
+    nl.connect(sl1, "F", PortDir::Output, s_l1).unwrap();
+    nl.connect(sl2, "I0", PortDir::Input, s_l1).unwrap();
+    nl.connect(sl2, "F", PortDir::Output, s_l2).unwrap();
+    nl.connect(s1, "CLK", PortDir::Input, clk_slow).unwrap();
+    nl.connect(s1, "D", PortDir::Input, s_l2).unwrap();
+
+    let packed = PackedDesign::from_netlist(nl);
+    let mut clock_periods = BTreeMap::new();
+    clock_periods.insert(clk_fast, 1000);
+    clock_periods.insert(clk_slow, 10000);
+
+    let state = AnalyticalPlacer::default()
+        .place_with_options(&db, &MockArch, &packed, 1, &BTreeMap::new(), &clock_periods)
+        .unwrap();
+    let crits =
+        placement_net_criticality_with_clocks(&db, &MockArch, &packed, &state, &clock_periods);
+    assert_eq!(
+        crits[&x_l], 1000,
+        "fast-to-slow cross-clock path must be evaluated against the tighter launch period"
+    );
+    assert!(
+        crits.get(&s_l2).copied().unwrap_or(0) < crits[&x_l],
+        "slow-to-slow path must rank below tighter fast-to-slow path"
+    );
+}
+
+#[test]
 fn pure_combinational_anneal_restores_costs_when_timing_is_empty() {
     use siloom_ir::PortDir;
     use siloom_physdb::{ChipDb, MockArch};
@@ -699,4 +757,106 @@ proptest::proptest! {
         proptest::prop_assert_eq!(state.bel_to_cell(), committed_b.as_slice());
         proptest::prop_assert!(state.check_bijection());
     }
+}
+
+#[test]
+fn floorplan_region_constraint_is_enforced_by_placer_and_archcheck() {
+    use siloom_physdb::{ArchCheckError, ChipDb, MockArch, RegionConstraint, archcheck};
+
+    let db = ChipDb::mock_grid(6, 6);
+    let mut nl = Netlist::new("region_test");
+    let c0 = nl.add_cell("l0", "LUT4");
+    let c1 = nl.add_cell("l1", "LUT4");
+    let mut packed = PackedDesign::from_netlist(nl);
+    let region = RegionConstraint::new(4, 4, 5, 5);
+    packed.cell_regions.insert(c0, region);
+
+    let state = AnalyticalPlacer::default()
+        .place(&db, &MockArch, &packed, 1)
+        .unwrap();
+    let pr = state.to_placed_routed();
+    let c0_coord = db.bel_coord(pr.cell_to_bel[&c0]).unwrap();
+    assert!(
+        region.contains(c0_coord),
+        "c0 placed at {:?} outside region {:?}",
+        c0_coord,
+        region
+    );
+    archcheck(&db, &MockArch, &packed, &pr).unwrap();
+
+    // Moving `c0` to a LUT BEL outside `region` must fail `archcheck` with RegionViolation.
+    let mut bad_pr = pr.clone();
+    let outside_bel = db
+        .bels
+        .iter()
+        .find(|b| b.kind == "LUT4" && !region.contains(b.coord) && bad_pr.cell_to_bel[&c1] != b.id)
+        .unwrap()
+        .id;
+    bad_pr.cell_to_bel.insert(c0, outside_bel);
+    assert!(matches!(
+        archcheck(&db, &MockArch, &packed, &bad_pr),
+        Err(ArchCheckError::RegionViolation { cell, .. }) if cell == c0
+    ));
+}
+
+#[test]
+fn prepared_placement_matches_unprepared_across_seeds() {
+    use siloom_ir::PortDir;
+    use siloom_physdb::{ChipDb, MockArch};
+
+    let db = ChipDb::mock_grid(6, 6);
+    let mut nl = Netlist::new("prepared_equiv");
+    let cells: Vec<_> = (0..12)
+        .map(|i| nl.add_cell(format!("l{i}"), "LUT4"))
+        .collect();
+    for w in cells.windows(2) {
+        let n = nl.add_net(format!("n_{}_{}", w[0].0, w[1].0));
+        nl.connect(w[0], "O", PortDir::Output, n).unwrap();
+        nl.connect(w[1], "I0", PortDir::Input, n).unwrap();
+    }
+    let packed = PackedDesign::from_netlist(nl);
+    let clocks = BTreeMap::new();
+    let delay = siloom_physdb::DelayTable::build(&db, &MockArch);
+    let placer = AnalyticalPlacer::default();
+    let prepared = crate::PreparedPlacement::new(&db, &MockArch, &packed, &clocks, &delay);
+
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (1..=4u64)
+            .map(|seed| {
+                let prepared = &prepared;
+                let placer = &placer;
+                let db = &db;
+                let packed = &packed;
+                let clocks = &clocks;
+                let delay = &delay;
+                s.spawn(move || {
+                    let shared = prepared.place(placer, seed).unwrap();
+                    let fresh = placer
+                        .place_with_options_and_delay(
+                            db,
+                            &MockArch,
+                            packed,
+                            seed,
+                            &BTreeMap::new(),
+                            clocks,
+                            delay,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        shared.to_placed_routed().cell_to_bel,
+                        fresh.to_placed_routed().cell_to_bel
+                    );
+                    assert_eq!(
+                        prepared.wns_and_period(&shared),
+                        crate::placement_wns_and_period_with_delay(
+                            db, &MockArch, packed, &fresh, clocks, delay
+                        )
+                    );
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }

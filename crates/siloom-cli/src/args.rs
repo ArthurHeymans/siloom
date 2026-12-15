@@ -133,6 +133,12 @@ pub(crate) struct RunArgs {
     /// Optional path to write a self-contained HTML floorplan/timing report.
     #[arg(long)]
     pub(crate) html_report: Option<String>,
+    /// Optional path to write an IEEE 1497 SDF 3.0 back-annotation timing file.
+    #[arg(long)]
+    pub(crate) sdf: Option<String>,
+    /// Optional path to write a `.slm` design checkpoint for later restore/inspection.
+    #[arg(long)]
+    pub(crate) checkpoint_out: Option<String>,
     /// Check synthesis transformations and independently verify the emitted configuration.
     #[arg(long)]
     pub(crate) verify: bool,
@@ -149,6 +155,12 @@ impl RunArgs {
         }
         if let Some(path) = self.summary_json.as_deref() {
             self.validate_output("--summary-json", path, source, target_paths)?;
+        }
+        if let Some(path) = self.sdf.as_deref() {
+            self.validate_output("--sdf", path, source, target_paths)?;
+        }
+        if let Some(path) = self.checkpoint_out.as_deref() {
+            self.validate_output("--checkpoint-out", path, source, target_paths)?;
         }
         Ok(())
     }

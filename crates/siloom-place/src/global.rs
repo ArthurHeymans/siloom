@@ -178,7 +178,7 @@ pub(crate) fn relax(
     ctx: &PlacementCtx<'_>,
     nets: &SteeringNets,
     iterations: usize,
-    timing: Option<&PlacementTiming>,
+    timing: Option<&PlacementTiming<'_>>,
     seed: u64,
     extra_fixed: Option<&PhysState>,
     initial_pos: Option<&[Point]>,
@@ -585,7 +585,7 @@ fn write_rigid_unit_positions(
 }
 
 fn update_timing_weights(
-    pt: &PlacementTiming,
+    pt: &PlacementTiming<'_>,
     pos: &[Point],
     cell_to_unit: &[usize],
     offsets: UnitOffsets<'_>,

@@ -488,8 +488,18 @@ impl Arch for Ice40Arch {
         12
     }
 
-    fn is_dedicated_wire(&self, drv_kind: Option<&str>, sink_kind: &str, sink_port: &str) -> bool {
+    fn is_dedicated_wire(
+        &self,
+        drv_kind: Option<&str>,
+        drv_port: Option<&str>,
+        sink_kind: &str,
+        sink_port: &str,
+    ) -> bool {
         matches!(sink_port, "CIN" | "CI")
+            || (sink_port == "I3"
+                && sink_kind == "ICESTORM_LC"
+                && matches!(drv_kind, Some("ICESTORM_LC"))
+                && matches!(drv_port, Some("COUT" | "LO")))
             || (sink_port == "D"
                 && sink_kind.starts_with("SB_DFF")
                 && matches!(drv_kind, Some("SB_LUT4" | "SB_CARRY" | "ICESTORM_LC")))

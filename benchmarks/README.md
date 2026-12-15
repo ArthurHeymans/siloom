@@ -136,6 +136,73 @@ JSON lines report wall, place, route and PnR in ms, slack in ps and Fmax in
 MHz. Wall time includes loading and emission but excludes synthesis. Compare
 medians on an idle host. Different tools do not necessarily time the same paths.
 
+## Compare placement seed rankings
+
+`seed_rank` packs the original design once and routes seeds 1 through 8
+separately. Do not start from a `.slm` checkpoint: its LUT pins already reflect
+the winning placement. For NORbert, use the Yosys netlist described above:
+
+```sh
+cargo run --locked --release -p xtask --example seed_rank -- \
+  --sdc ../NORbert/tangprimer25k.oss.sdc gowin \
+  --db ../apicula/apycula/GW5A-25A.msgpack.xz --part GW5A-LV25MG121NC1/I0 --gpio \
+  --json ../NORbert/impl/oss/top.json --cst ../NORbert/tangprimer25k.cst > seeds.csv
+```
+
+`--archive device.slmar` reads an existing Gowin device cache. Run with
+`--promote` separately to test the buffered clock candidate. For the Tang
+Nano self-test use `--sv` instead of `--json`. To reproduce the two PicoRV32
+benchmarks, run these commands from the repository root in `nix-shell`:
+
+```sh
+cargo build --locked --release -p xtask --example seed_rank
+att=$(realpath ../nextpnr/ice40/smoketest/attosoc)
+work=$(mktemp -d)
+cp "$att/firmware.hex" "$work/"
+for target in gowin ice40; do
+  (cd "$work" && yosys -q -p "synth_$target -json $target.json -top attosoc" \
+    "$att/attosoc.v" "$att/picorv32.v")
+done
+target/release/examples/seed_rank --sdc benchmarks/gowin_attosoc/attosoc.sdc gowin \
+  --db ../apicula/apycula/GW1N-9C.msgpack.xz --part GW1NR-LV9QN88PC6/I5 --promote \
+  --json "$work/gowin.json" --cst benchmarks/gowin_attosoc/tangnano9k.cst > "$work/nano.csv"
+target/release/examples/seed_rank ice40 --chipdb "$ICESTORM_INSTALL_PREFIX/share/icebox/chipdb-8k.txt" \
+  --json "$work/ice40.json" --pcf "$att/attosoc.pcf" > "$work/hx8k.csv"
+```
+
+Each CSV row reports placement timing before and after pin assignment, estimated
+routing demand, and the legal initial route's timing **before refinement**.
+The first route includes router setup. Prefer iteration counts and heap pops to
+single-run wall times. RUDY spreads `(width + height) / (width * height)` across
+an inclusive tile box for each non-clock net with at most 64 pins.
+
+Standard error lists seed numbers for the first 2, 4 and 8 placements. `current`
+uses the production timing order and 5% HPWL cap for that budget. `post_swap`
+changes only the timing estimate; `uncapped` removes only the cap. `min_peak`
+and `min_top1` minimize peak demand and mean demand on the busiest 1% of tiles.
+`best_routed` maximizes fixable setup slack, or minimizes register period when
+placement has no constrained slack. It is an upper bound for that one metric,
+not a timing pass. Check hold slack and timing coverage separately. A failed
+route stays in the prediction set but cannot win `best_routed`.
+
+## Replay incremental routing and timing
+
+Run `siloom gowin` with `--archive device.slmar --checkpoint-out design.slm`.
+Keep the archive's `.gwnames` file beside it. Use the same checkpoint and
+Apycula database on both revisions to exclude synthesis and placement time.
+
+```sh
+cargo run --locked --release -p xtask --example reroute -- \
+  design.slm device.slmar ../apicula/apycula/GW5A-25A.msgpack.xz
+```
+
+After one warm-up, the example runs 20 single-threaded trials. Every fifth
+trial requests up to 32 critical nets. The others request one net. Compare
+these groups separately. `touched` includes nets the router displaced;
+`changed` counts routes whose PIP lists differ. The example checks each
+route for legality, compares incremental timing against fresh STA and
+checks that rollback restores the original routes and timing report.
+
 ## Device databases
 
 Real-device tests and `xtask bench --real` look for device databases as

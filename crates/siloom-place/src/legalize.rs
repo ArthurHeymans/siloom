@@ -112,6 +112,7 @@ impl<'a> PlacementCtx<'a> {
         units.sort_unstable_by_key(|u| {
             (
                 Reverse(u.cells().any(|c| packed.fixed_bels.contains_key(&c))),
+                Reverse(u.cells().any(|c| packed.cell_regions.contains_key(&c))),
                 Reverse(u.members.len()),
                 u.root,
             )
@@ -143,7 +144,13 @@ impl<'a> PlacementCtx<'a> {
     }
 
     pub fn fits(&self, cell: CellId, bel: BelId) -> bool {
-        self.accepts[self.cell_row[cell.0 as usize]][self.bel_column[bel.0 as usize]]
+        if !self.accepts[self.cell_row[cell.0 as usize]][self.bel_column[bel.0 as usize]] {
+            return false;
+        }
+        if let Some(region) = self.packed.cell_regions.get(&cell) {
+            return self.coords[bel.0 as usize].is_some_and(|c| region.contains(c));
+        }
+        true
     }
 
     pub fn root_fits(&self, unit: &Unit, bel: BelId) -> bool {
