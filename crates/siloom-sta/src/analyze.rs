@@ -686,6 +686,12 @@ impl StaEngine {
         );
 
         let io_estimated_arcs = prep.captures.iter().filter(|c| c.io_arc_estimated).count();
+        let mut arrivals: Vec<_> = self
+            .sinks
+            .iter()
+            .map(|(&key, s)| (key, s.arrival))
+            .collect();
+        arrivals.sort_unstable_by_key(|&(key, _)| key);
         let report = TimingReport {
             wns_ps: cap_eval.wns_ps,
             fixable_wns_ps: cap_eval.fixable_wns_ps,
@@ -700,17 +706,13 @@ impl StaEngine {
             unmatched_clocks: prep.unmatched_clocks.clone(),
             derived_clocks: prep.derived_clocks.clone(),
             estimated_timing_arcs: fwd.estimated_timing_arcs + io_estimated_arcs,
-            driver_arrival_max: self.driver_arrival_max.clone(),
-            sink_arrival_max: self
-                .sink_arrival_max_sym
+            driver_arrival_max: netlist
+                .nets
                 .iter()
-                .map(|(&k, &v)| (k, v))
+                .map(|net| (net.id, self.driver_arrival_max[net.id]))
                 .collect(),
-            sink_arrival_min: self
-                .sink_arrival_min_sym
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
+            sink_arrival_max: arrivals.iter().map(|&(key, d)| (key, d.max)).collect(),
+            sink_arrival_min: arrivals.into_iter().map(|(key, d)| (key, d.min)).collect(),
             sink_slack_ps: bwd.sink_slack_ps,
             sink_criticality: bwd.sink_criticality,
             net_criticality: bwd.net_criticality,
@@ -1024,7 +1026,7 @@ impl StaEngine {
                             clk_binding.as_ref().map_or(ClockEdge::Rising, |b| b.edge);
                         let clk_wire = clk_binding
                             .as_ref()
-                            .and_then(|b| self.sink_route_delay_sym.get(&b.clock_pin_key).copied())
+                            .map(|b| self.route_delay(b.clock_pin_key))
                             .unwrap_or_default();
                         let launch_clk_max = clk_info
                             .map_or(0i64, |c| c.late_latency_ps)
@@ -1129,11 +1131,7 @@ impl StaEngine {
                             continue;
                         }
                         has_net_input = true;
-                        let route_d = self
-                            .sink_route_delay_sym
-                            .get(&(dcell.id, p.port))
-                            .copied()
-                            .unwrap_or_default();
+                        let route_d = self.route_delay((dcell.id, p.port));
                         let cd = lookup_cell_delay(
                             arch,
                             dkind,
@@ -1381,10 +1379,7 @@ impl StaEngine {
 
         for cap in &prep.captures {
             let route_d = if let Some(skey) = cap.sym_key {
-                self.sink_route_delay_sym
-                    .get(&skey)
-                    .copied()
-                    .unwrap_or_default()
+                self.route_delay(skey)
             } else {
                 DelayPair::default()
             };
@@ -1414,7 +1409,7 @@ impl StaEngine {
                 let io_cd_min = i64::from(cap.io_cell_delay.min.0);
                 let cap_clk_wire = cap
                     .capture_clock_pin
-                    .and_then(|ckp| self.sink_route_delay_sym.get(&ckp).copied())
+                    .map(|ckp| self.route_delay(ckp))
                     .unwrap_or_default();
 
                 if let Some(drv_max) = arr.max
@@ -1922,10 +1917,7 @@ impl StaEngine {
                     if req.is_none() && same_req.is_none() {
                         continue;
                     }
-                    let wire_d = self
-                        .sink_route_delay_sym
-                        .get(&skey)
-                        .map_or(0i64, |d| i64::from(d.max.0));
+                    let wire_d = i64::from(self.route_delay(skey).max.0);
                     if let Some(&sreq) = req {
                         let cand = sreq.saturating_sub(wire_d);
                         best_req = Some(best_req.map_or(cand, |cur| cur.min(cand)));
@@ -2020,10 +2012,7 @@ impl StaEngine {
             else {
                 continue;
             };
-            let wire_d = self
-                .sink_route_delay_sym
-                .get(&skey)
-                .map_or(0i64, |d| i64::from(d.max.0));
+            let wire_d = i64::from(self.route_delay(skey).max.0);
             let arr = drv_max.saturating_add(wire_d);
             let slack = req.saturating_sub(arr);
             min_all_slack = Some(min_all_slack.map_or(slack, |cur| cur.min(slack)));
@@ -2047,10 +2036,7 @@ impl StaEngine {
                 else {
                     continue;
                 };
-                let wire_d = self
-                    .sink_route_delay_sym
-                    .get(&skey)
-                    .map_or(0i64, |d| i64::from(d.max.0));
+                let wire_d = i64::from(self.route_delay(skey).max.0);
                 let arr = drv_max.saturating_add(wire_d);
                 let slack = req.saturating_sub(arr);
                 if same_clock_ep_keys.contains(&(cid, skey)) {

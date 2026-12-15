@@ -27,7 +27,7 @@ pub use sdc::{
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal};
+use siloom_ir::{CellId, IdVec, NetId, Netlist, PinKey, PortDir, Signal};
 use siloom_physdb::{Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId};
 use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
@@ -145,18 +145,18 @@ pub struct TimingReport {
 /// Internal alias kept for the STA's interned per-pin maps.
 type SymPinKey = PinKey;
 
+#[derive(Debug, Default)]
+struct SinkTiming {
+    route: DelayPair,
+    arrival: DelayPair,
+}
+
 /// Reference STA engine computing sink-specific routed-tree delays and
 /// supporting incremental dirty-cone updates (both delay increases & decreases).
 #[derive(Debug, Default)]
 pub struct StaEngine {
-    driver_arrival_max: BTreeMap<NetId, DelayPs>,
-    driver_arrival_min: BTreeMap<NetId, DelayPs>,
-    /// Internal zero-allocation arrival & route-delay maps keyed by `(CellId, Sym)`.
-    sink_arrival_max_sym: FxHashMap<SymPinKey, DelayPs>,
-    sink_arrival_min_sym: FxHashMap<SymPinKey, DelayPs>,
-    /// Exact physical driver-to-sink route delay per sink pin, maintained
-    /// incrementally so min & max wire delays are always exact.
-    sink_route_delay_sym: FxHashMap<SymPinKey, DelayPair>,
+    driver_arrival_max: IdVec<NetId, DelayPs>,
+    sinks: FxHashMap<SymPinKey, SinkTiming>,
     /// Cached topology, resolved clocks, SDC IO delays, and capture endpoints
     /// reused across incremental updates on the same netlist and SDC.
     cached_prep: Option<analyze::PreparedSta>,
@@ -271,11 +271,9 @@ impl StaEngine {
                 (prep, Update::Dirty(nets))
             }
             _ => {
-                self.driver_arrival_max.clear();
-                self.driver_arrival_min.clear();
-                self.sink_arrival_max_sym.clear();
-                self.sink_arrival_min_sym.clear();
-                self.sink_route_delay_sym.clear();
+                self.driver_arrival_max
+                    .resize(netlist.nets.len(), DelayPs(0));
+                self.sinks.clear();
                 (
                     analyze::PreparedSta::build(arch, netlist, sdc)?,
                     Update::Full,
@@ -288,6 +286,10 @@ impl StaEngine {
         self.cached_prep = Some(prep);
         self.primed = true;
         Ok(DetailedTimingReport { report, details })
+    }
+
+    fn route_delay(&self, key: SymPinKey) -> DelayPair {
+        self.sinks.get(&key).map(|s| s.route).unwrap_or_default()
     }
 
     fn routed_wire_delays(
@@ -398,11 +400,14 @@ impl StaEngine {
                 }
                 has_input = true;
                 let sym_key = (cell.id, p.port);
-                let in_max = self.sink_arrival_max_sym.get(&sym_key).map_or(0, |d| d.0);
-                let in_min = self.sink_arrival_min_sym.get(&sym_key).map_or(0, |d| d.0);
+                let input = self
+                    .sinks
+                    .get(&sym_key)
+                    .map(|s| s.arrival)
+                    .unwrap_or_default();
                 let cd = arch.cell_delay(kind, in_port, out_port);
-                best_max = best_max.max(in_max.saturating_add(cd.max.0));
-                best_min = best_min.min(in_min.saturating_add(cd.min.0));
+                best_max = best_max.max(input.max.0.saturating_add(cd.max.0));
+                best_min = best_min.min(input.min.0.saturating_add(cd.min.0));
             }
         }
         if !has_input {
@@ -440,11 +445,11 @@ impl StaEngine {
         // rebuilding the cone or overwriting an explicitly changed route.
         for &nid in &topology.order {
             let idx = nid.0 as usize;
-            match pending[idx] {
+            let delays = match pending[idx] {
                 Refresh::Clean => continue,
-                Refresh::Route => self.refresh_wire_delays(db, packed, pr, nid)?,
-                Refresh::Arrival => {}
-            }
+                Refresh::Route => Some(Self::routed_wire_delays(db, packed, pr, nid)?),
+                Refresh::Arrival => None,
+            };
             for &next in &topology.successors[idx] {
                 let state = &mut pending[next.0 as usize];
                 if *state == Refresh::Clean {
@@ -452,50 +457,34 @@ impl StaEngine {
                 }
             }
             let drv_d = self.compute_driver_arrival(arch, netlist, nid);
-            self.driver_arrival_max.insert(nid, drv_d.max);
-            self.driver_arrival_min.insert(nid, drv_d.min);
-
-            for user in &netlist.nets[nid].users {
-                let sym_key = (user.cell, user.port);
-                let route_d = self.sink_route_delay_sym[&sym_key];
-                let arr_max = DelayPs(drv_d.max.0.saturating_add(route_d.max.0));
-                let arr_min = DelayPs(drv_d.min.0.saturating_add(route_d.min.0));
-                self.sink_arrival_max_sym.insert(sym_key, arr_max);
-                self.sink_arrival_min_sym.insert(sym_key, arr_min);
+            self.driver_arrival_max[nid] = drv_d.max;
+            let net = &netlist.nets[nid];
+            for user in &net.users {
+                let sink = self.sinks.entry((user.cell, user.port)).or_default();
+                if let Some(delays) = &delays {
+                    // Driverless off-chip pad nets have no route to their sinks.
+                    sink.route = if net.driver.is_some()
+                        && let Some(&bel) = pr.cell_to_bel.get(&user.cell)
+                    {
+                        let pin = packed.physical_pin(user.cell, user.port);
+                        let wire =
+                            db.bel_pin_wire(bel, pin)
+                                .ok_or_else(|| StaError::MissingBelPin {
+                                    cell: user.cell,
+                                    pin: pin.to_owned(),
+                                })?;
+                        delays.get(&wire).copied().unwrap_or_default()
+                    } else {
+                        DelayPair::default()
+                    };
+                }
+                sink.arrival = DelayPair {
+                    max: DelayPs(drv_d.max.0.saturating_add(sink.route.max.0)),
+                    min: DelayPs(drv_d.min.0.saturating_add(sink.route.min.0)),
+                };
             }
         }
         Ok(pending)
-    }
-
-    fn refresh_wire_delays(
-        &mut self,
-        db: &dyn DeviceView,
-        packed: &PackedDesign,
-        pr: &PlacedRouted,
-        nid: NetId,
-    ) -> Result<(), StaError> {
-        let delays = Self::routed_wire_delays(db, packed, pr, nid)?;
-        let net = &packed.netlist.nets[nid];
-        for user in &net.users {
-            // Driverless off-chip pad nets have no route to their sinks.
-            let delay = if net.driver.is_some()
-                && let Some(&bel) = pr.cell_to_bel.get(&user.cell)
-            {
-                let pin = packed.physical_pin(user.cell, user.port);
-                let wire = db
-                    .bel_pin_wire(bel, pin)
-                    .ok_or_else(|| StaError::MissingBelPin {
-                        cell: user.cell,
-                        pin: pin.to_owned(),
-                    })?;
-                delays.get(&wire).copied().unwrap_or_default()
-            } else {
-                DelayPair::default()
-            };
-            self.sink_route_delay_sym
-                .insert((user.cell, user.port), delay);
-        }
-        Ok(())
     }
 }
 
