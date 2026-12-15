@@ -9,17 +9,83 @@ use siloom_ir::{CellId, NetId};
 use siloom_physdb::{BelId, DelayTable, TileCoord};
 use std::collections::BTreeMap;
 
-pub(crate) struct RelocCtx<'a, 'db> {
-    ctx: &'a PlacementCtx<'db>,
-    nets: &'a SteeringNets,
+pub(crate) struct RelocData {
     unit_nets: Vec<Vec<usize>>,
     movable: Vec<usize>,
     netted: Vec<usize>,
     root_to_unit: Vec<Option<usize>>,
     cell_to_unit: Vec<Option<usize>>,
-    delay_table: DelayTable,
     same_tile_delay_ps: u64,
     hop_delay_ps: u64,
+}
+
+impl RelocData {
+    pub fn new(ctx: &PlacementCtx<'_>, nets: &SteeringNets, delay_table: &DelayTable) -> Self {
+        let mut movable = Vec::new();
+        let mut netted = Vec::new();
+        let mut root_to_unit = vec![None; nets.by_cell.len()];
+        let mut cell_to_unit = vec![None; nets.by_cell.len()];
+        let mut unit_nets = Vec::with_capacity(ctx.units.len());
+        for (i, u) in ctx.units.iter().enumerate() {
+            let mut incident: Vec<_> = u
+                .cells()
+                .flat_map(|c| nets.by_cell[c.0 as usize].iter().copied())
+                .collect();
+            incident.sort_unstable();
+            incident.dedup();
+            for c in u.cells() {
+                cell_to_unit[c.0 as usize] = Some(i);
+            }
+            if !u.cells().any(|c| ctx.packed.fixed_bels.contains_key(&c)) {
+                root_to_unit[u.root.0 as usize] = Some(i);
+                movable.push(i);
+                if !incident.is_empty() {
+                    netted.push(i);
+                }
+            }
+            unit_nets.push(incident);
+        }
+        let same_tile_delay_ps = delay_table
+            .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 0, y: 0 })
+            .max(0) as u64;
+        let hop1_raw = delay_table
+            .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: 0 })
+            .max(0) as u64;
+        let hop2_raw = delay_table
+            .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 2, y: 0 })
+            .max(0) as u64;
+        // On architectures with direct neighbor LocalMux (e.g. iCE40), `(0,0)`
+        // and `(1,0)` have identical sink-pin delay, so fall back to half the
+        // 2-tile span delay (floored at 150 ps) to avoid exploding `delay_q8`.
+        let hop_delay_ps = hop1_raw
+            .saturating_sub(same_tile_delay_ps)
+            .max(hop2_raw.saturating_sub(same_tile_delay_ps) / 2)
+            .max(150);
+        Self {
+            unit_nets,
+            movable,
+            netted,
+            root_to_unit,
+            cell_to_unit,
+            same_tile_delay_ps,
+            hop_delay_ps,
+        }
+    }
+}
+
+pub(crate) struct RelocCtx<'a, 'db> {
+    ctx: &'a PlacementCtx<'db>,
+    nets: &'a SteeringNets,
+    data: &'a RelocData,
+    delay_table: &'a DelayTable,
+}
+
+impl std::ops::Deref for RelocCtx<'_, '_> {
+    type Target = RelocData;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.data
+    }
 }
 
 struct RefineBuffers<'a> {
@@ -31,11 +97,11 @@ struct RefineBuffers<'a> {
 #[derive(Clone, Copy)]
 enum CriticalGuidance<'a> {
     Placer {
-        pt: &'a PlacementTiming,
+        pt: &'a PlacementTiming<'a>,
         ext_crits: &'a BTreeMap<NetId, u32>,
     },
     Routed {
-        pt: &'a PlacementTiming,
+        pt: &'a PlacementTiming<'a>,
         ext_crits: &'a BTreeMap<NetId, u32>,
         ext_edges: &'a [(CellId, CellId, u32)],
     },
@@ -185,59 +251,14 @@ impl RelocCtx<'_, '_> {
     pub fn new<'a, 'db>(
         ctx: &'a PlacementCtx<'db>,
         nets: &'a SteeringNets,
-        delay_table: DelayTable,
+        data: &'a RelocData,
+        delay_table: &'a DelayTable,
     ) -> RelocCtx<'a, 'db> {
-        let mut movable = Vec::new();
-        let mut netted = Vec::new();
-        let mut root_to_unit = vec![None; nets.by_cell.len()];
-        let mut cell_to_unit = vec![None; nets.by_cell.len()];
-        let mut unit_nets = Vec::with_capacity(ctx.units.len());
-        for (i, u) in ctx.units.iter().enumerate() {
-            let mut incident: Vec<_> = u
-                .cells()
-                .flat_map(|c| nets.by_cell[c.0 as usize].iter().copied())
-                .collect();
-            incident.sort_unstable();
-            incident.dedup();
-            for c in u.cells() {
-                cell_to_unit[c.0 as usize] = Some(i);
-            }
-            if !u.cells().any(|c| ctx.packed.fixed_bels.contains_key(&c)) {
-                root_to_unit[u.root.0 as usize] = Some(i);
-                movable.push(i);
-                if !incident.is_empty() {
-                    netted.push(i);
-                }
-            }
-            unit_nets.push(incident);
-        }
-        let same_tile_delay_ps = delay_table
-            .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 0, y: 0 })
-            .max(0) as u64;
-        let hop1_raw = delay_table
-            .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: 0 })
-            .max(0) as u64;
-        let hop2_raw = delay_table
-            .est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 2, y: 0 })
-            .max(0) as u64;
-        // On architectures with direct neighbor LocalMux (e.g. iCE40), `(0,0)`
-        // and `(1,0)` have identical sink-pin delay, so fall back to half the
-        // 2-tile span delay (floored at 150 ps) to avoid exploding `delay_q8`.
-        let hop_delay_ps = hop1_raw
-            .saturating_sub(same_tile_delay_ps)
-            .max(hop2_raw.saturating_sub(same_tile_delay_ps) / 2)
-            .max(150);
         RelocCtx {
             ctx,
             nets,
-            unit_nets,
-            movable,
-            netted,
-            root_to_unit,
-            cell_to_unit,
+            data,
             delay_table,
-            same_tile_delay_ps,
-            hop_delay_ps,
         }
     }
 
@@ -247,7 +268,7 @@ impl RelocCtx<'_, '_> {
         moves_per_unit: usize,
         passes: usize,
         seed: u64,
-        timing: Option<&PlacementTiming>,
+        timing: Option<&PlacementTiming<'_>>,
         ext_crits: &BTreeMap<NetId, u32>,
     ) -> Result<(), PlaceError> {
         let mut weights: Vec<u64> = self.nets.nets.iter().map(|n| n.weight).collect();
@@ -301,7 +322,7 @@ impl RelocCtx<'_, '_> {
         &self,
         state: &mut PhysState,
         seed: u64,
-        pt: &PlacementTiming,
+        pt: &PlacementTiming<'_>,
         ext_crits: &BTreeMap<NetId, u32>,
         ext_edges: &[(CellId, CellId, u32)],
     ) -> Result<(), PlaceError> {
@@ -1112,7 +1133,7 @@ impl RelocCtx<'_, '_> {
         bufs: &mut RefineBuffers<'_>,
         moves_per_unit: usize,
         seed: u64,
-        timing: Option<&PlacementTiming>,
+        timing: Option<&PlacementTiming<'_>>,
         ext_crits: &BTreeMap<NetId, u32>,
     ) -> Result<(), PlaceError> {
         let weights = &mut *bufs.weights;
@@ -1726,7 +1747,7 @@ impl RelocCtx<'_, '_> {
         state: &mut PhysState,
         bufs: &mut RefineBuffers<'_>,
         trial: &mut Trial,
-        pt: &PlacementTiming,
+        pt: &PlacementTiming<'_>,
         snap: &crate::timing::TimingSnapshot,
     ) -> Result<bool, PlaceError> {
         let weights = &*bufs.weights;

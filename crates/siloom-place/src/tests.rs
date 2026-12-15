@@ -310,14 +310,12 @@ fn anneal_untangles_units_on_a_grid_with_no_free_bel() {
         assert_eq!(state.hpwl(&db, &packed.netlist), 4);
         let ctx = PlacementCtx::new(&db, &MockArch, &packed);
         let nets = SteeringNets::new(&MockArch, &packed.netlist, &BTreeMap::new());
+        let delay = siloom_physdb::DelayTable::build(ctx.db, ctx.arch);
+        let reloc = crate::refine::RelocData::new(&ctx, &nets, &delay);
         // No post-anneal refinement: only an SA swap can improve this fixture.
-        RelocCtx::new(
-            &ctx,
-            &nets,
-            siloom_physdb::DelayTable::build(ctx.db, ctx.arch),
-        )
-        .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
-        .unwrap();
+        RelocCtx::new(&ctx, &nets, &reloc, &delay)
+            .run(&mut state, 64, 0, 3, None, &BTreeMap::new())
+            .unwrap();
         assert_eq!(state.hpwl(&db, &packed.netlist), 2);
         assert_eq!(state.bel_of(a), Some(bel(1, 0)));
         assert_eq!(state.bel_of(b), Some(bel(2, 0)));
@@ -739,4 +737,66 @@ fn floorplan_region_constraint_is_enforced_by_placer_and_archcheck() {
         archcheck(&db, &MockArch, &packed, &bad_pr),
         Err(ArchCheckError::RegionViolation { cell, .. }) if cell == c0
     ));
+}
+
+#[test]
+fn prepared_placement_matches_unprepared_across_seeds() {
+    use siloom_ir::PortDir;
+    use siloom_physdb::{ChipDb, MockArch};
+
+    let db = ChipDb::mock_grid(6, 6);
+    let mut nl = Netlist::new("prepared_equiv");
+    let cells: Vec<_> = (0..12)
+        .map(|i| nl.add_cell(format!("l{i}"), "LUT4"))
+        .collect();
+    for w in cells.windows(2) {
+        let n = nl.add_net(format!("n_{}_{}", w[0].0, w[1].0));
+        nl.connect(w[0], "O", PortDir::Output, n).unwrap();
+        nl.connect(w[1], "I0", PortDir::Input, n).unwrap();
+    }
+    let packed = PackedDesign::from_netlist(nl);
+    let clocks = BTreeMap::new();
+    let delay = siloom_physdb::DelayTable::build(&db, &MockArch);
+    let placer = AnalyticalPlacer::default();
+    let prepared = crate::PreparedPlacement::new(&db, &MockArch, &packed, &clocks, &delay);
+
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (1..=4u64)
+            .map(|seed| {
+                let prepared = &prepared;
+                let placer = &placer;
+                let db = &db;
+                let packed = &packed;
+                let clocks = &clocks;
+                let delay = &delay;
+                s.spawn(move || {
+                    let shared = prepared.place(placer, seed).unwrap();
+                    let fresh = placer
+                        .place_with_options_and_delay(
+                            db,
+                            &MockArch,
+                            packed,
+                            seed,
+                            &BTreeMap::new(),
+                            clocks,
+                            delay,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        shared.to_placed_routed().cell_to_bel,
+                        fresh.to_placed_routed().cell_to_bel
+                    );
+                    assert_eq!(
+                        prepared.wns_and_period(&shared),
+                        crate::placement_wns_and_period_with_delay(
+                            db, &MockArch, packed, &fresh, clocks, delay
+                        )
+                    );
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }

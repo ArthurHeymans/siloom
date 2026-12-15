@@ -51,7 +51,7 @@ pub(crate) struct TimingSnapshot {
     pub min_constrained_slack: Option<i32>,
 }
 
-pub(crate) struct PlacementTiming {
+pub(crate) struct PlacementTiming<'a> {
     num_nets: usize,
     topo_nets: Vec<NetId>,
     net_drv_cell: Vec<Option<CellId>>,
@@ -70,17 +70,17 @@ pub(crate) struct PlacementTiming {
     /// Maximum constrained clock period (ps) seen across endpoints, if any.
     max_clock_period_ps: i32,
     /// Per-device `(dx, dy)` fabric wire delay table.
-    delay_table: DelayTable,
+    delay_table: &'a DelayTable,
     /// Architecture-supplied `(max_dx, max_dy)` reach for zero-delay dedicated wires.
     dedicated_zero_delay_reach: (u16, u16),
 }
 
-impl PlacementTiming {
+impl<'a> PlacementTiming<'a> {
     pub fn with_clock_periods_and_delay(
         arch: &dyn Arch,
         nl: &Netlist,
         clock_periods: &BTreeMap<NetId, i32>,
-        delay_table: DelayTable,
+        delay_table: &'a DelayTable,
     ) -> Self {
         let num_nets = nl.nets.len();
         let num_cells = nl.cells.len();

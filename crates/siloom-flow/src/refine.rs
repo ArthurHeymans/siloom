@@ -9,10 +9,7 @@ use siloom_ir::{CellId, NetId};
 use siloom_physdb::{
     Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck, archcheck_into,
 };
-use siloom_place::{
-    AnalyticalPlacer, PhysState, placement_sink_criticality_with_clocks_and_delay,
-    placement_wns_and_period_with_delay,
-};
+use siloom_place::{AnalyticalPlacer, PhysState, PreparedPlacement};
 use siloom_route::{Criticality, FreePinAlts, RouteDiff, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingReport};
 use siloom_synth::TechLibrary;
@@ -1085,11 +1082,11 @@ pub fn place_route_and_refine_with_config(
     let mut sta = StaEngine::default();
     let mut timings = StageTimings::default();
 
-    let mut best_packed = packed_base;
-    let clock_periods = siloom_sta::resolve_clock_periods(arch, &best_packed.netlist, sdc);
+    let clock_periods = siloom_sta::resolve_clock_periods(arch, &packed_base.netlist, sdc);
 
     let t_place = Instant::now();
-    let num_seeds: usize = if best_packed.netlist.cells.len() < config.single_seed_cell_threshold {
+    let prepared = PreparedPlacement::new(view, arch, &packed_base, &clock_periods, &delay_table);
+    let num_seeds: usize = if packed_base.netlist.cells.len() < config.single_seed_cell_threshold {
         1
     } else if effort == Effort::Fast {
         2
@@ -1097,37 +1094,13 @@ pub fn place_route_and_refine_with_config(
         4
     };
     let ranked_seeds: Vec<PhysState> = if num_seeds == 1 {
-        vec![placer.place_with_options_and_delay(
-            view,
-            arch,
-            &best_packed,
-            base_seed,
-            &BTreeMap::new(),
-            &clock_periods,
-            &delay_table,
-        )?]
+        vec![prepared.place(&placer, base_seed)?]
     } else {
         type SeedPlacement = (u64, PhysState, Option<i32>, i32, u64);
-        let empty_weights = BTreeMap::new();
         let evaluate = |seed| -> Result<SeedPlacement, siloom_place::PlaceError> {
-            let st = placer.place_with_options_and_delay(
-                view,
-                arch,
-                &best_packed,
-                seed,
-                &empty_weights,
-                &clock_periods,
-                &delay_table,
-            )?;
-            let (wns, worst_reg) = placement_wns_and_period_with_delay(
-                view,
-                arch,
-                &best_packed,
-                &st,
-                &clock_periods,
-                &delay_table,
-            );
-            let hpwl = st.hpwl(view, &best_packed.netlist);
+            let st = prepared.place(&placer, seed)?;
+            let (wns, worst_reg) = prepared.wns_and_period(&st);
+            let hpwl = st.hpwl(view, &packed_base.netlist);
             Ok((seed, st, wns, worst_reg, hpwl))
         };
         let mut results = Vec::with_capacity(num_seeds);
@@ -1186,23 +1159,14 @@ pub fn place_route_and_refine_with_config(
     let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
     let mut seeds = SeedSource::new(ranked_seeds, num_seeds as u64, MAX_FALLBACK_SEEDS);
     let mut best_state = seeds.first();
-    let mut place_seed = |seed: u64| {
-        placer.place_with_options_and_delay(
-            view,
-            arch,
-            &best_packed,
-            seed,
-            &BTreeMap::new(),
-            &clock_periods,
-            &delay_table,
-        )
-    };
+    let mut place_seed = |seed: u64| prepared.place(&placer, seed);
     let mut internal_errors = Vec::new();
+    let best_packed;
     let best_pr;
     let preroute_swaps;
     let best_hpwl;
     loop {
-        let mut cand_packed = best_packed.clone();
+        let mut cand_packed = packed_base.clone();
         let mut cand_pr = best_state.to_placed_routed();
         let mut swaps = pre_swapper.assign_pins_preroute_with_delay(
             view,
@@ -1211,14 +1175,8 @@ pub fn place_route_and_refine_with_config(
             &cand_pr,
             &delay_table,
         );
-        let (raw_net_crit, raw_sink_crit) = placement_sink_criticality_with_clocks_and_delay(
-            view,
-            arch,
-            &cand_packed,
-            &best_state,
-            &clock_periods,
-            &delay_table,
-        );
+        let (raw_net_crit, raw_sink_crit) =
+            prepared.sink_criticality_with_packed(&cand_packed, &best_state, &clock_periods);
         let init_net_crit: BTreeMap<NetId, u32> = raw_net_crit
             .into_iter()
             .filter(|&(_, c)| c >= 600)
