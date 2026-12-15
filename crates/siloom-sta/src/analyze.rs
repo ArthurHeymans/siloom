@@ -13,7 +13,7 @@ use crate::paths::{CheckKind, TimingDetails};
 use crate::reconstruct::build_worst_paths;
 use crate::sdc::{ExceptionKind, SdcConstraints};
 use crate::{
-    ClockDomainTiming, EndpointKey, Refresh, SinkPinKey, StaEngine, StaError, SymPinKey,
+    ClockDomainTiming, EndpointKey, PhysicalCache, Refresh, SinkPinKey, StaError, SymPinKey,
     TimingReport,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -605,7 +605,7 @@ struct BackwardResult {
     net_criticality: BTreeMap<NetId, u32>,
 }
 
-impl StaEngine {
+impl PhysicalCache {
     pub(super) fn analyze_with_prep(
         &self,
         arch: &dyn Arch,

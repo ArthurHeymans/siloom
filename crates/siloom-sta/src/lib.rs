@@ -151,17 +151,28 @@ struct SinkTiming {
     arrival: DelayPair,
 }
 
+/// Cached physical route delays and per-net/per-sink arrival corners.
+#[derive(Debug, Default)]
+pub(crate) struct PhysicalCache {
+    pub(crate) driver_arrival_max: IdVec<NetId, DelayPs>,
+    pub(crate) sinks: FxHashMap<SymPinKey, SinkTiming>,
+}
+
+#[derive(Debug, Default)]
+enum StaState {
+    #[default]
+    Uninitialized,
+    Ready {
+        cache: PhysicalCache,
+        prep: Box<analyze::PreparedSta>,
+    },
+}
+
 /// Reference STA engine computing sink-specific routed-tree delays and
 /// supporting incremental dirty-cone updates (both delay increases & decreases).
 #[derive(Debug, Default)]
 pub struct StaEngine {
-    driver_arrival_max: IdVec<NetId, DelayPs>,
-    sinks: FxHashMap<SymPinKey, SinkTiming>,
-    /// Cached topology, resolved clocks, SDC IO delays, and capture endpoints
-    /// reused across incremental updates on the same netlist and SDC.
-    cached_prep: Option<analyze::PreparedSta>,
-    /// Set to `true` only after a successful `full_analyze` / `full_analyze_detailed`.
-    primed: bool,
+    state: StaState,
 }
 
 enum Update<'a> {
@@ -259,36 +270,38 @@ impl StaEngine {
         detail_paths: Option<usize>,
     ) -> Result<DetailedTimingReport, StaError> {
         let netlist = &packed.netlist;
-        match update {
-            Update::Full => self.primed = false,
-            Update::Dirty(_) if !self.primed => return Err(StaError::NotInitialized),
-            Update::Dirty(_) => {}
-        }
-        // Only publish the prepared graph after a successful analysis. A failed
-        // trial may have partially changed the physical cache, so rebuild on retry.
-        let (mut prep, update) = match (update, self.cached_prep.take()) {
-            (Update::Dirty(nets), Some(prep)) if prep.matches(arch, netlist, sdc) => {
-                (prep, Update::Dirty(nets))
+        // Take the previous state so any error leaves the engine Uninitialized
+        // rather than exposing a partially mutated physical cache.
+        let prev = std::mem::take(&mut self.state);
+        let (mut cache, mut prep, update) = match (update, prev) {
+            (Update::Dirty(_), StaState::Uninitialized) => return Err(StaError::NotInitialized),
+            (Update::Dirty(nets), StaState::Ready { cache, prep })
+                if prep.matches(arch, netlist, sdc) =>
+            {
+                (cache, prep, Update::Dirty(nets))
             }
             _ => {
-                self.driver_arrival_max
+                let mut cache = PhysicalCache::default();
+                cache
+                    .driver_arrival_max
                     .resize(netlist.nets.len(), DelayPs(0));
-                self.sinks.clear();
                 (
-                    analyze::PreparedSta::build(arch, netlist, sdc)?,
+                    cache,
+                    Box::new(analyze::PreparedSta::build(arch, netlist, sdc)?),
                     Update::Full,
                 )
             }
         };
-        let cone = self.update_physical_cone(db, arch, packed, pr, &prep.topology, update)?;
+        let cone = cache.update_physical_cone(db, arch, packed, pr, &prep.topology, update)?;
         let (report, details) =
-            self.analyze_with_prep(arch, netlist, sdc, &mut prep, &cone, detail_paths)?;
-        self.cached_prep = Some(prep);
-        self.primed = true;
+            cache.analyze_with_prep(arch, netlist, sdc, &mut prep, &cone, detail_paths)?;
+        self.state = StaState::Ready { cache, prep };
         Ok(DetailedTimingReport { report, details })
     }
+}
 
-    fn route_delay(&self, key: SymPinKey) -> DelayPair {
+impl PhysicalCache {
+    pub(crate) fn route_delay(&self, key: SymPinKey) -> DelayPair {
         self.sinks.get(&key).map(|s| s.route).unwrap_or_default()
     }
 
