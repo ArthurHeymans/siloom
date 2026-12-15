@@ -685,6 +685,70 @@ fn check_icepack(asc: &str, native: &[u8]) {
 }
 
 #[test]
+fn ice40_repair_tied_hold_violations() {
+    let Some(path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let device =
+        Ice40Device::from_icestorm_chipdb(&fs::read_to_string(path).unwrap(), "sg48").unwrap();
+    let arch = Ice40Arch::for_device(&device);
+    let nl = elaborate_sv_source(
+        "shift.v",
+        "module top(input clk, input d, output q);
+         reg [2:0] shift;
+         always @(posedge clk) shift <= {shift[1:0],d};
+         assign q = shift[2];
+         endmodule",
+        &ice40_frontend_options(),
+    )
+    .unwrap();
+    let pcf = Ice40Pcf::parse("set_io clk 35\nset_io d 6\nset_io q 9\n").unwrap();
+    let packed = Ice40Packer {
+        device: &device,
+        pcf: &pcf,
+    }
+    .pack(&nl, &device)
+    .unwrap();
+    // Identical local register hops tie for worst hold slack. A single detour
+    // reduces the total deficit but cannot improve the worst slack on its own.
+    let sdc = SdcConstraints::parse_subset(
+        "create_clock -period 20.0 clk\nset_clock_uncertainty -hold 1.8 [get_clocks clk]",
+    )
+    .unwrap();
+    let run = |effort| {
+        place_route_and_refine(
+            &device,
+            &arch,
+            packed.clone(),
+            ice40_tech_library(),
+            &sdc,
+            effort,
+            1,
+        )
+        .unwrap()
+    };
+    let fast = run(Effort::Fast);
+    let initial = StaEngine::default()
+        .full_analyze_detailed(&device, &arch, fast.packed(), fast.pr(), &sdc, 0)
+        .unwrap();
+    let worst = fast.report.whs_ps;
+    assert!(worst < 0);
+    assert!(
+        initial
+            .details
+            .sink_hold_slack_ps
+            .values()
+            .filter(|&&s| s == worst)
+            .count()
+            > 1
+    );
+    let fixed = run(Effort::Default);
+    assert!(fixed.report.whs_ps >= 0, "hold: {} ps", fixed.report.whs_ps);
+    assert!(fixed.report.wns_ps >= 0);
+}
+
+#[test]
 fn ice40_timing_policy_reports_before_rejecting_emission() {
     let Some(db) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
         skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
