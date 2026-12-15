@@ -35,7 +35,7 @@ pub(crate) struct PreparedSta {
     pub(super) topology: Topology,
     captures: Vec<CaptureEndpoint>,
     sink_to_net: FxHashMap<SymPinKey, NetId>,
-    arrivals: Option<ForwardResult>,
+    propagation: Option<Propagation>,
 }
 
 /// Zero-allocation 64-bit FNV-1a fingerprint covering netlist connectivity,
@@ -271,7 +271,7 @@ impl PreparedSta {
             topology,
             captures,
             sink_to_net,
-            arrivals: None,
+            propagation: None,
         })
     }
 }
@@ -509,6 +509,7 @@ struct ForwardResult {
     estimated_timing_arcs: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct EndpointReqSeed {
     class_id: usize,
     sym_key: Option<SymPinKey>,
@@ -542,7 +543,63 @@ struct CaptureEval {
     endpoint_seeds: Vec<EndpointReqSeed>,
 }
 
+/// The requirement keys include the launch class IDs from this forward pass.
+#[derive(Debug)]
+struct Propagation {
+    forward: ForwardResult,
+    required: RequiredTimes,
+}
+
+#[derive(Debug, Default)]
+struct RequiredTimes {
+    seeds: Vec<EndpointReqSeed>,
+    implicit_period: Option<i64>,
+    all: FxHashMap<(usize, SymPinKey), i64>,
+    same_clock: FxHashMap<(usize, SymPinKey), i64>,
+}
+
+/// A driver input takes the minimum over *all* combinational outputs. Revisit
+/// the whole cell, including siblings of the changed output, so that a looser
+/// requirement can reveal a different limiting path.
+fn upstream_cells(arch: &dyn Arch, netlist: &Netlist, cone: &[Refresh]) -> Vec<bool> {
+    let mut dirty = vec![false; netlist.cells.len()];
+    let mut stack = Vec::new();
+    for (net, &work) in netlist.nets.iter().zip(cone) {
+        if work == Refresh::Route
+            && let Some(driver) = &net.driver
+        {
+            stack.push(driver.cell);
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if std::mem::replace(&mut dirty[id.0 as usize], true) {
+            continue;
+        }
+        let cell = &netlist.cells[id];
+        let endpoint = arch.is_timing_endpoint(netlist, cell);
+        for p in &cell.ports {
+            if p.dir == PortDir::Input
+                && let Signal::Net(net) = p.signal
+                && let Some(driver) = &netlist.nets[net].driver
+                && (!endpoint
+                    || cell.ports.iter().any(|out| {
+                        out.dir == PortDir::Output
+                            && arch.is_comb_arc_on_endpoint(
+                                netlist.interner.resolve(cell.kind),
+                                netlist.interner.resolve(p.port),
+                                netlist.interner.resolve(out.port),
+                            )
+                    }))
+            {
+                stack.push(driver.cell);
+            }
+        }
+    }
+    dirty
+}
+
 struct BackwardResult {
+    required: RequiredTimes,
     sink_slack_ps: BTreeMap<SinkPinKey, i32>,
     sink_criticality: BTreeMap<SinkPinKey, u32>,
     net_criticality: BTreeMap<NetId, u32>,
@@ -569,9 +626,10 @@ impl StaEngine {
             .zip(&prep.topology.clock_inputs)
             .any(|(&work, &clock)| clock && work == Refresh::Route);
         let previous = prep
-            .arrivals
+            .propagation
             .take()
-            .filter(|prev| !clock_changed && prev.track_paths == track_paths);
+            .filter(|prev| !clock_changed && prev.forward.track_paths == track_paths);
+        let (arrivals, requirements) = previous.map(|prev| (prev.forward, prev.required)).unzip();
         let fwd = self.forward_propagate(
             arch,
             netlist,
@@ -579,9 +637,9 @@ impl StaEngine {
             prep,
             exc_idx.as_ref(),
             track_paths,
-            previous.map(|prev| (prev, cone)),
+            arrivals.map(|prev| (prev, cone)),
         );
-        let cap_eval = self.evaluate_captures(
+        let mut cap_eval = self.evaluate_captures(
             netlist,
             sdc,
             prep,
@@ -590,7 +648,14 @@ impl StaEngine {
             max_paths,
             need_details,
         )?;
-        let bwd = self.propagate_backward_required(arch, netlist, prep, &fwd, &cap_eval);
+        let bwd = self.propagate_backward_required(
+            arch,
+            netlist,
+            prep,
+            &fwd,
+            &mut cap_eval,
+            requirements.map(|prev| (prev, cone)),
+        );
 
         let reg_to_reg_fmax_mhz = if cap_eval.worst_reg_max > 0 {
             (1_000_000i64 / cap_eval.worst_reg_max).clamp(0, i64::from(u32::MAX)) as u32
@@ -658,7 +723,10 @@ impl StaEngine {
             setup_paths,
             hold_paths,
         };
-        prep.arrivals = Some(fwd);
+        prep.propagation = Some(Propagation {
+            forward: fwd,
+            required: bwd.required,
+        });
         Ok((report, details))
     }
 
@@ -1734,15 +1802,34 @@ impl StaEngine {
         netlist: &Netlist,
         prep: &PreparedSta,
         fwd: &ForwardResult,
-        cap_eval: &CaptureEval,
+        cap_eval: &mut CaptureEval,
+        previous: Option<(RequiredTimes, &[Refresh])>,
     ) -> BackwardResult {
         let ref_period = if cap_eval.has_reg_paths {
             cap_eval.worst_reg_max.max(1)
         } else {
             cap_eval.worst_path_max.max(1)
         };
-        let mut class_sink_req: FxHashMap<(usize, SymPinKey), i64> =
-            FxHashMap::with_capacity_and_hasher(prep.sink_to_net.len(), Default::default());
+        // Unclocked paths use the measured worst period. A change to this
+        // reference or to any endpoint requirement invalidates the entire pass.
+        let implicit_period = (!cap_eval.has_constrained_setup_paths).then_some(ref_period);
+        let (mut class_sink_req, mut same_clock_sink_req, dirty) = match previous {
+            Some((mut prev, cone))
+                if prev.implicit_period == implicit_period
+                    && prev.seeds == cap_eval.endpoint_seeds =>
+            {
+                let dirty = upstream_cells(arch, netlist, cone);
+                prev.all.retain(|&(_, (id, _)), _| !dirty[id.0 as usize]);
+                prev.same_clock
+                    .retain(|&(_, (id, _)), _| !dirty[id.0 as usize]);
+                (prev.all, prev.same_clock, Some(dirty))
+            }
+            _ => (
+                FxHashMap::with_capacity_and_hasher(prep.sink_to_net.len(), Default::default()),
+                FxHashMap::default(),
+                None,
+            ),
+        };
         let mut bare_net_req: FxHashMap<(usize, NetId), i64> = FxHashMap::default();
         let mut constrained_endpoint_keys: FxHashSet<(usize, SymPinKey)> = FxHashSet::default();
         let mut constrained_bare_keys: FxHashSet<(usize, NetId)> = FxHashSet::default();
@@ -1758,7 +1845,6 @@ impl StaEngine {
                 .endpoint_seeds
                 .iter()
                 .any(|s| s.is_constrained && !s.is_same_clock);
-        let mut same_clock_sink_req: FxHashMap<(usize, SymPinKey), i64> = FxHashMap::default();
         let mut same_clock_ep_keys: FxHashSet<(usize, SymPinKey)> = FxHashSet::default();
 
         for seed in &cap_eval.endpoint_seeds {
@@ -1810,6 +1896,14 @@ impl StaEngine {
 
         for &nid in prep.topology.order.iter().rev() {
             let net = &netlist.nets[nid];
+            if let Some(dirty) = &dirty
+                && net
+                    .driver
+                    .as_ref()
+                    .is_none_or(|d| !dirty[d.cell.0 as usize])
+            {
+                continue;
+            }
             let arrivals = &fwd.net_arrivals[nid.0 as usize];
             if arrivals.is_empty() {
                 continue;
@@ -1915,6 +2009,8 @@ impl StaEngine {
                 .or_insert(slack);
         }
 
+        // Slack and criticality still need a global reduction. A local change
+        // can move the normalization floor for every net in the design.
         for (&(cid, skey), &req) in &class_sink_req {
             let Some(&in_nid) = prep.sink_to_net.get(&skey) else {
                 continue;
@@ -2004,6 +2100,12 @@ impl StaEngine {
         }
         pins.sort_unstable_by_key(|&(key, _, _)| key);
         BackwardResult {
+            required: RequiredTimes {
+                seeds: std::mem::take(&mut cap_eval.endpoint_seeds),
+                implicit_period,
+                all: class_sink_req,
+                same_clock: same_clock_sink_req,
+            },
             sink_slack_ps: pins.iter().map(|&(key, slack, _)| (key, slack)).collect(),
             sink_criticality: pins.into_iter().map(|(key, _, crit)| (key, crit)).collect(),
             net_criticality: net_max

@@ -746,6 +746,31 @@ fn ice40_repair_tied_hold_violations() {
     let fixed = run(Effort::Default);
     assert!(fixed.report.whs_ps >= 0, "hold: {} ps", fixed.report.whs_ps);
     assert!(fixed.report.wns_ps >= 0);
+
+    // Replay the repaired register paths one route at a time. Include the
+    // routed clock: its launch and capture dependencies cross sequential cuts.
+    let mut sta = StaEngine::default();
+    let pr = fixed.pr();
+    let packed = fixed.packed();
+    let full = sta
+        .full_analyze_detailed(&device, &arch, packed, pr, &sdc, 4)
+        .unwrap();
+    let mut trial = pr.clone();
+    for (&net, pips) in &pr.net_pips {
+        trial.net_pips.remove(&net);
+        let inc = sta
+            .incremental_update_detailed(&device, &arch, packed, &trial, &sdc, &[net], 4)
+            .unwrap();
+        let fresh = StaEngine::default()
+            .full_analyze_detailed(&device, &arch, packed, &trial, &sdc, 4)
+            .unwrap();
+        assert_eq!(inc, fresh, "removed {net:?}");
+        trial.net_pips.insert(net, pips.clone());
+        let restored = sta
+            .incremental_update_detailed(&device, &arch, packed, &trial, &sdc, &[net], 4)
+            .unwrap();
+        assert_eq!(restored, full, "restored {net:?}");
+    }
 }
 
 #[test]
