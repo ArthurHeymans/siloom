@@ -136,6 +136,24 @@ JSON lines report wall, place, route and PnR in ms, slack in ps and Fmax in
 MHz. Wall time includes loading and emission but excludes synthesis. Compare
 medians on an idle host. Different tools do not necessarily time the same paths.
 
+## Replay incremental routing and timing
+
+Run `siloom gowin` with `--archive device.slmar --checkpoint-out design.slm`.
+Keep the archive's `.gwnames` file beside it. Use the same checkpoint and
+Apycula database on both revisions to exclude synthesis and placement time.
+
+```sh
+cargo run --locked --release -p xtask --example reroute -- \
+  design.slm device.slmar ../apicula/apycula/GW5A-25A.msgpack.xz
+```
+
+After one warm-up, the example runs 20 single-threaded trials. Every fifth
+trial requests up to 32 critical nets. The others request one net. Compare
+these groups separately. `touched` includes nets the router displaced;
+`changed` counts routes whose PIP lists differ. The example checks each
+route for legality, compares incremental timing against fresh STA and
+checks that rollback restores the original routes and timing report.
+
 ## Device databases
 
 Real-device tests and `xtask bench --real` look for device databases as
