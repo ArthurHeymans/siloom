@@ -122,7 +122,7 @@ impl<'a> RefineSession<'a> {
 
     /// Speculatively run `reroute_fn` on `pr`, using the router's complete
     /// changed-net delta (including any neighbouring nets displaced by
-    /// congestion) for both incremental STA and O(1) exact rollback on rejection.
+    /// congestion) for both incremental STA and exact rollback on rejection.
     fn try_dirty_reroute(
         &mut self,
         packed: &PackedDesign,
@@ -138,6 +138,8 @@ impl<'a> RefineSession<'a> {
         let Ok(mut diff) = reroute_fn(self.router_ctx, pr, report) else {
             return false;
         };
+        // Placement and pins are fixed here. Identical routes imply the same
+        // legal design and timing, even if the router visited many nets.
         if diff.is_empty() {
             return false;
         }
@@ -145,31 +147,32 @@ impl<'a> RefineSession<'a> {
             self.internal(format_args!(
                 "incremental reroute reported success but failed archcheck ({err})"
             ));
-        } else {
-            match self.sta.incremental_update(
-                self.view,
-                self.arch,
-                packed,
-                pr,
-                self.sdc,
-                diff.touched(),
-            ) {
-                Ok(cand_report)
-                    if td_candidate_better(
-                        &cand_report,
-                        pr.total_pips(),
-                        0,
-                        report,
-                        prev_pips_count,
-                        0,
-                    ) =>
-                {
-                    *report = cand_report;
-                    return true;
-                }
-                Ok(_) => {}
-                Err(err) => self.candidate_sta_failed("a legal incremental reroute", &err),
+            diff.rollback(pr);
+            return false;
+        }
+        match self.sta.incremental_update(
+            self.view,
+            self.arch,
+            packed,
+            pr,
+            self.sdc,
+            diff.touched(),
+        ) {
+            Ok(cand_report)
+                if td_candidate_better(
+                    &cand_report,
+                    pr.total_pips(),
+                    0,
+                    report,
+                    prev_pips_count,
+                    0,
+                ) =>
+            {
+                *report = cand_report;
+                return true;
             }
+            Ok(_) => {}
+            Err(err) => self.candidate_sta_failed("a legal incremental reroute", &err),
         }
         diff.rollback(pr);
         // Restore STA's cached physical cone for every net touched by the trial.

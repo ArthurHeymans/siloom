@@ -460,26 +460,42 @@ mod tests {
                 .map(|n| n.id)
                 .collect();
 
-            for batch in batches {
+            for (round, batch) in batches.into_iter().enumerate() {
                 let dirty: Vec<NetId> = batch
                     .into_iter()
                     .map(|idx| routable[idx % routable.len()])
                     .collect();
-                let Ok(diff) = router.reroute_nets(
-                    RouteTarget::new(&db, &arch, &packed),
-                    &mut pr,
-                    &dirty,
-                    Criticality::new(&report.net_criticality, &report.sink_criticality),
-                    12,
-                ) else {
-                    continue;
-                };
+                // A failed search or a rolled-back trial must not leak occupancy
+                // into the next batch. Compare against a router with no history.
+                let before = pr.net_pips.clone();
+                let mut cold = pr.clone();
+                let target = RouteTarget::new(&db, &arch, &packed);
+                let crit = Criticality::new(&report.net_criticality, &report.sink_criticality);
+                if round == 1 {
+                    let failed = router.reroute_nets(target, &mut pr, &dirty, crit, 0);
+                    proptest::prop_assert!(failed.is_err());
+                    proptest::prop_assert_eq!(&pr.net_pips, &before);
+                }
+                let reference = RouterCtx::new(&db, &arch, 1)
+                    .reroute_nets(target, &mut cold, &dirty, crit, 12);
+                let result = router.reroute_nets(target, &mut pr, &dirty, crit, 12);
+                proptest::prop_assert_eq!(result.is_ok(), reference.is_ok());
+                proptest::prop_assert_eq!(&pr.net_pips, &cold.net_pips);
+                let Ok(mut diff) = result else { continue };
+                proptest::prop_assert_eq!(diff.is_empty(), pr.net_pips == before);
                 report = inc_sta
                     .incremental_update(&db, &arch, &packed, &pr, &sdc, diff.touched())
                     .unwrap();
                 let mut full_sta = StaEngine::default();
                 let full_report = full_sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
                 proptest::prop_assert_eq!(&report, &full_report);
+                if round % 2 == 0 {
+                    diff.rollback(&mut pr);
+                    proptest::prop_assert_eq!(&pr.net_pips, &before);
+                    report = inc_sta
+                        .incremental_update(&db, &arch, &packed, &pr, &sdc, diff.touched())
+                        .unwrap();
+                }
             }
         }
     }

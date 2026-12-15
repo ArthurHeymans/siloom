@@ -223,18 +223,12 @@ pub struct RouteStats {
     pub nets_routed: usize,
 }
 
-/// Every changed net, including neighbors displaced by congestion, and the
-/// previous routes needed to undo the trial.
+/// A routing trial can touch a net without changing its PIPs. Keep the full
+/// invalidation set for STA, but save only changed routes for rollback.
 #[derive(Debug, Default, Clone)]
 pub struct RouteDiff {
     touched: Vec<NetId>,
-    undo: Option<RouteUndo>,
-}
-
-#[derive(Debug, Clone)]
-enum RouteUndo {
-    Negotiated(BTreeMap<NetId, Vec<PipId>>),
-    Detour(NetId, Vec<PipId>),
+    previous: Vec<(NetId, Option<Vec<PipId>>)>,
 }
 
 impl RouteDiff {
@@ -243,18 +237,20 @@ impl RouteDiff {
         &self.touched
     }
 
+    /// True if no route edits are outstanding. Even then, callers that changed
+    /// placement or pins must invalidate the nets returned by [`Self::touched`].
     pub fn is_empty(&self) -> bool {
-        self.touched.is_empty()
+        self.previous.is_empty()
     }
 
     /// Restore the previous routes once. The touched list remains available for STA.
     pub fn rollback(&mut self, pr: &mut PlacedRouted) {
-        match self.undo.take() {
-            Some(RouteUndo::Negotiated(routes)) => pr.net_pips = routes,
-            Some(RouteUndo::Detour(net, pips)) => {
+        for (net, old) in self.previous.drain(..) {
+            if let Some(pips) = old {
                 pr.net_pips.insert(net, pips);
+            } else {
+                pr.net_pips.remove(&net);
             }
-            None => {}
         }
     }
 }
@@ -1151,7 +1147,7 @@ fn compute_keep(graph: &FastRouterGraph<'_>, state: &RouteState, spec: &NetSpec)
         return None;
     }
     let ws = state.net_wires(spec.id)?;
-    let pips = state.staged_pips.get(spec.id.0 as usize)?.as_ref()?;
+    let pips = &state.staged_pips.get(spec.id.0 as usize)?.as_ref()?.pips;
     const NONE: u32 = u32::MAX;
     let n = ws.len();
     let index = |w: WireId| ws.binary_search(&w).ok();
@@ -1618,6 +1614,12 @@ fn net_used_wires(graph: &FastRouterGraph<'_>, drv: WireId, pips: &[PipId]) -> V
     used
 }
 
+/// The driver occupies a wire even for an empty PIP list.
+struct StagedRoute {
+    driver: WireId,
+    pips: Vec<PipId>,
+}
+
 /// Shared negotiated-congestion state (reusable across routing calls).
 struct RouteState {
     wires: Vec<WireState>,
@@ -1626,7 +1628,7 @@ struct RouteState {
     overused: Vec<WireId>,
     history_touched: Vec<WireId>,
     net_wires: Vec<Option<Vec<WireId>>>,
-    staged_pips: Vec<Option<Vec<PipId>>>,
+    staged_pips: Vec<Option<StagedRoute>>,
     touched_nets: Vec<NetId>,
 }
 
@@ -1669,8 +1671,8 @@ impl RouteState {
         let mut out = BTreeMap::new();
         for &nid in &self.touched_nets {
             let idx = nid.0 as usize;
-            if let Some(pips) = self.staged_pips.get_mut(idx).and_then(Option::take) {
-                out.insert(nid, pips);
+            if let Some(route) = self.staged_pips.get_mut(idx).and_then(Option::take) {
+                out.insert(nid, route.pips);
             }
         }
         out
@@ -1802,6 +1804,10 @@ impl RouteState {
                 *slot = None;
             }
         }
+        self.clear_history();
+    }
+
+    fn clear_history(&mut self) {
         for w in self.history_touched.drain(..) {
             self.wires[w.0 as usize].history_fp = 0;
         }
@@ -1823,10 +1829,11 @@ impl RouteState {
 
     fn commit(&mut self, graph: &FastRouterGraph<'_>, spec: &NetSpec, pips: Vec<PipId>) {
         let used = net_used_wires(graph, spec.drv, &pips);
-        self.commit_with_wires(spec.id, used, pips);
+        self.commit_with_wires(spec, used, pips);
     }
 
-    fn commit_with_wires(&mut self, net_id: NetId, used: Vec<WireId>, pips: Vec<PipId>) {
+    fn commit_with_wires(&mut self, spec: &NetSpec, used: Vec<WireId>, pips: Vec<PipId>) {
+        let net_id = spec.id;
         for &w in &used {
             let slot = &mut self.wires[w.0 as usize].present_use;
             *slot = slot.saturating_add(1);
@@ -1843,7 +1850,82 @@ impl RouteState {
             self.touched_nets.push(net_id);
         }
         self.net_wires[idx] = Some(used);
-        self.staged_pips[idx] = Some(pips);
+        self.staged_pips[idx] = Some(StagedRoute {
+            driver: spec.drv,
+            pips,
+        });
+    }
+
+    /// Reconcile the previous trial with the caller's routes. The caller may
+    /// have rolled back, changed pins, or supplied a different design. Only
+    /// identical drivers and PIPs imply identical wire occupancy.
+    fn seed_trial(
+        &mut self,
+        graph: &FastRouterGraph<'_>,
+        nets: &[NetSpec],
+        pr: &PlacedRouted,
+        dirty: &BTreeSet<NetId>,
+    ) {
+        // A full route drains the staging slots. A failed trial can leave
+        // unresolved conflicts or a ripped-up net. Start cold in either case.
+        if !self.overused.is_empty()
+            || self.touched_nets.len() != nets.len()
+            || nets.iter().any(|spec| {
+                let i = spec.id.0 as usize;
+                self.net_wires(spec.id).is_none() || self.staged_pips[i].is_none()
+            })
+        {
+            self.clear();
+        } else {
+            self.clear_history();
+        }
+        for spec in nets {
+            let id = spec.id;
+            if dirty.contains(&id) {
+                self.rip_up(id);
+                continue;
+            }
+            let Some(pips) = pr.net_pips.get(&id) else {
+                self.rip_up(id);
+                continue;
+            };
+            let cached = self.staged_pips.get(id.0 as usize).and_then(Option::as_ref);
+            if !cached.is_some_and(|r| r.driver == spec.drv && r.pips == *pips) {
+                self.rip_up(id);
+                self.commit(graph, spec, pips.clone());
+            }
+            // Avoid displacing a whole clock, constant or global reset for a local edit.
+            if spec.sinks.len() > 64 {
+                self.penalize_net_history(id, COST_SCALE * 256);
+            }
+        }
+    }
+
+    /// Publish only after negotiation has converged. The staged routes stay
+    /// available for the next trial, independent of the caller's rollback.
+    fn publish_trial(&self, pr: &mut PlacedRouted, mut touched: BTreeSet<NetId>) -> RouteDiff {
+        let mut previous = Vec::new();
+        for &id in &touched {
+            if self.net_wires(id).is_some()
+                && let Some(route) = &self.staged_pips[id.0 as usize]
+                && pr.net_pips.get(&id) != Some(&route.pips)
+            {
+                previous.push((id, pr.net_pips.insert(id, route.pips.clone())));
+            }
+        }
+        // A pin or netlist edit can remove the last sink of a routed net.
+        pr.net_pips.retain(|&id, pips| {
+            if self.net_wires(id).is_some() {
+                return true;
+            }
+            touched.insert(id);
+            previous.push((id, Some(std::mem::take(pips))));
+            false
+        });
+        RouteDiff {
+            touched: touched.into_iter().collect(),
+            previous,
+        }
     }
 
     fn cost<'a>(
@@ -2571,7 +2653,7 @@ impl RouterCtx {
                         for &w in &used {
                             self.batch_wire_stamp[w.0 as usize] = stamp_now;
                         }
-                        self.state.commit_with_wires(spec.id, used, pips);
+                        self.state.commit_with_wires(spec, used, pips);
                     }
                 }
             }
@@ -2651,26 +2733,11 @@ impl RouterCtx {
             )?;
             nets.sort_by_key(route_order);
             let dirty_set: BTreeSet<NetId> = dirty_nets.iter().copied().collect();
-            self.state.clear();
             self.ensure_graph_meta(&graph);
             self.ensure_tile_lookahead(db, &graph, &nets);
             self.scratch.heap_pops = 0;
             self.scratch.edges_relaxed = 0;
-
-            // Protect high-fanout non-dirty nets (clocks, constants, global resets) from
-            // being bumped during bounded incremental repair: bumping a 3,000-sink net
-            // single-threaded would turn a millisecond repair into a full-chip reroute.
-            const PROTECTED_FANOUT: usize = 64;
-            for spec in &nets {
-                if !dirty_set.contains(&spec.id)
-                    && let Some(existing_pips) = pr.net_pips.get(&spec.id)
-                {
-                    self.state.commit(&graph, spec, existing_pips.clone());
-                    if spec.sinks.len() > PROTECTED_FANOUT {
-                        self.state.penalize_net_history(spec.id, COST_SCALE * 256);
-                    }
-                }
-            }
+            self.state.seed_trial(&graph, &nets, pr, &dirty_set);
 
             // Start with a moderate present-congestion penalty (`4x`) so `crit >= 950`
             // dirty nets can step onto low-criticality occupants' local wires while
@@ -2721,23 +2788,13 @@ impl RouterCtx {
                     }
                 }
                 if self.state.update_history(iter) == 0 {
-                    let new_pips = self.state.take_staged_pips();
-                    for &old_nid in pr.net_pips.keys() {
-                        if !new_pips.contains_key(&old_nid) {
-                            changed_nets.insert(old_nid);
-                        }
-                    }
-                    let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
                     self.last_stats = RouteStats {
                         iterations: iter + 1,
                         heap_pops: self.scratch.heap_pops,
                         edges_relaxed: self.scratch.edges_relaxed,
                         nets_routed: routed_count,
                     };
-                    return Ok(RouteDiff {
-                        touched: changed_nets.into_iter().collect(),
-                        undo: Some(RouteUndo::Negotiated(prev_pips)),
-                    });
+                    return Ok(self.state.publish_trial(pr, changed_nets));
                 }
                 pres_fac_fp = pres_fac_fp.saturating_mul(2);
             }
@@ -2872,23 +2929,12 @@ impl RouterCtx {
                 }
             }
 
-            self.state.clear();
             self.ensure_graph_meta(&graph);
             self.scratch.heap_pops = 0;
             self.scratch.edges_relaxed = 0;
-
-            const PROTECTED_FANOUT: usize = 64;
-            for spec in &nets {
-                if spec.id == net_id {
-                    self.state
-                        .commit_with_wires(net_id, tree_wires.clone(), kept_pips.clone());
-                } else if let Some(ep) = pr.net_pips.get(&spec.id) {
-                    self.state.commit(&graph, spec, ep.clone());
-                    if spec.sinks.len() > PROTECTED_FANOUT {
-                        self.state.penalize_net_history(spec.id, COST_SCALE * 256);
-                    }
-                }
-            }
+            let mut changed_nets = BTreeSet::from([net_id]);
+            self.state.seed_trial(&graph, &nets, pr, &changed_nets);
+            self.state.commit(&graph, target_spec, kept_pips.clone());
 
             // Route ONLY `target_sink` from the pruned tree with high timing priority.
             let pres_fac_fp: i64 = COST_SCALE * 4;
@@ -2943,21 +2989,8 @@ impl RouterCtx {
             self.state.rip_up(net_id);
             self.state.commit(&graph, target_spec, kept_pips);
 
-            let mut changed_nets: BTreeSet<NetId> = BTreeSet::new();
-            changed_nets.insert(net_id);
-
             if self.state.update_history(0) == 0 {
-                let new_pips = self.state.take_staged_pips();
-                for &old_nid in pr.net_pips.keys() {
-                    if !new_pips.contains_key(&old_nid) {
-                        changed_nets.insert(old_nid);
-                    }
-                }
-                let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
-                return Ok(RouteDiff {
-                    touched: changed_nets.into_iter().collect(),
-                    undo: Some(RouteUndo::Negotiated(prev_pips)),
-                });
+                return Ok(self.state.publish_trial(pr, changed_nets));
             }
 
             // Resolve only bumped non-target nets so `net_id`'s new fast branch stays intact.
@@ -2984,17 +3017,7 @@ impl RouterCtx {
                     }
                 }
                 if self.state.update_history(iter) == 0 {
-                    let new_pips = self.state.take_staged_pips();
-                    for &old_nid in pr.net_pips.keys() {
-                        if !new_pips.contains_key(&old_nid) {
-                            changed_nets.insert(old_nid);
-                        }
-                    }
-                    let prev_pips = std::mem::replace(&mut pr.net_pips, new_pips);
-                    return Ok(RouteDiff {
-                        touched: changed_nets.into_iter().collect(),
-                        undo: Some(RouteUndo::Negotiated(prev_pips)),
-                    });
+                    return Ok(self.state.publish_trial(pr, changed_nets));
                 }
                 pf = pf.saturating_mul(2);
             }
@@ -3328,7 +3351,7 @@ impl RouterCtx {
             .expect("routed net");
         Ok(RouteDiff {
             touched: vec![net_id],
-            undo: Some(RouteUndo::Detour(net_id, previous)),
+            previous: vec![(net_id, Some(previous))],
         })
     }
 }
