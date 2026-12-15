@@ -770,29 +770,28 @@ impl<'a> RefineSession<'a> {
         self.try_post_route_pin_swap();
     }
 
-    /// Bounded detour-routing pass to repair negative hold slack without
-    /// degrading setup WNS.
+    /// Repair negative hold slack without introducing or worsening setup violations.
     fn run_hold_repair(&mut self) {
         if self.report.whs_ps >= 0 {
             return;
         }
         const MAX_HOLD_FIXES: usize = 16;
-        for _ in 0..MAX_HOLD_FIXES {
+        let Ok(initial) = self.sta.full_analyze_detailed(
+            self.view,
+            self.arch,
+            &self.best_packed,
+            &self.best_pr,
+            self.sdc,
+            0,
+        ) else {
+            return;
+        };
+        let mut details = initial.details;
+        'repair: for _ in 0..MAX_HOLD_FIXES {
             if self.report.whs_ps >= 0 {
                 break;
             }
-            let Ok(detailed) = self.sta.full_analyze_detailed(
-                self.view,
-                self.arch,
-                &self.best_packed,
-                &self.best_pr,
-                self.sdc,
-                0,
-            ) else {
-                break;
-            };
-            let mut violators: Vec<((CellId, String), i32)> = detailed
-                .details
+            let mut violators: Vec<_> = details
                 .sink_hold_slack_ps
                 .into_iter()
                 .filter(|&(_, s)| s < 0)
@@ -802,7 +801,6 @@ impl<'a> RefineSession<'a> {
             }
             violators.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-            let mut improved_any = false;
             for ((cid, port_name), hold_slack) in violators {
                 let Some(cell) = self.best_packed.netlist.cells.get(cid.0 as usize) else {
                     continue;
@@ -848,30 +846,32 @@ impl<'a> RefineSession<'a> {
                 if archcheck(self.view, self.arch, &self.best_packed, &cand_pr).is_err() {
                     continue;
                 }
-                let Ok(cand_report) = self.sta.incremental_update(
+                let Ok(candidate) = self.sta.incremental_update_detailed(
                     self.view,
                     self.arch,
                     &self.best_packed,
                     &cand_pr,
                     self.sdc,
                     diff.touched(),
+                    0,
                 ) else {
                     self.resync_sta("failed hold-repair STA");
                     continue;
                 };
-                let setup_ok = primary_wns(&cand_report) >= primary_wns(&self.report).min(0);
-                if cand_report.whs_ps > self.report.whs_ps && setup_ok {
+                let setup_ok = candidate.report.wns_ps >= self.report.wns_ps.min(0)
+                    && primary_wns(&candidate.report) >= primary_wns(&self.report).min(0);
+                // Repairing one of several tied worst endpoints only improves TNS.
+                let improves_hold = (candidate.report.whs_ps, candidate.details.hold_tns_ps)
+                    > (self.report.whs_ps, details.hold_tns_ps);
+                if setup_ok && improves_hold {
                     self.best_pr = cand_pr;
-                    self.report = cand_report;
-                    improved_any = true;
-                    break;
-                } else {
-                    self.resync_sta("rejected hold-repair candidate");
+                    self.report = candidate.report;
+                    details = candidate.details;
+                    continue 'repair;
                 }
+                self.resync_sta("rejected hold-repair candidate");
             }
-            if !improved_any {
-                break;
-            }
+            break;
         }
     }
 
