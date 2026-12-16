@@ -694,6 +694,8 @@ dependencies = [
 name = "siloom-flow"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "siloom-ir",
  "siloom-pack",
  "siloom-physdb",
