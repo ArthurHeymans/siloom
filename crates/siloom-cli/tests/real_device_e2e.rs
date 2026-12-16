@@ -2076,6 +2076,83 @@ fn gowin_lw0_matches_vendor_enable_switches() {
     assert!(!logic[23][1686] && !logic[703][1686]);
 }
 
+/// `INS_LOC` holds a chain in two tiles eight columns apart. Under a loose
+/// clock the placer once pulled such cells together, and the flow then
+/// rejected every placement because the cells had left their sites.
+#[test]
+fn gowin_placement_keeps_a_critical_chain_on_distant_fixed_sites() {
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
+        skip_or_fail(require_real_db(), "GW1N-9C.msgpack.xz not found");
+        return;
+    };
+    if !tool_in_path("yosys") {
+        skip_or_fail(require_real_db(), "yosys not in PATH");
+        return;
+    }
+    let raw = fs::read(db_path).unwrap();
+    let device =
+        GowinDevice::from_apycula_msgpack_xz(&raw, "GW1N-9C", "GW1NR-LV9QN88PC6/I5", None).unwrap();
+    let mut rtl = String::from(
+        "module top(input clk, input d, output q);\nwire [6:0] x; wire s, r;\n\
+         DFF source (.CLK(clk),.D(d),.Q(s));\nDFF launch (.CLK(clk),.D(s),.Q(x[0]));\n\
+         DFF capture (.CLK(clk),.D(x[6]),.Q(r));\nDFF sink (.CLK(clk),.D(r),.Q(q));\n",
+    );
+    let mut pins = String::from(
+        "IO_LOC \"clk\" 52;\nIO_LOC \"d\" 3;\nIO_LOC \"q\" 10;\nINS_LOC \"launch\" R11C10[0][A];\nINS_LOC \"capture\" R11C10[0][B];\n",
+    );
+    // Even stages sit in column 18. The last one shares a slot with `capture`.
+    let sites = [
+        "C18[0][A]",
+        "C10[1][A]",
+        "C18[0][B]",
+        "C10[1][B]",
+        "C18[1][A]",
+        "C10[0][B]",
+    ];
+    for (i, site) in sites.into_iter().enumerate() {
+        rtl.push_str(&format!(
+            "LUT1 #(.INIT(2'b10)) stage{i} (.I0(x[{i}]),.F(x[{}]));\n",
+            i + 1
+        ));
+        pins.push_str(&format!("INS_LOC \"stage{i}\" R11{site};\n"));
+    }
+    rtl.push_str("endmodule\n");
+    let dir = std::env::temp_dir().join(format!("siloom_fixed_chain_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("top.v"), rtl).unwrap();
+    let status = Command::new("yosys")
+        .current_dir(&dir)
+        .args(["-qp", "synth_gowin -top top -json top.json", "top.v"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let json = fs::read_to_string(dir.join("top.json")).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let mut nl = Netlist::from_yosys_json(&json, None).unwrap();
+    promote_global_clocks(&device, &mut nl).unwrap();
+    let cst = GowinCst::parse(&pins).unwrap();
+    let packed = GowinPacker {
+        device: &device,
+        cst: &cst,
+    }
+    .pack(&nl, &device)
+    .unwrap();
+    let fixed = packed.fixed_bels.clone();
+    let out = place_route_and_refine(
+        &device,
+        &GowinArch::from_device(&device),
+        packed,
+        gowin_tech_library(),
+        &SdcConstraints::parse_subset("create_clock -period 37.037 [get_ports {clk}]\n").unwrap(),
+        Effort::Default,
+        4,
+    )
+    .unwrap();
+    for (cell, bel) in fixed {
+        assert_eq!(out.pr().cell_to_bel.get(&cell), Some(&bel));
+    }
+}
+
 /// The `.slmar` archive backing must pack, place, route, and emit exactly what
 /// the text backing does. Yosys `synth_gowin` maps PicoRV32 attosoc onto
 /// `MUX2_LUT5..8` roots that feed DFFs, which pair through `OF -> DI` only when
