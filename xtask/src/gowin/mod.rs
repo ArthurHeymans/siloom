@@ -4,6 +4,7 @@ mod compare;
 mod fanout;
 mod longwire;
 mod primer;
+mod silicon;
 
 use std::fmt::Write;
 use std::{fs, path::Path, process::Command};
@@ -38,6 +39,11 @@ enum Benchmark {
     },
     /// Compare two Siloom builds with cold, warm and corrupt caches.
     Compare(compare::Options),
+    /// Find the clock at which fixed paths fail on the Primer 20K.
+    Silicon {
+        #[command(subcommand)]
+        step: silicon::Step,
+    },
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -53,6 +59,7 @@ pub fn run(args: &[String]) -> Result<()> {
         Benchmark::Calibrate(options) => calibrate::run(&options),
         Benchmark::Fanout { nano, fanout } => fanout::run(&nano, &fanout),
         Benchmark::Compare(options) => compare::run(options),
+        Benchmark::Silicon { step } => silicon::run(step),
     }
 }
 

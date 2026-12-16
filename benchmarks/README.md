@@ -107,6 +107,38 @@ The sweep compares fabric, LW0 and LW1 for 64, 128 and 256 fixed CE0 sinks. The 
 
 Only `hardware` generates board test images. It does not program the board. `uart/pair/{fabric,LW0,LW1}.fs` use H11 for the 27 MHz clock and M11 for UART TX. A 256-stage Johnson counter shifts on alternate cycles. Its last stage must match the delayed phase counter bit every cycle. At 115200 8N1, `L` means no mismatch yet and `E` means a latched failure. Do not load the offline sweep fixtures onto a board.
 
+## Gowin path delays on silicon
+
+`cargo xtask gowin silicon` finds the clock frequency at which fixed paths fail on the Tang Primer 20K and compares it with the period Siloom predicts for the same routes. Each path is a launch register, 6 or 12 LUT buffers alternating between two tiles 1, 2 or 4 tiles apart in a row or column, or 8 columns apart, and a capture register. Every path launches the same pseudo-random bit. A reference register in the next tile samples what the path launched, and a flag there latches when the capture register disagrees.
+
+```sh
+cargo build --release -p siloom-cli
+cargo xtask gowin silicon build "$APYCULA_DIR/GW2A-18C.msgpack.xz" target/silicon
+# Load target/silicon/<MHz>/top.fs into SRAM, then append one row per image:
+cargo xtask gowin silicon capture target/silicon --port /dev/ttyUSB1 >> captures.csv
+cargo xtask gowin silicon report target/silicon captures.csv
+```
+
+`build` needs `yosys` on PATH. `--range` and `--step` choose the frequencies. It writes one image per rPLL setting and fails unless all images share one routed design. The SDC constrains the swept clock to 10 ns for every image, so the PLL dividers cannot change placement or routing. `paths.csv` lists the predicted minimum period of each path with its clock-to-Q, LUT and wire delays. `build` also fails if the launch, reference or compare logic of a path is predicted to miss the fastest image.
+
+`capture` only listens. It does not program the board. The fixture counts cycles of the swept clock for 2^18 cycles of the 27 MHz oscillator, so each row carries its measured frequency and `report` matches rows to images by that number. A row is a digest of `paths.csv`, the frequency, the number of frames, the frames in which the PLL lost lock during the measurement, and for each path the frames with a failure. `report` rejects rows captured from another build. `capture` rejects an image whose step count cannot be decoded.
+
+The minimum period of a path lies between the highest clean row and the first failing row. `report` prints the middle of that interval and half its width as the error. `predicted_over_measured` above 1 means the model is slower than this board. The second table divides the difference between the 12-stage and 6-stage chains by six. Both lengths have the same clock-to-Q and setup, so the difference is mostly six LUTs and six hops. The two chains use different sites, so their routes and clock skew differ. One board at room temperature does not bound the worst case over process, voltage and temperature.
+
+Measured on one Primer 20K at room temperature with Apycula `925206b`, 82 images between 100 and 338 MHz. Each cell is `predicted_over_measured` with its error.
+
+| Hop | 6 stages | 12 stages | Per added stage |
+|---|---|---|---|
+| 1 column | 1.26 ± 0.01 | 1.29 ± 0.02 | 1.32 ± 0.04 |
+| 2 columns | 1.28 ± 0.01 | 1.29 ± 0.01 | 1.31 ± 0.03 |
+| 4 columns | 1.32 ± 0.01 | 1.30 ± 0.01 | 1.29 ± 0.03 |
+| 8 columns | 1.23 ± 0.02 | 1.26 ± 0.02 | 1.30 ± 0.05 |
+| 1 row | 1.22 ± 0.01 | 1.24 ± 0.01 | 1.26 ± 0.03 |
+| 2 rows | 1.25 ± 0.01 | 1.29 ± 0.01 | 1.34 ± 0.03 |
+| 4 rows | 1.28 ± 0.01 | 1.29 ± 0.01 | 1.31 ± 0.03 |
+
+No path failed below its predicted frequency. A run of 66 images from 60 to 594 MHz agreed within its wider error of 0.02, and no path worked again above its first failure.
+
 ## Large Gowin designs
 
 `cargo xtask gowin compare` takes two release binaries and one pre-synthesized Yosys

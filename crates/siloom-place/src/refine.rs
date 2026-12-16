@@ -1766,9 +1766,11 @@ impl RelocCtx<'_, '_> {
             if w < MIN_PAIR_EDGE_W {
                 continue;
             }
+            // Only movable units have an entry here. A fixed unit keeps its BEL,
+            // so it cannot join a group that moves.
             let (Some(ua), Some(ub)) = (
-                self.cell_to_unit[drv.0 as usize],
-                self.cell_to_unit[sink.0 as usize],
+                self.root_to_unit[drv.0 as usize],
+                self.root_to_unit[sink.0 as usize],
             ) else {
                 continue;
             };

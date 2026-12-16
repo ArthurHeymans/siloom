@@ -1,0 +1,82 @@
+// Every path under test launches the same pseudo-random bit and must capture
+// it one cycle later. A reference register beside each path samples what the
+// path launched, and a flag latches when the capture register disagrees.
+//
+// A 27 MHz schedule repeats every 2**PERIOD cycles: clear the flags, run for
+// 2**WINDOW cycles, then send one frame at 115200 8N1. A frame is A5 5A, the
+// step register (31 bits, bit 31 set if the PLL kept lock), one flag per path
+// and the XOR of the bytes before it. The host counts steps to measure the
+// PLL frequency.
+module top(input clk, output uart_tx);
+// PARAMETERS
+localparam FLAG_BYTES = (PATHS + 7) / 8;
+localparam BYTES = 7 + FLAG_BYTES;
+
+wire fclk, lock;
+rPLL #(
+    .FCLKIN("27"), .IDIV_SEL(IDIV - 1), .FBDIV_SEL(FBDIV - 1), .ODIV_SEL(ODIV),
+    .DYN_IDIV_SEL("false"), .DYN_FBDIV_SEL("false"), .DYN_ODIV_SEL("false"),
+    .DYN_DA_EN("false"), .CLKFB_SEL("internal"), .DEVICE("GW2A-18C")
+) pll (
+    .CLKIN(clk), .CLKFB(1'b0), .RESET(1'b0), .RESET_P(1'b0),
+    .FBDSEL(6'b0), .IDSEL(6'b0), .ODSEL(6'b0), .PSDA(4'b0), .DUTYDA(4'b0), .FDLY(4'b0),
+    .CLKOUT(fclk), .LOCK(lock)
+);
+
+reg [PERIOD-1:0] t = 0;
+reg clear = 0, run = 0;
+reg [1:0] lock_s = 0;
+reg locked = 0;
+wire [PERIOD-1:0] stop = 512 + (1 << WINDOW);
+always @(posedge clk) begin
+    t <= t + 1'b1;
+    clear <= t < 256;
+    run <= t >= 512 && t < stop;
+    // LOCK is asynchronous. One loss between clear and the frame clears `locked`.
+    lock_s <= {lock_s[0], lock};
+    locked <= clear | (locked & lock_s[1]);
+end
+
+// Both controls are held for hundreds of cycles, so two stages synchronize them.
+reg [1:0] clear_s = 0, run_s = 0;
+reg [14:0] prbs = 0;
+reg [30:0] steps = 0;
+wire [PATHS-1:0] failed;
+always @(posedge fclk) begin
+    clear_s <= {clear_s[0], clear};
+    run_s <= {run_s[0], run};
+    prbs <= clear_s[1] ? 15'd1 : {prbs[13:0], prbs[14] ^ prbs[13]};
+    if (clear_s[1]) steps <= 31'd1;
+    else if (run_s[1]) steps <= {steps[29:0], steps[30] ^ steps[27]};
+end
+
+// PATHS
+
+// `steps` and `failed` stopped changing 64 cycles before they are sampled.
+wire [8*FLAG_BYTES-1:0] flags = failed;
+wire [8*BYTES-9:0] payload = {flags, locked, steps, 16'h5aa5};
+reg [7:0] sum;
+integer i;
+always @* begin
+    sum = 0;
+    for (i = 0; i < BYTES - 1; i = i + 1) sum = sum ^ payload[8*i +: 8];
+end
+wire [8*BYTES-1:0] bytes = {sum, payload};
+wire [10*BYTES-1:0] frame;
+genvar g;
+generate for (g = 0; g < BYTES; g = g + 1) begin : framing
+    assign frame[10*g +: 10] = {1'b1, bytes[8*g +: 8], 1'b0};
+end endgenerate
+reg [10*BYTES-1:0] shift = {10*BYTES{1'b1}};
+reg [7:0] divider = 0;
+always @(posedge clk) begin
+    if (t == stop + 64) begin
+        shift <= frame;
+        divider <= 0;
+    end else if (divider == 233) begin
+        divider <= 0;
+        shift <= {1'b1, shift[10*BYTES-1:1]};
+    end else divider <= divider + 1'b1;
+end
+assign uart_tx = shift[0];
+endmodule

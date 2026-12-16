@@ -98,31 +98,37 @@ pub struct SerialTransport {
     file: fs::File,
 }
 
+/// Open `port` raw at 8N1. A read returns after at most two seconds.
+pub fn open_serial(port: &str, baud: u32) -> io::Result<fs::File> {
+    let status = Command::new("stty")
+        .args([
+            "-F",
+            port,
+            &baud.to_string(),
+            "cs8",
+            "-cstopb",
+            "-parenb",
+            "raw",
+            "-echo",
+            "min",
+            "0",
+            "time",
+            "20",
+        ])
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "stty failed configuring serial port `{port}` at {baud} baud"
+        )));
+    }
+    OpenOptions::new().read(true).write(true).open(port)
+}
+
 impl SerialTransport {
     pub fn open(port: &str, baud: u32) -> io::Result<Self> {
-        let status = Command::new("stty")
-            .args([
-                "-F",
-                port,
-                &baud.to_string(),
-                "cs8",
-                "-cstopb",
-                "-parenb",
-                "raw",
-                "-echo",
-                "min",
-                "0",
-                "time",
-                "20",
-            ])
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "stty failed configuring serial port `{port}` at {baud} baud"
-            )));
-        }
-        let file = OpenOptions::new().read(true).write(true).open(port)?;
-        Ok(Self { file })
+        Ok(Self {
+            file: open_serial(port, baud)?,
+        })
     }
 }
 
