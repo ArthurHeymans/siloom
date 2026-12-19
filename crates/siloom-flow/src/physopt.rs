@@ -496,7 +496,10 @@ impl PhysicalPinSwapper {
     /// legality/routing or does not improve global timing, falls back to
     /// trying the most critical LUTs individually. Never regresses timing or
     /// legality: on zero improvement `packed`, `pr`, and `sta` are untouched.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     pub fn run_routed_aware_with_ctx(
         &self,
         db: &dyn DeviceView,
@@ -513,7 +516,10 @@ impl PhysicalPinSwapper {
 
     /// Use the caller's current report and replace it and the engine together
     /// only when an independently checked swap improves timing.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     pub(crate) fn refine_analyzed(
         &self,
         db: &dyn DeviceView,
@@ -1134,7 +1140,10 @@ impl PinUndo {
 /// Returns `Ok(None)` for an ordinary rejection (illegal swap, unroutable, a
 /// pin selector the swap invalidates, or no gain) and [`FlowError::Internal`] when the router reports success on a design
 /// that then fails `archcheck` or STA.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 fn try_routed_swaps(
     db: &dyn DeviceView,
     arch: &dyn Arch,

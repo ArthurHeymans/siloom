@@ -103,7 +103,10 @@ fn collect_mffc_and_leaves(
 /// Collect candidate divisors supported ONLY on `leaves` (up to `MAX_DIVISORS`),
 /// walking fanouts of `leaves` (via `fanout_list`) in topological order so every
 /// divisor is guaranteed to be expressible over `leaves` with zero extra support!
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 fn collect_supported_divisors(
     nodes: &[AigNode],
     fanout: &[u32],

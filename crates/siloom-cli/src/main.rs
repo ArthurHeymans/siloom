@@ -1,5 +1,5 @@
 //! `siloom` command-line interface.
-#![allow(
+#![expect(
     clippy::print_stdout,
     clippy::print_stderr,
     reason = "the CLI reports progress and results on stdout/stderr"

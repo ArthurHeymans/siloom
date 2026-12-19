@@ -236,7 +236,10 @@ impl StaEngine {
 
     /// Incrementally update from `dirty_nets` and return both summary and
     /// detailed timing reports (guaranteed identical to `full_analyze_detailed`).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     pub fn incremental_update_detailed(
         &mut self,
         db: &dyn DeviceView,
@@ -258,7 +261,10 @@ impl StaEngine {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     fn analyze(
         &mut self,
         db: &dyn DeviceView,

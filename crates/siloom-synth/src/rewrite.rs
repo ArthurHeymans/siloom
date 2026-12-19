@@ -618,7 +618,10 @@ pub(crate) fn add_and_strash(aig: &mut Aig, mut a: AigLit, mut b: AigLit) -> Aig
 
 /// Instantiate a winning subgraph into `aig`, growing `fanout`, `remap`, and `cuts`
 /// for any newly created AND nodes. Returns `(out_lit, hit_cut_leaf)`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 fn instantiate_subgraph(
     aig: &mut Aig,
     fanout: &mut Vec<u32>,

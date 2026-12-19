@@ -91,7 +91,10 @@ impl Blaster<'_> {
 
     /// Lower `Shl`/`LShr`/`AShr` whose shift amount is `unsigned(idx) * stride + offset`
     /// with a narrow index (`width <= 5`, at most 32 values), avoiding full barrel shifters.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     pub(crate) fn lower_affine_shift(
         &mut self,
         op: &NetOp,

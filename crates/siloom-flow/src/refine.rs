@@ -161,7 +161,6 @@ impl RefineEnv<'_> {
     /// Speculatively run `reroute_fn` on `pr`, using the router's complete
     /// changed-net delta (including any neighbouring nets displaced by
     /// congestion) for both incremental STA and exact rollback on rejection.
-    #[allow(clippy::too_many_arguments)]
     fn try_dirty_reroute(
         &mut self,
         sta: &mut StaEngine,

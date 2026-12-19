@@ -4,7 +4,7 @@ use std::time::Instant;
 
 /// Run `f` once to warm up, then `iters` times, and print the median and p95
 /// latency in microseconds.
-#[allow(clippy::print_stdout, reason = "bench output is the point")]
+#[expect(clippy::print_stdout, reason = "bench output is the point")]
 pub fn measure(label: &str, iters: usize, mut f: impl FnMut()) {
     let iters = iters.max(1);
     f();

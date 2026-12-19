@@ -27,7 +27,6 @@ type AluMemoVal = (Vec<Signal>, Signal);
 /// `(path_cond, leaf)` arms. Per bit `i`, leaves equal to `q_bits[i]` become
 /// hold regions folded into native `CE`, and selects whose entire sibling
 /// subtree holds the lane are pruned from `D` path conditions (never `CE`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn flatten_next_state_mux_tree(
     b: &mut Blaster<'_>,
     sv: &SvNetlist,
@@ -139,7 +138,10 @@ pub(crate) fn flatten_next_state_mux_tree(
     if any_flat { Ok(Some(out)) } else { Ok(None) }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 fn flatten_slice_mux_tree(
     b: &mut Blaster<'_>,
     sv: &SvNetlist,
@@ -330,7 +332,10 @@ fn flatten_slice_mux_tree(
     };
     let mut deep_memo: FxHashMap<(ValueId, usize, usize), bool> = FxHashMap::default();
     let mut deep_budget = 4096usize;
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     fn deep_hold(
         lv: ValueId,
         lo: usize,
