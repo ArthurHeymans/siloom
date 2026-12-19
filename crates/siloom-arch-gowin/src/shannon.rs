@@ -605,7 +605,10 @@ fn try_split_lut6(tt: &[u64], n_leaves: usize) -> Option<MuxTree> {
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 fn emit_mux_tree(
     nl: &mut Netlist,
     tree: &MuxTree,

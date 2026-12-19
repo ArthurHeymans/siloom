@@ -43,7 +43,10 @@ fn is_independent_check_failure(err: &FlowError) -> bool {
 }
 
 /// Try critical-cone remapping only for synthesized designs with a refinement budget.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 pub fn maybe_phys_remap(
     view: &dyn DeviceView,
     arch: &dyn Arch,

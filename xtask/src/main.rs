@@ -15,7 +15,11 @@
 //! - `cargo xtask fuzz [--smoke | --seeds-only] [TARGET...]`: build real-artifact seed corpora
 //!   and run the cargo-fuzz targets in `fuzz/` for 60 s each (10 s with `--smoke`).
 //! - `cargo xtask hw-selftest`: Tang Nano 9K self-test host verifier (`--dry-run` or `--port`).
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "xtask prints CI and benchmark output"
+)]
 
 mod bench;
 mod fuzz;
@@ -124,8 +128,8 @@ fn validate_manifest_toml(name: &str, manifest_txt: &str, violations: &mut Vec<S
     }
 }
 
-/// Detect any `#![allow(...unsafe_code...)]` or `#[allow(...unsafe_code...)]` attribute
-/// using `syn` AST parsing (immune to comments, raw strings, and formatting variations).
+/// Detect any `#![allow/expect(...unsafe_code...)]` or `#[allow/expect(...unsafe_code...)]`
+/// attribute using `syn` AST parsing (immune to comments, raw strings, and formatting variations).
 fn has_unsafe_code_allow(src: &str) -> bool {
     use syn::visit::{self, Visit};
 
@@ -138,7 +142,7 @@ fn has_unsafe_code_allow(src: &str) -> bool {
             if self.found {
                 return;
             }
-            if attr.path().is_ident("allow") {
+            if attr.path().is_ident("allow") || attr.path().is_ident("expect") {
                 let _ = attr.parse_nested_meta(|meta| {
                     if meta.path.is_ident("unsafe_code") {
                         self.found = true;

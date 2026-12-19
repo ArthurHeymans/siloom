@@ -801,7 +801,10 @@ fn check_dff_factoring(
         matches!(r, DffReset::AsyncClear | DffReset::AsyncPreset)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     fn collect_support<'a>(
         nl: &'a Netlist,
         lib: &TechLibrary,

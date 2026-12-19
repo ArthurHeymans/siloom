@@ -257,7 +257,10 @@ pub(super) struct DiffNCompanion {
     pub(super) attrs: BTreeMap<String, String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 pub(super) fn pack_dqs_cell_place_and_validate(
     nl: &mut Netlist,
     consts: &ConstNets,

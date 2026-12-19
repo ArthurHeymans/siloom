@@ -129,7 +129,6 @@ impl<'a> PreparedPlacement<'a> {
 
     /// Estimate per-net and per-sink criticalities (`0..=1000`) for a potentially
     /// pin-swapped `packed` design, reusing the prebuilt BEL coordinates and delay table.
-    #[allow(clippy::type_complexity)]
     pub fn sink_criticality_with_packed(
         &self,
         packed: &PackedDesign,
@@ -188,7 +187,10 @@ impl AnalyticalPlacer {
 
     /// Like [`Self::place_with_options`], reusing a prebuilt [`DelayTable`] so
     /// multi-seed runs and flow passes avoid repeating the device delay BFS.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     pub fn place_with_options_and_delay(
         &self,
         db: &dyn DeviceView,
@@ -211,7 +213,10 @@ impl AnalyticalPlacer {
         self.place_with_prepared(&ctx, &pt, &nets, &reloc, delay_table, seed, net_weights)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     fn place_with_prepared(
         &self,
         ctx: &PlacementCtx<'_>,
@@ -258,7 +263,10 @@ impl AnalyticalPlacer {
     /// from an existing legal placement `state`, guided by real routed STA
     /// per-net and per-sink criticalities (`0..=1000`), reusing a prebuilt
     /// [`DelayTable`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     pub fn refine_timing_with_delay(
         &self,
         db: &dyn DeviceView,
@@ -336,7 +344,6 @@ pub fn placement_net_criticality_with_clocks(
 /// Multi-clock-aware per-net and per-sink criticalities (`0..=1000`) directly
 /// from a placed design, used to seed initial routing with sink-specific
 /// Steiner tree branching. Reuses a prebuilt [`DelayTable`].
-#[allow(clippy::type_complexity)]
 pub fn placement_sink_criticality_with_clocks_and_delay(
     db: &dyn DeviceView,
     arch: &dyn Arch,

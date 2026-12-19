@@ -76,6 +76,10 @@ unsafe_code = "deny"
 broken_intra_doc_links = "deny"
 
 [workspace.lints.clippy]
+# A suppression is `#[expect(lint, reason = "...")]`: it states why, and
+# fails once the code no longer needs it, so stale ones cannot spread.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 dbg_macro = "deny"
 disallowed_types = "deny"
 print_stdout = "deny"

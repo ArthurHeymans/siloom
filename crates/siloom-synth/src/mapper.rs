@@ -944,7 +944,10 @@ fn merge_cut_with_tt(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 fn enumerate_cuts(
     cg: &crate::fraig::ChoiceGraph,
     arrivals_ps: &BTreeMap<NetId, i32>,
@@ -1614,7 +1617,10 @@ impl<'a> Emitter<'a> {
             .map_err(|err| err.to_string())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     fn lut(
         &mut self,
         spec_idx: usize,

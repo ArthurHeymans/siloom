@@ -5,7 +5,10 @@
 //! error and callers fall back cleanly to the CPU implementation without
 //! panicking.
 
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "CUDA driver/NVRTC FFI via cudarc requires unsafe; quarantined here"
+)]
 
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,

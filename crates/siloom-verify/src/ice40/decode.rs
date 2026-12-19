@@ -917,7 +917,10 @@ pub fn decode_asc(
         let mut active_path: FxHashSet<u32> = FxHashSet::default();
         let mut found_sources: BTreeSet<ElectricalSource> = BTreeSet::new();
 
-        #[allow(clippy::items_after_statements)]
+        #[expect(
+            clippy::items_after_statements,
+            reason = "local DFS helper stays scoped to the cycle check"
+        )]
         fn dfs(
             node: u32,
             rev_edges: &FxHashMap<u32, Vec<u32>>,

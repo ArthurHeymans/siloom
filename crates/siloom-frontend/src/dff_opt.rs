@@ -112,7 +112,10 @@ pub(crate) fn unwrap_clock_spec(
 /// Backward reachability from primary outputs, black-box inputs, and BSRAM ports.
 /// Returns `(live_values, live_states)` so dead registers and peeled muxes are
 /// never bit-blasted into LUTs or DFFs.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 pub(crate) fn compute_liveness(
     sv: &SvNetlist,
     elab: Option<&ElaboratedDesign>,

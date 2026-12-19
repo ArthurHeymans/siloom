@@ -129,7 +129,10 @@ pub fn validate_gowin_dff_config(
 }
 
 /// Lower a Gowin `ALU` cell into canonical `LUT1..4` gates.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 pub fn lower_gowin_alu(
     builder: &mut CanonicalBuilder,
     cell_name: &str,

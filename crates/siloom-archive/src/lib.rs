@@ -4,7 +4,10 @@
 //! and upstream database digest. [`LoadedArchive::from_file`] reads and deeply
 //! validates an owned 16-byte-aligned snapshot and exposes zero-copy
 //! [`FastRouterGraph`] slices into it.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "rkyv zero-copy archive validation requires unsafe; quarantined here"
+)]
 
 use rkyv::rancor::Error as RancorError;
 use rkyv::util::AlignedVec;

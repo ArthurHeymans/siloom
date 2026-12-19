@@ -490,7 +490,10 @@ pub(crate) fn promote_small_luts_to_fast_pins(nl: &mut Netlist) -> Result<(), Pa
 
 /// Pack `MUX2_LUT5..8` trees into `RelativeCluster`s rooted at the widest mux
 /// (`LUT4`s -> `MUX2_LUT5` -> `MUX2_LUT6` -> `MUX2_LUT7` -> `MUX2_LUT8`).
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "existing internal type; alias if touched further"
+)]
 pub(super) fn pack_wide_luts(
     nl: &Netlist,
     clusters: &mut Vec<RelativeCluster>,

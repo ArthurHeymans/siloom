@@ -732,7 +732,10 @@ impl PhysicalCache {
         Ok((report, details))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     fn forward_propagate(
         &self,
         arch: &dyn Arch,
@@ -1264,7 +1267,10 @@ impl PhysicalCache {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     fn evaluate_captures(
         &self,
         netlist: &Netlist,
