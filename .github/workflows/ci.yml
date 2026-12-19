@@ -111,3 +111,36 @@ jobs:
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts/
+
+  verus:
+    name: Verus Unbounded Proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust toolchain required by Verus
+        run: rustup toolchain install 1.100.1-x86_64-unknown-linux-gnu --profile minimal
+      - name: Install Verus (pinned)
+        env:
+          VERUS_VERSION: 0.2026.12.13.c2ee748
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/verus.zip" "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
+          unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP/verus"
+          echo "$RUNNER_TEMP/verus/verus-x86-linux" >> "$GITHUB_PATH"
+      - name: Run Verus proofs
+        run: |
+          verus verus/clocks.rs
+          verus verus/phys_state.rs
+          verus verus/heap.rs
+
+  kani:
+    name: Kani Bounded Model Checking
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: "0.68.0"
+          args: --locked -p siloom-sta -p siloom-synth -p siloom-route -p siloom-arch-ice40 -p siloom-arch-gowin --output-format terse -j
