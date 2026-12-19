@@ -8,8 +8,15 @@ struct Bank {
     bytes: Vec<u8>,
 }
 
+#[inline]
+fn bank_bit_pos(width: usize, x: usize, y: usize) -> (usize, u8) {
+    let bit = y * width + x;
+    (bit / 8, 0x80 >> (bit % 8))
+}
+
 impl Bank {
     fn new(width: usize, height: usize) -> Self {
+        debug_assert!((width * height).is_multiple_of(8));
         Self {
             width,
             height,
@@ -24,8 +31,8 @@ impl Bank {
                 self.width, self.height
             )));
         }
-        let bit = y * self.width + x;
-        self.bytes[bit / 8] |= 0x80 >> (bit % 8);
+        let (byte, mask) = bank_bit_pos(self.width, x, y);
+        self.bytes[byte] |= mask;
         Ok(())
     }
 }
@@ -35,30 +42,108 @@ const IO_COL: [usize; 18] = [
     23, 25, 26, 27, 16, 17, 18, 19, 20, 14, 32, 33, 34, 35, 36, 37, 4, 5,
 ];
 
+/// End I/O tiles swap the last two rows of every group of four.
+#[inline]
+fn end_io_row(j: usize) -> usize {
+    15 - (j ^ ((j >> 1) & 1))
+}
+
+#[derive(Clone, Copy)]
+struct DeviceLayout {
+    code: &'static str,
+    nx: usize,
+    ny: usize,
+    edge: usize,
+    ram: Option<usize>,
+    width: usize,
+    split: usize,
+}
+
+// Interior tiles, side-column width, RAM-column index, CRAM bank width
+// (includes two extra columns for global pad connections), and bank split row.
+// UP5K reserves part of the upper banks (y > split) for SPRAM.
+const LAYOUTS: [DeviceLayout; 6] = [
+    DeviceLayout {
+        code: "384",
+        nx: 6,
+        ny: 8,
+        edge: 18,
+        ram: None,
+        width: 182,
+        split: 4,
+    },
+    DeviceLayout {
+        code: "1k",
+        nx: 12,
+        ny: 16,
+        edge: 18,
+        ram: Some(3),
+        width: 332,
+        split: 8,
+    },
+    DeviceLayout {
+        code: "8k",
+        nx: 32,
+        ny: 32,
+        edge: 18,
+        ram: Some(8),
+        width: 872,
+        split: 16,
+    },
+    DeviceLayout {
+        code: "5k",
+        nx: 24,
+        ny: 30,
+        edge: 54,
+        ram: Some(6),
+        width: 692,
+        split: 20,
+    },
+    DeviceLayout {
+        code: "u4k",
+        nx: 24,
+        ny: 20,
+        edge: 54,
+        ram: Some(6),
+        width: 692,
+        split: 10,
+    },
+    DeviceLayout {
+        code: "lm4k",
+        nx: 24,
+        ny: 20,
+        edge: 18,
+        ram: Some(6),
+        width: 656,
+        split: 10,
+    },
+];
+
 impl Ice40Config<'_> {
     /// Encode a warmboot-enabled image at the default low SPI clock rate.
     pub fn bin(&self) -> Result<Vec<u8>, EmitError> {
         let st = &self.0;
         let d = st.grid.device;
-        // Interior tiles, side-column width, RAM-column index and bank width.
-        // Bank widths include two extra columns for global pad connections.
-        let (nx, ny, edge, ram, width) = match d.device_code.as_str() {
-            "384" => (6, 8, 18, None, 182),
-            "1k" => (12, 16, 18, Some(3), 332),
-            "8k" => (32, 32, 18, Some(8), 872),
-            "5k" => (24, 30, 54, Some(6), 692),
-            "u4k" => (24, 20, 54, Some(6), 692),
-            "lm4k" => (24, 20, 18, Some(6), 656),
-            other => return Err(EmitError::Failed(format!("no binary layout for {other}"))),
-        };
+        let layout = LAYOUTS
+            .iter()
+            .copied()
+            .find(|l| l.code == d.device_code.as_str())
+            .ok_or_else(|| EmitError::Failed(format!("no binary layout for {}", d.device_code)))?;
+        let DeviceLayout {
+            nx,
+            ny,
+            edge,
+            ram,
+            width,
+            split,
+            ..
+        } = layout;
         if st.grid.width != nx + 2 || st.grid.cells.len() != ny + 2 {
             return Err(EmitError::Failed(
                 "chipdb dimensions disagree with binary layout".into(),
             ));
         }
-        // UP5K reserves part of the upper banks for SPRAM.
         let asymmetric = d.device_code == "5k";
-        let split = if asymmetric { 20 } else { ny / 2 };
         let bank_rows = |b: usize| {
             if b.is_multiple_of(2) {
                 split
@@ -142,7 +227,7 @@ impl Ice40Config<'_> {
                 for (j, bits) in tile.iter().enumerate() {
                     // The end I/Os swap the last two rows of every group of four.
                     let by = if end_io {
-                        15 - (j ^ ((j >> 1) & 1))
+                        end_io_row(j)
                     } else if top {
                         15 - j
                     } else {
@@ -233,4 +318,52 @@ fn stream(cram: &[Bank; 4], bram: &[Bank; 4], asymmetric: bool) -> Vec<u8> {
     out.extend(crc.to_be_bytes());
     out.extend([1, 6, 0]); // wake up and pad
     out
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_io_col_distinct_and_under_42() {
+        let i: usize = kani::any();
+        let j: usize = kani::any();
+        kani::assume(i < IO_COL.len() && j < IO_COL.len());
+        // Guards `col_width - 1 - bx` for end I/O columns (42 for RAM, 54 for logic).
+        assert!(IO_COL[i] < 42);
+        if i != j {
+            assert_ne!(IO_COL[i], IO_COL[j]);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_end_io_row_matches_icestorm_permy() {
+        // Independent IceStorm `io_top_bottom_permy` table.
+        const PERMY: [usize; 16] = [0, 1, 3, 2, 4, 5, 7, 6, 8, 9, 11, 10, 12, 13, 15, 14];
+        let j: usize = kani::any();
+        kani::assume(j < 16);
+        assert_eq!(end_io_row(j), 15 - PERMY[j]);
+    }
+
+    #[kani::proof]
+    fn prove_cram_bank_bit_pos_in_bounds_all_layouts() {
+        let li: usize = kani::any();
+        let b: usize = kani::any();
+        kani::assume(li < LAYOUTS.len() && b < 4);
+        let l = LAYOUTS[li];
+        let bank_rows = if b.is_multiple_of(2) {
+            l.split
+        } else {
+            l.ny - l.split
+        };
+        let width = l.width;
+        let height = 16 * (bank_rows + 1);
+        assert!((width * height).is_multiple_of(8));
+        let x: usize = kani::any();
+        let y: usize = kani::any();
+        kani::assume(x < width && y < height);
+        let (byte, mask) = bank_bit_pos(width, x, y);
+        assert!(byte < width * height / 8);
+        assert_eq!(mask.count_ones(), 1);
+    }
 }

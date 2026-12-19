@@ -181,3 +181,48 @@ impl Scratch {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_reset_dist_invalidates_all() {
+        // Seed symbolic prior-epoch stamps (including `1` from 2^32 epochs ago)
+        // under the invariant `node.dist_stamp <= self.dist_stamp`, so deleting
+        // the wraparound clear loop produces an immediate counterexample.
+        let mut s = Scratch::new(3);
+        s.dist_stamp = kani::any();
+        for n in &mut s.nodes {
+            n.dist_stamp = kani::any();
+            n.dist = kani::any();
+            kani::assume(n.dist_stamp <= s.dist_stamp);
+        }
+        s.reset_dist();
+        assert_ne!(s.dist_stamp, 0);
+        for k in 0..3u32 {
+            let g: i64 = kani::any();
+            assert!(s.nodes[k as usize].dist_stamp < s.dist_stamp);
+            assert!(s.is_stale(WireId(k), g));
+            assert!(s.relax(WireId(k), g));
+            assert!(!s.is_stale(WireId(k), g));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_next_tree_stamp_invalidates_all() {
+        let mut s = Scratch::new(3);
+        s.stamp = kani::any();
+        for n in &mut s.nodes {
+            n.tree_stamp = kani::any();
+            kani::assume(n.tree_stamp <= s.stamp);
+        }
+        let fresh = s.next_tree_stamp();
+        assert_ne!(fresh, 0);
+        for k in 0..3usize {
+            assert!(s.nodes[k].tree_stamp < fresh);
+        }
+    }
+}
