@@ -71,6 +71,7 @@ siloom-testkit = { version = "0.1.0", path = "crates/siloom-testkit" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"

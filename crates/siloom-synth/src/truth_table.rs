@@ -140,3 +140,111 @@ pub(crate) fn var_tt_u16(arity: usize, var: usize) -> u16 {
     };
     VAR_TT_4[var] & mask
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_cofactor_u64_shannon_identity() {
+        let tt: u64 = kani::any();
+        let v: usize = kani::any();
+        kani::assume(v < 6);
+        let c0 = cofactor0_u64(tt, v);
+        let c1 = cofactor1_u64(tt, v);
+        let m = VAR_TT_6[v];
+        // Pointwise bit-level spec rules out trivial `cof0 = cof1 = id` models.
+        let idx: u32 = kani::any();
+        kani::assume(idx < 64);
+        let bit = 1u32 << v;
+        assert_eq!((m >> idx) & 1, u64::from((idx >> v) & 1));
+        assert_eq!((c0 >> idx) & 1, (tt >> (idx & !bit)) & 1);
+        assert_eq!((c1 >> idx) & 1, (tt >> (idx | bit)) & 1);
+        assert_eq!((c0 & !m) | (c1 & m), tt);
+    }
+
+    #[kani::proof]
+    fn prove_tt8_shannon_identity() {
+        let t: Tt8 = kani::any();
+        let v: usize = kani::any();
+        kani::assume(v == 6 || v == 7);
+        let c0 = tt8_cofactor0(t, v);
+        let c1 = tt8_cofactor1(t, v);
+        let idx: usize = kani::any();
+        kani::assume(idx < 256);
+        let bit = 1usize << v;
+        let i0 = idx & !bit;
+        let i1 = idx | bit;
+        assert_eq!(
+            (c0[idx >> 6] >> (idx & 63)) & 1,
+            (t[i0 >> 6] >> (i0 & 63)) & 1
+        );
+        assert_eq!(
+            (c1[idx >> 6] >> (idx & 63)) & 1,
+            (t[i1 >> 6] >> (i1 & 63)) & 1
+        );
+        assert_eq!(tt8_combine(v, c0, c1), t);
+        let f0: Tt8 = kani::any();
+        let f1: Tt8 = kani::any();
+        let comb = tt8_combine(v, f0, f1);
+        let expected_src = if (idx & bit) != 0 { f1 } else { f0 };
+        assert_eq!(
+            (comb[idx >> 6] >> (idx & 63)) & 1,
+            (expected_src[idx >> 6] >> (idx & 63)) & 1
+        );
+    }
+
+    #[kani::proof]
+    fn prove_tt8_low_vars_match_u64() {
+        // For `v < 6`, `tt8_cofactor0/1` and `tt8_combine` lift the `u64`
+        // helpers identically across all 4 words; combining with
+        // `prove_cofactor_u64_shannon_identity` covers all 256 bits in < 1 s.
+        let t: Tt8 = kani::any();
+        let v: usize = kani::any();
+        let wi: usize = kani::any();
+        kani::assume(v < 6 && wi < 4);
+        assert_eq!(tt8_cofactor0(t, v)[wi], cofactor0_u64(t[wi], v));
+        assert_eq!(tt8_cofactor1(t, v)[wi], cofactor1_u64(t[wi], v));
+        let f0: Tt8 = kani::any();
+        let f1: Tt8 = kani::any();
+        let m = VAR_TT_6[v];
+        assert_eq!(tt8_combine(v, f0, f1)[wi], (f0[wi] & !m) | (f1[wi] & m));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_cofactor_u16_matches_bit_indexing() {
+        let tt: u16 = kani::any();
+        let arity: usize = kani::any();
+        let var: usize = kani::any();
+        let val: bool = kani::any();
+        kani::assume((1..=4).contains(&arity) && var < arity);
+        let rem = arity - 1;
+        let out = cofactor_u16(tt, arity, var, val);
+        // Declarative inverse mapping: pick `idx` with bit `var == val` and
+        // project out bit `var` to obtain `m`.
+        let idx: usize = kani::any();
+        kani::assume(idx < (1usize << arity) && ((idx >> var) & 1) == usize::from(val));
+        let low_mask = (1usize << var) - 1;
+        let m = (idx & low_mask) | ((idx >> (var + 1)) << var);
+        assert_eq!((out >> m) & 1, (tt >> idx) & 1);
+        let rem_mask = (1u16 << (1usize << rem)) - 1;
+        assert_eq!(out & !rem_mask, 0);
+    }
+
+    #[kani::proof]
+    fn prove_var_tt_u16_semantics() {
+        let arity: usize = kani::any();
+        let var: usize = kani::any();
+        kani::assume((1..=4).contains(&arity) && var < arity);
+        let tt = var_tt_u16(arity, var);
+        let m: usize = kani::any();
+        kani::assume(m < 16);
+        let expected = if m < (1usize << arity) {
+            ((m >> var) & 1) as u16
+        } else {
+            0
+        };
+        assert_eq!((tt >> m) & 1, expected);
+    }
+}
