@@ -255,6 +255,7 @@ fn simplify_dag(
 
 #[inline]
 fn eval_lut16(init: u16, arity: usize, ins: &[u16; 4]) -> u16 {
+    debug_assert!(arity <= 4);
     let mut out = 0u16;
     for row in 0..(1usize << arity) {
         if ((init >> row) & 1) == 0 {
@@ -1574,6 +1575,49 @@ mod tests {
         assert_eq!(
             kept.params.get("INIT").map(String::as_str),
             Some("1000000000000000")
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn prove_eval_lut16_matches_lookup() {
+        const ARITY: usize = 4;
+        let init: u16 = kani::any();
+        let ins: [u16; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+        let out = eval_lut16(init, ARITY, &ins);
+        let bit: u32 = kani::any();
+        kani::assume(bit < 16);
+        let row = usize::from(((ins[0] >> bit) & 1) != 0)
+            | (usize::from(((ins[1] >> bit) & 1) != 0) << 1)
+            | (usize::from(((ins[2] >> bit) & 1) != 0) << 2)
+            | (usize::from(((ins[3] >> bit) & 1) != 0) << 3);
+        assert_eq!((out >> bit) & 1, (init >> row) & 1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_eval_lut16_arity_0_to_3() {
+        let init: u16 = kani::any();
+        let ins: [u16; 4] = [kani::any(), kani::any(), kani::any(), kani::any()];
+        let bit: u32 = kani::any();
+        kani::assume(bit < 16);
+        let b0 = usize::from(((ins[0] >> bit) & 1) != 0);
+        let b1 = usize::from(((ins[1] >> bit) & 1) != 0);
+        let b2 = usize::from(((ins[2] >> bit) & 1) != 0);
+        assert_eq!((eval_lut16(init, 0, &ins) >> bit) & 1, init & 1);
+        assert_eq!((eval_lut16(init, 1, &ins) >> bit) & 1, (init >> b0) & 1);
+        assert_eq!(
+            (eval_lut16(init, 2, &ins) >> bit) & 1,
+            (init >> (b0 | (b1 << 1))) & 1
+        );
+        assert_eq!(
+            (eval_lut16(init, 3, &ins) >> bit) & 1,
+            (init >> (b0 | (b1 << 1) | (b2 << 2))) & 1
         );
     }
 }
