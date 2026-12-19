@@ -7,8 +7,11 @@
 //! Keep the exec bodies in sync with `crates/siloom-place/src/state.rs`.
 //! Assumptions / differences from production:
 //! - Callers must pass valid `CellId` (`cell.0 < cell_to_bel.len()`).
-//! - `place_cell_permanent`, `UndoJournal::commit`, and `Drop` are not modeled;
-//!   do not call `place_cell_permanent` while a journal is open.
+//! - `place_cell_permanent` takes a ghost empty journal (`journal@.len() == 0`)
+//!   as a precondition (in production this is the caller's responsibility: initial
+//!   placement only).
+//! - `UndoJournal::commit` clears the journal; `drop_journal` encodes the
+//!   `Drop` debug assertion (`journal@.len() == 0`, omitting the panicking skip).
 //! - `rollback` inlines `swap_cells_inner` (matching production under `journal_valid`).
 //! - `place_cell` omits the redundant `prev_bel != Some(bel)` check (implied by
 //!   `occupant.is_none()` under `well_formed()`).
@@ -177,6 +180,76 @@ impl PhysState {
         PhysState { cell_to_bel, bel_to_cell }
     }
 
+    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::place_cell_inner`.
+    fn place_cell_inner(
+        &mut self,
+        cell: CellId,
+        bel: BelId,
+    ) -> (res: Result<Option<BelId>, ()>)
+        requires
+            old(self).well_formed(),
+            (cell.0 as int) < old(self).cell_to_bel@.len(),
+        ensures
+            final(self).well_formed(),
+            final(self).cell_to_bel@.len() == old(self).cell_to_bel@.len(),
+            final(self).bel_to_cell@.len() == old(self).bel_to_cell@.len(),
+            res is Ok <==> {
+                &&& (bel.0 as int) < old(self).bel_to_cell@.len()
+                &&& match old(self).bel_to_cell@[bel.0 as int] {
+                    Some(occ) => occ.0 == cell.0,
+                    None => true,
+                }
+            },
+            res is Err ==> {
+                &&& final(self).cell_to_bel@ == old(self).cell_to_bel@
+                &&& final(self).bel_to_cell@ == old(self).bel_to_cell@
+            },
+            match res {
+                Ok(prev_bel) => {
+                    &&& prev_bel == old(self).cell_to_bel@[cell.0 as int]
+                    &&& final(self).cell_to_bel@[cell.0 as int] == Some(bel)
+                    &&& final(self).bel_to_cell@[bel.0 as int] == Some(cell)
+                    &&& forall|ci: int|
+                        0 <= ci < final(self).cell_to_bel@.len() && ci != cell.0 as int
+                            ==> final(self).cell_to_bel@[ci] == old(self).cell_to_bel@[ci]
+                    &&& match prev_bel {
+                        Some(p) if p.0 != bel.0 => final(self).bel_to_cell@[p.0 as int] is None,
+                        _ => true,
+                    }
+                    &&& forall|bi: int|
+                        0 <= bi < final(self).bel_to_cell@.len()
+                            && bi != bel.0 as int
+                            && prev_bel != Some(BelId(bi as u32))
+                            ==> final(self).bel_to_cell@[bi] == old(self).bel_to_cell@[bi]
+                    &&& prev_bel == Some(bel) ==> {
+                        &&& final(self).cell_to_bel@ == old(self).cell_to_bel@
+                        &&& final(self).bel_to_cell@ == old(self).bel_to_cell@
+                    }
+                },
+                Err(()) => true,
+            },
+    {
+        let bi = bel.0 as usize;
+        if bi >= self.bel_to_cell.len() {
+            return Err(());
+        }
+        let occupant = self.bel_to_cell[bi];
+        if let Some(occ) = occupant {
+            if occ.0 != cell.0 {
+                return Err(());
+            }
+            return Ok(Some(bel));
+        }
+        let ci = cell.0 as usize;
+        let prev_bel = self.cell_to_bel[ci];
+        if let Some(old_bel) = prev_bel {
+            self.bel_to_cell.set(old_bel.0 as usize, None);
+        }
+        self.cell_to_bel.set(ci, Some(bel));
+        self.bel_to_cell.set(bi, Some(cell));
+        Ok(prev_bel)
+    }
+
     fn place_cell(
         &mut self,
         cell: CellId,
@@ -213,33 +286,59 @@ impl PhysState {
                     == Self::replay_undo(old(self).cell_to_bel@, old(self).bel_to_cell@, old(journal)@)
             },
     {
-        let bi = bel.0 as usize;
-        if bi >= self.bel_to_cell.len() {
-            return Err(());
-        }
-        let occupant = self.bel_to_cell[bi];
-        if let Some(occ) = occupant {
-            if occ.0 != cell.0 {
-                return Err(());
+        let prev_bel = self.place_cell_inner(cell, bel)?;
+        if match prev_bel {
+            Some(p) => p.0 != bel.0,
+            None => true,
+        } {
+            let op = UndoOp::RestoreMove { cell, prev_bel, new_bel: bel };
+            journal.push(op);
+            proof {
+                assert(journal@.drop_last() == old(journal)@);
+                let (rc, rb) = Self::apply_undo_op(self.cell_to_bel@, self.bel_to_cell@, op);
+                assert(rc =~= old(self).cell_to_bel@);
+                assert(rb =~= old(self).bel_to_cell@);
             }
-            return Ok(());
-        }
-        let ci = cell.0 as usize;
-        let prev_bel = self.cell_to_bel[ci];
-        if let Some(old_bel) = prev_bel {
-            self.bel_to_cell.set(old_bel.0 as usize, None);
-        }
-        self.cell_to_bel.set(ci, Some(bel));
-        self.bel_to_cell.set(bi, Some(cell));
-        let op = UndoOp::RestoreMove { cell, prev_bel, new_bel: bel };
-        journal.push(op);
-        proof {
-            assert(journal@.drop_last() == old(journal)@);
-            let (rc, rb) = Self::apply_undo_op(self.cell_to_bel@, self.bel_to_cell@, op);
-            assert(rc =~= old(self).cell_to_bel@);
-            assert(rb =~= old(self).bel_to_cell@);
         }
         Ok(())
+    }
+
+    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::place_cell_permanent`.
+    /// Requires no open journal so prior speculative undo entries stay valid.
+    fn place_cell_permanent(
+        &mut self,
+        cell: CellId,
+        bel: BelId,
+        journal: Ghost<Seq<UndoOp>>,
+    ) -> (res: Result<(), ()>)
+        requires
+            old(self).well_formed(),
+            (cell.0 as int) < old(self).cell_to_bel@.len(),
+            journal@.len() == 0,
+        ensures
+            final(self).well_formed(),
+            final(self).cell_to_bel@.len() == old(self).cell_to_bel@.len(),
+            final(self).bel_to_cell@.len() == old(self).bel_to_cell@.len(),
+            res is Ok <==> {
+                &&& (bel.0 as int) < old(self).bel_to_cell@.len()
+                &&& match old(self).bel_to_cell@[bel.0 as int] {
+                    Some(occ) => occ.0 == cell.0,
+                    None => true,
+                }
+            },
+            res is Err ==> {
+                &&& final(self).cell_to_bel@ == old(self).cell_to_bel@
+                &&& final(self).bel_to_cell@ == old(self).bel_to_cell@
+            },
+            res is Ok ==> {
+                &&& final(self).cell_to_bel@[cell.0 as int] == Some(bel)
+                &&& final(self).bel_to_cell@[bel.0 as int] == Some(cell)
+                &&& forall|ci: int|
+                    0 <= ci < final(self).cell_to_bel@.len() && ci != cell.0 as int
+                        ==> final(self).cell_to_bel@[ci] == old(self).cell_to_bel@[ci]
+            },
+    {
+        self.place_cell_inner(cell, bel).map(|_| ())
     }
 
     fn swap_cells(
@@ -348,6 +447,23 @@ impl PhysState {
     }
 }
 
+/// Mirrors `UndoJournal::commit`: finalizes all recorded moves and opens a
+/// fresh empty journal without touching `PhysState`.
+fn commit_journal(journal: &mut Vec<UndoOp>)
+    ensures
+        final(journal)@.len() == 0,
+{
+    journal.clear();
+}
+
+/// Models `UndoJournal::drop`'s contract: a journal must be committed or
+/// rolled back (empty) before being dropped.
+fn drop_journal(journal: Vec<UndoOp>)
+    requires
+        journal@.len() == 0,
+{
+}
+
 fn verify_transactional_round_trip(
     st: &mut PhysState,
     c0: CellId,
@@ -369,6 +485,40 @@ fn verify_transactional_round_trip(
     let _ = st.swap_cells(c0, c1, &mut journal);
     let _ = st.place_cell(c1, b1, &mut journal);
     st.rollback(&mut journal);
+    drop_journal(journal);
+}
+
+fn verify_commit_then_rollback(
+    st: &mut PhysState,
+    c0: CellId,
+    c1: CellId,
+    b0: BelId,
+    b1: BelId,
+    b2: BelId,
+)
+    requires
+        old(st).well_formed(),
+        (c0.0 as int) < old(st).cell_to_bel@.len(),
+        (c1.0 as int) < old(st).cell_to_bel@.len(),
+    ensures
+        final(st).well_formed(),
+        final(st).cell_to_bel@.len() == old(st).cell_to_bel@.len(),
+        final(st).bel_to_cell@.len() == old(st).bel_to_cell@.len(),
+{
+    let mut journal: Vec<UndoOp> = Vec::new();
+    let _ = st.place_cell_permanent(c0, b0, Ghost(journal@));
+    let _ = st.place_cell(c1, b1, &mut journal);
+    let _ = st.swap_cells(c0, c1, &mut journal);
+    commit_journal(&mut journal);
+    let ghost committed_c2b = st.cell_to_bel@;
+    let ghost committed_b2c = st.bel_to_cell@;
+    let _ = st.place_cell(c0, b2, &mut journal);
+    let _ = st.swap_cells(c0, c1, &mut journal);
+    let _ = st.place_cell(c1, b0, &mut journal);
+    st.rollback(&mut journal);
+    assert(st.cell_to_bel@ == committed_c2b);
+    assert(st.bel_to_cell@ == committed_b2c);
+    drop_journal(journal);
 }
 
 fn main() {}

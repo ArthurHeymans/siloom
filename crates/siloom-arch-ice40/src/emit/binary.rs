@@ -8,6 +8,14 @@ struct Bank {
     bytes: Vec<u8>,
 }
 
+/// Byte offset of a 16-bit BRAM `INIT` word within its bank buffer.
+/// INIT rows are MSW first; the bank stores the least significant word first.
+#[inline]
+fn bram_word_pos(width: usize, split: usize, y: usize, row: usize, word: usize) -> usize {
+    let offset = 16 * ((if y > split { y - split } else { y - 1 }) / 2);
+    (row * 16 + 15 - word) * width / 8 + offset / 8
+}
+
 #[inline]
 fn bank_bit_pos(width: usize, x: usize, y: usize) -> (usize, u8) {
     let bit = y * width + x;
@@ -259,11 +267,9 @@ impl Ice40Config<'_> {
                 return Err(EmitError::Failed(format!("invalid RAM site {x},{y}")));
             }
             let dst = &mut bram[bank(x, y)];
-            let offset = 16 * ((if y > split { y - split } else { y - 1 }) / 2);
             for (row, data) in rows.iter().enumerate() {
-                // INIT rows are MSW first. The bank stores the least significant word first.
                 for (word, bits) in data.iter().enumerate() {
-                    let pos = (row * 16 + 15 - word) * dst.width / 8 + offset / 8;
+                    let pos = bram_word_pos(dst.width, split, y, row, word);
                     dst.bytes[pos..pos + 2].copy_from_slice(&bits.to_be_bytes());
                 }
             }
@@ -365,5 +371,51 @@ mod kani_proofs {
         let (byte, mask) = bank_bit_pos(width, x, y);
         assert!(byte < width * height / 8);
         assert_eq!(mask.count_ones(), 1);
+    }
+
+    #[kani::proof]
+    fn prove_bram_word_pos_in_bounds_and_disjoint_all_layouts() {
+        let li: usize = kani::any();
+        kani::assume(li < LAYOUTS.len());
+        let l = LAYOUTS[li];
+        kani::assume(l.ram.is_some());
+        let x1: usize = kani::any();
+        let x2: usize = kani::any();
+        let y1: usize = kani::any();
+        let y2: usize = kani::any();
+        let r1: usize = kani::any();
+        let r2: usize = kani::any();
+        let w1: usize = kani::any();
+        let w2: usize = kani::any();
+        // Match the exact validity guard and `bank(x, y)` mapping in `Ice40Config::bin`.
+        kani::assume(x1 <= l.nx && y1 > 0 && y1 <= l.ny && y1 % 2 == 1);
+        kani::assume(Some(x1.min(l.nx + 1 - x1)) == l.ram);
+        kani::assume(x2 <= l.nx && y2 > 0 && y2 <= l.ny && y2 % 2 == 1);
+        kani::assume(Some(x2.min(l.nx + 1 - x2)) == l.ram);
+        kani::assume(r1 < 16 && r2 < 16 && w1 < 16 && w2 < 16);
+        let bank = |x: usize, y: usize| 2 * usize::from(x > l.nx / 2) + usize::from(y > l.split);
+        let b1 = bank(x1, y1);
+        let b2 = bank(x2, y2);
+        assert!(b1 < 4 && b2 < 4);
+        kani::assume(b1 == b2);
+        // Each bank holds a single RAM column, so same bank implies same `x` and half.
+        assert_eq!(x1, x2);
+        assert_eq!(y1 > l.split, y2 > l.split);
+        let bank_rows = if b1.is_multiple_of(2) {
+            l.split
+        } else {
+            l.ny - l.split
+        };
+        let width = 8 * bank_rows;
+        assert!((width * 256).is_multiple_of(8));
+        let len = width * 256 / 8;
+        let p1 = bram_word_pos(width, l.split, y1, r1, w1);
+        let p2 = bram_word_pos(width, l.split, y2, r2, w2);
+        assert!(p1 + 2 <= len);
+        assert!(p2 + 2 <= len);
+        // Distinct (RAM tile, init row, word) tuples write non-overlapping 2-byte slices.
+        if (x1, y1, r1, w1) != (x2, y2, r2, w2) {
+            assert!(p1 + 2 <= p2 || p2 + 2 <= p1);
+        }
     }
 }
