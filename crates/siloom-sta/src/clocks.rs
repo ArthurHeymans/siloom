@@ -418,9 +418,9 @@ mod kani_proofs {
         assert_eq!(half_cycle_offset(p_num, fall_num), rise_num);
     }
 
-    // Note: full 128-bit `gcd_u128`, `lcm_u128`, `div_ceil_i128`,
-    // `scaled_rational`, `setup_edge_raw`, and `hold_edge_raw` are deferred to
-    // SMT/Verus because CBMC stalls on unrolled 128-bit division/modulo loops.
+    // Note: full 128-bit `gcd_u128`, `lcm_u128`, `div_ceil_i128`, and
+    // `half_cycle_offset` are proved unboundedly in `verus/clocks.rs`;
+    // `scaled_rational`, `setup_edge_raw`, and `hold_edge_raw` are not yet mirrored.
 }
 
 pub(crate) struct ClockResolution {
