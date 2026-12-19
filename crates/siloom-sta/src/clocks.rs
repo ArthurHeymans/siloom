@@ -134,6 +134,19 @@ pub(crate) struct ClockInfo {
     pub(crate) late_latency_ps: i64,
 }
 
+/// Half-cycle offset `(rise_num + p_num / 2) % p_num` for an even `p_num > 0`
+/// and `rise_num < p_num`, without overflowing `u128` near `u128::MAX`.
+#[inline]
+fn half_cycle_offset(p_num: u128, rise_num: u128) -> u128 {
+    debug_assert!(p_num > 0 && p_num.is_multiple_of(2) && rise_num < p_num);
+    let half = p_num / 2;
+    if rise_num >= half {
+        rise_num - half
+    } else {
+        rise_num + half
+    }
+}
+
 impl ClockInfo {
     pub(crate) fn from_primary(
         name: String,
@@ -162,6 +175,50 @@ impl ClockInfo {
         }
     }
 
+    fn scaled_rational(
+        period_num: u128,
+        period_den: u128,
+        rise_num: u128,
+        mul: u64,
+        den: u64,
+    ) -> Option<(u128, u128, u128, u128, i32)> {
+        if period_num == 0 || period_den == 0 || mul == 0 || den == 0 {
+            return None;
+        }
+        let raw_num = period_num.checked_mul(u128::from(den))?;
+        let raw_den = period_den.checked_mul(u128::from(mul))?;
+        let g = gcd_u128(raw_num, raw_den);
+        let mut p_num = raw_num / g;
+        let mut p_den = raw_den / g;
+        let period_ps = (p_num / p_den).clamp(1, i32::MAX as u128) as i32;
+
+        // Preserve 50% duty cycle; align rising edge to master's rising edge (mod new period).
+        if !p_num.is_multiple_of(2) {
+            p_num = p_num.checked_mul(2)?;
+            p_den = p_den.checked_mul(2)?;
+        }
+        let new_rise_num = if rise_num == 0 {
+            0
+        } else {
+            let d = lcm_u128(period_den, p_den)?;
+            let scale_new = d / p_den;
+            let scale_old = d / period_den;
+            p_num = p_num.checked_mul(scale_new)?;
+            p_den = d;
+            let r = rise_num.checked_mul(scale_old)?;
+            r % p_num
+        };
+        let fall_num = half_cycle_offset(p_num, new_rise_num);
+        let g_all = gcd_u128(gcd_u128(p_num, p_den), gcd_u128(new_rise_num, fall_num));
+        Some((
+            p_num / g_all,
+            p_den / g_all,
+            new_rise_num / g_all,
+            fall_num / g_all,
+            period_ps,
+        ))
+    }
+
     pub(crate) fn scaled(
         &self,
         mul: u64,
@@ -170,48 +227,18 @@ impl ClockInfo {
         group_name: String,
         latency: Option<ClockLatency>,
     ) -> Option<Self> {
-        if mul == 0 || den == 0 {
-            return None;
-        }
-        let raw_num = self.period_num.checked_mul(u128::from(den))?;
-        let raw_den = self.period_den.checked_mul(u128::from(mul))?;
-        let g = gcd_u128(raw_num, raw_den);
-        let mut period_num = raw_num / g;
-        let mut period_den = raw_den / g;
-        let period_ps = (period_num / period_den).clamp(1, i32::MAX as u128) as i32;
-
-        // Preserve 50% duty cycle; align rising edge to master's rising edge (mod new period).
-        if !period_num.is_multiple_of(2) {
-            period_num = period_num.checked_mul(2)?;
-            period_den = period_den.checked_mul(2)?;
-        }
-        let rise_num = if self.rise_num == 0 {
-            0
-        } else {
-            let d = lcm_u128(self.period_den, period_den)?;
-            let scale_new = d / period_den;
-            let scale_old = d / self.period_den;
-            period_num = period_num.checked_mul(scale_new)?;
-            period_den = d;
-            let r = self.rise_num.checked_mul(scale_old)?;
-            r % period_num
-        };
-        let half = period_num / 2;
-        let fall_num = (rise_num + half) % period_num;
-        let g_all = gcd_u128(
-            gcd_u128(period_num, period_den),
-            gcd_u128(rise_num, fall_num),
-        );
+        let (period_num, period_den, rise_num, fall_num, period_ps) =
+            Self::scaled_rational(self.period_num, self.period_den, self.rise_num, mul, den)?;
         let (early_latency_ps, late_latency_ps) = match latency {
             Some(lat) => (lat.total_early_ps(), lat.total_late_ps()),
             None => (self.early_latency_ps, self.late_latency_ps),
         };
         Some(Self {
             name,
-            period_num: period_num / g_all,
-            period_den: period_den / g_all,
-            rise_num: rise_num / g_all,
-            fall_num: fall_num / g_all,
+            period_num,
+            period_den,
+            rise_num,
+            fall_num,
             period_ps,
             group_name,
             early_latency_ps,
@@ -227,6 +254,14 @@ impl ClockInfo {
         }
     }
 
+    fn edge_ratio(&self, edge: ClockEdge) -> ClockEdgeRatio {
+        ClockEdgeRatio {
+            period_num: self.period_num,
+            period_den: self.period_den,
+            off_num: self.edge_offset_num(edge),
+        }
+    }
+
     /// Compare two rational periods (`self < other`).
     pub(crate) fn is_faster_than(&self, other: &Self) -> bool {
         match (
@@ -239,6 +274,69 @@ impl ClockInfo {
     }
 }
 
+/// Exact rational period and active-edge offset of a clock endpoint.
+#[derive(Clone, Copy)]
+struct ClockEdgeRatio {
+    period_num: u128,
+    period_den: u128,
+    off_num: u128,
+}
+
+/// Pure rational parameters shared by [`setup_edge_ps`] and [`hold_edge_ps`].
+/// Returns `(d, l_num, c_num, g, setup_base_num)` or `None` on overflow.
+fn common_edge_basis(
+    launch: ClockEdgeRatio,
+    capture: ClockEdgeRatio,
+) -> Option<(u128, u128, u128, u128, u128)> {
+    if launch.period_num == 0
+        || launch.period_den == 0
+        || capture.period_num == 0
+        || capture.period_den == 0
+    {
+        return None;
+    }
+    let d = lcm_u128(launch.period_den, capture.period_den)?;
+    let l_scale = d / launch.period_den;
+    let c_scale = d / capture.period_den;
+    let l_num = launch.period_num.checked_mul(l_scale)?;
+    let c_num = capture.period_num.checked_mul(c_scale)?;
+    let l_off = launch.off_num.checked_mul(l_scale)?;
+    let c_off = capture.off_num.checked_mul(c_scale)?;
+    let g = gcd_u128(l_num, c_num);
+    let g_i = i128::try_from(g).ok()?;
+    let l_off_i = i128::try_from(l_off).ok()?;
+    let c_off_i = i128::try_from(c_off).ok()?;
+    let diff_mod = c_off_i.checked_sub(l_off_i)?.rem_euclid(g_i);
+    let base_num = if diff_mod == 0 { g } else { diff_mod as u128 };
+    Some((d, l_num, c_num, g, base_num))
+}
+
+fn setup_edge_raw(launch: ClockEdgeRatio, capture: ClockEdgeRatio, n_setup: u32) -> Option<i64> {
+    let (d, _l_num, c_num, _g, base_num) = common_edge_basis(launch, capture)?;
+    let extra = u128::from(n_setup.saturating_sub(1)).checked_mul(c_num)?;
+    let edge_num = base_num.checked_add(extra)?;
+    i64::try_from(edge_num / d).ok()
+}
+
+fn hold_edge_raw(
+    launch: ClockEdgeRatio,
+    capture: ClockEdgeRatio,
+    n_setup: u32,
+    m_hold: u32,
+) -> Option<i64> {
+    let (d, l_num, c_num, g, setup_base_num) = common_edge_basis(launch, capture)?;
+    let d_i = i128::try_from(d).ok()?;
+    let l_i = i128::try_from(l_num).ok()?;
+    let c_i = i128::try_from(c_num).ok()?;
+    let g_i = i128::try_from(g).ok()?;
+    let setup_base_i = i128::try_from(setup_base_num).ok()?;
+    let hold_base_i = setup_base_i.checked_sub(g_i)?;
+    let term_c = i128::from(n_setup.saturating_sub(1)).checked_mul(c_i)?;
+    let term_l = i128::from(m_hold).checked_mul(l_i)?;
+    let num = hold_base_i.checked_add(term_c)?.checked_sub(term_l)?;
+    i64::try_from(div_ceil_i128(num, d_i)).ok()
+}
+
 /// Exact conservative setup edge (floor to ps) between two clocks with waveform
 /// offsets and active launch/capture edge polarities.
 /// Fails closed if exact rational edge arithmetic overflows `u128`/`i128`/`i64`.
@@ -249,46 +347,17 @@ pub(crate) fn setup_edge_ps(
     capture_edge: ClockEdge,
     n_setup: u32,
 ) -> Result<i64, StaError> {
-    let overflow = || {
+    setup_edge_raw(
+        launch.edge_ratio(launch_edge),
+        capture.edge_ratio(capture_edge),
+        n_setup,
+    )
+    .ok_or_else(|| {
         StaError::InvalidClock(format!(
             "clock edge arithmetic overflow between `{}` and `{}`",
             launch.name, capture.name
         ))
-    };
-    let d = lcm_u128(launch.period_den, capture.period_den).ok_or_else(overflow)?;
-    let l_scale = d / launch.period_den;
-    let c_scale = d / capture.period_den;
-    let l_num = launch
-        .period_num
-        .checked_mul(l_scale)
-        .ok_or_else(overflow)?;
-    let c_num = capture
-        .period_num
-        .checked_mul(c_scale)
-        .ok_or_else(overflow)?;
-    let l_off = launch
-        .edge_offset_num(launch_edge)
-        .checked_mul(l_scale)
-        .ok_or_else(overflow)?;
-    let c_off = capture
-        .edge_offset_num(capture_edge)
-        .checked_mul(c_scale)
-        .ok_or_else(overflow)?;
-
-    let g = gcd_u128(l_num, c_num);
-    let g_i = i128::try_from(g).map_err(|_| overflow())?;
-    let l_off_i = i128::try_from(l_off).map_err(|_| overflow())?;
-    let c_off_i = i128::try_from(c_off).map_err(|_| overflow())?;
-    let diff_mod = c_off_i
-        .checked_sub(l_off_i)
-        .ok_or_else(overflow)?
-        .rem_euclid(g_i);
-    let base_num = if diff_mod == 0 { g } else { diff_mod as u128 };
-    let extra = u128::from(n_setup.saturating_sub(1))
-        .checked_mul(c_num)
-        .ok_or_else(overflow)?;
-    let edge_num = base_num.checked_add(extra).ok_or_else(overflow)?;
-    i64::try_from(edge_num / d).map_err(|_| overflow())
+    })
 }
 
 /// Exact conservative hold edge (ceil to ps) between two clocks with waveform
@@ -302,55 +371,56 @@ pub(crate) fn hold_edge_ps(
     n_setup: u32,
     m_hold: u32,
 ) -> Result<i64, StaError> {
-    let overflow = || {
+    hold_edge_raw(
+        launch.edge_ratio(launch_edge),
+        capture.edge_ratio(capture_edge),
+        n_setup,
+        m_hold,
+    )
+    .ok_or_else(|| {
         StaError::InvalidClock(format!(
             "clock edge arithmetic overflow between `{}` and `{}`",
             launch.name, capture.name
         ))
-    };
-    let d = lcm_u128(launch.period_den, capture.period_den).ok_or_else(overflow)?;
-    let l_scale = d / launch.period_den;
-    let c_scale = d / capture.period_den;
-    let l_num = launch
-        .period_num
-        .checked_mul(l_scale)
-        .ok_or_else(overflow)?;
-    let c_num = capture
-        .period_num
-        .checked_mul(c_scale)
-        .ok_or_else(overflow)?;
-    let l_off = launch
-        .edge_offset_num(launch_edge)
-        .checked_mul(l_scale)
-        .ok_or_else(overflow)?;
-    let c_off = capture
-        .edge_offset_num(capture_edge)
-        .checked_mul(c_scale)
-        .ok_or_else(overflow)?;
+    })
+}
 
-    let g = gcd_u128(l_num, c_num);
-    let d_i = i128::try_from(d).map_err(|_| overflow())?;
-    let l_i = i128::try_from(l_num).map_err(|_| overflow())?;
-    let c_i = i128::try_from(c_num).map_err(|_| overflow())?;
-    let g_i = i128::try_from(g).map_err(|_| overflow())?;
-    let l_off_i = i128::try_from(l_off).map_err(|_| overflow())?;
-    let c_off_i = i128::try_from(c_off).map_err(|_| overflow())?;
-    let diff_mod = c_off_i
-        .checked_sub(l_off_i)
-        .ok_or_else(overflow)?
-        .rem_euclid(g_i);
-    let setup_base_i = if diff_mod == 0 { g_i } else { diff_mod };
-    let hold_base_i = setup_base_i.checked_sub(g_i).ok_or_else(overflow)?;
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
 
-    let term_c = i128::from(n_setup.saturating_sub(1))
-        .checked_mul(c_i)
-        .ok_or_else(overflow)?;
-    let term_l = i128::from(m_hold).checked_mul(l_i).ok_or_else(overflow)?;
-    let num = hold_base_i
-        .checked_add(term_c)
-        .and_then(|v| v.checked_sub(term_l))
-        .ok_or_else(overflow)?;
-    i64::try_from(div_ceil_i128(num, d_i)).map_err(|_| overflow())
+    #[kani::proof]
+    fn prove_clamp_i64_to_i32_spec() {
+        let v: i64 = kani::any();
+        let c = clamp_i64_to_i32(v);
+        if v < i64::from(i32::MIN) {
+            assert_eq!(c, i32::MIN);
+        } else if v > i64::from(i32::MAX) {
+            assert_eq!(c, i32::MAX);
+        } else {
+            assert_eq!(i64::from(c), v);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_half_cycle_offset_full_u128() {
+        // Full 128-bit proof for the bug Kani caught in `scaled_rational`:
+        // `rise_num + (p_num / 2)` can only overflow when `p_num > (2/3) * u128::MAX`.
+        let p_num: u128 = kani::any();
+        let rise_num: u128 = kani::any();
+        kani::assume(p_num > 0 && p_num.is_multiple_of(2));
+        kani::assume(rise_num < p_num);
+        let fall_num = half_cycle_offset(p_num, rise_num);
+        assert!(fall_num < p_num);
+        // For even `p_num` and `fall_num < p_num`, `|fall_num - rise_num| == p_num / 2`
+        // uniquely characterizes `(rise_num + p_num / 2) % p_num` with zero overflow.
+        assert_eq!(fall_num.abs_diff(rise_num), p_num / 2);
+        assert_eq!(half_cycle_offset(p_num, fall_num), rise_num);
+    }
+
+    // Note: full 128-bit `gcd_u128`, `lcm_u128`, `div_ceil_i128`,
+    // `scaled_rational`, `setup_edge_raw`, and `hold_edge_raw` are deferred to
+    // SMT/Verus because CBMC stalls on unrolled 128-bit division/modulo loops.
 }
 
 pub(crate) struct ClockResolution {
@@ -680,4 +750,19 @@ pub(crate) fn are_clocks_async(sdc: &SdcConstraints, clk_a: &ClockInfo, clk_b: &
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_rational_large_period_does_not_overflow_fall_edge() {
+        let p_num = u128::MAX - 1;
+        let rise_num = p_num - 2;
+        let (np, nd, nr, nf, _ps) =
+            ClockInfo::scaled_rational(p_num, 1, rise_num, 1, 1).expect("no overflow");
+        assert_eq!((np, nd, nr), (p_num, 1, rise_num));
+        assert_eq!(nf, rise_num - p_num / 2);
+    }
 }
