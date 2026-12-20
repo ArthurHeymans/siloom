@@ -246,6 +246,32 @@ impl ClockInfo {
         })
     }
 
+    /// Rotate both edges after frequency scaling, relative to the master's rise.
+    fn shifted(mut self, phase_udeg: i32) -> Option<Self> {
+        const TURN: i32 = 360_000_000;
+        let angle = phase_udeg.rem_euclid(TURN) as u128;
+        if angle == 0 {
+            return Some(self);
+        }
+        let g = gcd_u128(angle, TURN as u128);
+        let den = TURN as u128 / g;
+        let cancel = gcd_u128(self.period_num, den);
+        let scale = den / cancel;
+        let shift = (self.period_num / cancel).checked_mul(angle / g)?;
+        let period = self.period_num.checked_mul(scale)?;
+        let rise = self.rise_num.checked_mul(scale)?;
+        let wrap = period - shift;
+        self.rise_num = if rise >= wrap {
+            rise - wrap
+        } else {
+            rise + shift
+        };
+        self.fall_num = half_cycle_offset(period, self.rise_num);
+        self.period_num = period;
+        self.period_den = self.period_den.checked_mul(scale)?;
+        Some(self)
+    }
+
     #[inline]
     pub(crate) fn edge_offset_num(&self, edge: ClockEdge) -> u128 {
         match edge {
@@ -625,12 +651,15 @@ pub(crate) fn resolve_clocks_internal(
             }
             let cand_info = if let Some(gen_name) = explicit_name {
                 let lat = sdc.clock_latencies.get(gen_name).copied();
-                let Some(scaled) =
-                    base_info.scaled(*mul, *den, gen_name.clone(), gen_name.clone(), lat)
+                let Some(scaled) = base_info
+                    .scaled(*mul, *den, gen_name.clone(), gen_name.clone(), lat)
+                    .and_then(|clock| {
+                        clock.shifted(sdc.generated_clocks.get(gen_name)?.phase_udeg)
+                    })
                 else {
                     if first_error.is_none() {
                         first_error = Some(StaError::InvalidClock(format!(
-                            "generated clock `{gen_name}` period arithmetic overflow"
+                            "generated clock `{gen_name}` period or phase arithmetic overflow"
                         )));
                     }
                     continue;

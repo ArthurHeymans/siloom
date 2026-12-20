@@ -16,7 +16,9 @@ use std::path::Path;
 use thiserror::Error;
 
 /// Current `.slm` checkpoint schema version.
-pub const CHECKPOINT_VERSION: u32 = 1;
+// A v1 reader would silently discard generated clock phase. New readers
+// can still restore v1 constraints, whose generated clocks were unshifted.
+pub const CHECKPOINT_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum CheckpointError {
@@ -103,7 +105,7 @@ impl DesignCheckpoint {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CheckpointError> {
         let text = std::fs::read_to_string(path)?;
         let cp: Self = serde_json::from_str(&text)?;
-        if cp.version != CHECKPOINT_VERSION {
+        if !(1..=CHECKPOINT_VERSION).contains(&cp.version) {
             return Err(CheckpointError::UnsupportedVersion {
                 found: cp.version,
                 expected: CHECKPOINT_VERSION,
@@ -120,7 +122,7 @@ impl DesignCheckpoint {
         db: &dyn DeviceView,
         arch: &dyn Arch,
     ) -> Result<(LegalDesign, SdcConstraints, TimingReport), CheckpointError> {
-        if self.version != CHECKPOINT_VERSION {
+        if !(1..=CHECKPOINT_VERSION).contains(&self.version) {
             return Err(CheckpointError::UnsupportedVersion {
                 found: self.version,
                 expected: CHECKPOINT_VERSION,
@@ -188,7 +190,9 @@ mod tests {
 
         let serialized = serde_json::to_string(&cp).unwrap();
         let decoded: DesignCheckpoint = serde_json::from_str(&serialized).unwrap();
-        let (restored, restored_sdc, restored_rep) = decoded.clone().restore(&db, &arch).unwrap();
+        let mut legacy = decoded.clone();
+        legacy.version = 1;
+        let (restored, restored_sdc, restored_rep) = legacy.restore(&db, &arch).unwrap();
         assert_eq!(restored.packed().netlist.revision, 1);
         assert_eq!(restored_sdc, sdc);
         assert_eq!(restored_rep.wns_ps, out.report.wns_ps);

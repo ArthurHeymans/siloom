@@ -39,6 +39,41 @@ pub struct GeneratedClockConstraint {
     pub target_kind: TargetKind,
     pub divide_by: u32,
     pub multiply_by: u32,
+    /// Signed offset in millionths of a degree of the generated period.
+    #[serde(default)]
+    pub phase_udeg: i32,
+}
+
+/// Keep the decimal exact. Rounding to picoseconds before comparing active
+/// edges can turn a narrow setup window into an entire clock period.
+fn phase_udeg(value: &str) -> Option<i32> {
+    let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let (whole, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty() && frac.is_empty()
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac = frac.trim_end_matches('0');
+    if frac.len() > 6 {
+        return None;
+    }
+    let mut angle = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<i32>().ok()? % 360
+    } * 1_000_000;
+    if !frac.is_empty() {
+        angle += frac.parse::<i32>().ok()? * 10i32.pow(6 - frac.len() as u32);
+    }
+    Some(if value.starts_with('-') {
+        -angle
+    } else {
+        angle
+    })
 }
 
 /// One parsed `set_input_delay` or `set_output_delay` entry preserving its
@@ -586,7 +621,7 @@ fn validate_report_timing(toks: &[String], line: &str) -> Result<(), SdcError> {
 impl SdcConstraints {
     /// Parse the supported SDC subset:
     /// - `create_clock -period <ns> [-name <n>] <target>`
-    /// - `create_generated_clock -source <src> [-divide_by <d>] [-multiply_by <m>] [-name <n>] <target>`
+    /// - `create_generated_clock -source <src> [-divide_by <d>] [-multiply_by <m>] [-phase <degrees>] [-name <n>] <target>`
     /// - `set_input_delay -clock <clk> [-min] [-max] <ns> <target>`
     /// - `set_output_delay -clock <clk> [-min] [-max] <ns> <target>`
     /// - `set_clock_groups -asynchronous -group <clks> [-group <clks> ...]`
@@ -838,6 +873,7 @@ impl SdcConstraints {
         let mut source: Option<(TargetKind, String)> = None;
         let mut divide_by: Option<u32> = None;
         let mut multiply_by: Option<u32> = None;
+        let mut phase = None;
         let mut name: Option<String> = None;
         let mut target: Option<(TargetKind, String)> = None;
         let mut i = 1;
@@ -856,6 +892,17 @@ impl SdcConstraints {
                         &["get_nets", "get_ports", "get_pins"],
                         line,
                     )?);
+                }
+                "-phase" => {
+                    i += 1;
+                    if phase.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    phase = Some(
+                        toks.get(i)
+                            .and_then(|v| phase_udeg(v))
+                            .ok_or_else(|| SdcError::Malformed(line.to_owned()))?,
+                    );
                 }
                 "-divide_by" => {
                     if divide_by.is_some() {
@@ -939,6 +986,7 @@ impl SdcConstraints {
                 target_kind: tgt_kind,
                 divide_by: divide_by.unwrap_or(1),
                 multiply_by: multiply_by.unwrap_or(1),
+                phase_udeg: phase.unwrap_or(0),
             },
         );
         Ok(())

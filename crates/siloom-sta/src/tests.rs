@@ -836,6 +836,57 @@ fn create_generated_clock_overrides_arch_pll_chains_and_preserves_exact_ratio() 
 }
 
 #[test]
+fn norbert_generated_phase_sets_both_edges_before_rounding() {
+    let mut nl = Netlist::new("pll");
+    nl.add_net("osc");
+    let a = nl.add_net("a");
+    let b = nl.add_net("b");
+    let q = nl.add_net("q");
+    let launch = nl.add_cell("launch", "DFF");
+    let capture = nl.add_cell("capture", "DFF");
+    nl.connect(launch, "CLK", PortDir::Input, a).unwrap();
+    nl.connect(launch, "Q", PortDir::Output, q).unwrap();
+    nl.connect(capture, "CLK", PortDir::Input, b).unwrap();
+    nl.connect(capture, "D", PortDir::Input, q).unwrap();
+    let packed = PackedDesign::from_netlist(nl);
+    let db = ChipDb::mock_grid(2, 2);
+    let mut sta = StaEngine::default();
+    // NORbert: 50 MHz reference, 120 MHz outputs. Setup floors, hold ceils.
+    for (from, to, setup, hold) in [
+        ("0", "216", 5000, -3333),
+        ("216", "0", 3333, -5000),
+        ("0", "324", 7500, -833),
+        ("324", "0", 833, -7500),
+        ("-36.5", "-36", 11, -8321),
+        ("0", "0.000001", 0, -8333),
+    ] {
+        let sdc = SdcConstraints::parse_subset(&format!(
+            "create_clock -period 20 osc\n\
+            create_generated_clock -source osc -multiply_by 12 -divide_by 5 -phase {from} a\n\
+            create_generated_clock -source osc -multiply_by 12 -divide_by 5 -phase {to} b"
+        ))
+        .unwrap();
+        let result = sta
+            .full_analyze_detailed(&db, &MockArch, &packed, &PlacedRouted::default(), &sdc, 1)
+            .unwrap();
+        assert_eq!(result.details.setup_paths[0].required_ps, setup);
+        assert_eq!(result.details.hold_paths[0].required_ps, hold);
+        assert_eq!(
+            (result.report.wns_ps, result.report.whs_ps),
+            (setup - 200, 160 - hold)
+        );
+    }
+    for bad in ["NaN", "0.0000001", "45 -phase 90", "-"] {
+        assert!(
+            SdcConstraints::parse_subset(&format!(
+                "create_generated_clock -source osc -divide_by 1 -phase {bad} a"
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn unclocked_register_reconverging_with_clocked_register_does_not_pollute_wns() {
     let db = ChipDb::mock_grid(2, 2);
     let arch = MockArch;
@@ -1128,6 +1179,7 @@ fn extreme_io_delay_and_zero_deserialized_ratios_do_not_panic() {
             target_kind: TargetKind::Any,
             divide_by: 0,
             multiply_by: 1,
+            phase_udeg: 0,
         },
     );
     assert!(matches!(
