@@ -216,6 +216,10 @@ impl Arch for GowinArch {
     fn name(&self) -> &str {
         "gowin"
     }
+    fn is_register(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        is_gowin_dff(netlist.interner.resolve(cell.kind))
+    }
+
     fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         let kind = netlist.interner.resolve(cell.kind);
         matches!(

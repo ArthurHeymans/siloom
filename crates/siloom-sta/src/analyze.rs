@@ -233,7 +233,7 @@ impl PreparedSta {
         sdc: &SdcConstraints,
     ) -> Result<Self, StaError> {
         let topology_sig = compute_topology_sig(arch, netlist);
-        let idx = NameIndex::build(netlist);
+        let idx = NameIndex::build(netlist, arch);
         let clk_res = resolve_clocks_internal(arch, netlist, sdc, &idx);
         if let Some(err) = clk_res.error {
             return Err(err);
@@ -522,6 +522,17 @@ struct EndpointReqSeed {
     is_same_clock: bool,
 }
 
+#[derive(Clone, Copy)]
+enum CheckEdge {
+    Cycles(u32),
+    Delay(i64),
+}
+
+struct PathChecks {
+    setup: CheckEdge,
+    hold: Option<CheckEdge>,
+}
+
 struct CaptureEval {
     has_reg_paths: bool,
     has_constrained_setup_paths: bool,
@@ -618,7 +629,7 @@ impl PhysicalCache {
         let max_paths = detail_paths.unwrap_or(0);
         let need_details = detail_paths.is_some();
         let track_paths = max_paths > 0;
-        let exc_idx = (!sdc.exceptions.is_empty()).then(|| NameIndex::build(netlist));
+        let exc_idx = (!sdc.exceptions.is_empty()).then(|| NameIndex::build(netlist, arch));
 
         // Clock routes affect launch and capture even across sequential cuts.
         let clock_changed = cone
@@ -1281,7 +1292,7 @@ impl PhysicalCache {
         max_paths: usize,
         need_details: bool,
     ) -> Result<CaptureEval, StaError> {
-        let eval_exceptions = |cid: usize, cap: &CaptureEndpoint| -> Option<(u32, u32)> {
+        let eval_exceptions = |cid: usize, cap: &CaptureEndpoint| -> Option<PathChecks> {
             let ck = &fwd.class_keys[cid];
             if let (Some(l_clk_name), Some(c_info)) = (&ck.clock, &cap.capture_clock)
                 && let Some(l_info) = prep.clock_infos.get(l_clk_name)
@@ -1289,16 +1300,16 @@ impl PhysicalCache {
             {
                 return None;
             }
+            let mut checks = PathChecks {
+                setup: CheckEdge::Cycles(1),
+                hold: Some(CheckEdge::Cycles(0)),
+            };
             let Some(idx) = exc_idx else {
-                return Some((1, 0));
+                return Some(checks);
             };
             let cap_clk_name = cap.capture_clock.as_ref().map(|c| c.name.as_str());
-            let mut n_setup: u32 = 1;
-            let mut setup_spec: u8 = 0;
-            let mut has_setup_mc = false;
-            let mut m_hold: u32 = 0;
-            let mut hold_spec: u8 = 0;
-            let mut has_hold_mc = false;
+            let mut setup_spec = (false, 0);
+            let mut hold_spec = (false, 0);
 
             for &(ei, from_spec) in &ck.from_matches {
                 let exc = &sdc.exceptions[ei as usize];
@@ -1313,25 +1324,42 @@ impl PhysicalCache {
                     continue;
                 };
                 let combined_spec = from_spec.saturating_add(to_spec);
-                match exc.kind {
+                // A cut wins over an absolute bound, which wins over a
+                // multicycle. Within each kind prefer specific then later rules.
+                let (edge, spec, candidate) = match exc.kind {
                     ExceptionKind::FalsePath => return None,
-                    ExceptionKind::MulticycleSetup(n) => {
-                        if !has_setup_mc || combined_spec >= setup_spec {
-                            n_setup = n;
-                            setup_spec = combined_spec;
-                            has_setup_mc = true;
-                        }
+                    ExceptionKind::FalseHold => {
+                        checks.hold = None;
+                        continue;
                     }
+                    ExceptionKind::MulticycleSetup(n) => (
+                        Some(&mut checks.setup),
+                        &mut setup_spec,
+                        CheckEdge::Cycles(n),
+                    ),
+                    ExceptionKind::MaxDelay(d) => (
+                        Some(&mut checks.setup),
+                        &mut setup_spec,
+                        CheckEdge::Delay(i64::from(d.0)),
+                    ),
                     ExceptionKind::MulticycleHold(m) => {
-                        if !has_hold_mc || combined_spec >= hold_spec {
-                            m_hold = m;
-                            hold_spec = combined_spec;
-                            has_hold_mc = true;
-                        }
+                        (checks.hold.as_mut(), &mut hold_spec, CheckEdge::Cycles(m))
                     }
+                    ExceptionKind::MinDelay(d) => (
+                        checks.hold.as_mut(),
+                        &mut hold_spec,
+                        CheckEdge::Delay(i64::from(d.0)),
+                    ),
+                };
+                let priority = (matches!(candidate, CheckEdge::Delay(_)), combined_spec);
+                if let Some(edge) = edge
+                    && priority >= *spec
+                {
+                    *edge = candidate;
+                    *spec = priority;
                 }
             }
-            Some((n_setup, m_hold))
+            Some(checks)
         };
 
         // Pass 1: determine whether physical reg paths or constrained clocked setup paths exist.
@@ -1398,8 +1426,12 @@ impl PhysicalCache {
 
             for &(cid, ref arr) in &fwd.net_arrivals[cap.net.0 as usize] {
                 any_arriving = true;
-                let Some((n_setup, m_hold)) = eval_exceptions(cid, cap) else {
+                let Some(checks) = eval_exceptions(cid, cap) else {
                     continue;
+                };
+                let n_setup = match checks.setup {
+                    CheckEdge::Cycles(n) => n,
+                    CheckEdge::Delay(_) => 1,
                 };
                 any_non_cut = true;
 
@@ -1411,6 +1443,15 @@ impl PhysicalCache {
                 let (setup_off, hold_off) = cap
                     .output_delay
                     .unwrap_or((Some(cap.setup_time_ps), Some(cap.hold_time_ps)));
+                if (matches!(checks.setup, CheckEdge::Delay(_))
+                    || matches!(checks.hold, Some(CheckEdge::Delay(_))))
+                    && (!is_constrained_launch || cap.capture_clock.is_none())
+                {
+                    return Err(StaError::UnmatchedConstraint(format!(
+                        "absolute delay requires clocked launch and capture at {}",
+                        netlist.nets[cap.net].hier_name
+                    )));
+                }
                 let io_cd_max = i64::from(cap.io_cell_delay.max.0);
                 let io_cd_min = i64::from(cap.io_cell_delay.min.0);
                 let cap_clk_wire = cap
@@ -1470,13 +1511,16 @@ impl PhysicalCache {
                         if let Some(l_info) = launch_clk_info
                             && is_constrained_launch
                         {
-                            let setup_edge = setup_edge_ps(
-                                l_info,
-                                ck.launch_edge,
-                                c_info,
-                                cap.capture_edge,
-                                n_setup,
-                            )?;
+                            let setup_edge = match checks.setup {
+                                CheckEdge::Delay(ps) => ps,
+                                CheckEdge::Cycles(n) => setup_edge_ps(
+                                    l_info,
+                                    ck.launch_edge,
+                                    c_info,
+                                    cap.capture_edge,
+                                    n,
+                                )?,
+                            };
                             let unc_setup = sdc
                                 .clock_uncertainties
                                 .get(&c_info.name)
@@ -1495,8 +1539,9 @@ impl PhysicalCache {
                             best_ep_setup_slack =
                                 Some(best_ep_setup_slack.map_or(slack, |b| b.min(slack)));
                             let min_clk_period = i64::from(l_info.period_ps.min(c_info.period_ps));
-                            let is_fixable_clock_pair =
-                                l_info.name == c_info.name || setup_edge >= min_clk_period / 10;
+                            let is_fixable_clock_pair = matches!(checks.setup, CheckEdge::Delay(_))
+                                || l_info.name == c_info.name
+                                || setup_edge >= min_clk_period / 10;
                             if is_fixable_clock_pair {
                                 worst_fixable_setup_slack = Some(
                                     worst_fixable_setup_slack.map_or(slack, |cur| cur.min(slack)),
@@ -1620,18 +1665,22 @@ impl PhysicalCache {
                 if let (Some(drv_min), Some(l_info), Some(c_info)) =
                     (arr.min, launch_clk_info, &cap.capture_clock)
                     && let Some(hold_off) = hold_off
+                    && let Some(hold) = checks.hold
                     && is_constrained_launch
                 {
                     let pin_min = drv_min.saturating_add(i64::from(route_d.min.0));
                     let arr_min = pin_min.saturating_add(io_cd_min);
-                    let hold_edge = hold_edge_ps(
-                        l_info,
-                        ck.launch_edge,
-                        c_info,
-                        cap.capture_edge,
-                        n_setup,
-                        m_hold,
-                    )?;
+                    let hold_edge = match hold {
+                        CheckEdge::Delay(ps) => ps,
+                        CheckEdge::Cycles(m) => hold_edge_ps(
+                            l_info,
+                            ck.launch_edge,
+                            c_info,
+                            cap.capture_edge,
+                            n_setup,
+                            m,
+                        )?,
+                    };
                     let cap_clk_late_total = c_info
                         .late_latency_ps
                         .saturating_add(i64::from(cap_clk_wire.min.0));

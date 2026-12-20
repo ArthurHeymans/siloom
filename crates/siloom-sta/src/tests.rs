@@ -4,7 +4,7 @@ use siloom_physdb::{ChipDb, MockArch};
 #[test]
 fn sdc_fails_loudly_on_unsupported_or_invalid_period() {
     assert!(matches!(
-        SdcConstraints::parse_subset("set_max_delay 5.0 -from a -to b"),
+        SdcConstraints::parse_subset("set_max_delay 5.0 -datapath_only -from a -to b"),
         Err(SdcError::UnsupportedCommand(_))
     ));
     assert!(matches!(
@@ -1027,6 +1027,45 @@ fn async_clock_groups_and_false_path_cut_cdc_and_preserve_setup_and_hold_runner_
     let packed = PackedDesign::from_netlist(nl);
     let pr = PlacedRouted::default();
     let mut sta = StaEngine::default();
+
+    // The absolute CDC budget replaces edge alignment. A register filter
+    // overrides the clock-pair budget, without cutting the other launch.
+    let bounded = "create_clock -period 0.7 clk_a\n\
+        create_clock -period 1.0 clk_b\n\
+        set_max_delay -from [get_clocks clk_a] -to [get_clocks clk_b] 8.333\n\
+        set_min_delay -from [get_clocks clk_a] -to [get_clocks clk_b] 1.0\n\
+        set_max_delay -from [get_regs {d_a*}] -to [get_regs d_cap] 0.800\n";
+    let sdc = SdcConstraints::parse_subset(bounded).unwrap();
+    let det = sta
+        .full_analyze_detailed(&db, &arch, &packed, &pr, &sdc, 2)
+        .unwrap();
+    assert_eq!(det.report.wns_ps, -100);
+    assert_eq!(det.details.hold_paths[0].required_ps, 1000);
+    assert!(det.report.whs_ps < 0);
+    let cut = SdcConstraints::parse_subset(&format!(
+        "{bounded}set_false_path -hold -from [get_regs d_a*]"
+    ))
+    .unwrap();
+    let det = sta
+        .incremental_update_detailed(&db, &arch, &packed, &pr, &cut, &[], 2)
+        .unwrap();
+    assert_eq!(det.report.wns_ps, -100);
+    assert_eq!(det.details.hold_paths.len(), 1);
+    assert_eq!(
+        det.details.hold_paths[0].launch_clock.as_deref(),
+        Some("clk_b")
+    );
+    assert_eq!(
+        det,
+        sta.full_analyze_detailed(&db, &arch, &packed, &pr, &cut, 2)
+            .unwrap()
+    );
+    let bad = SdcConstraints::parse_subset(&format!("{bounded}set_false_path -to [get_regs l_*]"))
+        .unwrap();
+    assert!(matches!(
+        sta.full_analyze(&db, &arch, &packed, &pr, &bad),
+        Err(StaError::UnmatchedConstraint(_))
+    ));
 
     // Setup reconvergence: cut slow d_a path -> valid d_b path (550 ps) survives.
     let sdc_async = SdcConstraints::parse_subset(

@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) struct NameIndex<'a> {
+    pub(crate) arch: &'a dyn Arch,
     /// Exact net `hier_name -> NetId` (only from `netlist.nets`).
     pub(crate) raw_net_name_to_id: FxHashMap<&'a str, NetId>,
     /// Union of net names and top-level port names (top ports take precedence).
@@ -19,7 +20,7 @@ pub(crate) struct NameIndex<'a> {
 }
 
 impl<'a> NameIndex<'a> {
-    pub(crate) fn build(netlist: &'a Netlist) -> Self {
+    pub(crate) fn build(netlist: &'a Netlist, arch: &'a dyn Arch) -> Self {
         let mut raw_net_name_to_id: FxHashMap<&'a str, NetId> =
             FxHashMap::with_capacity_and_hasher(netlist.nets.len(), Default::default());
         let mut net_name_to_id: FxHashMap<Cow<'a, str>, NetId> =
@@ -48,6 +49,7 @@ impl<'a> NameIndex<'a> {
             cell_name_to_id.insert(c.hier_name.as_str(), c.id);
         }
         Self {
+            arch,
             raw_net_name_to_id,
             net_name_to_id,
             top_port_to_net,
@@ -735,7 +737,7 @@ pub fn resolve_clock_periods(
     netlist: &Netlist,
     sdc: &SdcConstraints,
 ) -> BTreeMap<NetId, i32> {
-    let idx = NameIndex::build(netlist);
+    let idx = NameIndex::build(netlist, arch);
     let resolved = resolve_clocks_internal(arch, netlist, sdc, &idx);
     resolved
         .net_to_clock

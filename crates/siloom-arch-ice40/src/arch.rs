@@ -229,6 +229,11 @@ impl Arch for Ice40Arch {
         "ice40"
     }
 
+    fn is_register(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        netlist.interner.resolve(cell.kind) == "ICESTORM_LC"
+            && self.is_timing_endpoint(netlist, cell)
+    }
+
     fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         let kind = netlist.interner.resolve(cell.kind);
         match kind {

@@ -102,6 +102,8 @@ pub enum PathFilter {
     Port(String),
     Net(String),
     Cell(String),
+    /// Packed flip-flop name, optionally ending in a single `*`.
+    Register(String),
     Pin {
         cell: String,
         pin: String,
@@ -116,7 +118,7 @@ impl PathFilter {
     pub(crate) fn specificity(&self) -> u8 {
         match self {
             Self::Pin { .. } => 4,
-            Self::Cell(_) | Self::Net(_) | Self::Port(_) => 3,
+            Self::Register(_) | Self::Cell(_) | Self::Net(_) | Self::Port(_) => 3,
             Self::Any(_) => 2,
             Self::Clock(_) => 1,
         }
@@ -126,6 +128,9 @@ impl PathFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExceptionKind {
     FalsePath,
+    FalseHold,
+    MaxDelay(DelayPs),
+    MinDelay(DelayPs),
     MulticycleSetup(u32),
     MulticycleHold(u32),
 }
@@ -388,7 +393,15 @@ fn validate_selector_name(name: &str, line: &str) -> Result<(), SdcError> {
 }
 
 /// Extract one or more names from a bare token, `{a b}`, or `"a"`.
-fn parse_name_list(tok: &str, line: &str) -> Result<Vec<String>, SdcError> {
+fn parse_name_list(tok: &str, line: &str, registers: bool) -> Result<Vec<String>, SdcError> {
+    let validate = |name: &str| {
+        let literal = if registers {
+            name.strip_suffix('*').unwrap_or(name)
+        } else {
+            name
+        };
+        validate_selector_name(literal, line)
+    };
     let trimmed = tok.trim();
     if trimmed.starts_with('[') {
         // Nested Tcl command substitution like `[get_ports [get_nets foo]]` is unsupported.
@@ -407,12 +420,12 @@ fn parse_name_list(tok: &str, line: &str) -> Result<Vec<String>, SdcError> {
             return Err(SdcError::Malformed(line.to_owned()));
         }
         for item in &items {
-            validate_selector_name(item, line)?;
+            validate(item)?;
         }
         Ok(items)
     } else {
         let clean = trimmed.trim_matches('"');
-        validate_selector_name(clean, line)?;
+        validate(clean)?;
         Ok(vec![clean.to_owned()])
     }
 }
@@ -431,7 +444,7 @@ fn parse_bracket_query(tok: &str, line: &str) -> Result<(String, Vec<String>), S
     let cmd = parts[0].as_str();
     if !matches!(
         cmd,
-        "get_nets" | "get_ports" | "get_pins" | "get_cells" | "get_clocks"
+        "get_nets" | "get_ports" | "get_pins" | "get_cells" | "get_clocks" | "get_regs"
     ) {
         return Err(SdcError::UnsupportedCommand(cmd.to_owned()));
     }
@@ -440,7 +453,7 @@ fn parse_bracket_query(tok: &str, line: &str) -> Result<(String, Vec<String>), S
         if arg.starts_with('-') {
             return Err(SdcError::UnsupportedCommand(format!("{cmd} {arg}")));
         }
-        names.extend(parse_name_list(arg, line)?);
+        names.extend(parse_name_list(arg, line, cmd == "get_regs")?);
     }
     if names.is_empty() {
         return Err(SdcError::Malformed(line.to_owned()));
@@ -482,7 +495,7 @@ fn parse_target_list(
         }
         Ok((query_cmd_to_target_kind(&cmd), names))
     } else {
-        Ok((TargetKind::Any, parse_name_list(tok, line)?))
+        Ok((TargetKind::Any, parse_name_list(tok, line, false)?))
     }
 }
 
@@ -509,6 +522,7 @@ fn parse_path_filters(tok: &str, line: &str) -> Result<Vec<PathFilter>, SdcError
                 "get_ports" => PathFilter::Port(name),
                 "get_nets" => PathFilter::Net(name),
                 "get_cells" => PathFilter::Cell(name),
+                "get_regs" => PathFilter::Register(name),
                 "get_pins" => parse_pin_spec(&name, line)?,
                 _ => return Err(SdcError::UnsupportedCommand(cmd)),
             };
@@ -516,7 +530,7 @@ fn parse_path_filters(tok: &str, line: &str) -> Result<Vec<PathFilter>, SdcError
         }
         Ok(filters)
     } else {
-        let names = parse_name_list(tok, line)?;
+        let names = parse_name_list(tok, line, false)?;
         Ok(names.into_iter().map(PathFilter::Any).collect())
     }
 }
@@ -642,7 +656,9 @@ impl SdcConstraints {
                 "set_input_delay" => out.parse_io_delay(&toks, &line, true)?,
                 "set_output_delay" => out.parse_io_delay(&toks, &line, false)?,
                 "set_clock_groups" => out.parse_clock_groups(&toks, &line)?,
-                "set_false_path" => out.parse_false_path(&toks, &line)?,
+                "set_false_path" | "set_min_delay" | "set_max_delay" => {
+                    out.parse_path_check(&toks, &line)?
+                }
                 "set_multicycle_path" => out.parse_multicycle_path(&toks, &line)?,
                 "set_clock_latency" => out.parse_clock_latency(&toks, &line)?,
                 "set_clock_uncertainty" => out.parse_clock_uncertainty(&toks, &line)?,
@@ -691,7 +707,7 @@ impl SdcConstraints {
                     let v = toks
                         .get(i)
                         .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
-                    let edges = parse_name_list(v, line)?;
+                    let edges = parse_name_list(v, line, false)?;
                     if edges.len() != 2 {
                         return Err(SdcError::Malformed(line.to_owned()));
                     }
@@ -1116,7 +1132,9 @@ impl SdcConstraints {
         Ok(())
     }
 
-    fn parse_false_path(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+    fn parse_path_check(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+        let cmd = toks[0].as_str();
+        let mut kind = None;
         let mut from: Vec<PathFilter> = Vec::new();
         let mut to: Vec<PathFilter> = Vec::new();
         let mut has_from = false;
@@ -1146,10 +1164,30 @@ impl SdcConstraints {
                         .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
                     to = parse_path_filters(v, line)?;
                 }
+                "-hold" if cmd == "set_false_path" && kind.is_none() => {
+                    kind = Some(ExceptionKind::FalseHold)
+                }
+                value
+                    if cmd != "set_false_path"
+                        && kind.is_none()
+                        && value.parse::<f64>().is_ok() =>
+                {
+                    let ns = value
+                        .parse::<f64>()
+                        .map_err(|_| SdcError::Malformed(line.to_owned()))?;
+                    let ps = ns_to_ps_checked(ns)?;
+                    // A fractional ps must not silently loosen an absolute bound.
+                    if f64::from(ps) / 1000.0 != ns {
+                        return Err(SdcError::InvalidDelay(ns));
+                    }
+                    kind = Some(if cmd == "set_min_delay" {
+                        ExceptionKind::MinDelay(DelayPs(ps))
+                    } else {
+                        ExceptionKind::MaxDelay(DelayPs(ps))
+                    });
+                }
                 other if other.starts_with('-') => {
-                    return Err(SdcError::UnsupportedCommand(format!(
-                        "set_false_path {other}"
-                    )));
+                    return Err(SdcError::UnsupportedCommand(format!("{cmd} {other}")));
                 }
                 _ => return Err(SdcError::Malformed(line.to_owned())),
             }
@@ -1158,11 +1196,12 @@ impl SdcConstraints {
         if !has_from && !has_to {
             return Err(SdcError::Malformed(line.to_owned()));
         }
-        self.exceptions.push(PathException {
-            from,
-            to,
-            kind: ExceptionKind::FalsePath,
-        });
+        let kind = match (cmd, kind) {
+            ("set_false_path", None) => ExceptionKind::FalsePath,
+            (_, Some(kind)) => kind,
+            _ => return Err(SdcError::Malformed(line.to_owned())),
+        };
+        self.exceptions.push(PathException { from, to, kind });
         Ok(())
     }
 
