@@ -95,7 +95,7 @@ pub struct IoDelayEntry {
     pub max: Option<DelayPs>,
 }
 
-/// Typed selector used in `set_false_path` and `set_multicycle_path`.
+/// Typed launch or capture selector used in path constraints.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PathFilter {
     Clock(String),
@@ -190,7 +190,7 @@ pub struct SdcConstraints {
     /// and holds its list of `-group` clock sets.
     #[serde(default)]
     pub async_clock_groups: Vec<Vec<BTreeSet<String>>>,
-    /// Path exceptions (`set_false_path`, `set_multicycle_path`) in declaration order.
+    /// Path cuts, cycle counts, delay bounds and skew checks in declaration order.
     #[serde(default)]
     pub exceptions: Vec<PathException>,
 }
@@ -641,10 +641,13 @@ impl SdcConstraints {
     /// - `set_input_delay -clock <clk> [-min] [-max] <ns> <target>`
     /// - `set_output_delay -clock <clk> [-min] [-max] <ns> <target>`
     /// - `set_clock_groups -asynchronous -group <clks> [-group <clks> ...]`
-    /// - `set_false_path [-from <objs>] [-to <objs>]`
+    /// - `set_false_path [-hold] [-from <objs>] [-to <objs>]`
+    /// - `set_max_delay` or `set_min_delay` with `-from` and/or `-to`, delay in ns
+    /// - `set_bus_skew -from [get_regs ...] -to [get_regs ...] <ns>`
     /// - `set_multicycle_path [-setup | -hold] [-from <objs>] [-to <objs>] <n>`
     ///
-    /// Fails loudly on any unsupported command, flag, wildcard, nested Tcl, or malformed input.
+    /// Only `get_regs` accepts a trailing `*` after a literal prefix. Unsupported
+    /// commands, flags, other wildcards and nested Tcl fail closed.
     pub fn parse_subset(src: &str) -> Result<Self, SdcError> {
         let mut out = Self::default();
         for line in preprocess_lines(src) {

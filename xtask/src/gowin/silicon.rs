@@ -578,6 +578,18 @@ impl Interval {
     }
 }
 
+#[test]
+fn primer_sweep_requires_evidence_at_every_frequency() -> Result<()> {
+    let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../benchmarks/hw_selftest/primer_sweep");
+    let captures = work.join("captures.csv");
+    report(&work, &captures, true)?;
+    let observed = fs::read_to_string(captures)?;
+    let partial = tempfile::NamedTempFile::new()?;
+    fs::write(partial.path(), observed.split_once('\n').unwrap().1)?;
+    assert!(report(&work, partial.path(), true).is_err());
+    Ok(())
+}
+
 /// One captured image: its measured clock and the failing frames of each path.
 struct Row {
     mhz: f64,
