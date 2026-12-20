@@ -271,7 +271,7 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
     };
     let device = loaded.as_ref();
     let view: &dyn DeviceView = device;
-    let done = routed.emit(&args.run, |legal| {
+    let done = routed.emit(&args.run, view, &arch, &sdc, |legal| {
         let emitter = GowinEmitter { device };
         let image = if let Some(db) = &fuses {
             let config = emitter.configure_with_gpio(view, legal, db, &args.config_gpio)?;

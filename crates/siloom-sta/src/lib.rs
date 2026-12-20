@@ -19,7 +19,10 @@ pub mod sdf;
 pub use clocks::resolve_clock_periods;
 pub use sdf::export_sdf;
 
-pub use paths::{CheckKind, DetailedTimingReport, PathStage, SourceLoc, TimingDetails, TimingPath};
+pub use paths::{
+    CheckKind, DetailedTimingReport, PathStage, SourceLoc, TimingCoverage, TimingDetails,
+    TimingPath,
+};
 pub use sdc::{
     ClockConstraint, ClockLatency, ClockUncertainty, ExceptionKind, GeneratedClockConstraint,
     IoDelayEntry, PathException, PathFilter, SdcConstraints, SdcError, TargetKind,
@@ -114,7 +117,7 @@ pub struct TimingReport {
     #[serde(default)]
     pub derived_clocks: BTreeMap<String, i32>,
     /// Number of cell timing arc lookups that fell back to an unmodeled estimate
-    /// (`Arch::timing_arc` returned `None`).
+    /// (`Arch::characterized_arc` returned `None`).
     #[serde(default)]
     pub estimated_timing_arcs: usize,
     /// Raw physical arrival time at each net's driver pin (max corner, ps,

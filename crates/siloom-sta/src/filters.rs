@@ -14,6 +14,7 @@ pub(crate) enum LaunchKind {
     Reg,
     IoConstrained,
     IoUnconstrained,
+    Constant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

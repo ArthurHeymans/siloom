@@ -1041,6 +1041,7 @@ fn async_clock_groups_and_false_path_cut_cdc_and_preserve_setup_and_hold_runner_
         .unwrap();
     assert_eq!(det.report.wns_ps, -100);
     assert_eq!(det.details.hold_paths[0].required_ps, 1000);
+    assert_eq!(det.details.coverage.unused_exceptions, [1]);
     assert!(det.report.whs_ps < 0);
     let cut = SdcConstraints::parse_subset(&format!(
         "{bounded}set_false_path -hold -from [get_regs d_a*]"
@@ -1051,6 +1052,7 @@ fn async_clock_groups_and_false_path_cut_cdc_and_preserve_setup_and_hold_runner_
         .unwrap();
     assert_eq!(det.report.wns_ps, -100);
     assert_eq!(det.details.hold_paths.len(), 1);
+    assert_eq!(det.details.coverage.unused_exceptions, [1, 2]);
     assert_eq!(
         det.details.hold_paths[0].launch_clock.as_deref(),
         Some("clk_b")
@@ -2304,9 +2306,12 @@ fn arch_hold_time_and_estimated_timing_arcs_are_surfaced() {
     let pr = PlacedRouted::default();
     let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
     let mut sta = StaEngine::default();
-    let r = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+    let audit = sta
+        .full_analyze_detailed(&db, &arch, &packed, &pr, &sdc, 0)
+        .unwrap();
+    let r = audit.report;
     assert_eq!(r.estimated_timing_arcs, 1);
-    // DFF min (160) + MYSTERY fallback min (MockArch default 160? wait: check) - hold (300)
+    assert_eq!(audit.details.coverage.estimated_arcs, ["m0/A -> Y"]);
     // Verify hold_time actually reduces whs_ps by 300 relative to MockArch.
     let r_mock = sta
         .full_analyze(&db, &MockArch, &packed, &pr, &sdc)

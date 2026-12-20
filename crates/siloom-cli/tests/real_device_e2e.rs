@@ -855,6 +855,17 @@ fn ice40_timing_policy_reports_before_rejecting_emission() {
     }
     let (ok, met) = run("strict", &complete, "met.json");
     assert!(ok, "{met}");
+    let (ok, gaps) = run("signoff", &complete, "gaps.json");
+    assert!(
+        !ok && gaps["coverage"]["incomplete_io"].as_array().unwrap().len() == 12,
+        "{gaps}"
+    );
+    let both = complete.replace("-max 1.0", "1.0");
+    let (ok, closed) = run("signoff", &both, "covered.json");
+    assert!(
+        ok && closed["coverage_gaps"] == serde_json::json!([]),
+        "{closed}"
+    );
     let tight = complete.replace("83.333", "0.1");
     let (ok, strict) = run("strict", &tight, "strict.json");
     assert!(!ok && strict["wns_ps"].as_i64().unwrap() < 0, "{strict}");

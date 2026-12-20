@@ -545,9 +545,20 @@ pub trait Arch: Send + Sync {
     /// Whether `cell` is a sequential/endpoint boundary (launch/capture).
     fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool;
 
+    /// A physical tie-off, not an unconstrained input or a free-running oscillator.
+    fn is_constant_source(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {
+        false
+    }
+
     /// A discrete register for SDC `get_regs`, not a RAM, PLL or I/O endpoint.
     fn is_register(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {
         false
+    }
+
+    /// Like `timing_arc`, but exclude even explicitly listed approximations.
+    /// A missing value still uses `cell_delay` and is recorded in STA coverage.
+    fn characterized_arc(&self, kind: &str, input: &str, output: &str) -> Option<DelayPair> {
+        self.timing_arc(kind, input, output)
     }
     /// Whether `cell` is a primary I/O pad endpoint (separated from reg-to-reg clock Fmax).
     fn is_io_endpoint(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {

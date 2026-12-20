@@ -126,8 +126,53 @@ pub(crate) struct Target<'a> {
 }
 
 /// Evaluate the final routed design, not an intermediate refinement candidate.
-fn timing_rejection(args: &RunArgs, r: &siloom_sta::TimingReport) -> CliResult<Option<String>> {
+fn timing_rejection(
+    args: &RunArgs,
+    outcome: &PnrOutcome,
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
+    sdc: &SdcConstraints,
+) -> CliResult<Option<String>> {
+    let r = &outcome.report;
     let mut violations = Vec::new();
+    let mut gaps = Vec::new();
+    let coverage = if args.timing_json.is_some() || args.timing_policy == TimingPolicy::Signoff {
+        let legal = &outcome.legal;
+        let audit = siloom_sta::StaEngine::default().full_analyze_detailed(
+            view,
+            arch,
+            legal.packed(),
+            legal.pr(),
+            sdc,
+            0,
+        )?;
+        if audit.report != *r {
+            gaps.push("full timing analysis differs from the routed report".to_owned());
+        }
+        let coverage = audit.details.coverage;
+        if coverage.setup_checks == 0 || coverage.hold_checks == 0 {
+            gaps.push(format!(
+                "{} setup and {} hold checks",
+                coverage.setup_checks, coverage.hold_checks
+            ));
+        }
+        for (n, label) in [
+            (coverage.estimated_arcs.len(), "estimated timing arcs"),
+            (coverage.unconstrained.len(), "unconstrained timing checks"),
+            (coverage.unused_exceptions.len(), "unused path exceptions"),
+            (coverage.incomplete_io.len(), "incomplete I/O constraints"),
+        ] {
+            if n != 0 {
+                gaps.push(format!("{n} {label}"));
+            }
+        }
+        Some(coverage)
+    } else {
+        None
+    };
+    if args.timing_policy == TimingPolicy::Signoff {
+        violations.extend(gaps.iter().cloned());
+    }
     if r.wns_ps < 0 {
         violations.push(format!("setup slack {} ps", r.wns_ps));
     }
@@ -154,13 +199,14 @@ fn timing_rejection(args: &RunArgs, r: &siloom_sta::TimingReport) -> CliResult<O
             "clock_domains": r.clock_domains, "derived_clocks": r.derived_clocks,
             "unconstrained_endpoints": r.unconstrained_endpoints,
             "unmatched_clocks": r.unmatched_clocks, "violations": violations,
+            "estimated_timing_arcs": r.estimated_timing_arcs, "coverage": coverage, "coverage_gaps": gaps,
         });
         fs::write(path, serde_json::to_string_pretty(&summary)?)?;
     }
     if !violations.is_empty() {
         let message = format!("timing: {}", violations.join("; "));
         match args.timing_policy {
-            TimingPolicy::Strict => return Ok(Some(message)),
+            TimingPolicy::Strict | TimingPolicy::Signoff => return Ok(Some(message)),
             TimingPolicy::Report => eprintln!("siloom: warning: {message}"),
         }
     }
@@ -256,6 +302,9 @@ impl Routed {
     pub(crate) fn emit(
         self,
         run: &RunArgs,
+        view: &dyn DeviceView,
+        arch: &dyn Arch,
+        sdc: &SdcConstraints,
         emit: impl FnOnce(&siloom_physdb::LegalDesign) -> CliResult<()>,
     ) -> CliResult<Implemented> {
         let Self {
@@ -269,7 +318,7 @@ impl Routed {
         for msg in &outcome.internal_errors {
             eprintln!("siloom: internal error (please report): {msg}");
         }
-        let emission = if let Some(reason) = timing_rejection(run, &outcome.report)? {
+        let emission = if let Some(reason) = timing_rejection(run, &outcome, view, arch, sdc)? {
             Emission::RejectedByTiming(reason)
         } else {
             emit(&outcome.legal)?;

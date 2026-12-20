@@ -229,6 +229,15 @@ impl Arch for Ice40Arch {
         "ice40"
     }
 
+    fn is_constant_source(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        netlist.interner.resolve(cell.kind) == "ICESTORM_LC"
+            && !self.is_timing_endpoint(netlist, cell)
+            && matches!(
+                cell.params.get("LUT_INIT").map(String::as_str),
+                Some("0000000000000000" | "1111111111111111")
+            )
+    }
+
     fn is_register(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         netlist.interner.resolve(cell.kind) == "ICESTORM_LC"
             && self.is_timing_endpoint(netlist, cell)
@@ -403,6 +412,17 @@ impl Arch for Ice40Arch {
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
         self.arc_delay(cell_kind, in_port, out_port)
             .unwrap_or_else(|guess| guess)
+    }
+    fn characterized_arc(&self, kind: &str, input: &str, output: &str) -> Option<DelayPair> {
+        if kind == "SB_IO"
+            && matches!(
+                input,
+                "CLOCK_ENABLE" | "LATCH_INPUT_VALUE" | "INPUT_CLK" | "OUTPUT_CLK"
+            )
+        {
+            return None;
+        }
+        self.timing_arc(kind, input, output)
     }
     fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
         self.arc_delay(cell_kind, in_port, out_port).ok()

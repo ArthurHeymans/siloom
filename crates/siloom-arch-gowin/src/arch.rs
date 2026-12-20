@@ -216,6 +216,10 @@ impl Arch for GowinArch {
     fn name(&self) -> &str {
         "gowin"
     }
+    fn is_constant_source(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
+        matches!(netlist.interner.resolve(cell.kind), "GND" | "VCC")
+    }
+
     fn is_register(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
         is_gowin_dff(netlist.interner.resolve(cell.kind))
     }
@@ -538,6 +542,18 @@ impl Arch for GowinArch {
     fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
         self.arc_delay(cell_kind, in_port, out_port)
             .unwrap_or_else(|guess| guess)
+    }
+    fn characterized_arc(&self, kind: &str, input: &str, output: &str) -> Option<DelayPair> {
+        // Listed estimates and borrowed LUT arcs are intentional model entries,
+        // but must not pass a coverage gate as measured delays.
+        if matches!(kind, "IBUF" | "OBUF" | "IOBUF" | "TBUF" | "RAM16SDP4")
+            || is_gowin_dsp(kind)
+            || is_gowin_iologic(kind)
+            || (kind == "ALU" && input == "I2")
+        {
+            return None;
+        }
+        self.timing_arc(kind, input, output)
     }
     fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
         self.arc_delay(cell_kind, in_port, out_port).ok()
