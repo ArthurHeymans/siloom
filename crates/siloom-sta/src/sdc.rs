@@ -46,7 +46,7 @@ pub struct GeneratedClockConstraint {
 
 /// Keep the decimal exact. Rounding to picoseconds before comparing active
 /// edges can turn a narrow setup window into an entire clock period.
-fn phase_udeg(value: &str) -> Option<i32> {
+fn exact_decimal(value: &str, places: u32) -> Option<i64> {
     let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
     let (whole, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     if whole.is_empty() && frac.is_empty()
@@ -58,21 +58,15 @@ fn phase_udeg(value: &str) -> Option<i32> {
         return None;
     }
     let frac = frac.trim_end_matches('0');
-    if frac.len() > 6 {
-        return None;
-    }
-    let mut angle = if whole.is_empty() {
-        0
-    } else {
-        whole.parse::<i32>().ok()? % 360
-    } * 1_000_000;
-    if !frac.is_empty() {
-        angle += frac.parse::<i32>().ok()? * 10i32.pow(6 - frac.len() as u32);
-    }
+    let padding = places.checked_sub(u32::try_from(frac.len()).ok()?)?;
+    let digits = whole.bytes().chain(frac.bytes()).try_fold(0i64, |n, b| {
+        n.checked_mul(10)?.checked_add(i64::from(b - b'0'))
+    })?;
+    let scaled = digits.checked_mul(10i64.checked_pow(padding)?)?;
     Some(if value.starts_with('-') {
-        -angle
+        -scaled
     } else {
-        angle
+        scaled
     })
 }
 
@@ -921,7 +915,8 @@ impl SdcConstraints {
                     }
                     phase = Some(
                         toks.get(i)
-                            .and_then(|v| phase_udeg(v))
+                            .and_then(|v| exact_decimal(v, 6))
+                            .map(|angle| (angle % 360_000_000) as i32)
                             .ok_or_else(|| SdcError::Malformed(line.to_owned()))?,
                     );
                 }
@@ -1172,19 +1167,17 @@ impl SdcConstraints {
                 "-hold" if cmd == "set_false_path" && kind.is_none() => {
                     kind = Some(ExceptionKind::FalseHold)
                 }
-                value
-                    if cmd != "set_false_path"
-                        && kind.is_none()
-                        && value.parse::<f64>().is_ok() =>
-                {
-                    let ns = value
-                        .parse::<f64>()
-                        .map_err(|_| SdcError::Malformed(line.to_owned()))?;
-                    let ps = ns_to_ps_checked(ns)?;
-                    // A fractional ps must not silently loosen an absolute bound.
-                    if f64::from(ps) / 1000.0 != ns {
-                        return Err(SdcError::InvalidDelay(ns));
-                    }
+                value if cmd != "set_false_path" && kind.is_none() => {
+                    // Both a fractional ps and float underflow could silently loosen a bound.
+                    let ps = exact_decimal(value, 3)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            if value.starts_with('-') {
+                                SdcError::UnsupportedCommand(format!("{cmd} {value}"))
+                            } else {
+                                SdcError::Malformed(line.to_owned())
+                            }
+                        })?;
                     kind = Some(match cmd {
                         "set_min_delay" => ExceptionKind::MinDelay(DelayPs(ps)),
                         "set_max_delay" => ExceptionKind::MaxDelay(DelayPs(ps)),

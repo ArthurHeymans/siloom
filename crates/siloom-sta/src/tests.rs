@@ -11,6 +11,9 @@ fn sdc_fails_loudly_on_unsupported_or_invalid_period() {
         SdcConstraints::parse_subset("create_clock -period 0.0 clk"),
         Err(SdcError::InvalidPeriod(_))
     ));
+    for invalid in ["1.00000000000000001", "1e-500", "NaN", "2147483.648"] {
+        assert!(SdcConstraints::parse_subset(&format!("set_min_delay {invalid} -from a")).is_err());
+    }
     // Unsupported flags on supported commands must fail closed.
     assert!(matches!(
         SdcConstraints::parse_subset("set_input_delay -clock clk -add_delay 1.0 din"),
