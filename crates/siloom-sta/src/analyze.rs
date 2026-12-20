@@ -523,6 +523,7 @@ struct PathChecks {
 
 struct CaptureEval {
     coverage: TimingCoverage,
+    bus_skew: BTreeMap<usize, crate::BusSkew>,
     has_reg_paths: bool,
     has_constrained_setup_paths: bool,
     worst_path_max: i64,
@@ -618,7 +619,8 @@ impl PhysicalCache {
         let max_paths = detail_paths.unwrap_or(0);
         let need_details = detail_paths.is_some();
         let track_paths = max_paths > 0;
-        let exc_idx = (!sdc.exceptions.is_empty()).then(|| NameIndex::build(netlist, arch));
+        let exc_idx =
+            (need_details || !sdc.exceptions.is_empty()).then(|| NameIndex::build(netlist, arch));
 
         // Clock routes affect launch and capture even across sequential cuts.
         let clock_changed = cone
@@ -706,6 +708,7 @@ impl PhysicalCache {
             unmatched_clocks: prep.unmatched_clocks.clone(),
             derived_clocks: prep.derived_clocks.clone(),
             estimated_timing_arcs: fwd.estimated_timing_arcs.len() + io_estimated_arcs,
+            bus_skew: cap_eval.bus_skew,
             driver_arrival_max: netlist
                 .nets
                 .iter()
@@ -1312,6 +1315,13 @@ impl PhysicalCache {
     ) -> Result<CaptureEval, StaError> {
         let mut coverage = TimingCoverage::default();
         let mut used = vec![false; sdc.exceptions.len()];
+        let mut bundles = crate::crossing::bundles(sdc);
+        let capture_index: BTreeMap<_, _> = prep
+            .captures
+            .iter()
+            .filter(|_| need_details)
+            .filter_map(|cap| Some((cap.sym_key?, cap)))
+            .collect();
         let eval_exceptions =
             |cid: usize, cap: &CaptureEndpoint, audit: Option<&mut [bool]>| -> Option<PathChecks> {
                 let ck = &fwd.class_keys[cid];
@@ -1328,27 +1338,20 @@ impl PhysicalCache {
                 let Some(idx) = exc_idx else {
                     return Some(checks);
                 };
-                let cap_clk_name = cap.capture_clock.as_ref().map(|c| c.name.as_str());
                 let mut winners = [None; 2];
                 let mut setup_spec = (false, 0);
                 let mut hold_spec = (false, 0);
 
                 for &(ei, from_spec) in &ck.from_matches {
                     let exc = &sdc.exceptions[ei as usize];
-                    let pt = PointRef {
-                        clock_name: cap_clk_name,
-                        cell: cap.cell,
-                        port: cap.in_port.as_deref(),
-                        net: cap.net,
-                        io_net: cap.io_net,
-                    };
-                    let Some(to_spec) = filter_list_matches(&exc.to, netlist, idx, &pt) else {
+                    let Some(to_spec) = cap.to_specificity(exc, netlist, idx) else {
                         continue;
                     };
                     let combined_spec = from_spec.saturating_add(to_spec);
                     // A cut wins over an absolute bound, which wins over a
                     // multicycle. Within each kind prefer specific then later rules.
                     let (edge, spec, candidate) = match exc.kind {
+                        ExceptionKind::BusSkew(_) => continue,
                         ExceptionKind::FalsePath => {
                             if let Some(used) = audit {
                                 used[ei as usize] = true;
@@ -1484,18 +1487,64 @@ impl PhysicalCache {
 
             for &(cid, ref arr) in &fwd.net_arrivals[cap.net.0 as usize] {
                 any_arriving = true;
-                let Some(checks) =
-                    eval_exceptions(cid, cap, need_details.then_some(used.as_mut_slice()))
-                else {
-                    continue;
-                };
+                let ck = &fwd.class_keys[cid];
+                let checks = eval_exceptions(cid, cap, need_details.then_some(used.as_mut_slice()));
+                if let Some(idx) = exc_idx {
+                    if !bundles.is_empty() {
+                        for &(ei, _) in &ck.from_matches {
+                            let i = ei as usize;
+                            if let Some(bundle) = bundles.get_mut(&i)
+                                && cap
+                                    .to_specificity(&sdc.exceptions[i], netlist, idx)
+                                    .is_some()
+                            {
+                                bundle.observe(ck, cap, arr, route_d, netlist)?;
+                                used[i] = true;
+                            }
+                        }
+                    }
+                    if need_details
+                        && !cap.is_io
+                        && ck.kind == LaunchKind::Reg
+                        && let Some(src) = ck.clock.as_ref().and_then(|c| prep.clock_infos.get(c))
+                        && let Some(dst) = &cap.capture_clock
+                        && src.name != dst.name
+                    {
+                        use crate::CrossingCheck;
+                        let check = match &checks {
+                            None if are_clocks_async(sdc, src, dst) => {
+                                CrossingCheck::AsynchronousGroup
+                            }
+                            None => CrossingCheck::FalsePath,
+                            Some(p) if p.hold.is_none() => CrossingCheck::HoldCut,
+                            Some(p)
+                                if matches!(p.setup, CheckEdge::Delay(_))
+                                    || matches!(p.hold, Some(CheckEdge::Delay(_))) =>
+                            {
+                                CrossingCheck::AbsoluteDelay
+                            }
+                            Some(_) => CrossingCheck::Timed,
+                        };
+                        coverage.crossings.push(crate::ClockCrossing {
+                            launch_clock: src.name.clone(),
+                            capture_clock: dst.name.clone(),
+                            endpoint: endpoint(),
+                            check,
+                            possible_second_stage: cap.possible_second_stage(
+                                netlist,
+                                idx,
+                                &capture_index,
+                            ),
+                        });
+                    }
+                }
+                let Some(checks) = checks else { continue };
                 let n_setup = match checks.setup {
                     CheckEdge::Cycles(n) => n,
                     CheckEdge::Delay(_) => 1,
                 };
                 any_non_cut = true;
 
-                let ck = &fwd.class_keys[cid];
                 let is_physical_reg_to_reg = !cap.is_io && ck.kind == LaunchKind::Reg;
                 let launch_clk_info = ck.clock.as_ref().and_then(|ln| prep.clock_infos.get(ln));
                 let is_constrained_launch =
@@ -1907,8 +1956,13 @@ impl PhysicalCache {
                 .filter_map(|(i, hit)| (!hit).then_some(i + 1))
                 .collect();
         }
+        let bus_skew = bundles
+            .into_iter()
+            .map(|(i, bundle)| Ok((i + 1, bundle.finish(i + 1)?)))
+            .collect::<Result<_, StaError>>()?;
         Ok(CaptureEval {
             coverage,
+            bus_skew,
             has_reg_paths,
             has_constrained_setup_paths,
             worst_path_max,

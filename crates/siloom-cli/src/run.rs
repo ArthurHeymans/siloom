@@ -173,6 +173,11 @@ fn timing_rejection(
     if args.timing_policy == TimingPolicy::Signoff {
         violations.extend(gaps.iter().cloned());
     }
+    for (number, bound) in &r.bus_skew {
+        if bound.slack_ps < 0 {
+            violations.push(format!("bus skew #{number} slack {} ps", bound.slack_ps));
+        }
+    }
     if r.wns_ps < 0 {
         violations.push(format!("setup slack {} ps", r.wns_ps));
     }
@@ -200,6 +205,7 @@ fn timing_rejection(
             "unconstrained_endpoints": r.unconstrained_endpoints,
             "unmatched_clocks": r.unmatched_clocks, "violations": violations,
             "estimated_timing_arcs": r.estimated_timing_arcs, "coverage": coverage, "coverage_gaps": gaps,
+            "bus_skew": r.bus_skew,
         });
         fs::write(path, serde_json::to_string_pretty(&summary)?)?;
     }

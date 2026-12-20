@@ -992,6 +992,74 @@ fn typed_selectors_and_io_directions_fail_closed() {
 }
 
 #[test]
+fn asynchronous_cut_keeps_bundle_skew_and_synchronizer_evidence() {
+    let mut nl = Netlist::new("bundle");
+    let a = nl.add_net("a");
+    let b = nl.add_net("b");
+    for i in 0..2 {
+        let src = nl.add_cell(format!("src{i}"), "DFF");
+        let dst = nl.add_cell(format!("dst{i}"), "DFF");
+        let data = nl.add_net(format!("data{i}"));
+        nl.connect(src, "CLK", PortDir::Input, a).unwrap();
+        nl.connect(src, "Q", PortDir::Output, data).unwrap();
+        nl.connect(dst, "CLK", PortDir::Input, b).unwrap();
+        if i == 0 {
+            nl.connect(dst, "D", PortDir::Input, data).unwrap();
+            let q = nl.add_net("sync");
+            let sync = nl.add_cell("stage2", "DFF");
+            nl.connect(dst, "Q", PortDir::Output, q).unwrap();
+            nl.connect(sync, "CLK", PortDir::Input, b).unwrap();
+            nl.connect(sync, "D", PortDir::Input, q).unwrap();
+        } else {
+            let lut = nl.add_cell("logic", "LUT4");
+            let delayed = nl.add_net("delayed");
+            nl.connect(lut, "I0", PortDir::Input, data).unwrap();
+            nl.connect(lut, "F", PortDir::Output, delayed).unwrap();
+            nl.connect(dst, "D", PortDir::Input, delayed).unwrap();
+        }
+    }
+    let db = ChipDb::mock_grid(2, 2);
+    let packed = PackedDesign::from_netlist(nl);
+    let pr = PlacedRouted::default();
+    let text = "create_clock -period 10 a\ncreate_clock -period 5 b\n\
+        set_clock_groups -asynchronous -group a -group b\n\
+        set_bus_skew -from [get_regs src*] -to [get_regs dst*] 0.3";
+    let sdc = SdcConstraints::parse_subset(text).unwrap();
+    let mut sta = StaEngine::default();
+    let det = sta
+        .full_analyze_detailed(&db, &MockArch, &packed, &pr, &sdc, 0)
+        .unwrap();
+    let crossings = &det.details.coverage.crossings;
+    assert_eq!(crossings.len(), 2);
+    assert!(
+        crossings
+            .iter()
+            .all(|c| c.check == CrossingCheck::AsynchronousGroup)
+    );
+    assert_eq!(
+        crossings[0].possible_second_stage.as_deref(),
+        Some("stage2")
+    );
+    assert_eq!(crossings[1].possible_second_stage, None);
+    assert!(det.details.coverage.unused_exceptions.is_empty());
+    let skew = &det.report.bus_skew[&1];
+    assert_eq!(
+        (skew.earliest_ps, skew.latest_ps, skew.slack_ps),
+        (160, 550, -90)
+    );
+    assert_eq!(
+        sta.incremental_update(&db, &MockArch, &packed, &pr, &sdc, &[])
+            .unwrap(),
+        det.report
+    );
+    let one = SdcConstraints::parse_subset(&text.replace("dst*", "dst0")).unwrap();
+    assert!(matches!(
+        sta.full_analyze(&db, &MockArch, &packed, &pr, &one),
+        Err(StaError::UnmatchedConstraint(_))
+    ));
+}
+
+#[test]
 fn async_clock_groups_and_false_path_cut_cdc_and_preserve_setup_and_hold_runner_up() {
     let db = ChipDb::mock_grid(2, 2);
     let arch = MockArch;

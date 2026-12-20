@@ -10,6 +10,7 @@
 
 mod analyze;
 mod clocks;
+mod crossing;
 mod filters;
 pub mod paths;
 mod reconstruct;
@@ -17,6 +18,7 @@ pub mod sdc;
 pub mod sdf;
 
 pub use clocks::resolve_clock_periods;
+pub use crossing::{BusSkew, ClockCrossing, CrossingCheck};
 pub use sdf::export_sdf;
 
 pub use paths::{
@@ -120,6 +122,9 @@ pub struct TimingReport {
     /// (`Arch::characterized_arc` returned `None`).
     #[serde(default)]
     pub estimated_timing_arcs: usize,
+    /// Register-bundle bounds keyed by one-based path exception number.
+    #[serde(default)]
+    pub bus_skew: BTreeMap<usize, BusSkew>,
     /// Raw physical arrival time at each net's driver pin (max corner, ps,
     /// SDC-independent). For SDC-aware arrivals (including I/O delays and
     /// exceptions), inspect [`TimingDetails`] via `full_analyze_detailed`.

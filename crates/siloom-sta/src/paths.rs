@@ -76,6 +76,9 @@ pub struct TimingCoverage {
     pub unused_exceptions: Vec<usize>,
     /// Top-level non-clock pins missing at least one external timing bound.
     pub incomplete_io: BTreeSet<String>,
+    /// Includes asynchronous groups and false paths omitted from slack.
+    #[serde(default)]
+    pub crossings: Vec<crate::ClockCrossing>,
 }
 
 /// Extended hold-time metrics and critical/hold paths with HDL provenance.

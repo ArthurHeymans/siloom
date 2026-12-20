@@ -207,6 +207,7 @@ mod tests {
             unmatched_clocks: Vec::new(),
             derived_clocks: Default::default(),
             estimated_timing_arcs: 0,
+            bus_skew: Default::default(),
             driver_arrival_max: Default::default(),
             sink_arrival_max: Default::default(),
             sink_arrival_min: Default::default(),

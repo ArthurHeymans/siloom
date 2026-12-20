@@ -131,6 +131,8 @@ pub enum ExceptionKind {
     FalseHold,
     MaxDelay(DelayPs),
     MinDelay(DelayPs),
+    /// Independent register-bundle arrival spread, even across a timing cut.
+    BusSkew(DelayPs),
     MulticycleSetup(u32),
     MulticycleHold(u32),
 }
@@ -656,7 +658,7 @@ impl SdcConstraints {
                 "set_input_delay" => out.parse_io_delay(&toks, &line, true)?,
                 "set_output_delay" => out.parse_io_delay(&toks, &line, false)?,
                 "set_clock_groups" => out.parse_clock_groups(&toks, &line)?,
-                "set_false_path" | "set_min_delay" | "set_max_delay" => {
+                "set_false_path" | "set_min_delay" | "set_max_delay" | "set_bus_skew" => {
                     out.parse_path_check(&toks, &line)?
                 }
                 "set_multicycle_path" => out.parse_multicycle_path(&toks, &line)?,
@@ -1180,10 +1182,11 @@ impl SdcConstraints {
                     if f64::from(ps) / 1000.0 != ns {
                         return Err(SdcError::InvalidDelay(ns));
                     }
-                    kind = Some(if cmd == "set_min_delay" {
-                        ExceptionKind::MinDelay(DelayPs(ps))
-                    } else {
-                        ExceptionKind::MaxDelay(DelayPs(ps))
+                    kind = Some(match cmd {
+                        "set_min_delay" => ExceptionKind::MinDelay(DelayPs(ps)),
+                        "set_max_delay" => ExceptionKind::MaxDelay(DelayPs(ps)),
+                        "set_bus_skew" if ps >= 0 => ExceptionKind::BusSkew(DelayPs(ps)),
+                        _ => return Err(SdcError::Malformed(line.to_owned())),
                     });
                 }
                 other if other.starts_with('-') => {
@@ -1194,6 +1197,16 @@ impl SdcConstraints {
             i += 1;
         }
         if !has_from && !has_to {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+        if cmd == "set_bus_skew"
+            && (!has_from
+                || !has_to
+                || !from
+                    .iter()
+                    .chain(&to)
+                    .all(|f| matches!(f, PathFilter::Register(_))))
+        {
             return Err(SdcError::Malformed(line.to_owned()));
         }
         let kind = match (cmd, kind) {
