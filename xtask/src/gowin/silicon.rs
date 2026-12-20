@@ -44,7 +44,13 @@ pub(super) enum Step {
         frames: NonZeroUsize,
     },
     /// Compare captured rows with the predictions.
-    Report { work: PathBuf, captures: PathBuf },
+    Report {
+        work: PathBuf,
+        captures: PathBuf,
+        /// Require complete monotone sweeps and a clean sample at least as fast as each prediction.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 pub(super) fn run(step: Step) -> Result<()> {
@@ -57,7 +63,11 @@ pub(super) fn run(step: Step) -> Result<()> {
             step,
         } => build(&db, &work, &siloom, (range[0], range[1]), step),
         Step::Capture { work, port, frames } => capture(&work, &port, frames.get()),
-        Step::Report { work, captures } => report(&work, &captures),
+        Step::Report {
+            work,
+            captures,
+            check,
+        } => report(&work, &captures, check),
     }
 }
 
@@ -464,10 +474,17 @@ fn predictions(work: &Path) -> Result<(String, Vec<Prediction>)> {
         .skip(1)
         .map(|line| {
             let f: Vec<_> = line.split(',').collect();
+            if f.len() != 7 {
+                return Err(format!("malformed prediction: {line}").into());
+            }
+            let period_ps: f64 = f[2].parse()?;
+            if !period_ps.is_finite() || period_ps <= 0. {
+                return Err(format!("invalid period: {line}").into());
+            }
             Ok(Prediction {
                 hop: f[0].to_owned(),
                 stages: f[1].parse()?,
-                period_ps: f[2].parse()?,
+                period_ps,
             })
         })
         .collect::<Result<_>>()?;
@@ -567,8 +584,16 @@ struct Row {
     failed: Vec<usize>,
 }
 
-fn report(work: &Path, captures: &Path) -> Result<()> {
+fn report(work: &Path, captures: &Path, check: bool) -> Result<()> {
     let (build, paths) = predictions(work)?;
+    if check
+        && !paths
+            .iter()
+            .map(Prediction::name)
+            .eq(chains().iter().map(Chain::name))
+    {
+        return Err("predictions do not cover the expected Primer paths in capture order".into());
+    }
     let nominal: Vec<f64> = fs::read_to_string(work.join("images.csv"))?
         .lines()
         .skip(1)
@@ -592,13 +617,28 @@ fn report(work: &Path, captures: &Path) -> Result<()> {
         if f[3] != "0" {
             return Err(format!("{mhz} MHz: PLL lost lock").into());
         }
+        let frames: NonZeroUsize = f[2].parse()?;
         let failed = f[4..]
             .iter()
             .map(|c| Ok(c.parse()?))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<usize>>>()?;
+        if failed.iter().any(|&count| count > frames.get()) {
+            return Err(format!("{mhz} MHz: more failures than frames").into());
+        }
         rows.push(Row { mhz, failed });
     }
     rows.sort_by(|a, b| a.mhz.total_cmp(&b.mhz));
+    if check
+        && (rows.len() != nominal.len()
+            || !nominal.iter().all(|n| {
+                rows.iter()
+                    .filter(|r| (r.mhz - n).abs() < n * 0.003)
+                    .count()
+                    == 1
+            }))
+    {
+        return Err("need exactly one capture for every planned PLL image".into());
+    }
     if let Some(pair) = rows
         .windows(2)
         .find(|w| w[1].mhz - w[0].mhz < w[0].mhz * 0.003)
@@ -614,6 +654,9 @@ fn report(work: &Path, captures: &Path) -> Result<()> {
         let fail = rows.iter().find(|row| row.failed[i] > 0);
         let pass = rows.iter().take_while(|row| row.failed[i] == 0).last();
         let (Some(pass), Some(fail)) = (pass, fail) else {
+            if check {
+                return Err(format!("{name}: need both a clean and a failing sample").into());
+            }
             println!("{name},{predicted},,,,,,");
             measured.push(None);
             continue;
@@ -621,6 +664,9 @@ fn report(work: &Path, captures: &Path) -> Result<()> {
         // A late capture of a pseudo-random bit is wrong in half the cycles, so
         // a path cannot work again at a higher frequency.
         for clean in rows.iter().filter(|r| r.mhz > fail.mhz && r.failed[i] == 0) {
+            if check {
+                return Err(format!("{name}: non-monotone sweep at {} MHz", clean.mhz).into());
+            }
             eprintln!(
                 "warning: {name} fails from {:.2} MHz but shows no failure at {:.2} MHz",
                 fail.mhz, clean.mhz
@@ -631,6 +677,13 @@ fn report(work: &Path, captures: &Path) -> Result<()> {
             lo: 1e6 / fail.mhz,
             hi: 1e6 / pass.mhz,
         };
+        if check && predicted < period.hi {
+            return Err(format!(
+                "{name}: {predicted} ps prediction not covered by fastest clean sample {:.1} ps",
+                period.hi
+            )
+            .into());
+        }
         let ratio = period.under(predicted);
         println!(
             "{name},{predicted},{:.2},{:.2},{:.0},{:.0},{:.3},{:.3}",
