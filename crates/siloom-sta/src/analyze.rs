@@ -499,7 +499,8 @@ struct ForwardResult {
     track_paths: bool,
     class_keys: Vec<ClassKey>,
     net_arrivals: Vec<Vec<(usize, ClassNetArrival)>>,
-    estimated_timing_arcs: Vec<String>,
+    // A missing input denotes the implicit CLK used for clock-to-Q.
+    estimated_timing_arcs: Vec<(CellId, Option<SymId>, SymId)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -521,9 +522,20 @@ enum CheckEdge {
     Delay(i64),
 }
 
+impl CheckEdge {
+    fn crossing(self) -> crate::CrossingCheck {
+        match self {
+            Self::Cycles(_) => crate::CrossingCheck::Timed,
+            Self::Delay(_) => crate::CrossingCheck::AbsoluteDelay,
+        }
+    }
+}
+
 struct PathChecks {
     setup: CheckEdge,
     hold: Option<CheckEdge>,
+    setup_rule: Option<usize>,
+    hold_rule: Option<usize>,
 }
 
 struct CaptureEval {
@@ -729,13 +741,22 @@ impl PhysicalCache {
             let coverage = &mut cap_eval.coverage;
             coverage
                 .estimated_arcs
-                .clone_from(&fwd.estimated_timing_arcs);
+                .extend(
+                    fwd.estimated_timing_arcs
+                        .iter()
+                        .map(|&(id, input, output)| {
+                            let input = input.map_or("CLK", |p| netlist.interner.resolve(p));
+                            format!(
+                                "{}/{input} -> {}",
+                                netlist.cells[id].hier_name,
+                                netlist.interner.resolve(output)
+                            )
+                        }),
+                );
             for cap in prep.captures.iter().filter(|c| c.io_arc_estimated) {
-                let (cell, port) = &cap.sink_key;
                 coverage.estimated_arcs.push(format!(
-                    "{}/{} -> {}",
-                    netlist.cells[*cell].hier_name,
-                    port,
+                    "{} -> {}",
+                    cap.pin_name(netlist),
                     cap.io_out_port.as_deref().unwrap_or("pad")
                 ));
             }
@@ -857,13 +878,14 @@ impl PhysicalCache {
 
         let mut constrained_io_nets: FxHashSet<NetId> = FxHashSet::default();
         let mut estimated_timing_arcs = Vec::new();
-        let mut lookup_cell_delay = |cell: &siloom_ir::Cell, input: &str, output: &str| {
+        let mut lookup_cell_delay = |cell: &siloom_ir::Cell, from: Option<SymId>, to: SymId| {
             let kind = netlist.interner.resolve(cell.kind);
+            let input = from.map_or("CLK", |p| netlist.interner.resolve(p));
+            let output = netlist.interner.resolve(to);
             arch.characterized_arc(kind, input, output)
                 .unwrap_or_else(|| {
                     if previous_estimates.is_none() {
-                        estimated_timing_arcs
-                            .push(format!("{}/{input} -> {output}", cell.hier_name));
+                        estimated_timing_arcs.push((cell.id, from, to));
                     }
                     arch.cell_delay(kind, input, output)
                 })
@@ -894,25 +916,26 @@ impl PhysicalCache {
         // 1. Seed constrained primary inputs (`set_input_delay`).
         for idelay in &prep.input_delays {
             let pad_net = idelay.net;
-            let io_users: Vec<(CellId, String)> = netlist.nets[pad_net]
+            let io_users: Vec<SymPinKey> = netlist.nets[pad_net]
                 .users
                 .iter()
                 .filter_map(|u| {
                     let ucell = &netlist.cells[u.cell];
                     arch.is_io_endpoint(netlist, ucell)
-                        .then(|| (u.cell, netlist.interner.resolve(u.port).to_owned()))
+                        .then_some((u.cell, u.port))
                 })
                 .collect();
 
             if !io_users.is_empty() {
-                for (iob_id, in_port) in io_users {
+                for (iob_id, input) in io_users {
+                    let in_port = netlist.interner.resolve(input).to_owned();
                     let iob = &netlist.cells[iob_id];
                     for p in &iob.ports {
                         if p.dir == PortDir::Output
                             && let Signal::Net(core_net) = p.signal
                         {
                             let out_port = netlist.interner.resolve(p.port);
-                            let cd = lookup_cell_delay(iob, &in_port, out_port);
+                            let cd = lookup_cell_delay(iob, Some(input), p.port);
                             let from_matches = compute_from_matches(
                                 Some(&idelay.clock_info.name),
                                 Some(iob_id),
@@ -966,7 +989,7 @@ impl PhysicalCache {
             {
                 let iob = &netlist.cells[drv.cell];
                 let out_port = netlist.interner.resolve(drv.port);
-                let cd = lookup_cell_delay(iob, "CLK", out_port);
+                let cd = lookup_cell_delay(iob, None, drv.port);
                 let from_matches = compute_from_matches(
                     Some(&idelay.clock_info.name),
                     Some(iob.id),
@@ -1088,7 +1111,7 @@ impl PhysicalCache {
                         let launch_clk_min = clk_info
                             .map_or(0i64, |c| c.early_latency_ps)
                             .saturating_add(i64::from(clk_wire.min.0));
-                        let cd = lookup_cell_delay(dcell, "CLK", out_port);
+                        let cd = lookup_cell_delay(dcell, None, drv.port);
                         let from_matches = compute_from_matches(
                             clk_info.map(|c| c.name.as_str()),
                             Some(dcell.id),
@@ -1129,7 +1152,7 @@ impl PhysicalCache {
                             }),
                         );
                     } else if !constrained_io_nets.contains(&nid) {
-                        let cd = lookup_cell_delay(dcell, "CLK", out_port);
+                        let cd = lookup_cell_delay(dcell, None, drv.port);
                         let from_matches =
                             compute_from_matches(None, Some(dcell.id), Some(out_port), nid, None);
                         let cid = intern_class(ClassKey {
@@ -1174,7 +1197,7 @@ impl PhysicalCache {
                         }
                         has_net_input = true;
                         let route_d = self.route_delay((dcell.id, p.port));
-                        let cd = lookup_cell_delay(dcell, in_port, out_port);
+                        let cd = lookup_cell_delay(dcell, Some(p.port), drv.port);
                         for &(cid, ref in_arr) in &net_arrivals[in_nid.0 as usize] {
                             let entry = class_arrival_entry_mut(&mut updates, cid);
                             if let Some(in_max) = in_arr.max {
@@ -1339,11 +1362,12 @@ impl PhysicalCache {
                 let mut checks = PathChecks {
                     setup: CheckEdge::Cycles(1),
                     hold: Some(CheckEdge::Cycles(0)),
+                    setup_rule: None,
+                    hold_rule: None,
                 };
                 let Some(idx) = exc_idx else {
                     return Some(checks);
                 };
-                let mut winners = [None; 2];
                 let mut setup_spec = (false, 0);
                 let mut hold_spec = (false, 0);
 
@@ -1355,7 +1379,7 @@ impl PhysicalCache {
                     let combined_spec = from_spec.saturating_add(to_spec);
                     // A cut wins over an absolute bound, which wins over a
                     // multicycle. Within each kind prefer specific then later rules.
-                    let (edge, spec, candidate) = match exc.kind {
+                    let (edge, winner, spec, candidate) = match exc.kind {
                         ExceptionKind::BusSkew(_) => continue,
                         ExceptionKind::FalsePath => {
                             if let Some(used) = audit {
@@ -1364,25 +1388,36 @@ impl PhysicalCache {
                             return None;
                         }
                         ExceptionKind::FalseHold => {
-                            winners[1] = Some(ei);
+                            checks.hold_rule = Some(ei as usize);
                             checks.hold = None;
+                            continue;
+                        }
+                        ExceptionKind::MinDelay(_) | ExceptionKind::MaxDelay(_)
+                            if ck.clock.is_none() || cap.capture_clock.is_none() =>
+                        {
                             continue;
                         }
                         ExceptionKind::MulticycleSetup(n) => (
                             Some(&mut checks.setup),
+                            &mut checks.setup_rule,
                             &mut setup_spec,
                             CheckEdge::Cycles(n),
                         ),
                         ExceptionKind::MaxDelay(d) => (
                             Some(&mut checks.setup),
+                            &mut checks.setup_rule,
                             &mut setup_spec,
                             CheckEdge::Delay(i64::from(d.0)),
                         ),
-                        ExceptionKind::MulticycleHold(m) => {
-                            (checks.hold.as_mut(), &mut hold_spec, CheckEdge::Cycles(m))
-                        }
+                        ExceptionKind::MulticycleHold(m) => (
+                            checks.hold.as_mut(),
+                            &mut checks.hold_rule,
+                            &mut hold_spec,
+                            CheckEdge::Cycles(m),
+                        ),
                         ExceptionKind::MinDelay(d) => (
                             checks.hold.as_mut(),
+                            &mut checks.hold_rule,
                             &mut hold_spec,
                             CheckEdge::Delay(i64::from(d.0)),
                         ),
@@ -1393,32 +1428,7 @@ impl PhysicalCache {
                     {
                         *edge = candidate;
                         *spec = priority;
-                        let hold = matches!(
-                            exc.kind,
-                            ExceptionKind::MulticycleHold(_) | ExceptionKind::MinDelay(_)
-                        );
-                        winners[usize::from(hold)] = Some(ei);
-                    }
-                }
-                if let Some(used) = audit {
-                    let arr = class_arrival_get(&fwd.net_arrivals[cap.net.0 as usize], cid);
-                    if let Some(arr) = arr
-                        && cap.capture_clock.is_some()
-                        && ck.clock.is_some()
-                    {
-                        let corners = cap.output_delay.unwrap_or((Some(0), Some(0)));
-                        if let Some(ei) = winners[0]
-                            && arr.max.is_some()
-                            && corners.0.is_some()
-                        {
-                            used[ei as usize] = true;
-                        }
-                        if let Some(ei) = winners[1]
-                            && arr.min.is_some()
-                            && corners.1.is_some()
-                        {
-                            used[ei as usize] = true;
-                        }
+                        *winner = Some(ei as usize);
                     }
                 }
                 Some(checks)
@@ -1480,10 +1490,7 @@ impl PhysicalCache {
                 DelayPair::default()
             };
 
-            let endpoint = || match cap.cell {
-                Some(cell) => format!("{}/{}", netlist.cells[cell].hier_name, cap.sink_key.1),
-                None => cap.sink_key.1.clone(),
-            };
+            let endpoint = || cap.pin_name(netlist);
             let mut any_arriving = false;
             let mut any_non_cut = false;
             let mut best_ep_setup_slack: Option<i64> = None;
@@ -1516,25 +1523,23 @@ impl PhysicalCache {
                         && src.name != dst.name
                     {
                         use crate::CrossingCheck;
-                        let check = match &checks {
-                            None if are_clocks_async(sdc, src, dst) => {
-                                CrossingCheck::AsynchronousGroup
-                            }
-                            None => CrossingCheck::FalsePath,
-                            Some(p) if p.hold.is_none() => CrossingCheck::HoldCut,
-                            Some(p)
-                                if matches!(p.setup, CheckEdge::Delay(_))
-                                    || matches!(p.hold, Some(CheckEdge::Delay(_))) =>
-                            {
-                                CrossingCheck::AbsoluteDelay
-                            }
-                            Some(_) => CrossingCheck::Timed,
+                        let (setup, hold) = match &checks {
+                            None if are_clocks_async(sdc, src, dst) => (
+                                CrossingCheck::AsynchronousGroup,
+                                CrossingCheck::AsynchronousGroup,
+                            ),
+                            None => (CrossingCheck::FalsePath, CrossingCheck::FalsePath),
+                            Some(p) => (
+                                p.setup.crossing(),
+                                p.hold.map_or(CrossingCheck::FalsePath, CheckEdge::crossing),
+                            ),
                         };
                         coverage.crossings.push(crate::ClockCrossing {
                             launch_clock: src.name.clone(),
                             capture_clock: dst.name.clone(),
                             endpoint: endpoint(),
-                            check,
+                            setup,
+                            hold,
                             possible_second_stage: cap.possible_second_stage(
                                 netlist,
                                 idx,
@@ -1562,14 +1567,14 @@ impl PhysicalCache {
                 let (setup_off, hold_off) = cap
                     .output_delay
                     .unwrap_or((Some(cap.setup_time_ps), Some(cap.hold_time_ps)));
-                if (matches!(checks.setup, CheckEdge::Delay(_))
-                    || matches!(checks.hold, Some(CheckEdge::Delay(_))))
-                    && (!is_constrained_launch || cap.capture_clock.is_none())
+                if let Some(rule) = checks.hold_rule
+                    && is_constrained_launch
+                    && cap.capture_clock.is_some()
+                    && arr.min.is_some()
+                    && hold_off.is_some()
                 {
-                    return Err(StaError::UnmatchedConstraint(format!(
-                        "absolute delay requires clocked launch and capture at {}",
-                        netlist.nets[cap.net].hier_name
-                    )));
+                    // A hold-only cut is effective even though no slack is computed.
+                    used[rule] = true;
                 }
                 let io_cd_max = i64::from(cap.io_cell_delay.max.0);
                 let io_cd_min = i64::from(cap.io_cell_delay.min.0);
@@ -1630,6 +1635,9 @@ impl PhysicalCache {
                         if let Some(l_info) = launch_clk_info
                             && is_constrained_launch
                         {
+                            if let Some(rule) = checks.setup_rule {
+                                used[rule] = true;
+                            }
                             coverage.setup_checks += 1;
                             let setup_edge = match checks.setup {
                                 CheckEdge::Delay(ps) => ps,

@@ -111,8 +111,9 @@ impl PathFilter {
     /// Specificity rank for multicycle precedence (higher = more specific).
     pub(crate) fn specificity(&self) -> u8 {
         match self {
-            Self::Pin { .. } => 4,
-            Self::Register(_) | Self::Cell(_) | Self::Net(_) | Self::Port(_) => 3,
+            Self::Pin { .. } => 5,
+            Self::Register(pattern) if pattern.ends_with('*') => 3,
+            Self::Register(_) | Self::Cell(_) | Self::Net(_) | Self::Port(_) => 4,
             Self::Any(_) => 2,
             Self::Clock(_) => 1,
         }

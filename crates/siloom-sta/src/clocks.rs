@@ -528,9 +528,12 @@ pub(crate) fn resolve_clocks_internal(
     let sdc_clock_nets: FxHashSet<NetId> = net_to_clock.keys().copied().collect();
     let mut derived_clocks: BTreeMap<String, i32> = BTreeMap::new();
 
-    // `(out_net, mul, den, explicit_name_opt, is_arch_generated)`
-    type ClkEdge = (NetId, u64, u64, Option<String>, bool);
-    let mut clk_edges: FxHashMap<NetId, Vec<ClkEdge>> = FxHashMap::default();
+    enum Source<'a> {
+        Buffer,
+        Explicit(&'a crate::GeneratedClockConstraint),
+        Generated { mul: u64, den: u64 },
+    }
+    let mut clk_edges: FxHashMap<NetId, Vec<(NetId, Source<'_>)>> = FxHashMap::default();
     let mut explicit_gen_targets: FxHashSet<NetId> = FxHashSet::default();
     let mut resolved_gen_clocks: Vec<(String, NetId)> = Vec::new();
 
@@ -590,13 +593,10 @@ pub(crate) fn resolve_clocks_internal(
                 netlist.nets[tgt_n].hier_name
             )));
         }
-        clk_edges.entry(src_n).or_default().push((
-            tgt_n,
-            u64::from(gen_clk.multiply_by),
-            u64::from(gen_clk.divide_by),
-            Some(gen_clk.name.clone()),
-            false,
-        ));
+        clk_edges
+            .entry(src_n)
+            .or_default()
+            .push((tgt_n, Source::Explicit(gen_clk)));
         resolved_gen_clocks.push((gen_clk.name.clone(), tgt_n));
     }
 
@@ -623,7 +623,7 @@ pub(crate) fn resolve_clocks_internal(
             clk_edges
                 .entry(in_n)
                 .or_default()
-                .push((out_n, 1, 1, None, false));
+                .push((out_n, Source::Buffer));
         }
         for (in_name, out_name, mul, den) in arch.generated_clocks(kind, &cell.params) {
             if mul == 0 || den == 0 {
@@ -633,10 +633,19 @@ pub(crate) fn resolve_clocks_internal(
                 (find_port_net(cell, in_name), find_port_net(cell, out_name))
                 && !explicit_gen_targets.contains(&out_n)
             {
-                clk_edges
-                    .entry(in_n)
-                    .or_default()
-                    .push((out_n, mul, den, None, true));
+                // A buffer may have an alternate input selected by a cell
+                // parameter (e.g. direct pad instead of fabric). It preserves
+                // clock identity, waveform and all get_clocks exceptions.
+                let source = if mul == den
+                    && arch
+                        .clock_buffer_ports(kind)
+                        .is_some_and(|(_, port)| port == out_name)
+                {
+                    Source::Buffer
+                } else {
+                    Source::Generated { mul, den }
+                };
+                clk_edges.entry(in_n).or_default().push((out_n, source));
             }
         }
     }
@@ -660,49 +669,60 @@ pub(crate) fn resolve_clocks_internal(
         let Some(edges) = clk_edges.get(&in_n) else {
             continue;
         };
-        for (out_n, mul, den, explicit_name, is_arch_gen) in edges {
+        for (out_n, source) in edges {
             let out_n = *out_n;
             if sdc_clock_nets.contains(&out_n) || expanded.contains(&out_n) {
                 continue;
             }
-            let cand_info = if let Some(gen_name) = explicit_name {
-                let lat = sdc.clock_latencies.get(gen_name).copied();
-                let Some(scaled) = base_info
-                    .scaled(*mul, *den, gen_name.clone(), gen_name.clone(), lat)
-                    .and_then(|clock| {
-                        clock.shifted(sdc.generated_clocks.get(gen_name)?.phase_udeg)
-                    })
-                else {
-                    if first_error.is_none() {
-                        first_error = Some(StaError::InvalidClock(format!(
-                            "generated clock `{gen_name}` period or phase arithmetic overflow"
-                        )));
-                    }
-                    continue;
-                };
-                scaled
-            } else if *is_arch_gen {
-                let out_net_name = &netlist.nets[out_n].hier_name;
-                let derived_name = format!("{}->{out_net_name}", base_info.name);
-                let lat = sdc.clock_latencies.get(&derived_name).copied();
-                let Some(scaled) =
-                    base_info.scaled(*mul, *den, derived_name, base_info.group_name.clone(), lat)
-                else {
-                    continue;
-                };
-                scaled
-            } else {
-                base_info.clone()
+            let cand_info = match source {
+                Source::Buffer => base_info.clone(),
+                Source::Explicit(clock) => {
+                    let gen_name = &clock.name;
+                    let lat = sdc.clock_latencies.get(gen_name).copied();
+                    let Some(scaled) = base_info
+                        .scaled(
+                            u64::from(clock.multiply_by),
+                            u64::from(clock.divide_by),
+                            gen_name.clone(),
+                            gen_name.clone(),
+                            lat,
+                        )
+                        .and_then(|c| c.shifted(clock.phase_udeg))
+                    else {
+                        if first_error.is_none() {
+                            first_error = Some(StaError::InvalidClock(format!(
+                                "generated clock `{gen_name}` period or phase arithmetic overflow"
+                            )));
+                        }
+                        continue;
+                    };
+                    scaled
+                }
+                Source::Generated { mul, den } => {
+                    let out_net_name = &netlist.nets[out_n].hier_name;
+                    let derived_name = format!("{}->{out_net_name}", base_info.name);
+                    let lat = sdc.clock_latencies.get(&derived_name).copied();
+                    let Some(scaled) = base_info.scaled(
+                        *mul,
+                        *den,
+                        derived_name,
+                        base_info.group_name.clone(),
+                        lat,
+                    ) else {
+                        continue;
+                    };
+                    scaled
+                }
             };
 
             let improves = net_to_clock
                 .get(&out_n)
                 .is_none_or(|cur| cand_info.is_faster_than(cur));
             if improves {
-                if explicit_name.is_some() {
+                if matches!(source, Source::Explicit(_)) {
                     derived_clocks.insert(cand_info.name.clone(), cand_info.period_ps);
                     clock_name_to_info.insert(cand_info.name.clone(), cand_info.clone());
-                } else if *is_arch_gen {
+                } else if matches!(source, Source::Generated { .. }) {
                     derived_clocks
                         .entry(cand_info.name.clone())
                         .and_modify(|p| *p = (*p).min(cand_info.period_ps))

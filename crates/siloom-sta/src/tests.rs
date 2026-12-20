@@ -998,12 +998,14 @@ fn typed_selectors_and_io_directions_fail_closed() {
 #[test]
 fn asynchronous_cut_keeps_bundle_skew_and_synchronizer_evidence() {
     let mut nl = Netlist::new("bundle");
+    let mut dirty = Vec::new();
     let a = nl.add_net("a");
     let b = nl.add_net("b");
     for i in 0..2 {
         let src = nl.add_cell(format!("src{i}"), "DFF");
         let dst = nl.add_cell(format!("dst{i}"), "DFF");
         let data = nl.add_net(format!("data{i}"));
+        dirty.push(data);
         nl.connect(src, "CLK", PortDir::Input, a).unwrap();
         nl.connect(src, "Q", PortDir::Output, data).unwrap();
         nl.connect(dst, "CLK", PortDir::Input, b).unwrap();
@@ -1038,7 +1040,8 @@ fn asynchronous_cut_keeps_bundle_skew_and_synchronizer_evidence() {
     assert!(
         crossings
             .iter()
-            .all(|c| c.check == CrossingCheck::AsynchronousGroup)
+            .all(|c| c.setup == CrossingCheck::AsynchronousGroup
+                && c.hold == CrossingCheck::AsynchronousGroup)
     );
     assert_eq!(
         crossings[0].possible_second_stage.as_deref(),
@@ -1052,7 +1055,7 @@ fn asynchronous_cut_keeps_bundle_skew_and_synchronizer_evidence() {
         (160, 550, -90)
     );
     assert_eq!(
-        sta.incremental_update(&db, &MockArch, &packed, &pr, &sdc, &[])
+        sta.incremental_update(&db, &MockArch, &packed, &pr, &sdc, &dirty)
             .unwrap(),
         det.report
     );
@@ -1119,12 +1122,19 @@ fn async_clock_groups_and_false_path_cut_cdc_and_preserve_setup_and_hold_runner_
         "{bounded}set_false_path -hold -from [get_regs d_a*]"
     ))
     .unwrap();
+    sta.full_analyze_detailed(&db, &arch, &packed, &pr, &cut, 2)
+        .unwrap();
     let det = sta
-        .incremental_update_detailed(&db, &arch, &packed, &pr, &cut, &[], 2)
+        .incremental_update_detailed(&db, &arch, &packed, &pr, &cut, &[qa, l_slow], 2)
         .unwrap();
     assert_eq!(det.report.wns_ps, -100);
     assert_eq!(det.details.hold_paths.len(), 1);
     assert_eq!(det.details.coverage.unused_exceptions, [1, 2]);
+    let crossing = &det.details.coverage.crossings[0];
+    assert_eq!(
+        (crossing.setup, crossing.hold),
+        (CrossingCheck::AbsoluteDelay, CrossingCheck::FalsePath)
+    );
     assert_eq!(
         det.details.hold_paths[0].launch_clock.as_deref(),
         Some("clk_b")

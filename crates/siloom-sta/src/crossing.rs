@@ -15,7 +15,6 @@ pub enum CrossingCheck {
     FalsePath,
     Timed,
     AbsoluteDelay,
-    HoldCut,
 }
 
 /// One launch class reaching a different capture clock. A direct second
@@ -25,7 +24,8 @@ pub struct ClockCrossing {
     pub launch_clock: String,
     pub capture_clock: String,
     pub endpoint: String,
-    pub check: CrossingCheck,
+    pub setup: CrossingCheck,
+    pub hold: CrossingCheck,
     pub possible_second_stage: Option<String>,
 }
 
@@ -60,7 +60,7 @@ impl<'a> Bundle<'a> {
         wire: DelayPair,
         nl: &Netlist,
     ) -> Result<(), StaError> {
-        let (Some(launch), Some(capture), Some(min), Some(max), Some(cell)) = (
+        let (Some(launch), Some(capture), Some(min), Some(max), Some(_)) = (
             &key.clock,
             &cap.capture_clock,
             arrival.min,
@@ -83,7 +83,7 @@ impl<'a> Bundle<'a> {
             ));
         }
         self.pins.insert(&cap.sink_key);
-        let pin = || format!("{}/{}", nl.cells[cell].hier_name, cap.sink_key.1);
+        let pin = || cap.pin_name(nl);
         let early = min.saturating_add(i64::from(wire.min.0));
         let late = max.saturating_add(i64::from(wire.max.0));
         let limit_ps = self.limit_ps;
@@ -134,6 +134,13 @@ pub(super) fn bundles<'a>(sdc: &SdcConstraints) -> BTreeMap<usize, Bundle<'a>> {
 }
 
 impl CaptureEndpoint {
+    pub(super) fn pin_name(&self, nl: &Netlist) -> String {
+        match self.cell {
+            Some(id) => format!("{}/{}", nl.cells[id].hier_name, self.sink_key.1),
+            None => self.sink_key.1.clone(),
+        }
+    }
+
     pub(super) fn to_specificity(
         &self,
         exc: &crate::PathException,

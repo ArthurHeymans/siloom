@@ -27,7 +27,7 @@ use siloom_flow::{Effort, LutOpt, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
-use siloom_physdb::{BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
+use siloom_physdb::{Arch, BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::arch::StrictTimingArch;
@@ -752,9 +752,28 @@ fn ice40_repair_tied_hold_violations() {
     let mut sta = StaEngine::default();
     let pr = fixed.pr();
     let packed = fixed.packed();
+    let regs: Vec<_> = packed
+        .netlist
+        .cells
+        .iter()
+        .filter(|c| arch.is_register(&packed.netlist, c))
+        .map(|c| c.hier_name.as_str())
+        .collect();
+    assert_eq!(regs.len(), 3);
+    let names = regs.join(" ");
+    let sdc = SdcConstraints::parse_subset(&format!(
+        "create_clock -period 20 clk\n\
+        set_max_delay 18 -from [get_clocks clk] -to [get_clocks clk]\n\
+        set_min_delay 1 -from [get_clocks clk] -to [get_clocks clk]\n\
+        set_bus_skew 2 -from [get_regs {{{names}}}] -to [get_regs {{{names}}}]"
+    ))
+    .unwrap();
     let full = sta
         .full_analyze_detailed(&device, &arch, packed, pr, &sdc, 4)
         .unwrap();
+    assert_eq!(full.report.bus_skew.len(), 1);
+    assert!(full.details.coverage.unused_exceptions.is_empty());
+    let mut skew_changed = false;
     let mut trial = pr.clone();
     for (&net, pips) in &pr.net_pips {
         trial.net_pips.remove(&net);
@@ -765,12 +784,14 @@ fn ice40_repair_tied_hold_violations() {
             .full_analyze_detailed(&device, &arch, packed, &trial, &sdc, 4)
             .unwrap();
         assert_eq!(inc, fresh, "removed {net:?}");
+        skew_changed |= inc.report.bus_skew != full.report.bus_skew;
         trial.net_pips.insert(net, pips.clone());
         let restored = sta
             .incremental_update_detailed(&device, &arch, packed, &trial, &sdc, &[net], 4)
             .unwrap();
         assert_eq!(restored, full, "restored {net:?}");
     }
+    assert!(skew_changed);
 }
 
 #[test]
@@ -865,6 +886,25 @@ fn ice40_timing_policy_reports_before_rejecting_emission() {
     assert!(
         ok && closed["coverage_gaps"] == serde_json::json!([]),
         "{closed}"
+    );
+    for target in ["[get_clocks clk]", "[get_regs {$alu*}]"] {
+        let (ok, min) = run(
+            "signoff",
+            &format!("{both}\nset_min_delay 2 -to {target}"),
+            "min.json",
+        );
+        assert!(!ok && min["whs_ps"].as_i64().unwrap() < 0, "{min}");
+    }
+    let (ok, specific) = run(
+        "signoff",
+        &format!(
+            "{both}\nset_max_delay 9 -from [get_regs {{$alu$30$carry}}]\nset_max_delay 40 -from [get_regs {{$alu$3*}}]"
+        ),
+        "specific.json",
+    );
+    assert!(
+        !ok && specific["wns_ps"].as_i64().unwrap() < 0,
+        "{specific}"
     );
     let tight = complete.replace("83.333", "0.1");
     let (ok, strict) = run("strict", &tight, "strict.json");
