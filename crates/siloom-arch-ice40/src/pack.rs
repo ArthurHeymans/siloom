@@ -61,6 +61,7 @@ impl<'a> PackCtx<'a> {
 
         for n in &netlist.nets {
             let nid = out.add_net(n.hier_name.clone());
+            out.nets[nid].aliases.clone_from(&n.aliases);
             out.nets[nid].is_clock = n.is_clock;
         }
 

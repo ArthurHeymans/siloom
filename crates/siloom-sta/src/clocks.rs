@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) struct NameIndex<'a> {
     pub(crate) arch: &'a dyn Arch,
-    /// Exact net `hier_name -> NetId` (only from `netlist.nets`).
+    /// Unambiguous net names and aliases (only from `netlist.nets`).
     pub(crate) raw_net_name_to_id: FxHashMap<&'a str, NetId>,
     /// Union of net names and top-level port names (top ports take precedence).
     pub(crate) net_name_to_id: FxHashMap<Cow<'a, str>, NetId>,
@@ -28,11 +28,25 @@ impl<'a> NameIndex<'a> {
                 netlist.nets.len() + netlist.top_ports.len(),
                 Default::default(),
             );
+        let mut ambiguous = FxHashSet::default();
         for n in &netlist.nets {
-            let name = n.hier_name.as_str();
-            raw_net_name_to_id.insert(name, n.id);
-            net_name_to_id.insert(Cow::Borrowed(name), n.id);
+            for name in std::iter::once(&n.hier_name).chain(&n.aliases) {
+                if raw_net_name_to_id
+                    .insert(name, n.id)
+                    .is_some_and(|id| id != n.id)
+                {
+                    ambiguous.insert(name.as_str());
+                }
+            }
         }
+        for name in ambiguous {
+            raw_net_name_to_id.remove(name);
+        }
+        net_name_to_id.extend(
+            raw_net_name_to_id
+                .iter()
+                .map(|(&name, &id)| (Cow::Borrowed(name), id)),
+        );
         let mut top_port_to_net: FxHashMap<Cow<'a, str>, (NetId, PortDir)> = FxHashMap::default();
         for tp in &netlist.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {

@@ -793,7 +793,8 @@ fn create_generated_clock_overrides_arch_pll_chains_and_preserves_exact_ratio() 
     );
     let mut nl = Netlist::new("gen_clk");
     let clk_in = nl.add_net("clk_in");
-    let clk_3x = nl.add_net("clk_3x");
+    let clk_3x = nl.add_net("clk");
+    nl.nets[clk_3x].aliases.push("clk_3x".into());
     let q = nl.add_net("q");
 
     let pll = nl.add_cell("u_pll", "PLL");

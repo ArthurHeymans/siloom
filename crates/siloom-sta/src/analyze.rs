@@ -189,6 +189,11 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
     for net in &netlist.nets {
         mix_bytes(&mut h, net.hier_name.as_bytes());
         mix_u64(&mut h, 0xff);
+        mix_u64(&mut h, net.aliases.len() as u64);
+        for alias in &net.aliases {
+            mix_bytes(&mut h, alias.as_bytes());
+            mix_u64(&mut h, 0xff);
+        }
         mix_u64(&mut h, u64::from(net.is_clock));
         if let Some(ref drv) = net.driver {
             mix_u64(
