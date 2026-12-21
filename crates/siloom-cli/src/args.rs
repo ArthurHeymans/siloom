@@ -104,6 +104,8 @@ pub(crate) struct OptArgs {
 pub(crate) enum TimingPolicy {
     Report,
     Strict,
+    /// Require full STA coverage as well as passing setup and hold slack.
+    Signoff,
 }
 
 /// Constraints, caching, checks, and reports common to every target.

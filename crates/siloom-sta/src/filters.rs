@@ -14,6 +14,7 @@ pub(crate) enum LaunchKind {
     Reg,
     IoConstrained,
     IoUnconstrained,
+    Constant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -102,6 +103,15 @@ pub(crate) struct PathCandidate {
     pub(crate) capture_clock: Option<String>,
 }
 
+fn register_matches(pattern: &str, netlist: &Netlist, idx: &NameIndex<'_>, cell: CellId) -> bool {
+    let cell = &netlist.cells[cell];
+    let name = cell.hier_name.as_str();
+    pattern
+        .strip_suffix('*')
+        .map_or(name == pattern, |prefix| name.starts_with(prefix))
+        && idx.arch.is_register(netlist, cell)
+}
+
 pub(crate) fn validate_path_filter(
     filter: &PathFilter,
     netlist: &Netlist,
@@ -128,6 +138,17 @@ pub(crate) fn validate_path_filter(
             if !idx.raw_net_name_to_id.contains_key(n.as_str()) {
                 return Err(StaError::UnmatchedConstraint(format!(
                     "exception filter `get_nets {n}` matched no net"
+                )));
+            }
+        }
+        PathFilter::Register(pattern) => {
+            if !netlist
+                .cells
+                .iter()
+                .any(|cell| register_matches(pattern, netlist, idx, cell.id))
+            {
+                return Err(StaError::UnmatchedConstraint(format!(
+                    "exception filter `get_regs {pattern}` matched no register"
                 )));
             }
         }
@@ -221,6 +242,9 @@ pub(crate) fn filter_matches_point(
         PathFilter::Clock(c) => pt.clock_name == Some(c.as_str()),
         PathFilter::Port(p) => port_matches(p),
         PathFilter::Net(n) => raw_net_matches(n),
+        PathFilter::Register(pattern) => pt
+            .cell
+            .is_some_and(|cell| register_matches(pattern, netlist, idx, cell)),
         PathFilter::Cell(c) => pt
             .cell
             .is_some_and(|cid| netlist.cells[cid].hier_name == *c),

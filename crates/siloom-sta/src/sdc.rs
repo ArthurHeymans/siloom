@@ -39,6 +39,35 @@ pub struct GeneratedClockConstraint {
     pub target_kind: TargetKind,
     pub divide_by: u32,
     pub multiply_by: u32,
+    /// Signed offset in millionths of a degree of the generated period.
+    #[serde(default)]
+    pub phase_udeg: i32,
+}
+
+/// Keep the decimal exact. Rounding to picoseconds before comparing active
+/// edges can turn a narrow setup window into an entire clock period.
+fn exact_decimal(value: &str, places: u32) -> Option<i64> {
+    let unsigned = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let (whole, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty() && frac.is_empty()
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac = frac.trim_end_matches('0');
+    let padding = places.checked_sub(u32::try_from(frac.len()).ok()?)?;
+    let digits = whole.bytes().chain(frac.bytes()).try_fold(0i64, |n, b| {
+        n.checked_mul(10)?.checked_add(i64::from(b - b'0'))
+    })?;
+    let scaled = digits.checked_mul(10i64.checked_pow(padding)?)?;
+    Some(if value.starts_with('-') {
+        -scaled
+    } else {
+        scaled
+    })
 }
 
 /// One parsed `set_input_delay` or `set_output_delay` entry preserving its
@@ -60,13 +89,15 @@ pub struct IoDelayEntry {
     pub max: Option<DelayPs>,
 }
 
-/// Typed selector used in `set_false_path` and `set_multicycle_path`.
+/// Typed launch or capture selector used in path constraints.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PathFilter {
     Clock(String),
     Port(String),
     Net(String),
     Cell(String),
+    /// Packed flip-flop name, optionally ending in a single `*`.
+    Register(String),
     Pin {
         cell: String,
         pin: String,
@@ -80,8 +111,9 @@ impl PathFilter {
     /// Specificity rank for multicycle precedence (higher = more specific).
     pub(crate) fn specificity(&self) -> u8 {
         match self {
-            Self::Pin { .. } => 4,
-            Self::Cell(_) | Self::Net(_) | Self::Port(_) => 3,
+            Self::Pin { .. } => 5,
+            Self::Register(pattern) if pattern.ends_with('*') => 3,
+            Self::Register(_) | Self::Cell(_) | Self::Net(_) | Self::Port(_) => 4,
             Self::Any(_) => 2,
             Self::Clock(_) => 1,
         }
@@ -91,6 +123,11 @@ impl PathFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExceptionKind {
     FalsePath,
+    FalseHold,
+    MaxDelay(DelayPs),
+    MinDelay(DelayPs),
+    /// Independent register-bundle arrival spread, even across a timing cut.
+    BusSkew(DelayPs),
     MulticycleSetup(u32),
     MulticycleHold(u32),
 }
@@ -148,7 +185,7 @@ pub struct SdcConstraints {
     /// and holds its list of `-group` clock sets.
     #[serde(default)]
     pub async_clock_groups: Vec<Vec<BTreeSet<String>>>,
-    /// Path exceptions (`set_false_path`, `set_multicycle_path`) in declaration order.
+    /// Path cuts, cycle counts, delay bounds and skew checks in declaration order.
     #[serde(default)]
     pub exceptions: Vec<PathException>,
 }
@@ -353,7 +390,15 @@ fn validate_selector_name(name: &str, line: &str) -> Result<(), SdcError> {
 }
 
 /// Extract one or more names from a bare token, `{a b}`, or `"a"`.
-fn parse_name_list(tok: &str, line: &str) -> Result<Vec<String>, SdcError> {
+fn parse_name_list(tok: &str, line: &str, registers: bool) -> Result<Vec<String>, SdcError> {
+    let validate = |name: &str| {
+        let literal = if registers {
+            name.strip_suffix('*').unwrap_or(name)
+        } else {
+            name
+        };
+        validate_selector_name(literal, line)
+    };
     let trimmed = tok.trim();
     if trimmed.starts_with('[') {
         // Nested Tcl command substitution like `[get_ports [get_nets foo]]` is unsupported.
@@ -372,12 +417,12 @@ fn parse_name_list(tok: &str, line: &str) -> Result<Vec<String>, SdcError> {
             return Err(SdcError::Malformed(line.to_owned()));
         }
         for item in &items {
-            validate_selector_name(item, line)?;
+            validate(item)?;
         }
         Ok(items)
     } else {
         let clean = trimmed.trim_matches('"');
-        validate_selector_name(clean, line)?;
+        validate(clean)?;
         Ok(vec![clean.to_owned()])
     }
 }
@@ -396,7 +441,7 @@ fn parse_bracket_query(tok: &str, line: &str) -> Result<(String, Vec<String>), S
     let cmd = parts[0].as_str();
     if !matches!(
         cmd,
-        "get_nets" | "get_ports" | "get_pins" | "get_cells" | "get_clocks"
+        "get_nets" | "get_ports" | "get_pins" | "get_cells" | "get_clocks" | "get_regs"
     ) {
         return Err(SdcError::UnsupportedCommand(cmd.to_owned()));
     }
@@ -405,7 +450,7 @@ fn parse_bracket_query(tok: &str, line: &str) -> Result<(String, Vec<String>), S
         if arg.starts_with('-') {
             return Err(SdcError::UnsupportedCommand(format!("{cmd} {arg}")));
         }
-        names.extend(parse_name_list(arg, line)?);
+        names.extend(parse_name_list(arg, line, cmd == "get_regs")?);
     }
     if names.is_empty() {
         return Err(SdcError::Malformed(line.to_owned()));
@@ -447,7 +492,7 @@ fn parse_target_list(
         }
         Ok((query_cmd_to_target_kind(&cmd), names))
     } else {
-        Ok((TargetKind::Any, parse_name_list(tok, line)?))
+        Ok((TargetKind::Any, parse_name_list(tok, line, false)?))
     }
 }
 
@@ -474,6 +519,7 @@ fn parse_path_filters(tok: &str, line: &str) -> Result<Vec<PathFilter>, SdcError
                 "get_ports" => PathFilter::Port(name),
                 "get_nets" => PathFilter::Net(name),
                 "get_cells" => PathFilter::Cell(name),
+                "get_regs" => PathFilter::Register(name),
                 "get_pins" => parse_pin_spec(&name, line)?,
                 _ => return Err(SdcError::UnsupportedCommand(cmd)),
             };
@@ -481,7 +527,7 @@ fn parse_path_filters(tok: &str, line: &str) -> Result<Vec<PathFilter>, SdcError
         }
         Ok(filters)
     } else {
-        let names = parse_name_list(tok, line)?;
+        let names = parse_name_list(tok, line, false)?;
         Ok(names.into_iter().map(PathFilter::Any).collect())
     }
 }
@@ -586,14 +632,17 @@ fn validate_report_timing(toks: &[String], line: &str) -> Result<(), SdcError> {
 impl SdcConstraints {
     /// Parse the supported SDC subset:
     /// - `create_clock -period <ns> [-name <n>] <target>`
-    /// - `create_generated_clock -source <src> [-divide_by <d>] [-multiply_by <m>] [-name <n>] <target>`
+    /// - `create_generated_clock -source <src> [-divide_by <d>] [-multiply_by <m>] [-phase <degrees>] [-name <n>] <target>`
     /// - `set_input_delay -clock <clk> [-min] [-max] <ns> <target>`
     /// - `set_output_delay -clock <clk> [-min] [-max] <ns> <target>`
     /// - `set_clock_groups -asynchronous -group <clks> [-group <clks> ...]`
-    /// - `set_false_path [-from <objs>] [-to <objs>]`
+    /// - `set_false_path [-hold] [-from <objs>] [-to <objs>]`
+    /// - `set_max_delay` or `set_min_delay` with `-from` and/or `-to`, delay in ns
+    /// - `set_bus_skew -from [get_regs ...] -to [get_regs ...] <ns>`
     /// - `set_multicycle_path [-setup | -hold] [-from <objs>] [-to <objs>] <n>`
     ///
-    /// Fails loudly on any unsupported command, flag, wildcard, nested Tcl, or malformed input.
+    /// Only `get_regs` accepts a trailing `*` after a literal prefix. Unsupported
+    /// commands, flags, other wildcards and nested Tcl fail closed.
     pub fn parse_subset(src: &str) -> Result<Self, SdcError> {
         let mut out = Self::default();
         for line in preprocess_lines(src) {
@@ -607,7 +656,9 @@ impl SdcConstraints {
                 "set_input_delay" => out.parse_io_delay(&toks, &line, true)?,
                 "set_output_delay" => out.parse_io_delay(&toks, &line, false)?,
                 "set_clock_groups" => out.parse_clock_groups(&toks, &line)?,
-                "set_false_path" => out.parse_false_path(&toks, &line)?,
+                "set_false_path" | "set_min_delay" | "set_max_delay" | "set_bus_skew" => {
+                    out.parse_path_check(&toks, &line)?
+                }
                 "set_multicycle_path" => out.parse_multicycle_path(&toks, &line)?,
                 "set_clock_latency" => out.parse_clock_latency(&toks, &line)?,
                 "set_clock_uncertainty" => out.parse_clock_uncertainty(&toks, &line)?,
@@ -656,7 +707,7 @@ impl SdcConstraints {
                     let v = toks
                         .get(i)
                         .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
-                    let edges = parse_name_list(v, line)?;
+                    let edges = parse_name_list(v, line, false)?;
                     if edges.len() != 2 {
                         return Err(SdcError::Malformed(line.to_owned()));
                     }
@@ -838,6 +889,7 @@ impl SdcConstraints {
         let mut source: Option<(TargetKind, String)> = None;
         let mut divide_by: Option<u32> = None;
         let mut multiply_by: Option<u32> = None;
+        let mut phase = None;
         let mut name: Option<String> = None;
         let mut target: Option<(TargetKind, String)> = None;
         let mut i = 1;
@@ -856,6 +908,18 @@ impl SdcConstraints {
                         &["get_nets", "get_ports", "get_pins"],
                         line,
                     )?);
+                }
+                "-phase" => {
+                    i += 1;
+                    if phase.is_some() {
+                        return Err(SdcError::Malformed(line.to_owned()));
+                    }
+                    phase = Some(
+                        toks.get(i)
+                            .and_then(|v| exact_decimal(v, 6))
+                            .map(|angle| (angle % 360_000_000) as i32)
+                            .ok_or_else(|| SdcError::Malformed(line.to_owned()))?,
+                    );
                 }
                 "-divide_by" => {
                     if divide_by.is_some() {
@@ -939,6 +1003,7 @@ impl SdcConstraints {
                 target_kind: tgt_kind,
                 divide_by: divide_by.unwrap_or(1),
                 multiply_by: multiply_by.unwrap_or(1),
+                phase_udeg: phase.unwrap_or(0),
             },
         );
         Ok(())
@@ -1068,7 +1133,9 @@ impl SdcConstraints {
         Ok(())
     }
 
-    fn parse_false_path(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+    fn parse_path_check(&mut self, toks: &[String], line: &str) -> Result<(), SdcError> {
+        let cmd = toks[0].as_str();
+        let mut kind = None;
         let mut from: Vec<PathFilter> = Vec::new();
         let mut to: Vec<PathFilter> = Vec::new();
         let mut has_from = false;
@@ -1098,10 +1165,29 @@ impl SdcConstraints {
                         .ok_or_else(|| SdcError::Malformed(line.to_owned()))?;
                     to = parse_path_filters(v, line)?;
                 }
+                "-hold" if cmd == "set_false_path" && kind.is_none() => {
+                    kind = Some(ExceptionKind::FalseHold)
+                }
+                value if cmd != "set_false_path" && kind.is_none() => {
+                    // Both a fractional ps and float underflow could silently loosen a bound.
+                    let ps = exact_decimal(value, 3)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .ok_or_else(|| {
+                            if value.starts_with('-') {
+                                SdcError::UnsupportedCommand(format!("{cmd} {value}"))
+                            } else {
+                                SdcError::Malformed(line.to_owned())
+                            }
+                        })?;
+                    kind = Some(match cmd {
+                        "set_min_delay" => ExceptionKind::MinDelay(DelayPs(ps)),
+                        "set_max_delay" => ExceptionKind::MaxDelay(DelayPs(ps)),
+                        "set_bus_skew" if ps >= 0 => ExceptionKind::BusSkew(DelayPs(ps)),
+                        _ => return Err(SdcError::Malformed(line.to_owned())),
+                    });
+                }
                 other if other.starts_with('-') => {
-                    return Err(SdcError::UnsupportedCommand(format!(
-                        "set_false_path {other}"
-                    )));
+                    return Err(SdcError::UnsupportedCommand(format!("{cmd} {other}")));
                 }
                 _ => return Err(SdcError::Malformed(line.to_owned())),
             }
@@ -1110,11 +1196,22 @@ impl SdcConstraints {
         if !has_from && !has_to {
             return Err(SdcError::Malformed(line.to_owned()));
         }
-        self.exceptions.push(PathException {
-            from,
-            to,
-            kind: ExceptionKind::FalsePath,
-        });
+        if cmd == "set_bus_skew"
+            && (!has_from
+                || !has_to
+                || !from
+                    .iter()
+                    .chain(&to)
+                    .all(|f| matches!(f, PathFilter::Register(_))))
+        {
+            return Err(SdcError::Malformed(line.to_owned()));
+        }
+        let kind = match (cmd, kind) {
+            ("set_false_path", None) => ExceptionKind::FalsePath,
+            (_, Some(kind)) => kind,
+            _ => return Err(SdcError::Malformed(line.to_owned())),
+        };
+        self.exceptions.push(PathException { from, to, kind });
         Ok(())
     }
 

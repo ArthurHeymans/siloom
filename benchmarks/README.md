@@ -64,7 +64,7 @@ cargo build --release -p siloom-cli
 cargo xtask gowin calibrate --db "$SILOOM_GOWIN_DB" --out target/gowin-paths
 ```
 
-Compare individual columns, not just Fmax. Fixing the sites does not fix
+Siloom includes launch clock insertion in `clk_q_ps` and subtracts capture insertion in `adjust_ps`. Gowin lists insertion separately. For a common clock with zero skew, compare the sum of those two columns before comparing individual data delays. Fixing the sites does not fix
 routes or LUT input permutations. Gowin names the logical LUT input in its
 report while Siloom reports the physical input after pin swapping. These
 short paths do not characterize high-fanout control nets or clock skew.
@@ -118,6 +118,14 @@ cargo xtask gowin silicon build "$APYCULA_DIR/GW2A-18C.msgpack.xz" target/silico
 cargo xtask gowin silicon capture target/silicon --port /dev/ttyUSB1 >> captures.csv
 cargo xtask gowin silicon report target/silicon captures.csv
 ```
+
+For a complete sweep, add `--check` to `report`. It requires every planned image once, a clean sample at least as fast as the predicted limit on every chain, a failing sample above it and no return to passing. To replay the archived 82-image Primer 20K sweep without programming a board:
+
+```sh
+cargo xtask gowin silicon report benchmarks/hw_selftest/primer_sweep benchmarks/hw_selftest/primer_sweep/captures.csv --check
+```
+
+The CSV files record predictions and UART observations from the same December 16 run. Replay checks those files, not a new compiler build. Rebuild and capture again if the placement, routing or programmed logic changes.
 
 `build` needs `yosys` on PATH. `--range` and `--step` choose the frequencies. It writes one image per rPLL setting and fails unless all images share one routed design. The SDC constrains the swept clock to 10 ns for every image, so the PLL dividers cannot change placement or routing. `paths.csv` lists the predicted minimum period of each path with its clock-to-Q, LUT and wire delays. `build` also fails if the launch, reference or compare logic of a path is predicted to miss the fastest image.
 

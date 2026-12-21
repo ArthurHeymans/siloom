@@ -354,6 +354,9 @@ pub struct Cell {
 pub struct Net {
     pub id: NetId,
     pub hier_name: String,
+    /// Other Yosys net names for this same bit. SDC may refer to any of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub driver: Option<PinRef>,
     pub users: Vec<PinRef>,
     pub is_clock: bool,
@@ -432,6 +435,7 @@ impl Netlist {
         self.nets.push(Net {
             id,
             hier_name: hier_name.into(),
+            aliases: Vec::new(),
             driver: None,
             users: Vec::new(),
             is_clock: false,
@@ -743,9 +747,15 @@ impl Netlist {
             };
             for (bit_idx, bit_val) in info.bits.iter().enumerate() {
                 if let Some(bit_num) = bit_val.as_u64() {
-                    let net_id = *bit_to_net.entry(bit_num).or_insert_with(|| {
-                        nl.add_net(range.bit_name(net_name, info.bits.len(), bit_idx))
-                    });
+                    let name = range.bit_name(net_name, info.bits.len(), bit_idx);
+                    let net_id = if let Some(&id) = bit_to_net.get(&bit_num) {
+                        nl.nets[id].aliases.push(name);
+                        id
+                    } else {
+                        let id = nl.add_net(name);
+                        bit_to_net.insert(bit_num, id);
+                        id
+                    };
                     for &sp in &spans {
                         nl.provenance.attach_net_span(net_id, sp);
                     }
@@ -961,6 +971,7 @@ mod tests {
               },
               "netnames": {
                 "a": { "bits": [2], "attributes": { "src": "top.v:2.10-2.11" } },
+                "a_alias": { "bits": [2] },
                 "y": { "bits": [3], "attributes": { "src": "top.v:3.10-3.11" } }
               },
               "cells": {
@@ -994,6 +1005,7 @@ mod tests {
         assert_eq!(value["cells"].as_array().map(Vec::len), Some(1));
         assert!(value["nets"].is_array());
         let mut de: Netlist = serde_json::from_str(&ser).unwrap();
+        assert_eq!(de.nets[0].aliases, ["a_alias"]);
         let sym_before = de.cells[0].kind;
         assert_eq!(de.interner.intern("LUT4"), sym_before);
         let fid_before = de

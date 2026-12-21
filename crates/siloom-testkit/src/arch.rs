@@ -230,6 +230,15 @@ impl Arch for StrictTimingArch<'_> {
     fn is_timing_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
         self.inner.is_timing_endpoint(netlist, cell)
     }
+    fn is_constant_source(&self, netlist: &Netlist, cell: &Cell) -> bool {
+        self.inner.is_constant_source(netlist, cell)
+    }
+    fn is_register(&self, netlist: &Netlist, cell: &Cell) -> bool {
+        self.inner.is_register(netlist, cell)
+    }
+    fn characterized_arc(&self, kind: &str, input: &str, output: &str) -> Option<DelayPair> {
+        self.inner.characterized_arc(kind, input, output)
+    }
     fn is_io_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
         self.inner.is_io_endpoint(netlist, cell)
     }

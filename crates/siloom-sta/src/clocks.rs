@@ -9,7 +9,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) struct NameIndex<'a> {
-    /// Exact net `hier_name -> NetId` (only from `netlist.nets`).
+    pub(crate) arch: &'a dyn Arch,
+    /// Unambiguous net names and aliases (only from `netlist.nets`).
     pub(crate) raw_net_name_to_id: FxHashMap<&'a str, NetId>,
     /// Union of net names and top-level port names (top ports take precedence).
     pub(crate) net_name_to_id: FxHashMap<Cow<'a, str>, NetId>,
@@ -19,7 +20,7 @@ pub(crate) struct NameIndex<'a> {
 }
 
 impl<'a> NameIndex<'a> {
-    pub(crate) fn build(netlist: &'a Netlist) -> Self {
+    pub(crate) fn build(netlist: &'a Netlist, arch: &'a dyn Arch) -> Self {
         let mut raw_net_name_to_id: FxHashMap<&'a str, NetId> =
             FxHashMap::with_capacity_and_hasher(netlist.nets.len(), Default::default());
         let mut net_name_to_id: FxHashMap<Cow<'a, str>, NetId> =
@@ -27,11 +28,25 @@ impl<'a> NameIndex<'a> {
                 netlist.nets.len() + netlist.top_ports.len(),
                 Default::default(),
             );
+        let mut ambiguous = FxHashSet::default();
         for n in &netlist.nets {
-            let name = n.hier_name.as_str();
-            raw_net_name_to_id.insert(name, n.id);
-            net_name_to_id.insert(Cow::Borrowed(name), n.id);
+            for name in std::iter::once(&n.hier_name).chain(&n.aliases) {
+                if raw_net_name_to_id
+                    .insert(name, n.id)
+                    .is_some_and(|id| id != n.id)
+                {
+                    ambiguous.insert(name.as_str());
+                }
+            }
         }
+        for name in ambiguous {
+            raw_net_name_to_id.remove(name);
+        }
+        net_name_to_id.extend(
+            raw_net_name_to_id
+                .iter()
+                .map(|(&name, &id)| (Cow::Borrowed(name), id)),
+        );
         let mut top_port_to_net: FxHashMap<Cow<'a, str>, (NetId, PortDir)> = FxHashMap::default();
         for tp in &netlist.top_ports {
             for (bit_idx, sig) in tp.bits.iter().enumerate() {
@@ -48,6 +63,7 @@ impl<'a> NameIndex<'a> {
             cell_name_to_id.insert(c.hier_name.as_str(), c.id);
         }
         Self {
+            arch,
             raw_net_name_to_id,
             net_name_to_id,
             top_port_to_net,
@@ -244,6 +260,32 @@ impl ClockInfo {
             early_latency_ps,
             late_latency_ps,
         })
+    }
+
+    /// Rotate both edges after frequency scaling, relative to the master's rise.
+    fn shifted(mut self, phase_udeg: i32) -> Option<Self> {
+        const TURN: i32 = 360_000_000;
+        let angle = phase_udeg.rem_euclid(TURN) as u128;
+        if angle == 0 {
+            return Some(self);
+        }
+        let g = gcd_u128(angle, TURN as u128);
+        let den = TURN as u128 / g;
+        let cancel = gcd_u128(self.period_num, den);
+        let scale = den / cancel;
+        let shift = (self.period_num / cancel).checked_mul(angle / g)?;
+        let period = self.period_num.checked_mul(scale)?;
+        let rise = self.rise_num.checked_mul(scale)?;
+        let wrap = period - shift;
+        self.rise_num = if rise >= wrap {
+            rise - wrap
+        } else {
+            rise + shift
+        };
+        self.fall_num = half_cycle_offset(period, self.rise_num);
+        self.period_num = period;
+        self.period_den = self.period_den.checked_mul(scale)?;
+        Some(self)
     }
 
     #[inline]
@@ -486,9 +528,12 @@ pub(crate) fn resolve_clocks_internal(
     let sdc_clock_nets: FxHashSet<NetId> = net_to_clock.keys().copied().collect();
     let mut derived_clocks: BTreeMap<String, i32> = BTreeMap::new();
 
-    // `(out_net, mul, den, explicit_name_opt, is_arch_generated)`
-    type ClkEdge = (NetId, u64, u64, Option<String>, bool);
-    let mut clk_edges: FxHashMap<NetId, Vec<ClkEdge>> = FxHashMap::default();
+    enum Source<'a> {
+        Buffer,
+        Explicit(&'a crate::GeneratedClockConstraint),
+        Generated { mul: u64, den: u64 },
+    }
+    let mut clk_edges: FxHashMap<NetId, Vec<(NetId, Source<'_>)>> = FxHashMap::default();
     let mut explicit_gen_targets: FxHashSet<NetId> = FxHashSet::default();
     let mut resolved_gen_clocks: Vec<(String, NetId)> = Vec::new();
 
@@ -548,13 +593,10 @@ pub(crate) fn resolve_clocks_internal(
                 netlist.nets[tgt_n].hier_name
             )));
         }
-        clk_edges.entry(src_n).or_default().push((
-            tgt_n,
-            u64::from(gen_clk.multiply_by),
-            u64::from(gen_clk.divide_by),
-            Some(gen_clk.name.clone()),
-            false,
-        ));
+        clk_edges
+            .entry(src_n)
+            .or_default()
+            .push((tgt_n, Source::Explicit(gen_clk)));
         resolved_gen_clocks.push((gen_clk.name.clone(), tgt_n));
     }
 
@@ -581,7 +623,7 @@ pub(crate) fn resolve_clocks_internal(
             clk_edges
                 .entry(in_n)
                 .or_default()
-                .push((out_n, 1, 1, None, false));
+                .push((out_n, Source::Buffer));
         }
         for (in_name, out_name, mul, den) in arch.generated_clocks(kind, &cell.params) {
             if mul == 0 || den == 0 {
@@ -591,10 +633,19 @@ pub(crate) fn resolve_clocks_internal(
                 (find_port_net(cell, in_name), find_port_net(cell, out_name))
                 && !explicit_gen_targets.contains(&out_n)
             {
-                clk_edges
-                    .entry(in_n)
-                    .or_default()
-                    .push((out_n, mul, den, None, true));
+                // A buffer may have an alternate input selected by a cell
+                // parameter (e.g. direct pad instead of fabric). It preserves
+                // clock identity, waveform and all get_clocks exceptions.
+                let source = if mul == den
+                    && arch
+                        .clock_buffer_ports(kind)
+                        .is_some_and(|(_, port)| port == out_name)
+                {
+                    Source::Buffer
+                } else {
+                    Source::Generated { mul, den }
+                };
+                clk_edges.entry(in_n).or_default().push((out_n, source));
             }
         }
     }
@@ -618,46 +669,60 @@ pub(crate) fn resolve_clocks_internal(
         let Some(edges) = clk_edges.get(&in_n) else {
             continue;
         };
-        for (out_n, mul, den, explicit_name, is_arch_gen) in edges {
+        for (out_n, source) in edges {
             let out_n = *out_n;
             if sdc_clock_nets.contains(&out_n) || expanded.contains(&out_n) {
                 continue;
             }
-            let cand_info = if let Some(gen_name) = explicit_name {
-                let lat = sdc.clock_latencies.get(gen_name).copied();
-                let Some(scaled) =
-                    base_info.scaled(*mul, *den, gen_name.clone(), gen_name.clone(), lat)
-                else {
-                    if first_error.is_none() {
-                        first_error = Some(StaError::InvalidClock(format!(
-                            "generated clock `{gen_name}` period arithmetic overflow"
-                        )));
-                    }
-                    continue;
-                };
-                scaled
-            } else if *is_arch_gen {
-                let out_net_name = &netlist.nets[out_n].hier_name;
-                let derived_name = format!("{}->{out_net_name}", base_info.name);
-                let lat = sdc.clock_latencies.get(&derived_name).copied();
-                let Some(scaled) =
-                    base_info.scaled(*mul, *den, derived_name, base_info.group_name.clone(), lat)
-                else {
-                    continue;
-                };
-                scaled
-            } else {
-                base_info.clone()
+            let cand_info = match source {
+                Source::Buffer => base_info.clone(),
+                Source::Explicit(clock) => {
+                    let gen_name = &clock.name;
+                    let lat = sdc.clock_latencies.get(gen_name).copied();
+                    let Some(scaled) = base_info
+                        .scaled(
+                            u64::from(clock.multiply_by),
+                            u64::from(clock.divide_by),
+                            gen_name.clone(),
+                            gen_name.clone(),
+                            lat,
+                        )
+                        .and_then(|c| c.shifted(clock.phase_udeg))
+                    else {
+                        if first_error.is_none() {
+                            first_error = Some(StaError::InvalidClock(format!(
+                                "generated clock `{gen_name}` period or phase arithmetic overflow"
+                            )));
+                        }
+                        continue;
+                    };
+                    scaled
+                }
+                Source::Generated { mul, den } => {
+                    let out_net_name = &netlist.nets[out_n].hier_name;
+                    let derived_name = format!("{}->{out_net_name}", base_info.name);
+                    let lat = sdc.clock_latencies.get(&derived_name).copied();
+                    let Some(scaled) = base_info.scaled(
+                        *mul,
+                        *den,
+                        derived_name,
+                        base_info.group_name.clone(),
+                        lat,
+                    ) else {
+                        continue;
+                    };
+                    scaled
+                }
             };
 
             let improves = net_to_clock
                 .get(&out_n)
                 .is_none_or(|cur| cand_info.is_faster_than(cur));
             if improves {
-                if explicit_name.is_some() {
+                if matches!(source, Source::Explicit(_)) {
                     derived_clocks.insert(cand_info.name.clone(), cand_info.period_ps);
                     clock_name_to_info.insert(cand_info.name.clone(), cand_info.clone());
-                } else if *is_arch_gen {
+                } else if matches!(source, Source::Generated { .. }) {
                     derived_clocks
                         .entry(cand_info.name.clone())
                         .and_modify(|p| *p = (*p).min(cand_info.period_ps))
@@ -706,7 +771,7 @@ pub fn resolve_clock_periods(
     netlist: &Netlist,
     sdc: &SdcConstraints,
 ) -> BTreeMap<NetId, i32> {
-    let idx = NameIndex::build(netlist);
+    let idx = NameIndex::build(netlist, arch);
     let resolved = resolve_clocks_internal(arch, netlist, sdc, &idx);
     resolved
         .net_to_clock

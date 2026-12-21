@@ -356,7 +356,18 @@ padin_glb_netwk.0 2 10 20
     let mut sta = siloom_sta::StaEngine::default();
     let rep = sta.full_analyze(&dev, &arch, &packed, &pr, &sdc).unwrap();
     assert!(rep.unmatched_clocks.is_empty());
-    assert_eq!(rep.derived_clocks.get("clk_in->gclk"), Some(&20_000));
+    assert!(
+        rep.derived_clocks.is_empty(),
+        "a global buffer is not a PLL"
+    );
+    let periods = siloom_sta::resolve_clock_periods(&arch, &packed.netlist, &sdc);
+    let buffered = packed
+        .netlist
+        .nets
+        .iter()
+        .find(|n| n.hier_name == "gclk")
+        .unwrap();
+    assert_eq!(periods.get(&buffered.id), Some(&20_000));
 
     let emitter = Ice40Emitter { device: &dev };
     let asc = emitter

@@ -4,13 +4,16 @@ use siloom_physdb::{ChipDb, MockArch};
 #[test]
 fn sdc_fails_loudly_on_unsupported_or_invalid_period() {
     assert!(matches!(
-        SdcConstraints::parse_subset("set_max_delay 5.0 -from a -to b"),
+        SdcConstraints::parse_subset("set_max_delay 5.0 -datapath_only -from a -to b"),
         Err(SdcError::UnsupportedCommand(_))
     ));
     assert!(matches!(
         SdcConstraints::parse_subset("create_clock -period 0.0 clk"),
         Err(SdcError::InvalidPeriod(_))
     ));
+    for invalid in ["1.00000000000000001", "1e-500", "NaN", "2147483.648"] {
+        assert!(SdcConstraints::parse_subset(&format!("set_min_delay {invalid} -from a")).is_err());
+    }
     // Unsupported flags on supported commands must fail closed.
     assert!(matches!(
         SdcConstraints::parse_subset("set_input_delay -clock clk -add_delay 1.0 din"),
@@ -793,7 +796,8 @@ fn create_generated_clock_overrides_arch_pll_chains_and_preserves_exact_ratio() 
     );
     let mut nl = Netlist::new("gen_clk");
     let clk_in = nl.add_net("clk_in");
-    let clk_3x = nl.add_net("clk_3x");
+    let clk_3x = nl.add_net("clk");
+    nl.nets[clk_3x].aliases.push("clk_3x".into());
     let q = nl.add_net("q");
 
     let pll = nl.add_cell("u_pll", "PLL");
@@ -833,6 +837,57 @@ fn create_generated_clock_overrides_arch_pll_chains_and_preserves_exact_ratio() 
         sta.full_analyze(&db, &arch, &packed, &pr, &sdc_cyc),
         Err(StaError::InvalidClock(_))
     ));
+}
+
+#[test]
+fn norbert_generated_phase_sets_both_edges_before_rounding() {
+    let mut nl = Netlist::new("pll");
+    nl.add_net("osc");
+    let a = nl.add_net("a");
+    let b = nl.add_net("b");
+    let q = nl.add_net("q");
+    let launch = nl.add_cell("launch", "DFF");
+    let capture = nl.add_cell("capture", "DFF");
+    nl.connect(launch, "CLK", PortDir::Input, a).unwrap();
+    nl.connect(launch, "Q", PortDir::Output, q).unwrap();
+    nl.connect(capture, "CLK", PortDir::Input, b).unwrap();
+    nl.connect(capture, "D", PortDir::Input, q).unwrap();
+    let packed = PackedDesign::from_netlist(nl);
+    let db = ChipDb::mock_grid(2, 2);
+    let mut sta = StaEngine::default();
+    // NORbert: 50 MHz reference, 120 MHz outputs. Setup floors, hold ceils.
+    for (from, to, setup, hold) in [
+        ("0", "216", 5000, -3333),
+        ("216", "0", 3333, -5000),
+        ("0", "324", 7500, -833),
+        ("324", "0", 833, -7500),
+        ("-36.5", "-36", 11, -8321),
+        ("0", "0.000001", 0, -8333),
+    ] {
+        let sdc = SdcConstraints::parse_subset(&format!(
+            "create_clock -period 20 osc\n\
+            create_generated_clock -source osc -multiply_by 12 -divide_by 5 -phase {from} a\n\
+            create_generated_clock -source osc -multiply_by 12 -divide_by 5 -phase {to} b"
+        ))
+        .unwrap();
+        let result = sta
+            .full_analyze_detailed(&db, &MockArch, &packed, &PlacedRouted::default(), &sdc, 1)
+            .unwrap();
+        assert_eq!(result.details.setup_paths[0].required_ps, setup);
+        assert_eq!(result.details.hold_paths[0].required_ps, hold);
+        assert_eq!(
+            (result.report.wns_ps, result.report.whs_ps),
+            (setup - 200, 160 - hold)
+        );
+    }
+    for bad in ["NaN", "0.0000001", "45 -phase 90", "-"] {
+        assert!(
+            SdcConstraints::parse_subset(&format!(
+                "create_generated_clock -source osc -divide_by 1 -phase {bad} a"
+            ))
+            .is_err()
+        );
+    }
 }
 
 #[test]
@@ -941,6 +996,77 @@ fn typed_selectors_and_io_directions_fail_closed() {
 }
 
 #[test]
+fn asynchronous_cut_keeps_bundle_skew_and_synchronizer_evidence() {
+    let mut nl = Netlist::new("bundle");
+    let mut dirty = Vec::new();
+    let a = nl.add_net("a");
+    let b = nl.add_net("b");
+    for i in 0..2 {
+        let src = nl.add_cell(format!("src{i}"), "DFF");
+        let dst = nl.add_cell(format!("dst{i}"), "DFF");
+        let data = nl.add_net(format!("data{i}"));
+        dirty.push(data);
+        nl.connect(src, "CLK", PortDir::Input, a).unwrap();
+        nl.connect(src, "Q", PortDir::Output, data).unwrap();
+        nl.connect(dst, "CLK", PortDir::Input, b).unwrap();
+        if i == 0 {
+            nl.connect(dst, "D", PortDir::Input, data).unwrap();
+            let q = nl.add_net("sync");
+            let sync = nl.add_cell("stage2", "DFF");
+            nl.connect(dst, "Q", PortDir::Output, q).unwrap();
+            nl.connect(sync, "CLK", PortDir::Input, b).unwrap();
+            nl.connect(sync, "D", PortDir::Input, q).unwrap();
+        } else {
+            let lut = nl.add_cell("logic", "LUT4");
+            let delayed = nl.add_net("delayed");
+            nl.connect(lut, "I0", PortDir::Input, data).unwrap();
+            nl.connect(lut, "F", PortDir::Output, delayed).unwrap();
+            nl.connect(dst, "D", PortDir::Input, delayed).unwrap();
+        }
+    }
+    let db = ChipDb::mock_grid(2, 2);
+    let packed = PackedDesign::from_netlist(nl);
+    let pr = PlacedRouted::default();
+    let text = "create_clock -period 10 a\ncreate_clock -period 5 b\n\
+        set_clock_groups -asynchronous -group a -group b\n\
+        set_bus_skew -from [get_regs src*] -to [get_regs dst*] 0.3";
+    let sdc = SdcConstraints::parse_subset(text).unwrap();
+    let mut sta = StaEngine::default();
+    let det = sta
+        .full_analyze_detailed(&db, &MockArch, &packed, &pr, &sdc, 0)
+        .unwrap();
+    let crossings = &det.details.coverage.crossings;
+    assert_eq!(crossings.len(), 2);
+    assert!(
+        crossings
+            .iter()
+            .all(|c| c.setup == CrossingCheck::AsynchronousGroup
+                && c.hold == CrossingCheck::AsynchronousGroup)
+    );
+    assert_eq!(
+        crossings[0].possible_second_stage.as_deref(),
+        Some("stage2")
+    );
+    assert_eq!(crossings[1].possible_second_stage, None);
+    assert!(det.details.coverage.unused_exceptions.is_empty());
+    let skew = &det.report.bus_skew[&1];
+    assert_eq!(
+        (skew.earliest_ps, skew.latest_ps, skew.slack_ps),
+        (160, 550, -90)
+    );
+    assert_eq!(
+        sta.incremental_update(&db, &MockArch, &packed, &pr, &sdc, &dirty)
+            .unwrap(),
+        det.report
+    );
+    let one = SdcConstraints::parse_subset(&text.replace("dst*", "dst0")).unwrap();
+    assert!(matches!(
+        sta.full_analyze(&db, &MockArch, &packed, &pr, &one),
+        Err(StaError::UnmatchedConstraint(_))
+    ));
+}
+
+#[test]
 fn async_clock_groups_and_false_path_cut_cdc_and_preserve_setup_and_hold_runner_up() {
     let db = ChipDb::mock_grid(2, 2);
     let arch = MockArch;
@@ -976,6 +1102,54 @@ fn async_clock_groups_and_false_path_cut_cdc_and_preserve_setup_and_hold_runner_
     let packed = PackedDesign::from_netlist(nl);
     let pr = PlacedRouted::default();
     let mut sta = StaEngine::default();
+
+    // The absolute CDC budget replaces edge alignment. A register filter
+    // overrides the clock-pair budget, without cutting the other launch.
+    let bounded = "create_clock -period 0.7 clk_a\n\
+        create_clock -period 1.0 clk_b\n\
+        set_max_delay -from [get_clocks clk_a] -to [get_clocks clk_b] 8.333\n\
+        set_min_delay -from [get_clocks clk_a] -to [get_clocks clk_b] 1.0\n\
+        set_max_delay -from [get_regs {d_a*}] -to [get_regs d_cap] 0.800\n";
+    let sdc = SdcConstraints::parse_subset(bounded).unwrap();
+    let det = sta
+        .full_analyze_detailed(&db, &arch, &packed, &pr, &sdc, 2)
+        .unwrap();
+    assert_eq!(det.report.wns_ps, -100);
+    assert_eq!(det.details.hold_paths[0].required_ps, 1000);
+    assert_eq!(det.details.coverage.unused_exceptions, [1]);
+    assert!(det.report.whs_ps < 0);
+    let cut = SdcConstraints::parse_subset(&format!(
+        "{bounded}set_false_path -hold -from [get_regs d_a*]"
+    ))
+    .unwrap();
+    sta.full_analyze_detailed(&db, &arch, &packed, &pr, &cut, 2)
+        .unwrap();
+    let det = sta
+        .incremental_update_detailed(&db, &arch, &packed, &pr, &cut, &[qa, l_slow], 2)
+        .unwrap();
+    assert_eq!(det.report.wns_ps, -100);
+    assert_eq!(det.details.hold_paths.len(), 1);
+    assert_eq!(det.details.coverage.unused_exceptions, [1, 2]);
+    let crossing = &det.details.coverage.crossings[0];
+    assert_eq!(
+        (crossing.setup, crossing.hold),
+        (CrossingCheck::AbsoluteDelay, CrossingCheck::FalsePath)
+    );
+    assert_eq!(
+        det.details.hold_paths[0].launch_clock.as_deref(),
+        Some("clk_b")
+    );
+    assert_eq!(
+        det,
+        sta.full_analyze_detailed(&db, &arch, &packed, &pr, &cut, 2)
+            .unwrap()
+    );
+    let bad = SdcConstraints::parse_subset(&format!("{bounded}set_false_path -to [get_regs l_*]"))
+        .unwrap();
+    assert!(matches!(
+        sta.full_analyze(&db, &arch, &packed, &pr, &bad),
+        Err(StaError::UnmatchedConstraint(_))
+    ));
 
     // Setup reconvergence: cut slow d_a path -> valid d_b path (550 ps) survives.
     let sdc_async = SdcConstraints::parse_subset(
@@ -1128,6 +1302,7 @@ fn extreme_io_delay_and_zero_deserialized_ratios_do_not_panic() {
             target_kind: TargetKind::Any,
             divide_by: 0,
             multiply_by: 1,
+            phase_udeg: 0,
         },
     );
     assert!(matches!(
@@ -2213,9 +2388,12 @@ fn arch_hold_time_and_estimated_timing_arcs_are_surfaced() {
     let pr = PlacedRouted::default();
     let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
     let mut sta = StaEngine::default();
-    let r = sta.full_analyze(&db, &arch, &packed, &pr, &sdc).unwrap();
+    let audit = sta
+        .full_analyze_detailed(&db, &arch, &packed, &pr, &sdc, 0)
+        .unwrap();
+    let r = audit.report;
     assert_eq!(r.estimated_timing_arcs, 1);
-    // DFF min (160) + MYSTERY fallback min (MockArch default 160? wait: check) - hold (300)
+    assert_eq!(audit.details.coverage.estimated_arcs, ["m0/A -> Y"]);
     // Verify hold_time actually reduces whs_ps by 300 relative to MockArch.
     let r_mock = sta
         .full_analyze(&db, &MockArch, &packed, &pr, &sdc)

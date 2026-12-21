@@ -3,7 +3,7 @@
 use crate::{EndpointKey, TimingReport};
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, NetId, Netlist, SpanId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Resolved HDL source location attached to a timing path stage or endpoint.
@@ -63,9 +63,29 @@ pub struct TimingPath {
     pub stages: Vec<PathStage>,
 }
 
+/// Coverage of actual launch-to-capture checks, independent of the top-N path limit.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimingCoverage {
+    pub setup_checks: usize,
+    pub hold_checks: usize,
+    /// Cell instance and ports where the architecture supplied a fallback.
+    pub estimated_arcs: Vec<String>,
+    /// Includes unclocked launches even when another launch to the same pin is timed.
+    pub unconstrained: BTreeSet<String>,
+    /// Numbered from one in SDC path exception declaration order.
+    pub unused_exceptions: Vec<usize>,
+    /// Top-level non-clock pins missing at least one external timing bound.
+    pub incomplete_io: BTreeSet<String>,
+    /// Includes asynchronous groups and false paths omitted from slack.
+    #[serde(default)]
+    pub crossings: Vec<crate::ClockCrossing>,
+}
+
 /// Extended hold-time metrics and critical/hold paths with HDL provenance.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimingDetails {
+    #[serde(default)]
+    pub coverage: TimingCoverage,
     /// Total negative setup slack across constrained endpoints (ps; `<= 0`).
     #[serde(default)]
     pub setup_tns_ps: i64,

@@ -118,9 +118,25 @@ siloom gowin --board tang-nano-9k --sv benchmarks/gowin_smoke/inv_and.v \
 
 ### Timing in CI
 
-Add `--timing-policy strict --timing-json timing.json` to either target. Strict mode exits unsuccessfully before writing the ASC or PNR JSON if setup or hold slack is negative, a clock target is unmatched, or a capture endpoint is unconstrained. Existing configuration files remain untouched. Include output delays in the SDC: a clock alone does not constrain output ports.
+Add `--timing-policy strict --timing-json timing.json` to either target. Strict mode blocks configuration emission on negative setup, hold or bus skew slack, unmatched clocks or unconstrained capture endpoints. The default `report` warns and continues. Both leave `coverage_gaps` separate from `violations`.
 
-The default `--timing-policy report` warns and continues. Both modes write the same requested JSON summary before applying the policy. It includes `wns_ps`, `whs_ps`, `fmax_mhz`, `clock_domains`, `derived_clocks`, `unmatched_clocks`, `unconstrained_endpoints` and `violations`. Strict mode evaluates the STA results. It does not certify that every delay in the device model was characterized.
+`--timing-policy signoff` also rejects missing setup or hold checks, estimated cell arcs, unclocked paths, unused path exceptions, incomplete I/O delays and disagreement with a fresh STA run. The JSON report is written before the policy rejects emission. Inspect `coverage` for instance and pin names, missing corners and one-based exception numbers. A port needs both `-min` and `-max` external delays unless it carries a clock. The policy checks the timing model, not the board. It cannot certify route delay tables, default setup/hold values, clock-domain crossing protocols or voltage and temperature margins.
+
+### Related clocks and clock crossings
+
+`create_generated_clock -phase` takes signed decimal degrees of the **output** period, with up to six fractional digits. Phase shifts both edges relative to the source rise. For example, these 120 MHz clocks have a 5 ns rising-edge separation:
+
+```tcl
+create_clock -period 20 -name osc [get_ports clk_50mhz]
+create_generated_clock -source [get_ports clk_50mhz] -multiply_by 12 -divide_by 5 -name sys [get_nets sys_clk]
+create_generated_clock -source [get_ports clk_50mhz] -multiply_by 12 -divide_by 5 -phase 216 -name aux [get_nets aux_clk]
+```
+
+`set_max_delay` and `set_min_delay` take whole-picosecond bounds expressed in ns. They replace the setup and hold edge relationships on clocked paths. Clock insertion, uncertainty and endpoint offsets still apply. Asynchronous groups and false paths take precedence. `set_false_path -hold` cuts only hold. Absolute bounds override multicycle rules for that check. More specific selectors win, then the last declaration breaks ties. `get_regs` matches packed flip-flop names exactly or by a nonempty prefix with a single trailing `*`. Check the packed names after synthesis. Siloom does not guess which renamed register a vendor selector meant.
+
+`coverage.crossings` lists register launch classes crossing between named clocks, including paths cut by asynchronous groups or false paths. `possible_second_stage` identifies a direct single-consumer Q-to-D connection to another register on the same capture clock and edge. It does not prove synchronization. A null result includes unrecognized structures such as packed LUT inputs.
+
+`set_bus_skew -from [get_regs src*] -to [get_regs dst*] 0.500` limits a bundle to 500 ps even across a timing cut. `bus_skew` reports the latest late arrival minus the earliest early arrival, including launch insertion and clock-to-Q but excluding capture offsets. This conservative bound requires a single clock and edge pair and at least two capture pins. The placer does not optimize the bound directly.
 
 ### Device databases
 
