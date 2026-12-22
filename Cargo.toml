@@ -42,7 +42,7 @@ rkyv = "0.8"
 rayon = "1"
 lzma-rs = "0.3"
 rmpv = "1"
-svlang = "0.6.2"
+svlang = "0.10.5"
 clap = { version = "4", features = ["derive"] }
 rustc-hash = "2"
 syn = { version = "2", features = ["full", "visit"] }

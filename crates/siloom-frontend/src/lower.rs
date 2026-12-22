@@ -2,8 +2,9 @@
 
 use crate::affine::{effective_shift_affine, try_fold_affine_cmp};
 use crate::blaster::{Blaster, flatten_next_state_mux_tree};
+use crate::pads::Pad;
 use crate::{FrontendError, FrontendOptions, collect_bb_input_roots, format_sv_param};
-use crate::{bsram, dff_opt, inout};
+use crate::{bsram, dff_opt};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{ConstBit, NetId, Netlist, PortDir, PortRange, Signal, TopPort};
 use siloom_synth::generic::{DffReset, GenericDff};
@@ -17,7 +18,7 @@ use svlang::semantic::elab_ir::{
 /// Strip identity width-preserving wrappers (`CastFourState`, same-width
 /// `ZeroExt`/`SignExt`, full-width `Slice { lo: 0 }`) so resource sharing
 /// matches across `$signed(...)` and type-cast boundaries.
-fn strip_noop_cast(sv: &SvNetlist, mut v: ValueId) -> ValueId {
+pub(crate) fn strip_noop_cast(sv: &SvNetlist, mut v: ValueId) -> ValueId {
     loop {
         let w = sv.values[v.0 as usize].width;
         match &sv.values[v.0 as usize].kind {
@@ -105,6 +106,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
     sv: &SvNetlist,
     elab: Option<&ElaboratedDesign>,
     active_blackboxes: &[String],
+    pads: &[Pad],
     opts: &FrontendOptions,
 ) -> Result<Netlist, FrontendError> {
     let bb_roots = collect_bb_input_roots(sv, elab, active_blackboxes);
@@ -179,30 +181,6 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 bits.push(Signal::Net(n));
             }
             ram16_read_bits.insert(rp.mem_read_vid, bits);
-        }
-    }
-
-    // 0. Identify synthetic top-level `inout` triples (`P__siloom_{in,out,oe}`)
-    //    rewritten by `inout::rewrite_inout_source`.
-    let out_by_name: FxHashMap<&str, usize> = sv
-        .outputs
-        .iter()
-        .enumerate()
-        .map(|(i, o)| (o.name.as_str(), i))
-        .collect();
-    let mut inout_bases: FxHashSet<String> = FxHashSet::default();
-    for inp in &sv.inputs {
-        if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX) {
-            let out_name = format!("{base}{}", inout::OUT_SUFFIX);
-            let oe_name = format!("{base}{}", inout::OE_SUFFIX);
-            if let (Some(&oi), Some(&ei)) = (
-                out_by_name.get(out_name.as_str()),
-                out_by_name.get(oe_name.as_str()),
-            ) && sv.outputs[oi].width == inp.width
-                && sv.outputs[ei].width == inp.width
-            {
-                inout_bases.insert(base.to_owned());
-            }
         }
     }
 
@@ -310,13 +288,12 @@ pub(crate) fn lower_sv_netlist_with_elab(
 
     // 1. Pre-allocate top-level input port nets (and optional IBUF cells).
     let mut input_bits: Vec<Vec<Signal>> = Vec::with_capacity(sv.inputs.len());
-    let mut inout_in_nets: FxHashMap<String, Vec<NetId>> = FxHashMap::default();
-    for inp in &sv.inputs {
+    let mut inout_in_nets: FxHashMap<usize, Vec<NetId>> = FxHashMap::default();
+    for (index, inp) in sv.inputs.iter().enumerate() {
         let w = inp.width as usize;
-        let range = top_port_range(elab, &sv.top, &inp.name)?;
-        if let Some(base) = inp.name.strip_suffix(inout::IN_SUFFIX)
-            && inout_bases.contains(base)
-        {
+        if let Some(pad) = pads.iter().find(|p| p.pin == index) {
+            let base = &pad.name;
+            let range = top_port_range(elab, &sv.top, base)?;
             let mut fab_nets = Vec::with_capacity(w);
             let mut fab_sigs = Vec::with_capacity(w);
             for i in 0..w {
@@ -325,10 +302,11 @@ pub(crate) fn lower_sv_netlist_with_elab(
                 fab_nets.push(n);
                 fab_sigs.push(Signal::Net(n));
             }
-            inout_in_nets.insert(base.to_owned(), fab_nets);
+            inout_in_nets.insert(index, fab_nets);
             input_bits.push(fab_sigs);
             continue;
         }
+        let range = top_port_range(elab, &sv.top, &inp.name)?;
         let mut pad_bits = Vec::with_capacity(w);
         let mut fab_bits = Vec::with_capacity(w);
         for i in 0..w {
@@ -1826,19 +1804,8 @@ pub(crate) fn lower_sv_netlist_with_elab(
     }
 
     // 5. Connect top-level output ports (and optional OBUF cells) + stitch `inout` IOBUFs.
-    let mut inout_out_sigs: FxHashMap<String, Vec<Signal>> = FxHashMap::default();
-    let mut inout_oe_sigs: FxHashMap<String, Vec<Signal>> = FxHashMap::default();
-    for out in &sv.outputs {
-        if let Some(base) = out.name.strip_suffix(inout::OUT_SUFFIX)
-            && inout_bases.contains(base)
-        {
-            inout_out_sigs.insert(base.to_owned(), val_bits[out.value.0 as usize].clone());
-            continue;
-        }
-        if let Some(base) = out.name.strip_suffix(inout::OE_SUFFIX)
-            && inout_bases.contains(base)
-        {
-            inout_oe_sigs.insert(base.to_owned(), val_bits[out.value.0 as usize].clone());
+    for (index, out) in sv.outputs.iter().enumerate() {
+        if pads.iter().any(|p| p.out == index || p.oe == index) {
             continue;
         }
         let w = out.width as usize;
@@ -1867,19 +1834,17 @@ pub(crate) fn lower_sv_netlist_with_elab(
         });
     }
 
-    let mut sorted_inouts: Vec<String> = inout_bases.into_iter().collect();
-    sorted_inouts.sort();
-    for base in sorted_inouts {
-        let in_nets = &inout_in_nets[&base];
-        let out_sigs = &inout_out_sigs[&base];
-        let oe_sigs = &inout_oe_sigs[&base];
+    for pad in pads {
+        let base = &pad.name;
+        let in_nets = &inout_in_nets[&pad.pin];
+        let out_sigs = &val_bits[sv.outputs[pad.out].value.0 as usize];
+        let oe_sigs = &val_bits[sv.outputs[pad.oe].value.0 as usize];
         let w = in_nets.len();
         let iobuf_kind = opts.iobuf_kind.as_deref().unwrap_or("IOBUF");
-        // The inout was split before elaboration; its input half keeps the range.
-        let range = top_port_range(elab, &sv.top, &format!("{base}{}", inout::IN_SUFFIX))?;
+        let range = top_port_range(elab, &sv.top, base)?;
         let mut pad_bits = Vec::with_capacity(w);
         for i in 0..w {
-            let pname = range.bit_name(&base, w, i);
+            let pname = range.bit_name(base, w, i);
             let pad_net = b.nl.add_net(pname.clone());
             let cid = b.nl.add_cell(format!("{pname}$iobuf_cell"), iobuf_kind);
             let i_net = b.ensure_net(out_sigs[i])?;
@@ -1893,7 +1858,7 @@ pub(crate) fn lower_sv_netlist_with_elab(
         }
         b.nl.top_ports.push(TopPort {
             range,
-            name: base,
+            name: base.clone(),
             dir: PortDir::Inout,
             bits: pad_bits,
         });
