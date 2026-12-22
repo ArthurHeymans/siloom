@@ -6,6 +6,8 @@ pub mod conformance;
 mod physopt;
 mod refine;
 mod remap;
+mod seeds;
+mod trial;
 
 pub use checkpoint::{CHECKPOINT_VERSION, CheckpointError, DesignCheckpoint};
 pub use physopt::{PhysicalLutRemapper, PhysicalPinSwapper};
