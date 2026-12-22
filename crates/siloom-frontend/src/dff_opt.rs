@@ -1,17 +1,11 @@
 //! Word-level flip-flop control extraction (`DFFE`/`DFFR`/`DFFS`/`DFFRE`/`DFFSE`
-//! and negedge counterparts) and backward liveness analysis on [`svlang::netlist::Netlist`].
+//! and negedge counterparts) on [`svlang::netlist::Netlist`], and the final sweep of dead cells.
 
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal, TopPort};
 use svlang::CVal;
 use svlang::netlist::{NetOp, Netlist as SvNetlist, StateId, ValueId, ValueKind};
-use svlang::semantic::elab_ir::{
-    ElaboratedDesign, Instance, PortDir as SvPortDir, SymbolId, SymbolKind,
-};
-
-use crate::bsram::{InferredBsram, InferredRam16};
 
 /// Extracted synchronous reset/set and clock-enable controls for one [`State`].
 #[derive(Debug, Clone)]
@@ -22,6 +16,17 @@ pub(crate) struct ExtractedDffCtrl {
     pub sync_rst: Option<(ValueId, bool, CVal)>,
     /// Nested outer clock-enable terms `(signal, active_high)` to AND together.
     pub ce_terms: Vec<(ValueId, bool)>,
+}
+
+impl ExtractedDffCtrl {
+    /// Leave every control in the data of `sid`.
+    pub(crate) fn none(sv: &SvNetlist, sid: StateId) -> Self {
+        Self {
+            data: sv.states[sid.0 as usize].next,
+            sync_rst: None,
+            ce_terms: Vec::new(),
+        }
+    }
 }
 
 /// Peel standard Verilog `if (rst) q <= CONST; else if (ce1) if (ce2) q <= d;` muxes
@@ -107,161 +112,6 @@ pub(crate) fn unwrap_clock_spec(
         }
     }
     (sig, negedge)
-}
-
-/// Backward reachability from primary outputs, black-box inputs, and BSRAM ports.
-/// Returns `(live_values, live_states)` so dead registers and peeled muxes are
-/// never bit-blasted into LUTs or DFFs.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "existing signature; bundle into a struct if touched further"
-)]
-pub(crate) fn compute_liveness(
-    sv: &SvNetlist,
-    elab: Option<&ElaboratedDesign>,
-    bb_insts: &[&Instance],
-    sym_to_val: &FxHashMap<SymbolId, ValueId>,
-    bsram_plans: &[InferredBsram],
-    ram16_plans: &[InferredRam16],
-    bsram_states: &FxHashSet<StateId>,
-    dff_ctrls: &[Option<ExtractedDffCtrl>],
-    extended_dffs: bool,
-) -> (Vec<bool>, Vec<bool>) {
-    let mut live_val = vec![false; sv.values.len()];
-    let mut live_state = vec![false; sv.states.len()];
-    let mut q = VecDeque::new();
-
-    let enqueue = |vid: ValueId, live_val: &mut [bool], q: &mut VecDeque<ValueId>| {
-        let idx = vid.0 as usize;
-        if idx < live_val.len() && !live_val[idx] {
-            live_val[idx] = true;
-            q.push_back(vid);
-        }
-    };
-
-    for out in &sv.outputs {
-        enqueue(out.value, &mut live_val, &mut q);
-    }
-    if let Some(design) = elab {
-        for inst in bb_insts {
-            for &sym_id in &inst.ports {
-                let sym = design.symbol(sym_id);
-                if matches!(
-                    sym.kind,
-                    SymbolKind::Port {
-                        dir: SvPortDir::Input,
-                        ..
-                    }
-                ) && let Some(&vid) = sym_to_val.get(&sym_id)
-                {
-                    enqueue(vid, &mut live_val, &mut q);
-                }
-            }
-        }
-    }
-    let bsram_mem_reads: FxHashSet<ValueId> = bsram_plans
-        .iter()
-        .flat_map(|p| p.reads.iter().map(|r| r.mem_read_vid))
-        .collect();
-    let bsram_reg_addr_reads: FxHashSet<ValueId> = bsram_plans
-        .iter()
-        .flat_map(|p| {
-            p.reads
-                .iter()
-                .filter(|r| r.state_id.is_none())
-                .map(|r| r.mem_read_vid)
-        })
-        .collect();
-    for plan in bsram_plans {
-        if let Some(wp) = plan.write {
-            enqueue(wp.wr_clk, &mut live_val, &mut q);
-            enqueue(wp.wr_en, &mut live_val, &mut q);
-            enqueue(wp.wr_addr, &mut live_val, &mut q);
-            enqueue(wp.wr_data, &mut live_val, &mut q);
-        }
-        for rp in &plan.reads {
-            if let Some(sid) = rp.state_id {
-                live_state[sid.0 as usize] = true;
-            }
-            enqueue(rp.rd_clk, &mut live_val, &mut q);
-            enqueue(rp.rd_addr, &mut live_val, &mut q);
-            if let Some((en_vid, _)) = rp.rd_en {
-                enqueue(en_vid, &mut live_val, &mut q);
-            }
-        }
-    }
-    for plan in ram16_plans {
-        enqueue(plan.write.wr_clk, &mut live_val, &mut q);
-        enqueue(plan.write.wr_en, &mut live_val, &mut q);
-        enqueue(plan.write.wr_addr, &mut live_val, &mut q);
-        enqueue(plan.write.wr_data, &mut live_val, &mut q);
-        for rp in &plan.reads {
-            enqueue(rp.rd_addr, &mut live_val, &mut q);
-            enqueue(rp.mem_read_vid, &mut live_val, &mut q);
-        }
-    }
-
-    while let Some(vid) = q.pop_front() {
-        match &sv.values[vid.0 as usize].kind {
-            ValueKind::Op { op, args } => {
-                if *op == NetOp::Mux
-                    && args.len() == 3
-                    && bsram_reg_addr_reads.contains(&args[1])
-                    && matches!(
-                        &sv.values[args[2].0 as usize].kind,
-                        ValueKind::Const(cv) if (0..cv.w).all(|i| cv.bit_state(i) == svlang::BitState::X)
-                    )
-                {
-                    enqueue(args[1], &mut live_val, &mut q);
-                } else if args.len() == 2
-                    && crate::try_fold_affine_cmp(sv, op, args[0], args[1]).is_some()
-                {
-                    // Constant-folded comparison needs no operands.
-                } else if let Some((idx_vid, _, _)) = crate::effective_shift_affine(sv, op, args) {
-                    enqueue(args[0], &mut live_val, &mut q);
-                    enqueue(idx_vid, &mut live_val, &mut q);
-                } else {
-                    for &a in args {
-                        enqueue(a, &mut live_val, &mut q);
-                    }
-                }
-            }
-            ValueKind::MemRead { addr, .. } => {
-                if !bsram_mem_reads.contains(&vid) {
-                    enqueue(*addr, &mut live_val, &mut q);
-                }
-            }
-            ValueKind::StateOut(sid) => {
-                let si = sid.0 as usize;
-                if !live_state[si] && !bsram_states.contains(sid) {
-                    live_state[si] = true;
-                    let st = &sv.states[si];
-                    if let Some(c) = st.clock {
-                        let (clk_vid, _) = unwrap_clock_spec(sv, c, extended_dffs);
-                        enqueue(clk_vid, &mut live_val, &mut q);
-                    }
-                    if let Some(ar) = st.async_reset {
-                        enqueue(ar.signal, &mut live_val, &mut q);
-                        enqueue(ar.value, &mut live_val, &mut q);
-                    }
-                    if let Some(ctrl) = &dff_ctrls[si] {
-                        enqueue(ctrl.data, &mut live_val, &mut q);
-                        if let Some((rst_s, _, _)) = &ctrl.sync_rst {
-                            enqueue(*rst_s, &mut live_val, &mut q);
-                        }
-                        for &(ce_s, _) in &ctrl.ce_terms {
-                            enqueue(ce_s, &mut live_val, &mut q);
-                        }
-                    } else {
-                        enqueue(st.next, &mut live_val, &mut q);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    (live_val, live_state)
 }
 
 /// Sweep dead `LUT*`, `ALU`, and `DFF*` cells (and their dead nets) that cannot

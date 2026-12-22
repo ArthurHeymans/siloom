@@ -13,7 +13,7 @@
 //! `$siloom_mul`) lowered by target packers; targets without those capabilities
 //! keep those memories and multipliers as fabric logic.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 mod affine;
 mod blaster;
 mod bsram;
@@ -24,16 +24,15 @@ mod lower;
 mod pads;
 mod trivia;
 
-pub(crate) use affine::{effective_shift_affine, try_fold_affine_cmp};
-use lower::lower_sv_netlist_with_elab;
+use lower::{BlackBoxes, Source};
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use siloom_ir::Netlist;
 use siloom_synth::TechLibrary;
-use svlang::netlist::{LowerConfig, LowerOutcome, Netlist as SvNetlist, ValueId};
-use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir as SvPortDir, SymbolId, SymbolKind};
+use svlang::netlist::{LowerConfig, LowerOutcome};
+use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir as SvPortDir, SymbolKind};
 use svlang::{BitState, Compilation, Driver, Severity};
 use thiserror::Error;
 
@@ -545,8 +544,8 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
             }
         }
         if opts.target.infer_ram16 {
-            let bb_roots = collect_bb_input_roots(&sv_nl, Some(&elab.design), &active_blackboxes);
-            for p in bsram::analyze_ram16s(&sv_nl, &kept_ids, &bb_roots) {
+            let boxes = BlackBoxes::find(&sv_nl, &elab.design, &active_blackboxes);
+            for p in bsram::analyze_ram16s(&sv_nl, &kept_ids, &boxes.input_values()) {
                 kept_ids.insert(p.mem_id);
             }
         }
@@ -566,39 +565,13 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         }
         debug_assert!(kept_iter.next().is_none());
     }
-    lower_sv_netlist_with_elab(&sv_nl, Some(&elab.design), &active_blackboxes, &pads, opts)
-}
-
-pub(crate) fn collect_bb_input_roots(
-    sv: &SvNetlist,
-    elab: Option<&ElaboratedDesign>,
-    active_blackboxes: &[String],
-) -> Vec<ValueId> {
-    let Some(design) = elab else {
-        return Vec::new();
-    };
-    if active_blackboxes.is_empty() {
-        return Vec::new();
-    }
-    let sym_to_val: FxHashMap<SymbolId, ValueId> = sv.symbol_values.iter().copied().collect();
-    let bb_set: FxHashSet<&str> = active_blackboxes.iter().map(String::as_str).collect();
-    let mut roots = Vec::new();
-    for inst in black_box_instances(design, &bb_set) {
-        for &sym_id in &inst.ports {
-            let sym = design.symbol(sym_id);
-            if matches!(
-                sym.kind,
-                SymbolKind::Port {
-                    dir: SvPortDir::Input,
-                    ..
-                }
-            ) && let Some(&vid) = sym_to_val.get(&sym_id)
-            {
-                roots.push(vid);
-            }
-        }
-    }
-    roots
+    lower::lower(Source {
+        sv: &sv_nl,
+        design: &elab.design,
+        black_boxes: &active_blackboxes,
+        pads: &pads,
+        opts,
+    })
 }
 
 /// Format an elaborated `svlang` parameter [`CVal`] as either a printable ASCII

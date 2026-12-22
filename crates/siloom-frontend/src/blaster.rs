@@ -6,7 +6,9 @@ mod emit;
 mod multiply;
 mod reduce;
 mod shift;
+use crate::lower::MuxChain;
 use crate::{DspBudget, FrontendError};
+pub(crate) use boolean::{ONE, ZERO};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{ConstBit, NetId, Netlist, Signal};
 use siloom_synth::TechLibrary;
@@ -726,26 +728,9 @@ impl<'a> Blaster<'a> {
     pub(crate) fn lower_mux_chain(
         &mut self,
         sv: &SvNetlist,
-        root: ValueId,
-        absorbed_mux: &[bool],
+        MuxChain { arms, default }: MuxChain,
         vals: &[Vec<Signal>],
     ) -> Result<Vec<Signal>, FrontendError> {
-        let mut arms: Vec<(ValueId, ValueId)> = Vec::new();
-        let mut cur = root;
-        while cur == root || absorbed_mux[cur.0 as usize] {
-            match &sv.values[cur.0 as usize].kind {
-                ValueKind::Op {
-                    op: NetOp::Mux,
-                    args,
-                } if args.len() == 3 => {
-                    arms.push((args[0], args[1]));
-                    cur = args[2];
-                }
-                _ => break,
-            }
-        }
-        let default = cur;
-
         // Try Case A: every arm condition is `idx == const_k` (k < 256) on the same `idx`.
         let parse_const_u8 = |vid: ValueId| -> Option<usize> {
             let v = &sv.values[vid.0 as usize];

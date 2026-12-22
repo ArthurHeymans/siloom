@@ -13,7 +13,10 @@
 //! `$siloom_dist_ram` cells. Target packers lower both cell kinds; see
 //! [`siloom_synth::generic`].
 
+use crate::lower::mux_args;
+use crate::{FrontendError, TargetCapabilities};
 use rustc_hash::{FxHashMap, FxHashSet};
+use svlang::BitState;
 use svlang::netlist::{
     ClockSpec, Edge, MemId, Memory, NetOp, Netlist as SvNetlist, StateId, ValueId, ValueKind,
 };
@@ -635,4 +638,67 @@ pub(crate) fn analyze_ram16s(
         });
     }
     plans
+}
+
+/// How every memory of a netlist maps to RAM primitives.
+pub(crate) struct Memories {
+    pub block: Vec<InferredBsram>,
+    pub dist: Vec<InferredRam16>,
+    /// Registers that the output register of a block RAM replaces.
+    pub states: FxHashSet<StateId>,
+    /// Every `MemRead` that a block RAM performs.
+    pub block_reads: FxHashSet<ValueId>,
+    /// The `block_reads` that logic reads directly, because the block RAM
+    /// registers the address rather than the data.
+    addr_registered: FxHashSet<ValueId>,
+}
+
+impl Memories {
+    /// Assign shallow writable memories to distributed RAM, which leaves block
+    /// RAM for deeper ones. Fails if a memory fits neither.
+    pub(crate) fn infer(
+        sv: &SvNetlist,
+        target: TargetCapabilities,
+        extra_roots: &[ValueId],
+    ) -> Result<Self, FrontendError> {
+        let mut dist = Vec::new();
+        if target.infer_ram16 && !sv.memories.is_empty() {
+            dist = analyze_ram16s(sv, &FxHashSet::default(), extra_roots);
+        }
+        let mut inferred: FxHashSet<MemId> = dist.iter().map(|p| p.mem_id).collect();
+        let mut block = Vec::new();
+        if target.infer_block_ram {
+            block = analyze_sdp_bsrams(sv);
+            block.retain(|p| !inferred.contains(&p.mem_id));
+        }
+        inferred.extend(block.iter().map(|p| p.mem_id));
+        if let Some(unhandled) = sv.memories.iter().find(|m| !inferred.contains(&m.id)) {
+            return Err(FrontendError::Unsupported(format!(
+                "unblasted memory array `{}` ({}x{}) is not yet supported in bit-blasting",
+                unhandled.name, unhandled.depth, unhandled.width
+            )));
+        }
+        let reads = || block.iter().flat_map(|plan| &plan.reads);
+        Ok(Self {
+            states: reads().filter_map(|r| r.state_id).collect(),
+            block_reads: reads().map(|r| r.mem_read_vid).collect(),
+            addr_registered: reads()
+                .filter(|r| r.state_id.is_none())
+                .map(|r| r.mem_read_vid)
+                .collect(),
+            block,
+            dist,
+        })
+    }
+
+    /// The block RAM read that `v` passes through, if `v` is a mux that only
+    /// replaces it with X, as for an address out of range.
+    pub(crate) fn masked_read(&self, sv: &SvNetlist, v: ValueId) -> Option<ValueId> {
+        let [_, read, other] = mux_args(sv, v)?;
+        let is_x = matches!(
+            &sv.values[other.0 as usize].kind,
+            ValueKind::Const(cv) if (0..cv.w).all(|i| cv.bit_state(i) == BitState::X)
+        );
+        (is_x && self.addr_registered.contains(&read)).then_some(read)
+    }
 }
