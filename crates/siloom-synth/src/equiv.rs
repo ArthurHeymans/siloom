@@ -1,8 +1,10 @@
 use crate::cone::{Gate, parse_gate, parse_lut, signal_lit, topological};
-use crate::{Aig, AigLit, AigNode, EquivalenceResult, TechLibrary};
+use crate::{Aig, AigLit, AigNode, EquivalenceResult, RegisterMap, TechLibrary};
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+mod sequential;
 
 const TABLE_INPUT_LIMIT: usize = 14;
 
@@ -49,6 +51,32 @@ impl ConeEquivOracle {
         candidate: &Netlist,
     ) -> EquivalenceResult {
         match check(reference, candidate, self.sat_step_budget, &self.library) {
+            Ok(None) => EquivalenceResult::Verified,
+            Ok(Some(details)) => EquivalenceResult::Counterexample(details),
+            Err(reason) => EquivalenceResult::NotVerified(reason),
+        }
+    }
+
+    /// Prove that `candidate` behaves like `reference` from power-up on, when
+    /// passes may have removed registers and restructured their data and
+    /// control logic, relying on the claims in `facts`.
+    ///
+    /// All claims form one induction hypothesis: each must hold at power-up,
+    /// and assuming all of them, each register's next state, clock and
+    /// asynchronous reset, every output and every box input must agree.
+    pub fn check_sequential(
+        &self,
+        reference: &Netlist,
+        candidate: &Netlist,
+        facts: &RegisterMap,
+    ) -> EquivalenceResult {
+        match sequential::check(
+            reference,
+            candidate,
+            facts,
+            self.sat_step_budget,
+            &self.library,
+        ) {
             Ok(None) => EquivalenceResult::Verified,
             Ok(Some(details)) => EquivalenceResult::Counterexample(details),
             Err(reason) => EquivalenceResult::NotVerified(reason),
@@ -213,11 +241,18 @@ impl Circuit {
         Ok(model)
     }
 
-    fn lower(&self, aig: &mut Aig, net_count: usize) -> Result<Vec<AigLit>, String> {
-        let mut nets = BTreeMap::new();
-        for (i, &net) in self.inputs.values().enumerate() {
-            nets.entry(net).or_insert_with(|| aig.add_pi(i as u32));
-        }
+    /// Literal of every net, given the literal of each input pin.
+    fn lower(
+        &self,
+        aig: &mut Aig,
+        net_count: usize,
+        input_lit: impl Fn(&Pin) -> AigLit,
+    ) -> Result<BTreeMap<NetId, AigLit>, String> {
+        let mut nets: BTreeMap<NetId, AigLit> = self
+            .inputs
+            .iter()
+            .map(|(pin, &net)| (net, input_lit(pin)))
+            .collect();
         for i in topological(&self.gates, net_count)? {
             // Pin swaps change Shannon decomposition order. Sort by shared
             // AIG literal, moving the truth table axes with their pins, so
@@ -241,27 +276,65 @@ impl Circuit {
             let inputs: Vec<_> = pins.into_iter().map(|(lit, _)| lit).collect();
             nets.insert(gate.output, aig.add_lut(&inputs, table));
         }
-        self.outputs
-            .values()
-            .map(|&sig| signal_lit(sig, &nets))
-            .collect()
+        Ok(nets)
     }
 
-    /// Maps each pin to the first matching pin's index, independently of IDs.
-    fn aliases(&self) -> Vec<usize> {
+    /// Maps each input pin to the first pin on the same net, independently of IDs.
+    fn aliases(&self) -> BTreeMap<&Pin, &Pin> {
         let mut seen = BTreeMap::new();
         self.inputs
-            .values()
-            .enumerate()
-            .map(|(i, net)| *seen.entry(net).or_insert(i))
+            .iter()
+            .map(|(pin, net)| (pin, *seen.entry(net).or_insert(pin)))
             .collect()
     }
+}
+
+/// Free variables of a proof: one AIG input per distinct input net, and the
+/// pin names that share it.
+#[derive(Default)]
+struct Inputs<'a> {
+    by_pin: BTreeMap<&'a Pin, AigLit>,
+}
+
+impl<'a> Inputs<'a> {
+    fn new(aig: &mut Aig, aliases: &BTreeMap<&'a Pin, &'a Pin>) -> Self {
+        let mut by_pin: BTreeMap<&Pin, AigLit> = BTreeMap::new();
+        for (i, (&pin, &first)) in aliases.iter().enumerate() {
+            let lit = match by_pin.get(first) {
+                Some(&lit) => lit,
+                None => aig.add_pi(i as u32),
+            };
+            by_pin.insert(pin, lit);
+        }
+        Self { by_pin }
+    }
+
+    fn describe(&self, aig: &Aig, model: &BTreeMap<u32, bool>) -> String {
+        self.by_pin
+            .iter()
+            .map(|(pin, lit)| {
+                let value = match aig.nodes()[lit.node_index()] {
+                    AigNode::Pi(id) => model.get(&id).copied().unwrap_or(false),
+                    _ => false,
+                };
+                format!("{pin}={}", u8::from(value ^ lit.is_inverted()))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Two literals that must be equal for every input assignment.
+struct Obligation {
+    what: String,
+    reference: AigLit,
+    candidate: AigLit,
 }
 
 fn check(
     reference: &Netlist,
     candidate: &Netlist,
-    mut budget: u64,
+    budget: u64,
     lib: &TechLibrary,
 ) -> Result<Option<String>, String> {
     let lhs = Circuit::read(reference, lib).map_err(|e| format!("reference: {e}"))?;
@@ -273,13 +346,37 @@ fn check(
     {
         return Err("primary or sequential boundaries do not match".into());
     }
-    let mut raw = Aig::default();
+    let mut aig = Aig::default();
+    let inputs = Inputs::new(&mut aig, &lhs.aliases());
     let left = lhs
-        .lower(&mut raw, reference.nets.len())
+        .lower(&mut aig, reference.nets.len(), |pin| inputs.by_pin[pin])
         .map_err(|e| format!("reference: {e}"))?;
     let right = rhs
-        .lower(&mut raw, candidate.nets.len())
+        .lower(&mut aig, candidate.nets.len(), |pin| inputs.by_pin[pin])
         .map_err(|e| format!("candidate: {e}"))?;
+    let obligations = lhs
+        .outputs
+        .iter()
+        .zip(rhs.outputs.values())
+        .map(|((pin, &a), &b)| {
+            Ok(Obligation {
+                what: pin.to_string(),
+                reference: signal_lit(a, &left).map_err(|e| format!("reference: {e}"))?,
+                candidate: signal_lit(b, &right).map_err(|e| format!("candidate: {e}"))?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    discharge(&aig, &inputs, &obligations, budget)
+}
+
+/// Prove every obligation. Returns a counterexample for the first one that
+/// fails, or an error when the SAT budget runs out.
+fn discharge(
+    raw: &Aig,
+    inputs: &Inputs<'_>,
+    obligations: &[Obligation],
+    mut budget: u64,
+) -> Result<Option<String>, String> {
     // Merge provably equivalent internal nodes first, so differently
     // structured but equivalent logic (adders, re-encoded LUTs) collapses
     // into shared nodes and the per-output checks below become trivial.
@@ -287,13 +384,15 @@ fn check(
     // checks below can still find counterexamples.
     let mut sweep_budget = budget / 2;
     let sweep_start = sweep_budget;
-    let (aig, map) = sat_sweep(&raw, &mut sweep_budget);
+    let (aig, map) = sat_sweep(raw, &mut sweep_budget);
     budget -= sweep_start - sweep_budget;
-    let left: Vec<AigLit> = left.into_iter().map(|l| map_lit(&map, l)).collect();
-    let right: Vec<AigLit> = right.into_iter().map(|l| map_lit(&map, l)).collect();
-    let pin_names: Vec<_> = lhs.inputs.keys().collect();
-    let aliases = lhs.aliases();
-    for ((a, b), pin) in left.into_iter().zip(right).zip(lhs.outputs.keys()) {
+    for Obligation {
+        what,
+        reference,
+        candidate,
+    } in obligations
+    {
+        let (a, b) = (map_lit(&map, *reference), map_lit(&map, *candidate));
         if a == b {
             continue;
         }
@@ -302,7 +401,7 @@ fn check(
             cone.table_model()
         } else {
             cone.sat_model(&mut budget)
-                .map_err(|()| format!("SAT budget exhausted at {pin}"))?
+                .map_err(|()| format!("SAT budget exhausted at {what}"))?
         };
         if let Some(model) = model {
             let bits: BTreeMap<_, _> = cone
@@ -311,20 +410,12 @@ fn check(
                 .copied()
                 .zip(model.iter().copied())
                 .collect();
-            let assignment = pin_names
-                .iter()
-                .zip(&aliases)
-                .map(|(name, canonical)| {
-                    let value = bits.get(&(*canonical as u32)).copied().unwrap_or(false);
-                    format!("{name}={}", u8::from(value))
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
             let values = cone.eval(&model.into_iter().map(u64::from).collect::<Vec<_>>());
             return Ok(Some(format!(
-                "{pin} differs: reference={}, candidate={}; inputs: {assignment}",
+                "{what} differs: reference={}, candidate={}; inputs: {}",
                 values.0 & 1,
-                values.1 & 1
+                values.1 & 1,
+                inputs.describe(raw, &bits)
             )));
         }
     }

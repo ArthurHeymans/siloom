@@ -11,9 +11,15 @@ use std::collections::BTreeSet;
 
 use siloom_arch_gowin::gowin_tech_library;
 use siloom_arch_ice40::ice40_tech_library;
-use siloom_frontend::{FrontendOptions, TargetCapabilities, elaborate_sv_source};
-use siloom_ir::Signal;
-use siloom_synth::{AigLutMapper, ConeEquivOracle, EquivalenceResult};
+use siloom_flow::LutOpt;
+use siloom_frontend::{
+    FrontendOptions, TargetCapabilities, elaborate_sv_args, elaborate_sv_source,
+};
+use siloom_ir::{Netlist, Signal};
+use siloom_synth::{
+    AigLutMapper, ConeEquivOracle, EquivalenceResult, ProtectedCells, RegisterMap,
+    scorr_dffs_with_protected,
+};
 
 #[test]
 fn gowin_sv_minisoc_qor_and_primitive_budget() {
@@ -374,4 +380,73 @@ endmodule
         depth <= 5,
         "UART TX structural LUT depth regression: got {depth} (budget <= 5, baseline 4)"
     );
+}
+
+/// `--verify` must check the design that a build without it produces.
+#[test]
+fn verified_optimization_yields_the_same_netlist() {
+    let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks");
+    for (design, opts) in [
+        (
+            "hw_selftest/tangnano9k_selftest.sv",
+            gowin_frontend_options(None),
+        ),
+        ("ice40_smoke/counter12.v", ice40_frontend_options()),
+    ] {
+        let path = bench.join(design).to_string_lossy().into_owned();
+        let raw = elaborate_sv_args([path], &opts).expect(design);
+        let run = |mode: LutOpt| {
+            let out = mode.optimize(raw.clone(), &opts.lib).expect(design);
+            serde_json::to_string(&out.netlist).expect("serialize netlist")
+        };
+        assert!(
+            run(LutOpt::On) == run(LutOpt::OnVerified),
+            "{design}: verification changed the netlist"
+        );
+    }
+}
+
+/// `a` never leaves 0 but drives a pad, so it stays; `b` copies it and goes.
+/// The proof of `b` needs the fact about `a`.
+fn retained_constant(b_next: &str) -> String {
+    format!(
+        "module top(input clk, input x, output a_o, output y);
+           reg a, b;
+           always @(posedge clk) begin a <= a & x; b <= {b_next}; end
+           assign a_o = a;
+           assign y = b ^ x;
+         endmodule"
+    )
+}
+
+#[test]
+fn register_removal_is_proven_against_the_original_design() {
+    let opts = gowin_frontend_options(None);
+    let elaborate =
+        |b_next: &str| elaborate_sv_source("top.sv", &retained_constant(b_next), &opts).unwrap();
+    let original = elaborate("a");
+
+    let mut optimized = original.clone();
+    let mut facts = RegisterMap::default();
+    let removed = scorr_dffs_with_protected(
+        &mut optimized,
+        &opts.lib,
+        &ProtectedCells::default(),
+        &mut facts,
+    );
+    assert_eq!(removed, (1, 0), "only `b` can go");
+
+    let oracle = ConeEquivOracle::default().with_library(opts.lib.clone());
+    let check =
+        |reference: &Netlist, facts: &_| oracle.check_sequential(reference, &optimized, facts);
+    assert_eq!(check(&original, &facts), EquivalenceResult::Verified);
+    // Removing `b` is wrong if it is not constant, or if nobody says why.
+    assert!(matches!(
+        check(&elaborate("x"), &facts),
+        EquivalenceResult::Counterexample(_)
+    ));
+    assert!(matches!(
+        check(&original, &RegisterMap::default()),
+        EquivalenceResult::NotVerified(_)
+    ));
 }

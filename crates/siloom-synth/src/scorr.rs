@@ -19,21 +19,15 @@ use crate::generic::{DffReset, GenericDff};
 use crate::netlist_query::{
     ProtectedCells, cell_port_signal, dff_init_value, has_inout_user, top_port_nets,
 };
+use crate::register_map::RegisterFact;
 use crate::sat;
-use crate::{Aig, AigLit, AigNode, TechLibrary};
+use crate::{Aig, AigLit, AigNode, RegisterMap, TechLibrary};
 
 const MAX_MERGED_FANOUT: usize = 32;
 const SIM_BATCHES: usize = 4;
 const SIM_CYCLES: usize = 64;
 const MAX_INDUCTION_ROUNDS: usize = 16;
 const SAT_STEP_BUDGET: u64 = 20_000;
-
-#[inline]
-fn aig_mux(aig: &mut Aig, s: AigLit, t: AigLit, f: AigLit) -> AigLit {
-    let a = aig.add_and(s, t);
-    let b = aig.add_and(s.inv(), f);
-    aig.add_and(a.inv(), b.inv()).inv()
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct AsyncKey {
@@ -191,11 +185,14 @@ fn fresh_name(used: &mut FxHashSet<String>, counter: &mut usize, prefix: &str) -
 
 /// Run 1-induction sequential signal correspondence (`&scorr`) on `nl`.
 ///
-/// Returns `(const_dffs_removed, equiv_dffs_merged)`.
+/// Records every proven fact in `facts`, also about flip-flops that have to
+/// stay (e.g. because they drive a pad), and returns
+/// `(const_dffs_removed, equiv_dffs_merged)`.
 pub fn scorr_dffs_with_protected(
     nl: &mut Netlist,
     lib: &TechLibrary,
     protected: &ProtectedCells,
+    facts: &mut RegisterMap,
 ) -> (usize, usize) {
     let top_nets = top_port_nets(nl);
 
@@ -289,7 +286,7 @@ pub fn scorr_dffs_with_protected(
             let Some(ce_lit) = sig_to_lit(&mut aig, &mut net_lits, ce_sig) else {
                 continue;
             };
-            aig_mux(&mut aig, ce_lit, d_lit, q_lit)
+            aig.add_mux(ce_lit, d_lit, q_lit)
         } else {
             d_lit
         };
@@ -303,7 +300,7 @@ pub fn scorr_dffs_with_protected(
                     continue;
                 };
                 (
-                    aig_mux(&mut aig, rst_lit, AigLit::FALSE, d_eff),
+                    aig.add_mux(rst_lit, AigLit::FALSE, d_eff),
                     AsyncKey { inner: None },
                 )
             }
@@ -315,7 +312,7 @@ pub fn scorr_dffs_with_protected(
                     continue;
                 };
                 (
-                    aig_mux(&mut aig, set_lit, AigLit::TRUE, d_eff),
+                    aig.add_mux(set_lit, AigLit::TRUE, d_eff),
                     AsyncKey { inner: None },
                 )
             }
@@ -556,13 +553,20 @@ pub fn scorr_dffs_with_protected(
             if !changed {
                 // Fixpoint reached: every remaining candidate is formally proved by 1-induction!
                 for di in 0..m {
+                    let d = &dffs[di];
+                    let name = &nl.cells[d.cid].hier_name;
+                    let (rep, inverted) = rep_of[di];
                     if in_const[di] {
-                        if !dffs[di].is_top_port {
-                            const_folds.push((dffs[di].cid, dffs[di].q_net, dffs[di].init));
+                        facts.record(name, RegisterFact::Constant(d.init));
+                        if !d.is_top_port {
+                            const_folds.push((d.cid, d.q_net, d.init));
                         }
-                    } else if rep_of[di].0 != di && !dffs[di].is_top_port {
-                        let (rep, pol) = rep_of[di];
-                        equiv_merges.push((dffs[di].cid, dffs[di].q_net, dffs[rep].q_net, pol));
+                    } else if rep != di {
+                        let other = nl.cells[dffs[rep].cid].hier_name.clone();
+                        facts.record(name, RegisterFact::Same { other, inverted });
+                        if !d.is_top_port {
+                            equiv_merges.push((d.cid, d.q_net, dffs[rep].q_net, inverted));
+                        }
                     }
                 }
                 break;
@@ -802,8 +806,12 @@ mod tests {
         let mut lib = TechLibrary::generic();
         lib.dff_control_factoring = crate::DffControlFactoring::Supported;
         lib.dff_power_up = crate::DffPowerUp::MatchesResetValue;
-        let (const_rem, equiv_merged) =
-            scorr_dffs_with_protected(&mut nl, &lib, &ProtectedCells::default());
+        let (const_rem, equiv_merged) = scorr_dffs_with_protected(
+            &mut nl,
+            &lib,
+            &ProtectedCells::default(),
+            &mut RegisterMap::default(),
+        );
         assert_eq!(const_rem, 1, "ff_c must fold to constant 0");
         assert_eq!(equiv_merged, 2, "ff_b and ff_inv must merge into ff_a");
         // Only ff_a and ff_bad should remain.
@@ -905,8 +913,12 @@ mod tests {
         let mut lib = TechLibrary::generic();
         lib.dff_control_factoring = crate::DffControlFactoring::Supported;
         lib.dff_power_up = crate::DffPowerUp::MatchesResetValue;
-        let (const_rem, equiv_merged) =
-            scorr_dffs_with_protected(&mut nl, &lib, &ProtectedCells::default());
+        let (const_rem, equiv_merged) = scorr_dffs_with_protected(
+            &mut nl,
+            &lib,
+            &ProtectedCells::default(),
+            &mut RegisterMap::default(),
+        );
         assert_eq!(const_rem, 0, "OBUF and CLK sinks must not fold to Const");
         assert_eq!(
             equiv_merged, 1,
@@ -940,7 +952,12 @@ mod tests {
         let mut lib_ice = TechLibrary::generic();
         lib_ice.dff_control_factoring = crate::DffControlFactoring::Unsupported;
         assert_eq!(
-            scorr_dffs_with_protected(&mut nl, &lib_ice, &ProtectedCells::default()),
+            scorr_dffs_with_protected(
+                &mut nl,
+                &lib_ice,
+                &ProtectedCells::default(),
+                &mut RegisterMap::default()
+            ),
             (0, 0)
         );
 
@@ -948,7 +965,12 @@ mod tests {
         lib_gowin.dff_control_factoring = crate::DffControlFactoring::Supported;
         lib_gowin.dff_power_up = crate::DffPowerUp::MatchesResetValue;
         assert_eq!(
-            scorr_dffs_with_protected(&mut nl, &lib_gowin, &ProtectedCells::default()),
+            scorr_dffs_with_protected(
+                &mut nl,
+                &lib_gowin,
+                &ProtectedCells::default(),
+                &mut RegisterMap::default()
+            ),
             (1, 0)
         );
     }

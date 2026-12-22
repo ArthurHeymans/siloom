@@ -844,7 +844,12 @@ fn four_input_passes_leave_wider_luts_alone() {
     let before = [nl.cells[wide].clone(), nl.cells[wide_d].clone()];
     assert!(pack_luts(&mut nl, &lib) > 0, "the small LUTs still merge");
     factor_dff_controls(&mut nl, &lib);
-    optimize_dffs_with_protected(&mut nl, &lib, &crate::ProtectedCells::default());
+    optimize_dffs_with_protected(
+        &mut nl,
+        &lib,
+        &crate::ProtectedCells::default(),
+        &mut crate::RegisterMap::default(),
+    );
     simplify_dff_d_dont_cares(&mut nl, &lib);
     // The passes may renumber cells, so find the wide LUTs by name.
     for before in &before {
