@@ -6,7 +6,7 @@
 
 use crate::PhysState;
 use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal, SymId};
-use siloom_physdb::{Arch, DelayTable, TileCoord};
+use siloom_physdb::{ArcStart, Arch, DelayTable, TileCoord};
 use std::collections::{BTreeMap, VecDeque};
 
 type CritEdge = (CellId, CellId, u32);
@@ -145,10 +145,11 @@ impl<'a> PlacementTiming<'a> {
                 let out_port = nl.interner.resolve(drv.port);
                 net_drv_cell[ni] = Some(drv.cell);
                 cell_out_nets[drv.cell.0 as usize].push(net.id);
-                let is_ep = arch.is_timing_endpoint(nl, dcell);
+                let is_ep = arch.cell_role(nl, dcell).is_endpoint();
                 let is_comb_out = is_ep && arch.is_comb_output_on_endpoint(dkind, out_port);
-                if is_ep && !is_comb_out && !arch.is_io_endpoint(nl, dcell) {
-                    reg_launch_ps[ni] = Some(arch.cell_delay(dkind, "CLK", out_port).max.0);
+                if is_ep && !is_comb_out && !arch.cell_role(nl, dcell).is_io() {
+                    reg_launch_ps[ni] =
+                        Some(arch.arc(dkind, ArcStart::Clock, out_port).delay().max.0);
                     let dom = match cell_clock_period[drv.cell.0 as usize]
                         .and_then(|p| launch_periods.binary_search(&p).ok())
                     {
@@ -179,7 +180,11 @@ impl<'a> PlacementTiming<'a> {
                             if is_ep && !arch.is_comb_arc_on_endpoint(dkind, in_port, out_port) {
                                 continue;
                             }
-                            let cd = arch.cell_delay(dkind, in_port, out_port).max.0;
+                            let cd = arch
+                                .arc(dkind, ArcStart::Pin(in_port), out_port)
+                                .delay()
+                                .max
+                                .0;
                             let in_drv_ref = nl.nets[in_nid].driver.as_ref();
                             let in_drv = in_drv_ref.map(|d| d.cell);
                             let in_drv_kind = in_drv_ref.map(|d| nl.cell_kind(d.cell));
@@ -213,7 +218,7 @@ impl<'a> PlacementTiming<'a> {
                     continue;
                 }
                 let is_reg_ep =
-                    arch.is_timing_endpoint(nl, ucell) && !arch.is_io_endpoint(nl, ucell);
+                    arch.cell_role(nl, ucell).is_endpoint() && !arch.cell_role(nl, ucell).is_io();
                 let setup = if is_reg_ep {
                     arch.setup_time(ukind, uport).0
                 } else {

@@ -6,7 +6,10 @@ use crate::legality::{
 };
 use crate::timing::{EST_DSP, EST_IO_BUF, EST_IOLOGIC, EST_RAM16_CLK_Q, GowinTiming};
 use siloom_ir::{CellId, Netlist};
-use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileBelIndex};
+use siloom_physdb::{
+    Arc, ArcStart, Arch, BelId, CellRole, DelayPair, DelayPs, DeviceView, PackedDesign, PinSwaps,
+    TileBelIndex,
+};
 use std::collections::BTreeMap;
 
 /// Estimate [`Arch::cell_delay`] uses for a cell kind the Gowin timing model
@@ -153,7 +156,7 @@ pub struct GowinArch {
 
 impl GowinArch {
     /// Timing arc delay: `Ok` when the arc is listed (possibly as an estimate),
-    /// otherwise `Err` with the fallback [`Arch::cell_delay`] has always used.
+    /// otherwise `Err` with a fallback.
     fn arc_delay(
         &self,
         cell_kind: &str,
@@ -221,46 +224,35 @@ impl Arch for GowinArch {
     fn name(&self) -> &str {
         "gowin"
     }
-    fn is_constant_source(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        matches!(netlist.interner.resolve(cell.kind), "GND" | "VCC")
+    fn cell_role(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> CellRole {
+        match netlist.interner.resolve(cell.kind) {
+            "GND" | "VCC" => CellRole::Constant,
+            "IBUF" | "OBUF" | "IOBUF" | "TBUF" => CellRole::Io,
+            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" | "RAM16SDP4"
+            | "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" => CellRole::Block,
+            k if is_gowin_dff(k) => CellRole::Register,
+            k if is_gowin_iologic(k) || is_gowin_osc(k) => CellRole::Block,
+            k if is_gowin_dsp(k) && is_registered_dsp(cell) => CellRole::Block,
+            _ => CellRole::Logic,
+        }
+    }
+    fn pin_swaps(&self, _cell: &siloom_ir::Cell, _cell_kind: &str) -> PinSwaps {
+        PinSwaps::Always
     }
 
-    fn is_register(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        is_gowin_dff(netlist.interner.resolve(cell.kind))
-    }
-
-    fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        let kind = netlist.interner.resolve(cell.kind);
-        matches!(
-            kind,
-            "IBUF"
-                | "OBUF"
-                | "IOBUF"
-                | "TBUF"
-                | "SP"
-                | "SPX9"
-                | "SDP"
-                | "SDPB"
-                | "SDPX9B"
-                | "DP"
-                | "DPB"
-                | "DPX9B"
-                | "RAM16SDP4"
-                | "rPLL"
-                | "PLLVR"
-                | "PLLA"
-                | "DLL"
-                | "DQS"
-        ) || is_gowin_dff(kind)
+    fn arc(&self, kind: &str, start: ArcStart<'_>, out_port: &str) -> Arc {
+        let input = start.table_pin();
+        // Shared delays and borrowed LUT arcs are intentional model entries,
+        // but must not pass a coverage gate as measured delays.
+        let estimated = matches!(kind, "IBUF" | "OBUF" | "IOBUF" | "TBUF" | "RAM16SDP4")
+            || is_gowin_dsp(kind)
             || is_gowin_iologic(kind)
-            || is_gowin_osc(kind)
-            || (is_gowin_dsp(kind) && is_registered_dsp(cell))
-    }
-    fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        matches!(
-            netlist.interner.resolve(cell.kind),
-            "IBUF" | "OBUF" | "IOBUF" | "TBUF"
-        )
+            || (kind == "ALU" && input == "I2");
+        match self.arc_delay(kind, input, out_port) {
+            Ok(delay) if estimated => Arc::Estimated(delay),
+            Ok(delay) => Arc::Characterized(delay),
+            Err(guess) => Arc::Unlisted(guess),
+        }
     }
     fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
         match cell_kind {
@@ -543,25 +535,6 @@ impl Arch for GowinArch {
         } else {
             siloom_physdb::ClockEdge::Rising
         }
-    }
-    fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-        self.arc_delay(cell_kind, in_port, out_port)
-            .unwrap_or_else(|guess| guess)
-    }
-    fn characterized_arc(&self, kind: &str, input: &str, output: &str) -> Option<DelayPair> {
-        // Listed estimates and borrowed LUT arcs are intentional model entries,
-        // but must not pass a coverage gate as measured delays.
-        if matches!(kind, "IBUF" | "OBUF" | "IOBUF" | "TBUF" | "RAM16SDP4")
-            || is_gowin_dsp(kind)
-            || is_gowin_iologic(kind)
-            || (kind == "ALU" && input == "I2")
-        {
-            return None;
-        }
-        self.timing_arc(kind, input, output)
-    }
-    fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
-        self.arc_delay(cell_kind, in_port, out_port).ok()
     }
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
         match (bel_kind, cell_kind) {

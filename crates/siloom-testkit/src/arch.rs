@@ -2,8 +2,8 @@
 
 use siloom_ir::{Cell, CellId, Netlist};
 use siloom_physdb::{
-    Arch, BelId, DelayPair, DelayPs, DeviceView, MockArch, PackedDesign, RelativeCluster,
-    TileBelIndex,
+    Arc, ArcStart, Arch, BelId, CellRole, DelayPair, DelayPs, DeviceView, MockArch, PackedDesign,
+    PinSwaps, RelativeCluster, TileBelIndex,
 };
 use std::collections::BTreeMap;
 
@@ -131,17 +131,28 @@ impl Arch for TestArch {
         &self.name
     }
 
-    fn is_timing_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
-        self.is_timing_endpoint.as_ref().map_or_else(
-            || MockArch.is_timing_endpoint(netlist, cell),
-            |f| f(netlist, cell),
-        )
+    fn cell_role(&self, netlist: &Netlist, cell: &Cell) -> CellRole {
+        let mock = MockArch.cell_role(netlist, cell);
+        let is = |f: &Option<EndpointFn>, default| f.as_ref().map_or(default, |f| f(netlist, cell));
+        if is(&self.is_io_endpoint, mock.is_io()) {
+            CellRole::Io
+        } else if !is(&self.is_timing_endpoint, mock.is_endpoint()) {
+            CellRole::Logic
+        } else if mock == CellRole::Register {
+            CellRole::Register
+        } else {
+            CellRole::Block
+        }
     }
 
-    fn is_io_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
-        self.is_io_endpoint.as_ref().map_or_else(
-            || MockArch.is_io_endpoint(netlist, cell),
-            |f| f(netlist, cell),
+    fn pin_swaps(&self, cell: &Cell, cell_kind: &str) -> PinSwaps {
+        MockArch.pin_swaps(cell, cell_kind)
+    }
+
+    fn arc(&self, cell_kind: &str, start: ArcStart<'_>, out_port: &str) -> Arc {
+        self.cell_delay.as_ref().map_or_else(
+            || MockArch.arc(cell_kind, start, out_port),
+            |f| Arc::Characterized(f(cell_kind, start.table_pin(), out_port)),
         )
     }
 
@@ -187,13 +198,6 @@ impl Arch for TestArch {
         )
     }
 
-    fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-        self.cell_delay.as_ref().map_or_else(
-            || MockArch.cell_delay(cell_kind, in_port, out_port),
-            |f| f(cell_kind, in_port, out_port),
-        )
-    }
-
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {
         self.bel_accepts_cell.as_ref().map_or_else(
             || MockArch.bel_accepts_cell(bel_kind, cell_kind),
@@ -204,9 +208,8 @@ impl Arch for TestArch {
 
 /// [`Arch`] wrapper that fails closed on gaps in the timing model.
 ///
-/// Delegates every method to `inner`, except that [`Arch::cell_delay`]
-/// panics when `inner.timing_arc` reports an unmodeled arc instead of quietly
-/// using the architecture's fallback delay. Run conformance and real-device
+/// Delegates every method to `inner`, except that [`Arch::arc`] panics on
+/// [`Arc::Unlisted`] instead of quietly using its fallback delay. Run conformance and real-device
 /// flows through it so a design that needs an uncharacterized arc fails CI.
 ///
 /// Every `Arch` method is forwarded explicitly (enforced by
@@ -227,20 +230,20 @@ impl Arch for StrictTimingArch<'_> {
     fn name(&self) -> &str {
         self.inner.name()
     }
-    fn is_timing_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
-        self.inner.is_timing_endpoint(netlist, cell)
+    fn cell_role(&self, netlist: &Netlist, cell: &Cell) -> CellRole {
+        self.inner.cell_role(netlist, cell)
     }
-    fn is_constant_source(&self, netlist: &Netlist, cell: &Cell) -> bool {
-        self.inner.is_constant_source(netlist, cell)
+    fn arc(&self, cell_kind: &str, start: ArcStart<'_>, out_port: &str) -> Arc {
+        let arc = self.inner.arc(cell_kind, start, out_port);
+        assert!(
+            !matches!(arc, Arc::Unlisted(_)),
+            "{} timing model has no arc `{cell_kind}`: {start:?} -> `{out_port}`",
+            self.inner.name()
+        );
+        arc
     }
-    fn is_register(&self, netlist: &Netlist, cell: &Cell) -> bool {
-        self.inner.is_register(netlist, cell)
-    }
-    fn characterized_arc(&self, kind: &str, input: &str, output: &str) -> Option<DelayPair> {
-        self.inner.characterized_arc(kind, input, output)
-    }
-    fn is_io_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
-        self.inner.is_io_endpoint(netlist, cell)
+    fn pin_swaps(&self, cell: &Cell, cell_kind: &str) -> PinSwaps {
+        self.inner.pin_swaps(cell, cell_kind)
     }
     fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
         self.inner.io_pad_port(cell_kind)
@@ -264,9 +267,6 @@ impl Arch for StrictTimingArch<'_> {
     fn is_comb_output_on_endpoint(&self, cell_kind: &str, out_port: &str) -> bool {
         self.inner.is_comb_output_on_endpoint(cell_kind, out_port)
     }
-    fn allow_preroute_pin_swap(&self, cell_kind: &str) -> bool {
-        self.inner.allow_preroute_pin_swap(cell_kind)
-    }
     fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
         self.inner.clock_buffer_ports(cell_kind)
     }
@@ -276,19 +276,6 @@ impl Arch for StrictTimingArch<'_> {
         params: &BTreeMap<String, String>,
     ) -> Vec<(&'static str, &'static str, u64, u64)> {
         self.inner.generated_clocks(cell_kind, params)
-    }
-    fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-        self.inner
-            .timing_arc(cell_kind, in_port, out_port)
-            .unwrap_or_else(|| {
-                panic!(
-                    "{} timing model has no arc `{cell_kind}`: `{in_port}` -> `{out_port}`",
-                    self.inner.name()
-                )
-            })
-    }
-    fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
-        self.inner.timing_arc(cell_kind, in_port, out_port)
     }
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
         self.inner.setup_time(cell_kind, port)

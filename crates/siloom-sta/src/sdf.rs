@@ -1,7 +1,9 @@
 //! IEEE 1497 Standard Delay Format (SDF 3.0) back-annotation exporter.
 
 use siloom_ir::{Netlist, PortDir, Signal};
-use siloom_physdb::{Arch, ClockEdge, DelayPair, DeviceView, PackedDesign, PlacedRouted, WireId};
+use siloom_physdb::{
+    ArcStart, Arch, ClockEdge, DelayPair, DeviceView, PackedDesign, PlacedRouted, WireId,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
@@ -158,8 +160,8 @@ pub fn export_sdf(
     // Per-cell IOPATH and TIMINGCHECK blocks.
     for cell in &nl.cells {
         let kind = nl.interner.resolve(cell.kind);
-        let is_ep = arch.is_timing_endpoint(nl, cell);
-        let is_io = arch.is_io_endpoint(nl, cell);
+        let is_ep = arch.cell_role(nl, cell).is_endpoint();
+        let is_io = arch.cell_role(nl, cell).is_io();
         let mut iopaths = Vec::new();
         let mut checks = Vec::new();
 
@@ -177,7 +179,7 @@ pub fn export_sdf(
                     ClockEdge::Rising => "posedge",
                     ClockEdge::Falling => "negedge",
                 };
-                let dp = arch.cell_delay(kind, "CLK", out_port);
+                let dp = arch.arc(kind, ArcStart::Clock, out_port).delay();
                 iopaths.push(format!(
                     "        (IOPATH ({edge} {}) {} {})",
                     escape_sdf_ident(clk_port),
@@ -193,7 +195,7 @@ pub fn export_sdf(
                 if is_ep && !arch.is_comb_arc_on_endpoint(kind, in_port, out_port) {
                     continue;
                 }
-                let dp = arch.cell_delay(kind, in_port, out_port);
+                let dp = arch.arc(kind, ArcStart::Pin(in_port), out_port).delay();
                 iopaths.push(format!(
                     "        (IOPATH {} {} {})",
                     escape_sdf_ident(in_port),
@@ -281,19 +283,26 @@ mod tests {
             fn name(&self) -> &str {
                 "sdf-test"
             }
-            fn is_timing_endpoint(&self, nl: &siloom_ir::Netlist, cell: &siloom_ir::Cell) -> bool {
-                MockArch.is_timing_endpoint(nl, cell)
+            fn cell_role(
+                &self,
+                nl: &siloom_ir::Netlist,
+                cell: &siloom_ir::Cell,
+            ) -> siloom_physdb::CellRole {
+                MockArch.cell_role(nl, cell)
+            }
+            fn pin_swaps(&self, _: &siloom_ir::Cell, _: &str) -> siloom_physdb::PinSwaps {
+                siloom_physdb::PinSwaps::Always
             }
             fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
                 MockArch.is_clock_port(cell_kind, port)
             }
-            fn cell_delay(
+            fn arc(
                 &self,
-                cell_kind: &str,
-                in_port: &str,
-                out_port: &str,
-            ) -> siloom_physdb::DelayPair {
-                MockArch.cell_delay(cell_kind, in_port, out_port)
+                kind: &str,
+                start: siloom_physdb::ArcStart<'_>,
+                out: &str,
+            ) -> siloom_physdb::Arc {
+                MockArch.arc(kind, start, out)
             }
             fn setup_time(&self, _cell_kind: &str, _port: &str) -> siloom_physdb::DelayPs {
                 siloom_physdb::DelayPs(150)

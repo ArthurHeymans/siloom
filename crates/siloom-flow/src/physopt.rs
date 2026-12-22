@@ -4,7 +4,9 @@
 
 use crate::trial::{Detail, PinUndo, Target, TimedDesign, Undo, Workbench};
 use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal};
-use siloom_physdb::{Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileCoord, WireId};
+use siloom_physdb::{
+    ArcStart, Arch, DelayTable, DeviceView, PackedDesign, PinSwaps, PlacedRouted, TileCoord, WireId,
+};
 use siloom_route::{Criticality, FreePinAlts};
 use siloom_sta::TimingReport;
 use siloom_synth::{
@@ -288,9 +290,10 @@ impl PhysicalPinSwapper {
             let cell = &packed.netlist.cells[drv.cell];
             let kind = packed.netlist.interner.resolve(cell.kind);
             let out_port = packed.netlist.interner.resolve(drv.port);
-            if arch.is_timing_endpoint(&packed.netlist, cell) {
-                if !arch.is_io_endpoint(&packed.netlist, cell) {
-                    net_arr[ni] = i64::from(arch.cell_delay(kind, "CLK", out_port).max.0);
+            if arch.cell_role(&packed.netlist, cell).is_endpoint() {
+                if !arch.cell_role(&packed.netlist, cell).is_io() {
+                    net_arr[ni] =
+                        i64::from(arch.arc(kind, ArcStart::Clock, out_port).delay().max.0);
                 }
             } else {
                 for p in &cell.ports {
@@ -332,22 +335,19 @@ impl PhysicalPinSwapper {
                 continue;
             };
             let cell = &packed.netlist.cells[cid];
-            if arch.is_timing_endpoint(&packed.netlist, cell) {
+            if arch.cell_role(&packed.netlist, cell).is_endpoint() {
                 continue;
             }
             let c_coord = cell_coord[cid.0 as usize];
             let kind = packed.netlist.interner.resolve(cell.kind);
-            let carry_enabled = cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1");
-            let parsed = if clustered[cid.0 as usize]
-                || carry_enabled
-                || !arch.allow_preroute_pin_swap(kind)
-            {
-                None
-            } else {
-                parse_lut_partial(&packed.netlist, cell, &self.library)
-                    .ok()
-                    .flatten()
-            };
+            let parsed =
+                if clustered[cid.0 as usize] || arch.pin_swaps(cell, kind) != PinSwaps::Always {
+                    None
+                } else {
+                    parse_lut_partial(&packed.netlist, cell, &self.library)
+                        .ok()
+                        .flatten()
+                };
 
             if let Some((spec_idx, gate)) = parsed
                 && gate.inputs.len() >= 2
@@ -358,7 +358,11 @@ impl PhysicalPinSwapper {
                 let kind = packed.netlist.interner.resolve(cell.kind);
                 let mut delays = [0; INPUTS.len()];
                 for (delay, pin) in delays[..n].iter_mut().zip(INPUTS) {
-                    *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
+                    *delay = arch
+                        .arc(kind, ArcStart::Pin(pin), spec.output_port)
+                        .delay()
+                        .max
+                        .0;
                 }
                 if !delays[..n].iter().all(|&d| d == delays[0]) {
                     let wires = per_pin(n, |pin| db.bel_pin_wire(bel, pin));
@@ -455,7 +459,12 @@ impl PhysicalPinSwapper {
                         (Some(a), Some(b)) => i64::from(delay_table.est_delay_ps(a, b)),
                         _ => 0,
                     };
-                    let cd = i64::from(arch.cell_delay(kind, in_port, out_port).max.0);
+                    let cd = i64::from(
+                        arch.arc(kind, ArcStart::Pin(in_port), out_port)
+                            .delay()
+                            .max
+                            .0,
+                    );
                     best = best.max(net_arr[in_nid.0 as usize] + w_ps + cd);
                 }
             }
@@ -503,14 +512,15 @@ impl PhysicalPinSwapper {
                     continue;
                 }
                 let cell = &packed.netlist.cells[idx];
-                if cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1") {
+                let kind = packed.netlist.interner.resolve(cell.kind);
+                if arch.pin_swaps(cell, kind) == PinSwaps::Never {
                     continue;
                 }
                 let id = cell.id;
                 let Some(&bel) = pr.cell_to_bel.get(&id) else {
                     continue;
                 };
-                let is_ep = arch.is_timing_endpoint(&packed.netlist, cell);
+                let is_ep = arch.cell_role(&packed.netlist, cell).is_endpoint();
                 let Ok(Some((spec_idx, gate))) =
                     parse_lut_partial(&packed.netlist, cell, &self.library)
                 else {
@@ -551,7 +561,10 @@ impl PhysicalPinSwapper {
                     *delay = if is_ep {
                         arch.setup_time(kind, pin).0
                     } else {
-                        arch.cell_delay(kind, pin, spec.output_port).max.0
+                        arch.arc(kind, ArcStart::Pin(pin), spec.output_port)
+                            .delay()
+                            .max
+                            .0
                     };
                 }
                 if delays[..n].iter().all(|&delay| delay == delays[0]) {
@@ -657,10 +670,7 @@ impl PhysicalPinSwapper {
         for cell in &packed.netlist.cells {
             let id = cell.id;
             let kind = packed.netlist.interner.resolve(cell.kind);
-            if clustered[id.0 as usize]
-                || !arch.allow_preroute_pin_swap(kind)
-                || cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1")
-            {
+            if clustered[id.0 as usize] || arch.pin_swaps(cell, kind) != PinSwaps::Always {
                 continue;
             }
             let Some(&bel) = pr.cell_to_bel.get(&id) else {
@@ -709,7 +719,12 @@ impl PhysicalPinSwapper {
             let build_list = |pins: &[(usize, WireId)]| -> Vec<(String, WireId, i32)> {
                 let delays: Vec<i32> = pins
                     .iter()
-                    .map(|&(p_idx, _)| arch.cell_delay(kind, INPUTS[p_idx], spec.output_port).max.0)
+                    .map(|&(p_idx, _)| {
+                        arch.arc(kind, ArcStart::Pin(INPUTS[p_idx]), spec.output_port)
+                            .delay()
+                            .max
+                            .0
+                    })
                     .collect();
                 let min_d = delays.iter().copied().min().unwrap_or(0);
                 pins.iter()

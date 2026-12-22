@@ -34,7 +34,9 @@ mod tests {
     use siloom_archive::{LoadedArchive, fnv1a_bytes};
     use siloom_ir::{Netlist, PortDir, Signal};
     use siloom_pack::{BitstreamEmitter, PackError, Packer};
-    use siloom_physdb::{Arch, BelId, DelayPs, DeviceView, PipId, TileBelIndex, WireId, archcheck};
+    use siloom_physdb::{
+        Arc, ArcStart, Arch, BelId, DelayPs, DeviceView, PipId, TileBelIndex, WireId, archcheck,
+    };
     use siloom_place::{AnalyticalPlacer, Placer};
     use siloom_route::{Criticality, RouteTarget, route_once};
     use std::collections::BTreeMap;
@@ -45,11 +47,15 @@ mod tests {
         let arch = crate::InterchangeArch;
         for (in_port, out_port) in [("S0", "O0"), ("DI3", "CO3"), ("CI", "CO7")] {
             assert!(
-                arch.timing_arc("CARRY8", in_port, out_port).is_some(),
+                arch.arc("CARRY8", ArcStart::Pin(in_port), out_port)
+                    .is_characterized(),
                 "CARRY8 {in_port} -> {out_port}"
             );
         }
-        assert!(arch.timing_arc("CARRY8", "BOGUS", "O0").is_none());
+        assert!(matches!(
+            arch.arc("CARRY8", ArcStart::Pin("BOGUS"), "O0"),
+            Arc::Unlisted(_)
+        ));
     }
 
     #[test]

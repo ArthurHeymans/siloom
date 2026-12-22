@@ -27,7 +27,7 @@ use siloom_flow::{Effort, LutOpt, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
-use siloom_physdb::{Arch, BelId, DeviceView, PipId, PlacedRouted, WireId, archcheck};
+use siloom_physdb::{Arch, BelId, CellRole, DeviceView, PipId, PlacedRouted, WireId, archcheck};
 use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
 use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::arch::StrictTimingArch;
@@ -756,7 +756,7 @@ fn ice40_repair_tied_hold_violations() {
         .netlist
         .cells
         .iter()
-        .filter(|c| arch.is_register(&packed.netlist, c))
+        .filter(|c| arch.cell_role(&packed.netlist, c) == CellRole::Register)
         .map(|c| c.hier_name.as_str())
         .collect();
     assert_eq!(regs.len(), 3);

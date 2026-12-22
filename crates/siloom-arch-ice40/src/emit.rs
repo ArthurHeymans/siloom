@@ -226,11 +226,11 @@ impl Ice40Emitter<'_> {
             .map(|s| parse_exact_bin_param(s, 16, "LUT_INIT"))
             .transpose()?
             .unwrap_or(0);
-        let carry_en = cell.params.get("CARRY_ENABLE").is_some_and(|v| v == "1");
-        let dff_en = cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1");
+        let carry_en = crate::arch::lc_flag(cell, "CARRY_ENABLE");
+        let dff_en = crate::arch::lc_flag(cell, "DFF_ENABLE");
         let set_noreset = cell.params.get("SET_NORESET").is_some_and(|v| v == "1");
         let async_sr = cell.params.get("ASYNC_SR").is_some_and(|v| v == "1");
-        let neg_clk = cell.params.get("NEG_CLK").is_some_and(|v| v == "1");
+        let neg_clk = crate::arch::lc_flag(cell, "NEG_CLK");
         let cin_const = cell.params.get("CIN_CONST").is_some_and(|v| v == "1");
         let cin_set = cell.params.get("CIN_SET").is_some_and(|v| v == "1");
 

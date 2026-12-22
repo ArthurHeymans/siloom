@@ -2,7 +2,10 @@
 
 use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, CellId, NetId, Netlist, Signal};
-use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileBelIndex};
+use siloom_physdb::{
+    Arc, ArcStart, Arch, BelId, CellRole, DelayPair, DelayPs, DeviceView, PackedDesign, PinSwaps,
+    TileBelIndex,
+};
 use std::collections::BTreeMap;
 
 pub fn is_interchange_lut(kind: &str) -> bool {
@@ -189,13 +192,24 @@ impl Arch for InterchangeArch {
         "interchange"
     }
 
-    fn is_timing_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
-        let kind = netlist.interner.resolve(cell.kind);
-        is_interchange_ff(kind) || is_interchange_io(kind) || is_interchange_ram(kind)
+    fn cell_role(&self, netlist: &Netlist, cell: &Cell) -> CellRole {
+        match netlist.interner.resolve(cell.kind) {
+            k if is_interchange_ff(k) => CellRole::Register,
+            k if is_interchange_io(k) => CellRole::Io,
+            k if is_interchange_ram(k) => CellRole::Block,
+            _ => CellRole::Logic,
+        }
     }
 
-    fn is_io_endpoint(&self, netlist: &Netlist, cell: &Cell) -> bool {
-        is_interchange_io(netlist.interner.resolve(cell.kind))
+    fn pin_swaps(&self, _cell: &siloom_ir::Cell, _cell_kind: &str) -> PinSwaps {
+        PinSwaps::Always
+    }
+
+    fn arc(&self, kind: &str, start: ArcStart<'_>, out_port: &str) -> Arc {
+        match self.arc_delay(kind, start.table_pin(), out_port) {
+            Ok(delay) => Arc::Characterized(delay),
+            Err(guess) => Arc::Unlisted(guess),
+        }
     }
 
     fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
@@ -257,14 +271,6 @@ impl Arch for InterchangeArch {
         } else {
             None
         }
-    }
-
-    fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-        self.arc_delay(cell_kind, in_port, out_port)
-            .unwrap_or_else(|guess| guess)
-    }
-    fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
-        self.arc_delay(cell_kind, in_port, out_port).ok()
     }
 
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {

@@ -4,7 +4,10 @@ use crate::device::Ice40Device;
 use crate::timing::{Ice40SpeedGrade, Ice40Timing};
 use rustc_hash::FxHashMap;
 use siloom_ir::{Cell, CellId, NetId, Netlist, Signal, param};
-use siloom_physdb::{Arch, BelId, DelayPair, DelayPs, DeviceView, PackedDesign, TileCoord, WireId};
+use siloom_physdb::{
+    Arc, ArcStart, Arch, BelId, CellRole, DelayPair, DelayPs, DeviceView, PackedDesign, PinSwaps,
+    TileCoord, WireId,
+};
 use std::collections::BTreeMap;
 
 /// Delay [`Arch::cell_delay`] assumes for a cell kind the iCE40 timing model
@@ -19,10 +22,16 @@ struct TileControlSet {
     neg_clk: bool,
 }
 
+/// Whether the packer set `flag` on a packed cell. It writes exactly `1`, so
+/// timing, legality and emission all read exactly that.
+pub(crate) fn lc_flag(cell: &Cell, flag: &str) -> bool {
+    cell.params.get(flag).is_some_and(|v| v == "1")
+}
+
 /// Control set an `ICESTORM_LC` imposes on its logic tile, or `None` when its
 /// flip-flop is unused.
 fn lc_control_set(netlist: &Netlist, cell: &Cell) -> Option<TileControlSet> {
-    if !cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1") {
+    if !lc_flag(cell, "DFF_ENABLE") {
         return None;
     }
     let (mut clk, mut cen, mut sr) = (None, None, None);
@@ -40,7 +49,7 @@ fn lc_control_set(netlist: &Netlist, cell: &Cell) -> Option<TileControlSet> {
         clk,
         cen,
         sr,
-        neg_clk: cell.params.get("NEG_CLK").is_some_and(|v| v == "1"),
+        neg_clk: lc_flag(cell, "NEG_CLK"),
     })
 }
 
@@ -101,7 +110,7 @@ pub struct Ice40Arch {
 
 impl Ice40Arch {
     /// Timing arc delay: `Ok` when the arc is listed (possibly as an estimate),
-    /// otherwise `Err` with the fallback [`Arch::cell_delay`] has always used.
+    /// otherwise `Err` with a fallback.
     ///
     /// Timing analysis and the placer query every connected input against
     /// each output, so arcs without a physical path (e.g. LC `I0 -> COUT`)
@@ -237,33 +246,44 @@ impl Arch for Ice40Arch {
         "ice40"
     }
 
-    fn is_constant_source(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        netlist.interner.resolve(cell.kind) == "ICESTORM_LC"
-            && !self.is_timing_endpoint(netlist, cell)
-            && matches!(
-                cell.params.get("LUT_INIT").map(String::as_str),
-                Some("0000000000000000" | "1111111111111111")
-            )
-    }
-
-    fn is_register(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        netlist.interner.resolve(cell.kind) == "ICESTORM_LC"
-            && self.is_timing_endpoint(netlist, cell)
-    }
-
-    fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        let kind = netlist.interner.resolve(cell.kind);
-        match kind {
-            "SB_IO" | "ICESTORM_RAM" | "SB_SPRAM256KA" | "ICESTORM_PLL" | "SB_HFOSC"
-            | "SB_LFOSC" => true,
-            "ICESTORM_LC" => cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1"),
-            "SB_MAC16" => is_registered_mac16(cell),
-            _ => false,
+    fn cell_role(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> CellRole {
+        match netlist.interner.resolve(cell.kind) {
+            "SB_IO" => CellRole::Io,
+            "ICESTORM_RAM" | "SB_SPRAM256KA" | "ICESTORM_PLL" | "SB_HFOSC" | "SB_LFOSC" => {
+                CellRole::Block
+            }
+            "SB_MAC16" if is_registered_mac16(cell) => CellRole::Block,
+            "ICESTORM_LC" if lc_flag(cell, "DFF_ENABLE") => CellRole::Register,
+            "ICESTORM_LC" => match cell.params.get("LUT_INIT").map(String::as_str) {
+                Some("0000000000000000" | "1111111111111111") => CellRole::Constant,
+                _ => CellRole::Logic,
+            },
+            _ => CellRole::Logic,
         }
     }
 
-    fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        netlist.interner.resolve(cell.kind) == "SB_IO"
+    fn arc(&self, kind: &str, start: ArcStart<'_>, out_port: &str) -> Arc {
+        let input = start.table_pin();
+        let estimated = kind == "SB_IO"
+            && matches!(
+                input,
+                "CLOCK_ENABLE" | "LATCH_INPUT_VALUE" | "INPUT_CLK" | "OUTPUT_CLK"
+            );
+        match self.arc_delay(kind, input, out_port) {
+            Ok(delay) if estimated => Arc::Estimated(delay),
+            Ok(delay) => Arc::Characterized(delay),
+            Err(guess) => Arc::Unlisted(guess),
+        }
+    }
+
+    fn pin_swaps(&self, cell: &siloom_ir::Cell, cell_kind: &str) -> PinSwaps {
+        if lc_flag(cell, "CARRY_ENABLE") {
+            PinSwaps::Never
+        } else if cell_kind == "ICESTORM_LC" {
+            PinSwaps::AfterRouting
+        } else {
+            PinSwaps::Always
+        }
     }
 
     fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
@@ -284,10 +304,6 @@ impl Arch for Ice40Arch {
         } else {
             false
         }
-    }
-
-    fn allow_preroute_pin_swap(&self, cell_kind: &str) -> bool {
-        cell_kind != "ICESTORM_LC"
     }
 
     fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
@@ -417,25 +433,6 @@ impl Arch for Ice40Arch {
         out
     }
 
-    fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-        self.arc_delay(cell_kind, in_port, out_port)
-            .unwrap_or_else(|guess| guess)
-    }
-    fn characterized_arc(&self, kind: &str, input: &str, output: &str) -> Option<DelayPair> {
-        if kind == "SB_IO"
-            && matches!(
-                input,
-                "CLOCK_ENABLE" | "LATCH_INPUT_VALUE" | "INPUT_CLK" | "OUTPUT_CLK"
-            )
-        {
-            return None;
-        }
-        self.timing_arc(kind, input, output)
-    }
-    fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
-        self.arc_delay(cell_kind, in_port, out_port).ok()
-    }
-
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
         let t = self.timing();
         let ps = match cell_kind {
@@ -493,9 +490,7 @@ impl Arch for Ice40Arch {
     ) -> siloom_physdb::ClockEdge {
         let kind = netlist.interner.resolve(cell.kind);
         match kind {
-            "ICESTORM_LC" if cell.params.get("NEG_CLK").is_some_and(|v| v == "1") => {
-                siloom_physdb::ClockEdge::Falling
-            }
+            "ICESTORM_LC" if lc_flag(cell, "NEG_CLK") => siloom_physdb::ClockEdge::Falling,
             k if k.starts_with("SB_DFFN") => siloom_physdb::ClockEdge::Falling,
             "ICESTORM_RAM" => {
                 let neg = matches!(clock_port, "RCLKN" | "WCLKN")
@@ -725,7 +720,7 @@ impl Arch for Ice40Arch {
                     ));
                 }
             }
-            if !cell.params.get("DFF_ENABLE").is_some_and(|v| v == "1") {
+            if !lc_flag(cell, "DFF_ENABLE") {
                 continue;
             }
             let coord = db
