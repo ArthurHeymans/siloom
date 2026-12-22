@@ -123,6 +123,11 @@ pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
         siloom_synth::generic::GENERIC_DIST_RAM,
         siloom_synth::generic::GENERIC_MUL,
     ]);
+    lib.boxes.extend(
+        crate::gowin_primitive_stub_list()
+            .iter()
+            .map(|&(kind, _)| kind),
+    );
     lib.carry_chain_timing = Some(siloom_synth::tech::CarryChainTiming {
         cell_kind: "ALU",
         cin_port: "CIN",
