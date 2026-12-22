@@ -318,6 +318,20 @@ where
     compile_with_stubs(driver, &all_text, opts)
 }
 
+/// Every file that `args` name for [`elaborate_sv_args`]: sources, library
+/// files and the filelists themselves, nested ones included. Files found
+/// later, through `` `include `` or a library directory, are not listed.
+pub fn sv_input_files<I, S>(args: I) -> Result<Vec<PathBuf>, FrontendError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let list = read_sv_args(&args)?;
+    let named = list.sources.into_iter().chain(list.library_files);
+    Ok(named.map(|f| f.value).chain(list.lists).collect())
+}
+
 /// A [`Driver`] configured with the compilation-unit mode, include dirs,
 /// defines and top module from `opts`.
 fn new_driver(opts: &FrontendOptions) -> Driver {
@@ -369,13 +383,10 @@ struct SvArgs {
 /// Read driver arguments once, with svlang's filelist reader, and keep each
 /// kind of option as a value. Passing them on as text would parse them a
 /// second time, which mangles values that contain `+` or `$`.
-fn expand_sv_args<I, S>(args: I) -> Result<SvArgs, FrontendError>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    const UNIT_FLAGS: [&str; 2] = ["--single-unit", "--separate-units"];
-    let raw: Vec<String> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+const UNIT_FLAGS: [&str; 2] = ["--single-unit", "--separate-units"];
+
+/// Read `raw` and its filelists, rejecting anything `svlang` does not know.
+fn read_sv_args(raw: &[String]) -> Result<svlang::FileList, FrontendError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     let list = svlang::FileList::read_args(
         raw.iter()
@@ -400,6 +411,16 @@ where
     if !errors.is_empty() {
         return Err(FrontendError::Driver(errors.join("; ")));
     }
+    Ok(list)
+}
+
+fn expand_sv_args<I, S>(args: I) -> Result<SvArgs, FrontendError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw: Vec<String> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let list = read_sv_args(&raw)?;
     let mut library_args = Vec::new();
     for dir in &list.library_dirs {
         library_args.extend(["-y".to_owned(), dir.value.display().to_string()]);

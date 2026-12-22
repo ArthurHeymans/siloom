@@ -1,7 +1,7 @@
 //! `siloom gowin`: Gowin flow emitting native FS and/or PNR JSON.
 
 use crate::CliResult;
-use crate::args::{OptArgs, RunArgs, SourceArgs};
+use crate::args::{OptArgs, Paths, RunArgs, SourceArgs};
 use crate::preflight::{Constraints, check_board};
 use crate::run::{self, ArchiveUse, Target};
 use clap::Args;
@@ -176,28 +176,20 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
                 .map_err(|_| "non-UTF8 database path")?
         }
     };
-    let mut paths = vec![db.as_str(), args.cst.as_str()];
     let names = args
         .run
         .archive
         .as_deref()
         .map(GowinArchivedDevice::names_path);
     let fuse_path = args.run.archive.as_ref().map(|p| format!("{p}.gwfuses"));
-    for path in [names.as_deref(), fuse_path.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        args.run
-            .validate_output("--archive sidecar", path, &args.source, &paths)?;
-        paths.push(path);
-    }
-    for (flag, path) in [("--pnr-json", &args.pnr_json), ("--fs", &args.fs)] {
-        if let Some(path) = path {
-            args.run.validate_output(flag, path, &args.source, &paths)?;
-            paths.push(path);
-        }
-    }
-    args.run.validate_timing_output(&args.source, &paths)?;
+    let mut paths = Paths::new(&args.source, &args.run)?;
+    paths.input(&db);
+    paths.input(&args.cst);
+    paths.output("--archive sidecar", names.as_deref());
+    paths.output("--archive sidecar", fuse_path.as_deref());
+    paths.output("--pnr-json", args.pnr_json.as_ref());
+    paths.output("--fs", args.fs.as_ref());
+    paths.check()?;
 
     let t0 = Instant::now();
     let raw = fs::read(&db)?;
