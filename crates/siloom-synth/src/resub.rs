@@ -8,20 +8,18 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::mffc::{MAX_LEAVES, MffcCut, eval_tt8, leaf_tables};
 use crate::rewrite::{add_and_strash, compute_req_levels, deref_iter, ref_iter, resolve_lit};
-use crate::truth_table::{Tt8, VAR_TT_8 as VAR_TTS_8, tt8_and, tt8_not, tt8_or};
+use crate::truth_table::{Tt8, tt8_and, tt8_not, tt8_or};
 use crate::{Aig, AigLit, AigNode, splitmix64};
 
 const MAX_DIVISORS: usize = 96;
 const MAX_BINATE_DIVISORS: usize = 40;
 const MAX_BINATE_CUBES: usize = 48;
 const MAX_MFFC_NODES: usize = 32;
-const MAX_VERIFY_LEAVES: usize = 8;
 
-/// Collect a reconvergence-driven MFFC cut of `root` (starting from `a`, `b`)
-/// up to `MAX_VERIFY_LEAVES` (8) leaves and return `(mffc_set, boundary_leaves)`.
-/// Restores `fanout` before returning.
-fn collect_mffc_and_leaves(
+/// MFFC of `root` and its leaves, leaving `fanout` as it was.
+fn find_mffc(
     nodes: &[AigNode],
     fanout: &mut [u32],
     root: usize,
@@ -29,75 +27,11 @@ fn collect_mffc_and_leaves(
     b: AigLit,
     undo: &mut Vec<usize>,
 ) -> Option<(FxHashSet<usize>, Vec<usize>)> {
-    undo.clear();
-    let mut mffc: FxHashSet<usize> = FxHashSet::default();
-    mffc.insert(root);
-    let mut cut: Vec<usize> = Vec::with_capacity(MAX_VERIFY_LEAVES + 2);
-    for ch in [a.node_index(), b.node_index()] {
-        if ch != 0 {
-            debug_assert!(fanout[ch] > 0);
-            fanout[ch] -= 1;
-            undo.push(ch);
-            if !cut.contains(&ch) {
-                cut.push(ch);
-            }
-        }
-    }
-    while mffc.len() < MAX_MFFC_NODES {
-        let mut best_pos: Option<usize> = None;
-        let mut best_cost: isize = isize::MAX;
-        for (pos, &u) in cut.iter().enumerate() {
-            if fanout[u] != 0 {
-                continue;
-            }
-            if let AigNode::And(l, r) = nodes[u] {
-                let li = l.node_index();
-                let ri = r.node_index();
-                let mut added = 0usize;
-                if li != 0 && !mffc.contains(&li) && !cut.contains(&li) {
-                    added += 1;
-                }
-                if ri != 0 && ri != li && !mffc.contains(&ri) && !cut.contains(&ri) {
-                    added += 1;
-                }
-                let new_len = cut.len() - 1 + added;
-                if new_len <= MAX_VERIFY_LEAVES {
-                    let cost = added as isize - 1;
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_pos = Some(pos);
-                        if cost < 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let Some(pos) = best_pos else {
-            break;
-        };
-        let u = cut.swap_remove(pos);
-        mffc.insert(u);
-        if let AigNode::And(l, r) = nodes[u] {
-            for ch in [l.node_index(), r.node_index()] {
-                if ch != 0 {
-                    debug_assert!(fanout[ch] > 0);
-                    fanout[ch] -= 1;
-                    undo.push(ch);
-                    if !mffc.contains(&ch) && !cut.contains(&ch) {
-                        cut.push(ch);
-                    }
-                }
-            }
-        }
-    }
+    let cut = MffcCut::detach(nodes, fanout, root, [a, b], MAX_MFFC_NODES, undo);
     for idx in undo.drain(..) {
         fanout[idx] += 1;
     }
-    if cut.len() > MAX_VERIFY_LEAVES {
-        return None;
-    }
-    Some((mffc, cut))
+    (cut.leaves.len() <= MAX_LEAVES).then_some((cut.nodes, cut.leaves))
 }
 
 /// Collect candidate divisors supported ONLY on `leaves` (up to `MAX_DIVISORS`),
@@ -155,29 +89,6 @@ fn collect_supported_divisors(
         }
     }
     divs
-}
-
-/// Evaluate exact 256-bit `Tt8` truth tables over `leaves` (`<= 8`) for `root` and all `divs`.
-fn eval_tt8(nodes: &[AigNode], u: usize, cache: &mut FxHashMap<usize, Tt8>) -> Tt8 {
-    if let Some(&v) = cache.get(&u) {
-        return v;
-    }
-    let v = match nodes[u] {
-        AigNode::And(a, b) => {
-            let mut va = eval_tt8(nodes, a.node_index(), cache);
-            if a.is_inverted() {
-                va = tt8_not(va);
-            }
-            let mut vb = eval_tt8(nodes, b.node_index(), cache);
-            if b.is_inverted() {
-                vb = tt8_not(vb);
-            }
-            tt8_and(va, vb)
-        }
-        _ => [0; 4],
-    };
-    cache.insert(u, v);
-    v
 }
 
 impl Aig {
@@ -260,7 +171,7 @@ impl Aig {
 
                     let mut replacement: Option<AigLit> = None;
                     if let Some((mffc, leaves)) =
-                        collect_mffc_and_leaves(&self.nodes, &mut fanout, i, a, b, &mut undo)
+                        find_mffc(&self.nodes, &mut fanout, i, a, b, &mut undo)
                     {
                         let divs = collect_supported_divisors(
                             &self.nodes,
@@ -280,11 +191,7 @@ impl Aig {
                                           cache_opt: &mut Option<(Tt8, FxHashMap<usize, Tt8>)>|
                              -> (Tt8, Tt8) {
                                 let (root_tt, map) = cache_opt.get_or_insert_with(|| {
-                                    let mut m: FxHashMap<usize, Tt8> = FxHashMap::default();
-                                    m.insert(0, [0; 4]);
-                                    for (li, &leaf) in leaves.iter().enumerate() {
-                                        m.insert(leaf, VAR_TTS_8[li]);
-                                    }
+                                    let mut m = leaf_tables(&leaves);
                                     let r = eval_tt8(nodes, i, &mut m);
                                     (r, m)
                                 });

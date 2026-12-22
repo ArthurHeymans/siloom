@@ -8,7 +8,8 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use crate::{Aig, AigLit, AigNode, sat};
+use crate::cnf::Cnf;
+use crate::{Aig, AigLit, AigNode};
 
 const SIM_WORDS: usize = 16;
 const MAX_COI_NODES: usize = 1024;
@@ -112,15 +113,12 @@ fn prove_equiv(
     }
 
     let num_vars = coi_var.len();
-    let mut clause_buf: Vec<[i32; 3]> = Vec::with_capacity(order.len() * 3 + 4);
-    let mut clause_lens: Vec<u8> = Vec::with_capacity(order.len() * 3 + 4);
-
+    let mut cnf = Cnf::default();
     for &idx in &order {
         let v = coi_var[&idx];
         match nodes[idx] {
             AigNode::Const0 => {
-                clause_buf.push([-v, 0, 0]);
-                clause_lens.push(1);
+                cnf.assert(-v);
             }
             AigNode::Pi(_) => {}
             AigNode::And(a, b) => {
@@ -136,13 +134,7 @@ fn prove_equiv(
                 } else {
                     coi_var[&rb.node_index()]
                 };
-                // v <=> (la & lb)
-                clause_buf.push([-v, la, 0]);
-                clause_lens.push(2);
-                clause_buf.push([-v, lb, 0]);
-                clause_lens.push(2);
-                clause_buf.push([v, -la, -lb]);
-                clause_lens.push(3);
+                cnf.and(v, la, lb);
             }
         }
     }
@@ -154,20 +146,10 @@ fn prove_equiv(
     } else {
         coi_var[&c_idx]
     };
-    // vr != vc  <=>  (vr | vc) & (-vr | -vc)
-    clause_buf.push([vr, vc, 0]);
-    clause_lens.push(2);
-    clause_buf.push([-vr, -vc, 0]);
-    clause_lens.push(2);
-
-    let refs: Vec<&[i32]> = clause_buf
-        .iter()
-        .zip(&clause_lens)
-        .map(|(arr, &len)| &arr[..usize::from(len)])
-        .collect();
+    cnf.differ(vr, vc);
 
     let mut budget = SAT_STEP_BUDGET;
-    match sat::solve(num_vars, &refs, &mut budget) {
+    match cnf.solve(num_vars, &mut budget) {
         Ok(None) => Ok(None),
         Ok(Some(model)) => {
             let pi_vals: Vec<(usize, bool)> = pis

@@ -336,7 +336,7 @@ impl PhysicalCache {
         let Some(&drv_bel) = pr.cell_to_bel.get(&drv.cell) else {
             return Ok(FxHashMap::default());
         };
-        let drv_port = packed.physical_pin(drv.cell, drv.port);
+        let drv_port = packed.netlist.interner.resolve(drv.port);
         let drv_wire =
             db.bel_pin_wire(drv_bel, drv_port)
                 .ok_or_else(|| StaError::MissingBelPin {
@@ -493,7 +493,7 @@ impl PhysicalCache {
                     sink.route = if net.driver.is_some()
                         && let Some(&bel) = pr.cell_to_bel.get(&user.cell)
                     {
-                        let pin = packed.physical_pin(user.cell, user.port);
+                        let pin = packed.netlist.interner.resolve(user.port);
                         let wire =
                             db.bel_pin_wire(bel, pin)
                                 .ok_or_else(|| StaError::MissingBelPin {

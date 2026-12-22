@@ -4199,7 +4199,7 @@ fn ddr3_phy_bottom_edge_dll_iobb_direction_and_shared_wire_checks() {
 
 #[test]
 fn dhcen_pack_route_and_emit() {
-    use siloom_route::{PathFinderRouter, RouteTarget, Router};
+    use siloom_route::{Criticality, RouteTarget, route_once};
 
     let db = GowinDevice::from_gwdb(
         "DEVICE GW2A-18C P QFN88 C8/I7 3 2 12 8 6\n\
@@ -4302,9 +4302,13 @@ fn dhcen_pack_route_and_emit() {
             .unwrap_or_else(|| panic!("no BEL for cell `{}` ({kind})", cell.hier_name));
         pr.cell_to_bel.insert(cell.id, bel);
     }
-    PathFinderRouter::default()
-        .route(RouteTarget::new(&db, &arch, &packed), &mut pr)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &arch, &packed),
+        &mut pr,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
     let emitted = GowinEmitter { device: &db }
         .emit_config(
             &db,

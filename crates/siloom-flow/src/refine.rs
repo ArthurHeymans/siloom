@@ -10,7 +10,10 @@ use siloom_physdb::{
     Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck, archcheck_into,
 };
 use siloom_place::{AnalyticalPlacer, PhysState, PreparedPlacement};
-use siloom_route::{Criticality, FreePinAlts, RouteDiff, RouteOptions, RouteTarget, RouterCtx};
+use siloom_route::{
+    Criticality, FreePinAlts, RouteDiff, RouteOptions, RouteTarget, RouterCtx,
+    reroute_sink_for_hold,
+};
 use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingReport};
 use siloom_synth::TechLibrary;
 use std::collections::{BTreeMap, BTreeSet};
@@ -328,7 +331,7 @@ impl RefineEnv<'_> {
                     && let Some(&bel) = pr.cell_to_bel.get(&u.cell)
                     && let Some(wire) = self
                         .view
-                        .bel_pin_wire(bel, packed.physical_pin(u.cell, u.port))
+                        .bel_pin_wire(bel, packed.netlist.interner.resolve(u.port))
                 {
                     hf_sinks.push((c, net.id, wire));
                 }
@@ -437,7 +440,7 @@ impl<'a> RefineSession<'a> {
                 RouteTarget::new(self.env.view, self.env.arch, &self.best.packed),
                 &mut cand,
                 report_criticality(&self.best.report),
-                RouteOptions::new(32).parallel(true),
+                RouteOptions::new(32),
             ) {
                 self.env
                     .diagnostics
@@ -586,9 +589,7 @@ impl<'a> RefineSession<'a> {
                 RouteTarget::new(self.env.view, self.env.arch, &cand.packed),
                 &mut cand.pr,
                 report_criticality(&self.best.report),
-                RouteOptions::new(32)
-                    .parallel(true)
-                    .free_pins(&cand.free_pins),
+                RouteOptions::new(32).free_pins(&cand.free_pins),
             )
             .is_ok()
         {
@@ -763,9 +764,7 @@ impl<'a> RefineSession<'a> {
                     RouteTarget::new(self.env.view, self.env.arch, &cand.packed),
                     &mut cand.pr,
                     report_criticality(&self.best.report),
-                    RouteOptions::new(32)
-                        .parallel(true)
-                        .free_pins(&cand.free_pins),
+                    RouteOptions::new(32).free_pins(&cand.free_pins),
                 ) {
                     self.env
                         .diagnostics
@@ -893,16 +892,14 @@ impl<'a> RefineSession<'a> {
                     .unwrap_or(0)
                     .max(0);
                 let need_ps = hold_slack.saturating_neg();
-                let Ok(mut diff) = self.env.router_ctx.reroute_sink_for_hold(
+                let mut diff = reroute_sink_for_hold(
                     RouteTarget::new(self.env.view, self.env.arch, &self.best.packed),
                     &mut self.best.pr,
                     nid,
                     sink_wire,
                     need_ps,
                     setup_headroom,
-                ) else {
-                    continue;
-                };
+                );
                 if diff.is_empty() {
                     continue;
                 }
@@ -1250,9 +1247,7 @@ pub fn place_route_and_refine_with_config(
             RouteTarget::new(view, arch, &cand_packed),
             &mut cand_pr,
             Criticality::new(&init_net_crit, &raw_sink_crit),
-            RouteOptions::new(32)
-                .parallel(true)
-                .free_pins(&init_free_pins),
+            RouteOptions::new(32).free_pins(&init_free_pins),
         ) {
             Ok(()) => {
                 let init_pin_moves = router_ctx.take_pin_moves();

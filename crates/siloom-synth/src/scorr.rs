@@ -14,13 +14,13 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
+use crate::cnf::Cnf;
 use crate::cone::{INPUTS, lower_gate, parse_lut, topological};
 use crate::generic::{DffReset, GenericDff};
 use crate::netlist_query::{
     ProtectedCells, cell_port_signal, dff_init_value, has_inout_user, top_port_nets,
 };
 use crate::register_map::RegisterFact;
-use crate::sat;
 use crate::{Aig, AigLit, AigNode, RegisterMap, TechLibrary};
 
 const MAX_MERGED_FANOUT: usize = 32;
@@ -118,21 +118,13 @@ fn prove_aig_lits_equal(aig: &Aig, a: AigLit, b: AigLit) -> bool {
         Some(if lit.is_inverted() { -v } else { v })
     };
 
-    let mut clause_buf: Vec<[i32; 3]> = Vec::with_capacity(order.len() * 3 + 4);
-    let mut clause_lens: Vec<u8> = Vec::with_capacity(order.len() * 3 + 4);
-
+    let mut cnf = Cnf::default();
     for &idx in &order {
         if let AigNode::And(l, r) = aig.nodes()[idx] {
             let v = coi_var[&idx];
             match (lit_to_dimacs(l, &coi_var), lit_to_dimacs(r, &coi_var)) {
                 (Some(vl), Some(vr)) => {
-                    // v <=> vl & vr
-                    clause_buf.push([-v, vl, 0]);
-                    clause_lens.push(2);
-                    clause_buf.push([-v, vr, 0]);
-                    clause_lens.push(2);
-                    clause_buf.push([v, -vl, -vr]);
-                    clause_lens.push(3);
+                    cnf.and(v, vl, vr);
                 }
                 _ => {
                     // Constant child should have been folded by Aig::add_and.
@@ -145,32 +137,22 @@ fn prove_aig_lits_equal(aig: &Aig, a: AigLit, b: AigLit) -> bool {
     // Assert `a != b`.
     match (lit_to_dimacs(a, &coi_var), lit_to_dimacs(b, &coi_var)) {
         (Some(va), Some(vb)) => {
-            clause_buf.push([va, vb, 0]);
-            clause_lens.push(2);
-            clause_buf.push([-va, -vb, 0]);
-            clause_lens.push(2);
+            cnf.differ(va, vb);
         }
         (Some(va), None) => {
             // b is Const0 (FALSE) or Const1 (TRUE): assert `a == !b`.
             let assert_lit = if b.is_inverted() { -va } else { va };
-            clause_buf.push([assert_lit, 0, 0]);
-            clause_lens.push(1);
+            cnf.assert(assert_lit);
         }
         (None, Some(vb)) => {
             let assert_lit = if a.is_inverted() { -vb } else { vb };
-            clause_buf.push([assert_lit, 0, 0]);
-            clause_lens.push(1);
+            cnf.assert(assert_lit);
         }
         (None, None) => return a == b,
     }
 
-    let refs: Vec<&[i32]> = clause_buf
-        .iter()
-        .zip(&clause_lens)
-        .map(|(arr, &len)| &arr[..usize::from(len)])
-        .collect();
     let mut budget = SAT_STEP_BUDGET;
-    matches!(sat::solve(num_vars as usize, &refs, &mut budget), Ok(None))
+    matches!(cnf.solve(num_vars as usize, &mut budget), Ok(None))
 }
 
 fn fresh_name(used: &mut FxHashSet<String>, counter: &mut usize, prefix: &str) -> String {

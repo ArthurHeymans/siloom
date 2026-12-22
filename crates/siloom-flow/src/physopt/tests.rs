@@ -184,7 +184,7 @@ fn fast_i3_arch() -> TestArch {
 #[test]
 fn routed_aware_pin_swap_moves_late_routed_net_to_fastest_pin_and_improves_wns() {
     use siloom_physdb::archcheck;
-    use siloom_route::{PathFinderRouter, RouteTarget, Router};
+    use siloom_route::{Criticality, RouteTarget, route_once};
 
     let mut nl = Netlist::new("routed_pin_swap");
     let clk_gen = nl.add_cell("clk_gen", "LUT4");
@@ -247,9 +247,13 @@ fn routed_aware_pin_swap_moves_late_routed_net_to_fastest_pin_and_improves_wns()
     let mut sta = StaEngine::default();
 
     // Route the design so real wire delays create a large arrival skew.
-    PathFinderRouter::default()
-        .route(RouteTarget::new(&db, &fast_i3_arch(), &packed), &mut pr)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &fast_i3_arch(), &packed),
+        &mut pr,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
     archcheck(&db, &fast_i3_arch(), &packed, &pr).unwrap();
     let before = sta
         .full_analyze(&db, &fast_i3_arch(), &packed, &pr, &sdc)

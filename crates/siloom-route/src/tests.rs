@@ -1,6 +1,12 @@
 use super::*;
+use crate::graph::{UphillGraph, WIRE_FLAG_CAN_EXIT_TILE_DOWN};
+use crate::heap::{HeapEntry, MinHeap4};
+use crate::net::NetSpec;
+use crate::search::prune_downhill;
+use crate::state::RouteState;
+use crate::tree::compute_keep;
 use siloom_ir::{CellId, Netlist, PortDir};
-use siloom_physdb::{BelId, ChipDb, MockArch, archcheck};
+use siloom_physdb::{BelId, ChipDb, MockArch, TileCoord, archcheck};
 
 /// [`MockArch`]'s `max_fabric_pip_span`, which every test here routes with.
 const FABRIC_PIP_MAX_SPAN: i64 = 8;
@@ -46,12 +52,20 @@ fn parallel_router_is_bit_exact_across_1_and_4_threads() {
     }
     let mut pr4 = pr1.clone();
 
-    PathFinderRouter::parallel(1)
-        .route(RouteTarget::new(&db, &arch, &packed), &mut pr1)
-        .unwrap();
-    PathFinderRouter::parallel(4)
-        .route(RouteTarget::new(&db, &arch, &packed), &mut pr4)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &arch, &packed),
+        &mut pr1,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
+    route_once(
+        RouteTarget::new(&db, &arch, &packed),
+        &mut pr4,
+        Criticality::NONE,
+        4,
+    )
+    .unwrap();
 
     archcheck(&db, &arch, &packed, &pr1).unwrap();
     assert_eq!(pr1.net_pips, pr4.net_pips);
@@ -156,18 +170,22 @@ fn parallel_router_breaks_cross_quadrant_equal_cost_symmetry() {
     pr1.cell_to_bel.insert(c3, b_s1);
     let mut pr4 = pr1.clone();
 
-    PathFinderRouter {
-        max_iters: 8,
-        ..PathFinderRouter::parallel(1)
-    }
-    .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr1)
-    .unwrap();
-    PathFinderRouter {
-        max_iters: 8,
-        ..PathFinderRouter::parallel(4)
-    }
-    .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr4)
-    .unwrap();
+    RouterCtx::new(&db, &MockArch, 1)
+        .route(
+            RouteTarget::new(&db, &MockArch, &packed),
+            &mut pr1,
+            Criticality::NONE,
+            RouteOptions::new(8),
+        )
+        .unwrap();
+    RouterCtx::new(&db, &MockArch, 4)
+        .route(
+            RouteTarget::new(&db, &MockArch, &packed),
+            &mut pr4,
+            Criticality::NONE,
+            RouteOptions::new(8),
+        )
+        .unwrap();
     archcheck(&db, &MockArch, &packed, &pr1).unwrap();
     assert_eq!(pr1.net_pips, pr4.net_pips);
 }
@@ -282,46 +300,31 @@ fn critical_net_wins_the_short_path_over_a_low_criticality_net() {
 
     // Baseline (no criticality): negotiation hands `S` to n1, n0 detours.
     let mut base = pr0.clone();
-    PathFinderRouter::default()
-        .route(RouteTarget::new(&db, &MockArch, &packed), &mut base)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &MockArch, &packed),
+        &mut base,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
     assert!(uses_short(&base, n1) && !uses_short(&base, n0));
-    // An empty criticality map is exactly `Router::route`.
-    let mut empty = pr0.clone();
-    PathFinderRouter::default()
-        .route_timing_driven(
-            RouteTarget::new(&db, &MockArch, &packed),
-            &mut empty,
-            Criticality::NONE,
-        )
-        .unwrap();
-    assert_eq!(empty.net_pips, base.net_pips);
 
-    // Whichever net is critical takes the shorter-delay path, for both routers.
+    // Whichever net is critical takes the shorter-delay path, at any thread count.
     for (hi, lo) in [(n0, n1), (n1, n0)] {
         let crit = BTreeMap::from([(hi, CRITICALITY_SCALE), (lo, 50)]);
-        let mut serial = pr0.clone();
-        PathFinderRouter::default()
-            .route_timing_driven(
+        for threads in [1, 4] {
+            let mut pr = pr0.clone();
+            route_once(
                 RouteTarget::new(&db, &MockArch, &packed),
-                &mut serial,
+                &mut pr,
                 Criticality::nets(&crit),
+                threads,
             )
             .unwrap();
-        archcheck(&db, &MockArch, &packed, &serial).unwrap();
-        assert!(uses_short(&serial, hi) && !uses_short(&serial, lo));
-        assert_eq!(net_delay(&db, &serial, hi), 200);
-        assert_eq!(net_delay(&db, &serial, lo), 400);
-        for threads in [1, 4] {
-            let mut par = pr0.clone();
-            PathFinderRouter::parallel(threads)
-                .route_timing_driven(
-                    RouteTarget::new(&db, &MockArch, &packed),
-                    &mut par,
-                    Criticality::nets(&crit),
-                )
-                .unwrap();
-            assert_eq!(par.net_pips, serial.net_pips, "threads={threads}");
+            archcheck(&db, &MockArch, &packed, &pr).unwrap();
+            assert!(uses_short(&pr, hi) && !uses_short(&pr, lo));
+            assert_eq!(net_delay(&db, &pr, hi), 200);
+            assert_eq!(net_delay(&db, &pr, lo), 400);
         }
     }
 }
@@ -379,63 +382,28 @@ fn criticality_routing_is_bit_exact_across_1_and_4_threads() {
         .map(|(i, &n)| (n, [1000, 0, 750, 750, 20, 5000, 999, 1, 500, 0, 300][i]))
         .collect();
 
-    let mut serial = pr0.clone();
-    PathFinderRouter::default()
-        .route_timing_driven(
-            RouteTarget::new(&db, &arch, &packed),
-            &mut serial,
-            Criticality::nets(&crit),
-        )
-        .unwrap();
-    archcheck(&db, &arch, &packed, &serial).unwrap();
-
-    let mut results = Vec::new();
-    for threads in [1, 4, 1, 4] {
-        let mut pr = pr0.clone();
-        PathFinderRouter::parallel(threads)
-            .route_timing_driven(
-                RouteTarget::new(&db, &arch, &packed),
-                &mut pr,
-                Criticality::nets(&crit),
-            )
-            .unwrap();
-        archcheck(&db, &arch, &packed, &pr).unwrap();
-        results.push(pr.net_pips);
-    }
-    assert!(results.windows(2).all(|w| w[0] == w[1]));
-    assert_eq!(results[0].len(), nets.len());
-
-    // Per-sink criticality: also bit-exact across thread counts and serial.
     let mut sink_crit: BTreeMap<SinkCritKey, u32> = BTreeMap::new();
     for (i, net) in packed.netlist.nets.iter().enumerate() {
         for (j, u) in net.users.iter().enumerate() {
             sink_crit.insert((u.cell, u.port), [0, 1000, 400, 999, 50][(i + 3 * j) % 5]);
         }
     }
-    let mut serial = pr0.clone();
-    PathFinderRouter::default()
-        .route_timing_driven(
-            RouteTarget::new(&db, &arch, &packed),
-            &mut serial,
-            Criticality::new(&crit, &sink_crit),
-        )
-        .unwrap();
-    archcheck(&db, &arch, &packed, &serial).unwrap();
-    let mut results = Vec::new();
-    for threads in [1, 4, 1, 4] {
-        let mut pr = pr0.clone();
-        PathFinderRouter::parallel(threads)
-            .route_timing_driven(
-                RouteTarget::new(&db, &arch, &packed),
-                &mut pr,
-                Criticality::sinks(&sink_crit),
-            )
-            .unwrap();
-        archcheck(&db, &arch, &packed, &pr).unwrap();
-        results.push(pr.net_pips);
+
+    for guidance in [
+        Criticality::nets(&crit),
+        Criticality::sinks(&sink_crit),
+        Criticality::new(&crit, &sink_crit),
+    ] {
+        let results = [1, 4].map(|threads| {
+            let mut pr = pr0.clone();
+            let target = RouteTarget::new(&db, &arch, &packed);
+            route_once(target, &mut pr, guidance, threads).unwrap();
+            archcheck(&db, &arch, &packed, &pr).unwrap();
+            pr.net_pips
+        });
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0].len(), nets.len());
     }
-    assert!(results.windows(2).all(|w| w[0] == w[1]));
-    assert_eq!(results[0].len(), nets.len());
 }
 
 /// Net `n` drives `far` (only reachable via a 4-PIP meandering branch
@@ -547,32 +515,22 @@ fn critical_sink_branches_near_driver_instead_of_tapping_far_branch() {
             .unwrap()
     };
     let route = |sink_crit: &BTreeMap<SinkCritKey, u32>, threads: usize| {
-        let mut serial = pr0.clone();
-        PathFinderRouter::default()
-            .route_timing_driven(
-                RouteTarget::new(&db, &MockArch, &packed),
-                &mut serial,
-                Criticality::sinks(sink_crit),
-            )
-            .unwrap();
-        archcheck(&db, &MockArch, &packed, &serial).unwrap();
-        let mut par = pr0.clone();
-        PathFinderRouter::parallel(threads)
-            .route_timing_driven(
-                RouteTarget::new(&db, &MockArch, &packed),
-                &mut par,
-                Criticality::sinks(sink_crit),
-            )
-            .unwrap();
-        assert_eq!(par.net_pips, serial.net_pips, "threads={threads}");
-        serial
+        let mut pr = pr0.clone();
+        let target = RouteTarget::new(&db, &MockArch, &packed);
+        route_once(target, &mut pr, Criticality::sinks(sink_crit), threads).unwrap();
+        archcheck(&db, &MockArch, &packed, &pr).unwrap();
+        pr
     };
 
     // Plain routing (and a 0-criticality s2) reuses the far branch end `b3`.
     let mut plain = pr0.clone();
-    PathFinderRouter::default()
-        .route(RouteTarget::new(&db, &MockArch, &packed), &mut plain)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &MockArch, &packed),
+        &mut plain,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
     assert_eq!(s2_src(&plain), b3);
     for threads in [1, 4] {
         let slack_rich = BTreeMap::from([
@@ -634,10 +592,13 @@ fn reroute_nets_updates_only_dirty_nets_and_stays_legal() {
     pr.cell_to_bel.insert(l2, lut_at(4, 0, 0));
     pr.cell_to_bel.insert(l3, lut_at(5, 2, 0));
 
-    let router = PathFinderRouter::default();
-    router
-        .route(RouteTarget::new(&db, &arch, &packed), &mut pr)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &arch, &packed),
+        &mut pr,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
     archcheck(&db, &arch, &packed, &pr).unwrap();
 
     let saved_n0 = pr.net_pips[&n0].clone();
@@ -648,12 +609,13 @@ fn reroute_nets_updates_only_dirty_nets_and_stays_legal() {
     packed.netlist.cells[l3].ports[0].port = i3_sym;
     packed.netlist.nets[n2].users[0].port = i3_sym;
 
-    router
+    RouterCtx::new(&db, &arch, 1)
         .reroute_nets(
             RouteTarget::new(&db, &arch, &packed),
             &mut pr,
             &[n2],
             Criticality::NONE,
+            32,
         )
         .unwrap();
     archcheck(&db, &arch, &packed, &pr).unwrap();
@@ -670,17 +632,14 @@ fn reroute_nets_updates_only_dirty_nets_and_stays_legal() {
 
     // A rejected hold trial must restore the exact route, including the pin edit.
     let before = pr.net_pips.clone();
-    let mut ctx = RouterCtx::new(&db, &arch, 1);
-    let mut diff = ctx
-        .reroute_sink_for_hold(
-            RouteTarget::new(&db, &arch, &packed),
-            &mut pr,
-            n2,
-            i3_wire,
-            100,
-            5_000,
-        )
-        .unwrap();
+    let mut diff = reroute_sink_for_hold(
+        RouteTarget::new(&db, &arch, &packed),
+        &mut pr,
+        n2,
+        i3_wire,
+        100,
+        5_000,
+    );
     assert_eq!(diff.touched(), &[n2]);
     assert_ne!(pr.net_pips[&n2], before[&n2]);
     archcheck(&db, &arch, &packed, &pr).unwrap();
@@ -724,23 +683,24 @@ fn high_fanout_wave_is_legal_and_bit_exact_across_1_and_4_threads() {
     }
     let packed = PackedDesign::from_netlist(nl);
 
-    let mut serial = pr0.clone();
-    PathFinderRouter::default()
-        .route(RouteTarget::new(&db, &arch, &packed), &mut serial)
-        .unwrap();
-    archcheck(&db, &arch, &packed, &serial).unwrap();
-
     let mut pr1 = pr0.clone();
-    PathFinderRouter::parallel(1)
-        .route(RouteTarget::new(&db, &arch, &packed), &mut pr1)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &arch, &packed),
+        &mut pr1,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
     let mut pr4 = pr0.clone();
-    PathFinderRouter::parallel(4)
-        .route(RouteTarget::new(&db, &arch, &packed), &mut pr4)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &arch, &packed),
+        &mut pr4,
+        Criticality::NONE,
+        4,
+    )
+    .unwrap();
     archcheck(&db, &arch, &packed, &pr1).unwrap();
     assert_eq!(pr1.net_pips, pr4.net_pips);
-    assert_eq!(pr1.net_pips, serial.net_pips);
 
     // Verify prepared graph heuristic is positive and deterministic.
     assert!(db.num_pips() > 1024);
@@ -838,9 +798,13 @@ fn high_fanout_fallback_reaches_omitted_tree_tap() {
         pr.cell_to_bel.insert(c, add_bel(&mut db, "I0", sw));
     }
     let packed = PackedDesign::from_netlist(nl);
-    PathFinderRouter::default()
-        .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &MockArch, &packed),
+        &mut pr,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
     archcheck(&db, &MockArch, &packed, &pr).unwrap();
 }
 
@@ -938,9 +902,13 @@ fn two_clocks_sharing_low_delay_bottleneck_resolve_via_fabric_detour() {
         .insert(f1, add_bel(&mut db, "DFF", "CLK", s1));
     let packed = PackedDesign::from_netlist(nl);
 
-    PathFinderRouter::default()
-        .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &MockArch, &packed),
+        &mut pr,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
     archcheck(&db, &MockArch, &packed, &pr).unwrap();
 }
 
@@ -1041,9 +1009,13 @@ fn two_clocks_resolve_conflict_on_alternate_clock_branch_before_fabric() {
         .insert(f1, add_bel(&mut db, "DFF", "CLK", s1));
     let packed = PackedDesign::from_netlist(nl);
 
-    PathFinderRouter::default()
-        .route(RouteTarget::new(&db, &MockArch, &packed), &mut pr)
-        .unwrap();
+    route_once(
+        RouteTarget::new(&db, &MockArch, &packed),
+        &mut pr,
+        Criticality::NONE,
+        1,
+    )
+    .unwrap();
     archcheck(&db, &MockArch, &packed, &pr).unwrap();
     for &pid in &pr.net_pips[&c1] {
         assert!(
@@ -1249,7 +1221,7 @@ fn dead_end_tile_local_flags_prune_trapped_wires_only() {
         st.wires[trapped_a.0 as usize].flags & WIRE_FLAG_CAN_EXIT_TILE_DOWN,
         0
     );
-    assert!(ClassAwarePolicy::prune_downhill(
+    assert!(prune_downhill(
         st.wires[trapped_a.0 as usize].flags,
         st.wires[trapped_a.0 as usize].coord,
         1,
@@ -1258,7 +1230,7 @@ fn dead_end_tile_local_flags_prune_trapped_wires_only() {
         true,
     ));
     // Never pruned when targeting tile 0 itself or when `v == target`.
-    assert!(!ClassAwarePolicy::prune_downhill(
+    assert!(!prune_downhill(
         st.wires[trapped_a.0 as usize].flags,
         st.wires[trapped_a.0 as usize].coord,
         0,
@@ -1266,7 +1238,7 @@ fn dead_end_tile_local_flags_prune_trapped_wires_only() {
         false,
         true,
     ));
-    assert!(!ClassAwarePolicy::prune_downhill(
+    assert!(!prune_downhill(
         st.wires[sink_pin.0 as usize].flags,
         st.wires[sink_pin.0 as usize].coord,
         1,
@@ -1334,7 +1306,7 @@ fn deterministic_fuzz_random_netlists_route_legal_and_1t_4t_bit_exact() {
                 RouteTarget::new(&db, &arch, &packed),
                 &mut pr_1t,
                 Criticality::NONE,
-                RouteOptions::new(64).parallel(true),
+                RouteOptions::new(64),
             )
             .expect("1T route must succeed");
         RouterCtx::new(&db, &arch, 4)
@@ -1342,7 +1314,7 @@ fn deterministic_fuzz_random_netlists_route_legal_and_1t_4t_bit_exact() {
                 RouteTarget::new(&db, &arch, &packed),
                 &mut pr_4t,
                 Criticality::NONE,
-                RouteOptions::new(64).parallel(true),
+                RouteOptions::new(64),
             )
             .expect("4T route must succeed");
 
@@ -1500,7 +1472,7 @@ fn tile_lookahead_sparse_ids_empty_targets_and_reuse() {
             RouteTarget::new(&db, &arch, &packed),
             &mut pr,
             Criticality::NONE,
-            RouteOptions::new(32).parallel(true),
+            RouteOptions::new(32),
         )
         .unwrap();
         archcheck(&db, &arch, &packed, &pr).unwrap();
@@ -1549,7 +1521,7 @@ fn tile_lookahead_and_partial_ripup_bit_exact_1t_vs_4t() {
             RouteTarget::new(&db, &arch, &packed),
             &mut pr_1t,
             Criticality::NONE,
-            RouteOptions::new(64).parallel(true),
+            RouteOptions::new(64),
         )
         .unwrap();
     RouterCtx::new(&db, &arch, 4)
@@ -1557,7 +1529,7 @@ fn tile_lookahead_and_partial_ripup_bit_exact_1t_vs_4t() {
             RouteTarget::new(&db, &arch, &packed),
             &mut pr_4t,
             Criticality::NONE,
-            RouteOptions::new(64).parallel(true),
+            RouteOptions::new(64),
         )
         .unwrap();
     archcheck(&db, &arch, &packed, &pr_1t).unwrap();

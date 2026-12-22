@@ -1315,7 +1315,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
             RouteTarget::new(&device, &arch, outcome.packed()),
             &mut pr_1t,
             Criticality::NONE,
-            RouteOptions::new(64).parallel(true),
+            RouteOptions::new(64),
         )
         .expect("1T route inv_and");
     RouterCtx::new(&device, &arch, 4)
@@ -1323,7 +1323,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
             RouteTarget::new(&device, &arch, outcome.packed()),
             &mut pr_4t,
             Criticality::NONE,
-            RouteOptions::new(64).parallel(true),
+            RouteOptions::new(64),
         )
         .expect("4T route inv_and");
     assert_eq!(
