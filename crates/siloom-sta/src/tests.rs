@@ -1,5 +1,5 @@
 use super::*;
-use siloom_physdb::{ChipDb, MockArch};
+use siloom_physdb::{Arc, ArcStart, CellRole, ChipDb, MockArch};
 
 #[test]
 fn sdc_fails_loudly_on_unsupported_or_invalid_period() {
@@ -266,7 +266,7 @@ fn branched_route_gives_sink_specific_delays_and_inc_matches_full_on_inc_and_dec
     // A speed-grade change need not change the architecture name or any PIPs.
     let slower =
         siloom_testkit::arch::TestArch::new(arch.name()).with_cell_delay(|kind, input, output| {
-            let mut d = MockArch.cell_delay(kind, input, output);
+            let mut d = MockArch.arc(kind, ArcStart::Pin(input), output).delay();
             d.max.0 += 250;
             d
         });
@@ -327,7 +327,7 @@ fn generated_clock_propagates_through_buffers_to_dff_endpoints() {
     let db = ChipDb::mock_grid(2, 2);
     let arch = siloom_testkit::arch::TestArch::new("mock-pll")
         .with_timing_endpoint(|netlist, cell| {
-            MockArch.is_timing_endpoint(netlist, cell)
+            MockArch.cell_role(netlist, cell).is_endpoint()
                 || netlist.interner.resolve(cell.kind) == "CYCLE_PLL"
         })
         .with_generated_clocks(|cell_kind, params| {
@@ -404,7 +404,7 @@ fn generated_clock_guards_against_cycles_and_zero_ratios() {
     let db = ChipDb::mock_grid(2, 2);
     let arch = siloom_testkit::arch::TestArch::new("bad-pll")
         .with_timing_endpoint(|netlist, cell| {
-            MockArch.is_timing_endpoint(netlist, cell)
+            MockArch.cell_role(netlist, cell).is_endpoint()
                 || netlist.interner.resolve(cell.kind) == "CYCLE_PLL"
         })
         .with_generated_clocks(|cell_kind, _| match cell_kind {
@@ -736,7 +736,9 @@ fn packed_sb_io_output_includes_output_buffer_delay() {
                 min: DelayPs(800),
                 max: DelayPs(1100),
             },
-            _ => MockArch.cell_delay(cell_kind, in_port, out_port),
+            _ => MockArch
+                .arc(cell_kind, ArcStart::Pin(in_port), out_port)
+                .delay(),
         })
         .with_bel_accepts_cell(|bel_kind, cell_kind| bel_kind == cell_kind);
     let mut nl = Netlist::new("sb_io_out");
@@ -1783,7 +1785,9 @@ fn i64_max_required_time_propagates_backward_criticality() {
             if cell_kind == "LUT4" {
                 DelayPair::default()
             } else {
-                MockArch.cell_delay(cell_kind, in_port, out_port)
+                MockArch
+                    .arc(cell_kind, ArcStart::Pin(in_port), out_port)
+                    .delay()
             }
         },
     );
@@ -2259,19 +2263,26 @@ fn falling_edge_and_waveform_enforce_half_cycle_setup_and_hold() {
         fn name(&self) -> &str {
             "neg-edge-test"
         }
-        fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
-            matches!(nl.interner.resolve(cell.kind), "DFF" | "DFFN")
+        fn cell_role(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> CellRole {
+            match nl.interner.resolve(cell.kind) {
+                "DFF" | "DFFN" => CellRole::Register,
+                _ => CellRole::Logic,
+            }
         }
         fn is_clock_port(&self, _cell_kind: &str, port: &str) -> bool {
             port == "CLK"
         }
-        fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
+        fn pin_swaps(&self, _cell: &siloom_ir::Cell, _cell_kind: &str) -> siloom_physdb::PinSwaps {
+            siloom_physdb::PinSwaps::Always
+        }
+
+        fn arc(&self, cell_kind: &str, start: ArcStart<'_>, out_port: &str) -> Arc {
             let k = if cell_kind == "DFFN" {
                 "DFF"
             } else {
                 cell_kind
             };
-            MockArch.cell_delay(k, in_port, out_port)
+            MockArch.arc(k, start, out_port)
         }
         fn setup_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {
             DelayPs(100)
@@ -2339,25 +2350,20 @@ fn arch_hold_time_and_estimated_timing_arcs_are_surfaced() {
         fn name(&self) -> &str {
             "hold-unmodeled"
         }
-        fn is_timing_endpoint(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> bool {
-            MockArch.is_timing_endpoint(nl, cell)
+        fn cell_role(&self, nl: &Netlist, cell: &siloom_ir::Cell) -> CellRole {
+            MockArch.cell_role(nl, cell)
         }
         fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
             MockArch.is_clock_port(cell_kind, port)
         }
-        fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair {
-            let k = if cell_kind == "DFFN" {
-                "DFF"
-            } else {
-                cell_kind
-            };
-            MockArch.cell_delay(k, in_port, out_port)
+        fn pin_swaps(&self, _cell: &siloom_ir::Cell, _cell_kind: &str) -> siloom_physdb::PinSwaps {
+            siloom_physdb::PinSwaps::Always
         }
-        fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
-            if cell_kind == "MYSTERY" {
-                None
-            } else {
-                Some(self.cell_delay(cell_kind, in_port, out_port))
+
+        fn arc(&self, cell_kind: &str, start: ArcStart<'_>, out_port: &str) -> Arc {
+            match MockArch.arc(cell_kind, start, out_port) {
+                arc if cell_kind == "MYSTERY" => Arc::Unlisted(arc.delay()),
+                arc => arc,
             }
         }
         fn hold_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {

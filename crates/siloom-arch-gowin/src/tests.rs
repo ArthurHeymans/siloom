@@ -8,7 +8,7 @@ use siloom_archive::LoadedArchive;
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{
-    Arch, BelId, DelayPair, DeviceView, PackedDesign, PipId, PlacedRouted, WireId,
+    ArcStart, Arch, BelId, DelayPair, DeviceView, PackedDesign, PipId, PlacedRouted, WireId,
 };
 use std::collections::BTreeMap;
 
@@ -1536,11 +1536,15 @@ fn bufg_and_osc_pack_place_and_emit() {
     assert!(GowinArch::default().bel_accepts_cell("OSCZ", "OSCZ"));
     assert!(!GowinArch::default().bel_accepts_cell("OSC", "OSCZ"));
     assert_eq!(
-        GowinArch::default().cell_delay("BUFG", "I", "O"),
+        GowinArch::default()
+            .arc("BUFG", ArcStart::Pin("I"), "O")
+            .delay(),
         DelayPair::uniform(0)
     );
     assert_eq!(
-        GowinArch::default().cell_delay("OSCZ", "", "OSCOUT"),
+        GowinArch::default()
+            .arc("OSCZ", ArcStart::Pin(""), "OSCOUT")
+            .delay(),
         DelayPair::uniform(0)
     );
 
@@ -3359,7 +3363,7 @@ fn ddr3_phy_adversarial_fixes_timing_dll_dqs_orphan_lut_lvds_and_ins_loc() {
     for kind in ["OSER8", "IDES8", "OSER8_MEM", "IDES8_MEM", "DLL", "DQS"] {
         let cid = ep_nl.add_cell(format!("u_{kind}"), kind);
         assert!(
-            arch.is_timing_endpoint(&ep_nl, &ep_nl.cells[cid]),
+            arch.cell_role(&ep_nl, &ep_nl.cells[cid]).is_endpoint(),
             "{kind} must be a timing endpoint"
         );
     }

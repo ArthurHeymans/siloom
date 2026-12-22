@@ -5,7 +5,7 @@ use crate::filters::{CaptureEndpoint, ClassKey, ClassNetArrival, PointRef, filte
 use crate::{ExceptionKind, SdcConstraints, StaError};
 use serde::{Deserialize, Serialize};
 use siloom_ir::{Netlist, PortDir, Signal};
-use siloom_physdb::{ClockEdge, DelayPair};
+use siloom_physdb::{CellRole, ClockEdge, DelayPair};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,7 +170,7 @@ impl CaptureEndpoint {
         captures: &BTreeMap<crate::SymPinKey, &Self>,
     ) -> Option<String> {
         let first = &nl.cells[self.cell?];
-        if !idx.arch.is_register(nl, first) || self.in_port.as_deref()? != "D" {
+        if idx.arch.cell_role(nl, first) != CellRole::Register || self.in_port.as_deref()? != "D" {
             return None;
         }
         let q = first
@@ -186,7 +186,7 @@ impl CaptureEndpoint {
         let next = captures.get(&(user.cell, user.port))?;
         let second = &nl.cells[user.cell];
         if first.id == second.id
-            || !idx.arch.is_register(nl, second)
+            || idx.arch.cell_role(nl, second) != CellRole::Register
             || next.in_port.as_deref()? != "D"
             || self.capture_clock.as_ref()?.name != next.capture_clock.as_ref()?.name
             || self.capture_edge != next.capture_edge

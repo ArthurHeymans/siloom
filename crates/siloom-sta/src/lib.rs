@@ -33,7 +33,9 @@ pub use sdc::{
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, IdVec, NetId, Netlist, PinKey, PortDir, Signal};
-use siloom_physdb::{Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId};
+use siloom_physdb::{
+    ArcStart, Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId,
+};
 use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
 
@@ -406,13 +408,13 @@ impl PhysicalCache {
         let kind = netlist.interner.resolve(cell.kind);
         let out_port = netlist.interner.resolve(drv.port);
 
-        let is_endpoint = arch.is_timing_endpoint(netlist, cell);
+        let is_endpoint = arch.cell_role(netlist, cell).is_endpoint();
         let is_seq_launch = is_endpoint && !arch.is_comb_output_on_endpoint(kind, out_port);
         let mut best_max = 0i32;
         let mut best_min = i32::MAX;
         let mut has_input = false;
         if is_seq_launch {
-            let clk_cd = arch.cell_delay(kind, "CLK", out_port);
+            let clk_cd = arch.arc(kind, ArcStart::Clock, out_port).delay();
             best_max = clk_cd.max.0;
             best_min = clk_cd.min.0;
             has_input = true;
@@ -432,7 +434,7 @@ impl PhysicalCache {
                     .get(&sym_key)
                     .map(|s| s.arrival)
                     .unwrap_or_default();
-                let cd = arch.cell_delay(kind, in_port, out_port);
+                let cd = arch.arc(kind, ArcStart::Pin(in_port), out_port).delay();
                 best_max = best_max.max(input.max.0.saturating_add(cd.max.0));
                 best_min = best_min.min(input.min.0.saturating_add(cd.min.0));
             }

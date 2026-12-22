@@ -1,7 +1,9 @@
 use super::*;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{BitstreamEmitter, Packer};
-use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, PipId, PlacedRouted, archcheck};
+use siloom_physdb::{
+    Arc, ArcStart, Arch, BelId, DeviceView, PackedDesign, PipId, PlacedRouted, archcheck,
+};
 
 fn minimal_logic_chipdb() -> &'static str {
     "\
@@ -1003,17 +1005,42 @@ fn timing_tables_per_speed_grade_and_stubs_consistency() {
     let up = Ice40Arch::new(Ice40SpeedGrade::Up5k);
 
     // icetime-aligned LC I0 -> O ordering: HX (449) < LP (662) < UP5K (1285), and I3 < I0.
-    let hx_i0 = hx.cell_delay("ICESTORM_LC", "I0", "O").max.0;
-    let lp_i0 = lp.cell_delay("ICESTORM_LC", "I0", "O").max.0;
-    let up_i0 = up.cell_delay("ICESTORM_LC", "I0", "O").max.0;
-    let up_i3 = up.cell_delay("ICESTORM_LC", "I3", "O").max.0;
+    let hx_i0 = hx
+        .arc("ICESTORM_LC", ArcStart::Pin("I0"), "O")
+        .delay()
+        .max
+        .0;
+    let lp_i0 = lp
+        .arc("ICESTORM_LC", ArcStart::Pin("I0"), "O")
+        .delay()
+        .max
+        .0;
+    let up_i0 = up
+        .arc("ICESTORM_LC", ArcStart::Pin("I0"), "O")
+        .delay()
+        .max
+        .0;
+    let up_i3 = up
+        .arc("ICESTORM_LC", ArcStart::Pin("I3"), "O")
+        .delay()
+        .max
+        .0;
     assert_eq!((hx_i0, lp_i0, up_i0, up_i3), (449, 662, 1285, 874));
     assert!(up.setup_time("ICESTORM_LC", "I0").0 > up.setup_time("ICESTORM_LC", "I3").0);
     assert!(
-        up.cell_delay("SB_MAC16", "A_0", "O_0").max.0
-            > up.cell_delay("SB_MAC16", "CLK", "O_0").max.0
+        up.arc("SB_MAC16", ArcStart::Pin("A_0"), "O_0")
+            .delay()
+            .max
+            .0
+            > up.arc("SB_MAC16", ArcStart::Clock, "O_0").delay().max.0
     );
-    assert_eq!(up.cell_delay("ICESTORM_RAM", "CLK", "RDATA_0").max.0, 1179);
+    assert_eq!(
+        up.arc("ICESTORM_RAM", ArcStart::Clock, "RDATA_0")
+            .delay()
+            .max
+            .0,
+        1179
+    );
     assert!(hx.is_dedicated_wire(Some("ICESTORM_LC"), Some("COUT"), "ICESTORM_LC", "I3"));
     assert!(hx.is_dedicated_wire(Some("ICESTORM_LC"), Some("LO"), "ICESTORM_LC", "I3"));
     assert!(!hx.is_dedicated_wire(Some("ICESTORM_LC"), Some("O"), "ICESTORM_LC", "I3"));
@@ -1342,10 +1369,13 @@ fn strict_timing_lists_arcs_queried_for_valid_lc_and_io_cells() {
         ("SB_IO", "LATCH_INPUT_VALUE", "PACKAGE_PIN"),
     ] {
         assert_eq!(
-            strict.cell_delay(kind, in_port, out_port),
-            arch.cell_delay(kind, in_port, out_port),
+            strict.arc(kind, ArcStart::Pin(in_port), out_port).delay(),
+            arch.arc(kind, ArcStart::Pin(in_port), out_port).delay(),
             "{kind} {in_port} -> {out_port}"
         );
     }
-    assert!(arch.timing_arc("SB_WARMBOOT", "BOOT", "S0").is_none());
+    assert!(matches!(
+        arch.arc("SB_WARMBOOT", ArcStart::Pin("BOOT"), "S0"),
+        Arc::Unlisted(_)
+    ));
 }

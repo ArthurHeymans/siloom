@@ -522,8 +522,8 @@ pub fn drives_register_bank(arch: &dyn Arch, nl: &Netlist, net: &siloom_ir::Net)
             let cell = &nl.cells[u.cell];
             let kind = nl.cell_kind(u.cell);
             u.port == first.port
-                && arch.is_timing_endpoint(nl, cell)
-                && !arch.is_io_endpoint(nl, cell)
+                && arch.cell_role(nl, cell).is_endpoint()
+                && !arch.cell_role(nl, cell).is_io()
                 && !arch.is_clock_port(kind, pin)
                 && !arch.is_comb_input_on_endpoint(kind, pin)
         })
@@ -539,31 +539,97 @@ pub enum ClockEdge {
     Falling,
 }
 
+/// What a cell does in the timing graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellRole {
+    /// Signals pass through combinationally (LUT, mux, buffer).
+    Logic,
+    /// A physical tie-off, not an unconstrained input or a free-running oscillator.
+    Constant,
+    /// A discrete register, as selected by SDC `get_regs`.
+    Register,
+    /// Any other hard block that launches or captures data (RAM, DSP, PLL, oscillator).
+    Block,
+    /// A primary I/O pad, kept apart from register-to-register Fmax.
+    Io,
+}
+
+impl CellRole {
+    /// Whether paths start and end here. Single outputs or arcs can still be
+    /// combinational; see [`Arch::is_comb_arc_on_endpoint`].
+    pub const fn is_endpoint(self) -> bool {
+        matches!(self, Self::Register | Self::Block | Self::Io)
+    }
+
+    pub const fn is_io(self) -> bool {
+        matches!(self, Self::Io)
+    }
+}
+
+/// Where a timing arc through a cell starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArcStart<'a> {
+    /// The active clock edge, whatever the clock pin is called.
+    Clock,
+    Pin(&'a str),
+}
+
+impl<'a> ArcStart<'a> {
+    /// Pin name in timing tables, which list clock-to-output arcs under `CLK`.
+    pub const fn table_pin(self) -> &'a str {
+        match self {
+            Self::Clock => "CLK",
+            Self::Pin(name) => name,
+        }
+    }
+}
+
+/// Delay of a timing arc and how far it can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arc {
+    /// From the device's timing data.
+    Characterized(DelayPair),
+    /// A deliberate estimate for an arc without timing data.
+    Estimated(DelayPair),
+    /// The model does not list this arc: an unknown cell kind or unexpected pin.
+    Unlisted(DelayPair),
+}
+
+impl Arc {
+    pub const fn delay(self) -> DelayPair {
+        match self {
+            Self::Characterized(d) | Self::Estimated(d) | Self::Unlisted(d) => d,
+        }
+    }
+
+    pub const fn is_characterized(self) -> bool {
+        matches!(self, Self::Characterized(_))
+    }
+}
+
+/// When the inputs of a LUT may be permuted, with its truth table, for timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinSwaps {
+    Never,
+    /// Only with rollback on real routes, because the local switchbox reaches
+    /// the pins unequally.
+    AfterRouting,
+    Always,
+}
+
 /// Architecture-specific timing & legality hooks implemented per FPGA family.
 pub trait Arch: Send + Sync {
     fn name(&self) -> &str;
-    /// Whether `cell` is a sequential/endpoint boundary (launch/capture).
-    fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool;
+    fn cell_role(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> CellRole;
+    /// Timing arc from `start` to `out_port` through a `cell_kind` cell.
+    ///
+    /// Tests run designs through `siloom_testkit::arch::StrictTimingArch`,
+    /// which fails on [`Arc::Unlisted`].
+    fn arc(&self, cell_kind: &str, start: ArcStart<'_>, out_port: &str) -> Arc;
+    /// Whether LUT `cell`, on its own, may have its inputs permuted. Clusters are
+    /// judged by [`Self::cluster_lut_inputs_permutable`].
+    fn pin_swaps(&self, cell: &siloom_ir::Cell, cell_kind: &str) -> PinSwaps;
 
-    /// A physical tie-off, not an unconstrained input or a free-running oscillator.
-    fn is_constant_source(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {
-        false
-    }
-
-    /// A discrete register for SDC `get_regs`, not a RAM, PLL or I/O endpoint.
-    fn is_register(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {
-        false
-    }
-
-    /// Like `timing_arc`, but exclude even explicitly listed approximations.
-    /// A missing value still uses `cell_delay` and is recorded in STA coverage.
-    fn characterized_arc(&self, kind: &str, input: &str, output: &str) -> Option<DelayPair> {
-        self.timing_arc(kind, input, output)
-    }
-    /// Whether `cell` is a primary I/O pad endpoint (separated from reg-to-reg clock Fmax).
-    fn is_io_endpoint(&self, _netlist: &Netlist, _cell: &siloom_ir::Cell) -> bool {
-        false
-    }
     /// Pad-side port of I/O buffer `cell_kind` (e.g. iCE40 `SB_IO`'s
     /// `PACKAGE_PIN`). STA times a `set_output_delay` on the buffer's fabric-side
     /// net through the arc to this port. `None` (the default) leaves such a
@@ -602,13 +668,6 @@ pub trait Arch: Send + Sync {
     fn is_comb_output_on_endpoint(&self, _cell_kind: &str, _out_port: &str) -> bool {
         false
     }
-    /// Whether pre-route pin assignment and multi-target free-pin routing are
-    /// safe for `cell_kind`. Return `false` on architectures with asymmetric
-    /// local switchbox pin access (e.g. iCE40 `ICESTORM_LC`) so pin swapping
-    /// runs only post-route with routed rollback.
-    fn allow_preroute_pin_swap(&self, _cell_kind: &str) -> bool {
-        true
-    }
     /// Optional `(input_port, output_port)` pair if `cell_kind` is a pure
     /// input/clock buffer through which SDC clock constraints propagate.
     fn clock_buffer_ports(&self, _cell_kind: &str) -> Option<(&'static str, &'static str)> {
@@ -623,26 +682,6 @@ pub trait Arch: Send + Sync {
         _params: &BTreeMap<String, String>,
     ) -> Vec<(&'static str, &'static str, u64, u64)> {
         Vec::new()
-    }
-    /// Delay of the timing arc `in_port -> out_port` through a `cell_kind`
-    /// cell (for sequential cells, `CLK -> output` is the clock-to-out arc).
-    ///
-    /// Implementations may fall back to an estimate for arcs their model does
-    /// not list; [`Arch::timing_arc`] reports those gaps.
-    fn cell_delay(&self, cell_kind: &str, in_port: &str, out_port: &str) -> DelayPair;
-
-    /// Like [`Arch::cell_delay`], but `None` for an arc the timing model does
-    /// not list instead of a fallback delay.
-    ///
-    /// `Some` means the arc is listed explicitly, not that it is
-    /// characterized: listed values may be estimates, and some cell kinds list
-    /// every arc with one delay. `None` catches what nobody listed: unknown
-    /// cell kinds and unexpected pins. Architectures should implement this
-    /// and derive `cell_delay` from it, so tests can fail closed on unlisted
-    /// arcs (see `siloom_testkit::arch::StrictTimingArch`). The default lists
-    /// every arc.
-    fn timing_arc(&self, cell_kind: &str, in_port: &str, out_port: &str) -> Option<DelayPair> {
-        Some(self.cell_delay(cell_kind, in_port, out_port))
     }
     /// Setup time required at capture pin `port` of `cell_kind` (default 0 ps).
     fn setup_time(&self, _cell_kind: &str, _port: &str) -> DelayPs {
@@ -739,20 +778,33 @@ pub trait Arch: Send + Sync {
 pub struct MockArch;
 
 impl Arch for MockArch {
-    fn is_register(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        netlist.interner.resolve(cell.kind) == "DFF"
+    fn cell_role(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> CellRole {
+        match netlist.interner.resolve(cell.kind) {
+            "DFF" => CellRole::Register,
+            "IOB" => CellRole::Io,
+            _ => CellRole::Logic,
+        }
+    }
+
+    fn pin_swaps(&self, _cell: &siloom_ir::Cell, _cell_kind: &str) -> PinSwaps {
+        PinSwaps::Always
+    }
+
+    fn arc(&self, cell_kind: &str, _start: ArcStart<'_>, _out_port: &str) -> Arc {
+        let delay = |min, max| DelayPair {
+            min: DelayPs(min),
+            max: DelayPs(max),
+        };
+        Arc::Characterized(match cell_kind {
+            "LUT4" => delay(280, 350),
+            "DFF" => delay(160, 200),
+            "IOB" => delay(400, 500),
+            _ => DelayPair::uniform(300),
+        })
     }
 
     fn name(&self) -> &str {
         "mock"
-    }
-
-    fn is_timing_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        matches!(netlist.interner.resolve(cell.kind), "DFF" | "IOB")
-    }
-
-    fn is_io_endpoint(&self, netlist: &Netlist, cell: &siloom_ir::Cell) -> bool {
-        netlist.interner.resolve(cell.kind) == "IOB"
     }
 
     fn io_pad_port(&self, cell_kind: &str) -> Option<&'static str> {
@@ -765,24 +817,6 @@ impl Arch for MockArch {
 
     fn clock_buffer_ports(&self, cell_kind: &str) -> Option<(&'static str, &'static str)> {
         matches!(cell_kind, "IBUF" | "BUFG" | "BUF").then_some(("I", "O"))
-    }
-
-    fn cell_delay(&self, cell_kind: &str, _in_port: &str, _out_port: &str) -> DelayPair {
-        match cell_kind {
-            "LUT4" => DelayPair {
-                min: DelayPs(280),
-                max: DelayPs(350),
-            },
-            "DFF" => DelayPair {
-                min: DelayPs(160),
-                max: DelayPs(200),
-            },
-            "IOB" => DelayPair {
-                min: DelayPs(400),
-                max: DelayPs(500),
-            },
-            _ => DelayPair::uniform(300),
-        }
     }
 
     fn bel_accepts_cell(&self, bel_kind: &str, cell_kind: &str) -> bool {

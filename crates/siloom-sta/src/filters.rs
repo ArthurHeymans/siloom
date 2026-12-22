@@ -6,7 +6,7 @@ use crate::sdc::{IoDelayEntry, PathFilter, TargetKind};
 use crate::{EndpointKey, StaError, SymPinKey};
 use rustc_hash::FxHashMap;
 use siloom_ir::{CellId, NetId, Netlist, PortDir};
-use siloom_physdb::{ClockEdge, DelayPair, DelayPs};
+use siloom_physdb::{CellRole, ClockEdge, DelayPair, DelayPs};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -109,7 +109,7 @@ fn register_matches(pattern: &str, netlist: &Netlist, idx: &NameIndex<'_>, cell:
     pattern
         .strip_suffix('*')
         .map_or(name == pattern, |prefix| name.starts_with(prefix))
-        && idx.arch.is_register(netlist, cell)
+        && idx.arch.cell_role(netlist, cell) == CellRole::Register
 }
 
 pub(crate) fn validate_path_filter(

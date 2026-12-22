@@ -8,7 +8,7 @@ use crate::{
 };
 use siloom_ir::Netlist;
 use siloom_pack::Packer;
-use siloom_physdb::{Arch, DeviceView, archcheck};
+use siloom_physdb::{ArcStart, Arch, DeviceView, archcheck};
 use siloom_sta::SdcConstraints;
 use siloom_synth::{ConeEquivOracle, EquivalenceResult, LUT_INPUTS, TechLibrary};
 
@@ -24,7 +24,14 @@ fn estimate_lut_stage_delay_ps(arch: &dyn Arch, lib: &TechLibrary, one_hop_delay
     }
     let avg_lut_ps: i64 = LUT_INPUTS[..n]
         .iter()
-        .map(|p| i64::from(arch.cell_delay(spec.kind, p, spec.output_port).max.0))
+        .map(|p| {
+            i64::from(
+                arch.arc(spec.kind, ArcStart::Pin(p), spec.output_port)
+                    .delay()
+                    .max
+                    .0,
+            )
+        })
         .sum::<i64>()
         / (n as i64);
     let total = avg_lut_ps + i64::from(one_hop_delay_ps);
