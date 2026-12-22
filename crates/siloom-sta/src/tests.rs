@@ -1,4 +1,5 @@
 use super::*;
+use siloom_ir::{Netlist, PortDir, Signal};
 use siloom_physdb::{Arc, ArcStart, CellRole, ChipDb, MockArch};
 
 #[test]
