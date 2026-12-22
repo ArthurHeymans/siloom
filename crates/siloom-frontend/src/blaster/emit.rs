@@ -32,6 +32,12 @@ impl Blaster<'_> {
         self.lib.is_lut_kind(kind) || self.lib.is_ff_d_pairable_driver(kind, port)
     }
 
+    pub(crate) fn mark_clock(&mut self, sig: Signal) {
+        if let Signal::Net(net) = sig {
+            self.nl.nets[net].is_clock = true;
+        }
+    }
+
     pub(crate) fn ensure_net(&mut self, sig: Signal) -> Result<NetId, FrontendError> {
         match sig {
             Signal::Net(n) => Ok(n),

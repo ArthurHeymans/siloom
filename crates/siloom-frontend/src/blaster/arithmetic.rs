@@ -118,10 +118,13 @@ impl Blaster<'_> {
         Ok((out, carry))
     }
 
+    /// Whether an addition of `width` bits is worth a carry chain.
+    pub(crate) fn prefers_carry(&self, width: usize) -> bool {
+        self.alu_min_width.is_some_and(|min| width >= min)
+    }
+
     pub(crate) fn supports_addsub(&self, width: usize) -> bool {
-        self.alu_min_width
-            .is_some_and(|min| (min..=48).contains(&width))
-            && self.lib.luts.iter().any(|l| l.kind == "LUT4")
+        self.prefers_carry(width) && width <= 48 && self.lib.luts.iter().any(|l| l.kind == "LUT4")
     }
 
     /// Emit a Gowin dynamic `ADDSUB` carry chain (`ALU_MODE = "2"`):

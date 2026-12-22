@@ -6,7 +6,7 @@
 //! returns the level of the pin, so `d` and `p$in` do the same without a LUT
 //! per bit. Ports with several drivers or a per-bit enable mask keep the logic.
 
-use crate::lower::strip_noop_cast;
+use crate::lower::{mux_args, strip_noop_cast};
 use svlang::netlist::{NetOp, Netlist as SvNetlist, ValueId, ValueKind};
 use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir, SymbolKind};
 use svlang::{SyntaxKind, Tree};
@@ -109,7 +109,7 @@ pub(crate) fn simplify(sv: &mut SvNetlist, pads: &[Pad]) {
 /// The driver behind `out = enable ? data : 0`, if `oe` is `enable` on every bit.
 fn single_drive(sv: &SvNetlist, out: ValueId, oe: ValueId) -> Option<Drive> {
     let out = strip_noop_cast(sv, out);
-    let [enable, data, off] = *mux_args(sv, out)?;
+    let [enable, data, off] = mux_args(sv, out)?;
     let ValueKind::Const(off) = &sv.values[off.0 as usize].kind else {
         return None;
     };
@@ -130,20 +130,10 @@ fn single_drive(sv: &SvNetlist, out: ValueId, oe: ValueId) -> Option<Drive> {
 
 /// Whether `v` is `enable ? data : pin` for the pin's own driver.
 fn reads_pin(sv: &SvNetlist, v: ValueId, drive: &Drive, pin: ValueId) -> bool {
-    mux_args(sv, v).is_some_and(|&[enable, data, other]| {
+    mux_args(sv, v).is_some_and(|[enable, data, other]| {
         enable == drive.enable
             && data == drive.data
             && strip_noop_cast(sv, other) == pin
             && sv.values[v.0 as usize].width == sv.values[pin.0 as usize].width
     })
-}
-
-fn mux_args(sv: &SvNetlist, v: ValueId) -> Option<&[ValueId; 3]> {
-    match &sv.values[v.0 as usize].kind {
-        ValueKind::Op {
-            op: NetOp::Mux,
-            args,
-        } => args.as_slice().try_into().ok(),
-        _ => None,
-    }
 }

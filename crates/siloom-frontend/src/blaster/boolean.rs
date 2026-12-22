@@ -1,8 +1,8 @@
 use super::{Blaster, FrontendError};
 use siloom_ir::{ConstBit, Signal};
 
-pub(super) const ZERO: Signal = Signal::Const(ConstBit::Zero);
-pub(super) const ONE: Signal = Signal::Const(ConstBit::One);
+pub(crate) const ZERO: Signal = Signal::Const(ConstBit::Zero);
+pub(crate) const ONE: Signal = Signal::Const(ConstBit::One);
 
 #[derive(Clone, Copy)]
 enum Binary {
