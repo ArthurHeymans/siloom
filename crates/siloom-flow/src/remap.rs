@@ -3,7 +3,8 @@
 use crate::physopt::PhysicalLutRemapper;
 use crate::sta_rejects_candidate;
 use crate::{
-    Effort, FlowError, FlowResult, LutOpt, PnrOutcome, VerificationFailure, place_route_and_refine,
+    Effort, FlowConfig, FlowError, FlowResult, LutOpt, PnrOutcome, VerificationFailure,
+    place_route_and_refine_with_config,
 };
 use siloom_ir::Netlist;
 use siloom_pack::Packer;
@@ -55,11 +56,10 @@ pub fn maybe_phys_remap(
     lib: &TechLibrary,
     sdc: &SdcConstraints,
     opt: LutOpt,
-    effort: Effort,
-    threads: usize,
+    config: FlowConfig,
     outcome: &mut PnrOutcome,
 ) -> FlowResult<bool> {
-    if !opt.is_enabled() || effort == Effort::Fast {
+    if !opt.is_enabled() || config.effort == Effort::Fast {
         return Ok(false);
     }
     const THRESHOLD: u32 = 900;
@@ -107,11 +107,13 @@ pub fn maybe_phys_remap(
                     .diagnostics
                     .push("physical LUT remapping equivalence verified".to_owned());
             }
+            // Falling back to the baseline would verify a different design
+            // from the one an unverified build emits.
             EquivalenceResult::NotVerified(reason) => {
-                outcome.diagnostics.push(format!(
-                    "physical LUT remapping not verified ({reason}); keeping baseline"
-                ));
-                return Ok(false);
+                return Err(FlowError::Verification {
+                    stage: "physical LUT remapping",
+                    verdict: VerificationFailure::NotVerified(reason),
+                });
             }
             EquivalenceResult::Counterexample(details) => {
                 return Err(FlowError::Verification {
@@ -130,18 +132,21 @@ pub fn maybe_phys_remap(
             return Ok(false);
         }
     };
-    let remap_effort = match effort {
-        Effort::High => Effort::Default,
-        _ => Effort::Fast,
+    // Same seed and limits as the baseline, one effort level lower.
+    let remap_config = FlowConfig {
+        effort: match config.effort {
+            Effort::High => Effort::Default,
+            _ => Effort::Fast,
+        },
+        ..config
     };
-    let mut cand_outcome = match place_route_and_refine(
+    let mut cand_outcome = match place_route_and_refine_with_config(
         view,
         arch,
         cand_packed,
         lib.clone(),
         sdc,
-        remap_effort,
-        threads,
+        remap_config,
     ) {
         Ok(o) => o,
         // A route that failed archcheck, or STA failing on a legal remapped
@@ -186,7 +191,7 @@ pub fn maybe_phys_remap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::td_candidate_better;
+    use crate::{place_route_and_refine, td_candidate_better};
     use siloom_ir::PortDir;
     use siloom_pack::MockPacker;
     use siloom_physdb::{ChipDb, MockArch};

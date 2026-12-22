@@ -993,13 +993,12 @@ impl<'a> RefineSession<'a> {
 /// route, so try a few more before giving up.
 const MAX_FALLBACK_SEEDS: u64 = 3;
 
-/// Placements to try, in order: the ranked initial placements, then up to
-/// `max_fallback` fresh seeds numbered after the initial `1..=num_seeds`, so
-/// the retry sequence is deterministic and never repeats a seed.
+/// Placements to try, in order: the ranked initial placements, then the fresh
+/// seeds, which the caller picks to follow the initial ones so the retry
+/// sequence is deterministic and never repeats a seed.
 struct SeedSource<P> {
     ranked: std::collections::VecDeque<P>,
-    next_seed: u64,
-    last_seed: u64,
+    fresh: std::vec::IntoIter<u64>,
     /// Fresh seeds placed so far (including ones that failed to place).
     fresh_seeds: u64,
     fallback_place: std::time::Duration,
@@ -1007,11 +1006,10 @@ struct SeedSource<P> {
 }
 
 impl<P> SeedSource<P> {
-    fn new(ranked: Vec<P>, num_seeds: u64, max_fallback: u64) -> Self {
+    fn new(ranked: Vec<P>, fresh: Vec<u64>) -> Self {
         Self {
             ranked: ranked.into(),
-            next_seed: num_seeds + 1,
-            last_seed: num_seeds + max_fallback,
+            fresh: fresh.into_iter(),
             fresh_seeds: 0,
             fallback_place: std::time::Duration::ZERO,
             diagnostics: Vec::new(),
@@ -1044,9 +1042,7 @@ impl<P> SeedSource<P> {
         if !reseed {
             return None;
         }
-        while self.next_seed <= self.last_seed {
-            let seed = self.next_seed;
-            self.next_seed += 1;
+        for seed in self.fresh.by_ref() {
             self.fresh_seeds += 1;
             self.diagnostics.push(format!(
                 "placement {failure}; retrying with placement seed {seed}"
@@ -1125,7 +1121,7 @@ pub fn place_route_and_refine_with_config(
 ) -> FlowResult<PnrOutcome> {
     let effort = config.effort;
     let threads = config.threads;
-    let base_seed = config.seed.unwrap_or(1);
+    let seed_at = |offset: u64| config.seed.unwrap_or(1).wrapping_add(offset);
     let placer = AnalyticalPlacer::default();
     // A single worker executes the same routing batches and seed search as many.
     let delay_table = DelayTable::build(view, arch);
@@ -1137,7 +1133,7 @@ pub fn place_route_and_refine_with_config(
 
     let t_place = Instant::now();
     let prepared = PreparedPlacement::new(view, arch, &packed_base, &clock_periods, &delay_table);
-    let num_seeds: usize = if packed_base.netlist.cells.len() < config.single_seed_cell_threshold {
+    let num_seeds: u64 = if packed_base.netlist.cells.len() < config.single_seed_cell_threshold {
         1
     } else if effort == Effort::Fast {
         2
@@ -1145,7 +1141,7 @@ pub fn place_route_and_refine_with_config(
         4
     };
     let ranked_seeds: Vec<PhysState> = if num_seeds == 1 {
-        vec![prepared.place(&placer, base_seed)?]
+        vec![prepared.place(&placer, seed_at(0))?]
     } else {
         type SeedPlacement = (u64, PhysState, Option<i32>, i32, u64);
         let evaluate = |seed| -> Result<SeedPlacement, siloom_place::PlaceError> {
@@ -1154,10 +1150,8 @@ pub fn place_route_and_refine_with_config(
             let hpwl = st.hpwl(view, &packed_base.netlist);
             Ok((seed, st, wns, worst_reg, hpwl))
         };
-        let mut results = Vec::with_capacity(num_seeds);
-        let seeds: Vec<_> = (0..num_seeds as u64)
-            .map(|offset| base_seed.wrapping_add(offset))
-            .collect();
+        let seeds: Vec<_> = (0..num_seeds).map(seed_at).collect();
+        let mut results = Vec::with_capacity(seeds.len());
         for batch in seeds.chunks(threads.max(1)) {
             std::thread::scope(|s| {
                 let handles: Vec<_> = batch[1..]
@@ -1208,7 +1202,8 @@ pub fn place_route_and_refine_with_config(
 
     let t_route = Instant::now();
     let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
-    let mut seeds = SeedSource::new(ranked_seeds, num_seeds as u64, MAX_FALLBACK_SEEDS);
+    let fresh = (num_seeds..num_seeds + MAX_FALLBACK_SEEDS).map(seed_at);
+    let mut seeds = SeedSource::new(ranked_seeds, fresh.collect());
     let mut best_state = seeds.first();
     let mut place_seed = |seed: u64| prepared.place(&placer, seed);
     let mut internal_errors = Vec::new();
@@ -1437,7 +1432,7 @@ mod seed_source_tests {
     fn ranked_placements_are_used_before_any_fresh_seed() {
         let mut calls = Vec::new();
         let mut place = placer(&[], &mut calls);
-        let mut seeds = SeedSource::new(vec![30, 10, 20], 3, 3);
+        let mut seeds = SeedSource::new(vec![30, 10, 20], vec![4, 5, 6]);
         assert_eq!(seeds.first(), 30);
         assert_eq!(seeds.next("did not route", true, &mut place), Some(10));
         assert_eq!(seeds.next("did not route", true, &mut place), Some(20));
@@ -1451,7 +1446,7 @@ mod seed_source_tests {
     fn fresh_seeds_are_bounded_skip_failed_placements_and_explain_exhaustion() {
         let mut calls = Vec::new();
         let mut place = placer(&[3], &mut calls);
-        let mut seeds = SeedSource::new(vec![10], 1, 3);
+        let mut seeds = SeedSource::new(vec![10], vec![2, 3, 4]);
         assert_eq!(seeds.first(), 10);
         assert_eq!(seeds.next("did not route", true, &mut place), Some(20));
         // Seed 3 fails to place: skipped, but it counts against the budget.
@@ -1470,7 +1465,7 @@ mod seed_source_tests {
     fn no_fresh_seeds_for_failures_no_placement_can_fix() {
         let mut calls = Vec::new();
         let mut place = placer(&[], &mut calls);
-        let mut seeds = SeedSource::new(vec![10, 20], 2, 3);
+        let mut seeds = SeedSource::new(vec![10, 20], vec![3, 4, 5]);
         seeds.first();
         // Already-placed ranked seeds are still tried.
         assert_eq!(seeds.next("missing pin", false, &mut place), Some(20));
