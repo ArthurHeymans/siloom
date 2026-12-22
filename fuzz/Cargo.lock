@@ -688,6 +688,7 @@ dependencies = [
  "siloom-sta",
  "siloom-synth",
  "siloom-verify",
+ "thiserror",
 ]
 
 [[package]]

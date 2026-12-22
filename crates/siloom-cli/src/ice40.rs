@@ -3,12 +3,11 @@
 use crate::CliResult;
 use crate::args::{OptArgs, Paths, RunArgs, SourceArgs};
 use crate::preflight::{Constraints, check_board};
-use crate::run::{self, ArchiveUse, Target};
+use crate::run::{self, ArchiveUse};
 use clap::{Args, ValueEnum};
-use siloom_arch_ice40::{
-    Ice40Arch, Ice40Device, Ice40Emitter, Ice40Packer, Ice40Pcf, Ice40SpeedGrade,
-};
+use siloom_arch_ice40::{Ice40Arch, Ice40Device, Ice40Emitter, Ice40Pcf, Ice40SpeedGrade};
 use siloom_archive::{LoadedArchive, fnv1a_bytes};
+use siloom_cli::compile::Ice40Target;
 use siloom_cli::targets::{ice40_boundary_map, ice40_frontend_options};
 use siloom_physdb::DeviceView;
 use siloom_verify::{AscFile, Ice40BitDb, verify_ice40_config};
@@ -171,18 +170,14 @@ pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     let sdc = run::load_sdc(args.run.sdc.as_deref())?;
 
     let arch = Ice40Arch::for_device(&device);
-    let target = Target {
+    let target = Ice40Target {
+        device: &device,
         view,
-        arch: &arch,
         lib: &lib,
-        buffered: None,
-        packer: &Ice40Packer {
-            device: &device,
-            pcf: &pcf,
-        },
+        pcf: &pcf,
     };
-    let routed = run::route(&target, &design, &sdc, &args.opt)?;
-    let done = routed.emit(&args.run, view, &arch, &sdc, |legal| {
+    let done = target.implement(&design, &sdc, args.opt.flow_config())?;
+    let done = run::emit(done, &args.run, view, &arch, &sdc, |legal| {
         let config = Ice40Emitter { device: &device }.configure(view, legal)?;
         let bin = args.bin.as_ref().map(|_| config.bin()).transpose()?;
         let asc = args.asc.as_ref().map(|_| config.asc());

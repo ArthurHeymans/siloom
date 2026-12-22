@@ -210,7 +210,7 @@ pub fn ice40_boundary_map(
 /// Compare Gowin long-wire enable feeds against the same placed fabric solution.
 /// Returns the winning device view to keep alive for verification, bitstream
 /// emission, and reporting.
-pub fn refine_gowin_enables(
+pub(crate) fn refine_gowin_enables(
     base: Arc<dyn GowinDb>,
     outcome: &mut PnrOutcome,
     arch: &GowinArch,

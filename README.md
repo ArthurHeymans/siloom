@@ -51,7 +51,7 @@ Unsupported resources and database revisions return errors. Use `--pnr-json` wit
 | `siloom-verify` | Core | Independent post-emit functional equivalence verifier (decodes iCE40 `.asc` / `.bin` & Gowin PNR JSON back to canonical netlists and checks with `ConeEquivOracle`) |
 | `siloom-report` | Core | Offline single-file HTML report with design summary, timing paths, and congestion |
 | `siloom-arch-*` | Arch | Family-specific device DB, timing/legality `Arch`, packer, and emitter (`ice40`, `gowin`, experimental `interchange`) |
-| `siloom-cli` | App | `siloom` binary, plus a small library (`siloom_cli::targets`) with the per-architecture frontend presets shared by tests and `xtask` |
+| `siloom-cli` | App | `siloom` binary, plus a library shared with tests and `xtask`: the compile pipeline (`siloom_cli::compile`) and per-architecture frontend presets (`siloom_cli::targets`) |
 | `siloom-testkit` | Dev | Helpers shared by tests, benches and `xtask` (device-database discovery, netlist builders, bench timing) |
 | `xtask` | Tooling | Workspace hygiene (`check-workspace`), QoR/determinism benchmarks (`bench`), hardware self-test host (`hw-selftest`), full CI gate (`ci`) |
 
