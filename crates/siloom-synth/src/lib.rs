@@ -4,6 +4,7 @@
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
+mod cnf;
 mod cone;
 mod dff_factor;
 mod dff_opt;
@@ -12,6 +13,7 @@ mod fraig;
 pub mod generic;
 mod lut_opt;
 mod mapper;
+mod mffc;
 mod netlist_query;
 mod npn4_lib;
 mod refactor;

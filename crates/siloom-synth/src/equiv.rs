@@ -1,3 +1,4 @@
+use crate::cnf::Cnf;
 use crate::cone::{Gate, parse_gate, parse_lut, signal_lit, topological};
 use crate::{Aig, AigLit, AigNode, EquivalenceResult, RegisterMap, TechLibrary};
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
@@ -692,27 +693,23 @@ fn prove_equal_cut(
         }
     }
     let (a, b) = (lit(x), lit(y));
-    let mut clauses = vec![[a, b, 0], [-a, -b, 0]];
+    let mut cnf = Cnf::default();
+    cnf.differ(a, b);
     for (&id, &i) in &local {
         let out = (i + 1) as i32;
         match nodes[id] {
-            AigNode::Const0 => clauses.push([-out, 0, 0]),
+            AigNode::Const0 => cnf.assert(-out),
             AigNode::And(l, r) if !is_shared(id) => {
-                let (l, r) = (lit(l), lit(r));
-                clauses.extend([[-out, l, 0], [-out, r, 0], [out, -l, -r]]);
+                cnf.and(out, lit(l), lit(r));
             }
             // Shared nodes and PIs are unconstrained.
             _ => {}
         }
     }
-    let refs: Vec<&[i32]> = clauses
-        .iter()
-        .map(|c| &c[..c.iter().position(|&l| l == 0).unwrap_or(3)])
-        .collect();
     // Each proof may use at most SWEEP_PROOF_BUDGET of the caller's budget.
     let allowed = (*budget).min(SWEEP_PROOF_BUDGET);
     let mut left = allowed;
-    let result = crate::sat::solve(local.len(), &refs, &mut left);
+    let result = cnf.solve(local.len(), &mut left);
     *budget -= allowed - left;
     match result {
         Ok(None) => Proof::Equal,
@@ -825,31 +822,24 @@ impl Miter {
 
     fn sat_model(&self, budget: &mut u64) -> Result<Option<Vec<bool>>, ()> {
         // Tseitin encoding of the AIG and a unit assertion that the two
-        // outputs differ. Zero is reserved as the short-clause terminator.
+        // outputs differ.
         let lit = |lit: AigLit| {
             let var = (lit.node_index() + 1) as i32;
             if lit.is_inverted() { -var } else { var }
         };
         let a = lit(self.lhs);
         let b = lit(self.rhs);
-        let mut clauses = vec![[a, b, 0], [-a, -b, 0]];
+        let mut cnf = Cnf::default();
+        cnf.differ(a, b);
         for (i, node) in self.nodes.iter().enumerate() {
             let out = (i + 1) as i32;
             match *node {
-                AigNode::And(a, b) => {
-                    let a = lit(a);
-                    let b = lit(b);
-                    clauses.extend([[-out, a, 0], [-out, b, 0], [out, -a, -b]]);
-                }
-                AigNode::Const0 => clauses.push([-out, 0, 0]),
+                AigNode::And(a, b) => cnf.and(out, lit(a), lit(b)),
+                AigNode::Const0 => cnf.assert(-out),
                 AigNode::Pi(_) => {}
             }
         }
-        let refs: Vec<&[i32]> = clauses
-            .iter()
-            .map(|c| &c[..c.iter().position(|&l| l == 0).unwrap_or(3)])
-            .collect();
-        crate::sat::solve(self.nodes.len(), &refs, budget).map(|model| {
+        cnf.solve(self.nodes.len(), budget).map(|model| {
             model.map(|assign| self.pis.values().map(|&i| assign[i + 1] > 0).collect())
         })
     }

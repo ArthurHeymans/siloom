@@ -7,6 +7,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::mffc::{MAX_LEAVES, MffcCut, eval_tt8, leaf_tables};
 use crate::rewrite::{
     PERMS, add_and_strash, compute_req_levels, deref_iter, ref_iter, resolve_lit, rewrite_lib,
     tile_truth_table,
@@ -14,13 +15,12 @@ use crate::rewrite::{
 use crate::{Aig, AigLit, AigNode};
 
 use crate::truth_table::{
-    Tt8, VAR_TT_8 as VAR_TTS_8, cofactor0_u64 as cofactor0, cofactor1_u64 as cofactor1, tt8_and,
-    tt8_and_not, tt8_cofactor0, tt8_cofactor1, tt8_combine, tt8_not, tt8_or,
+    Tt8, cofactor0_u64 as cofactor0, cofactor1_u64 as cofactor1, tt8_and, tt8_and_not,
+    tt8_cofactor0, tt8_cofactor1, tt8_combine, tt8_not, tt8_or,
 };
 
-const MAX_REFACTOR_LEAVES: usize = 8;
 const MAX_MFFC_NODES: usize = 64;
-const TEMP_GATE_BASE: usize = MAX_REFACTOR_LEAVES + 1;
+const TEMP_GATE_BASE: usize = MAX_LEAVES + 1;
 
 const MAX_ISOP_CUBES: usize = 32;
 
@@ -565,125 +565,26 @@ fn synth_tt6(temp: &mut TempAig, tt: u64, leaf_levels: &[u32], budget: usize) ->
     Some(temp.add_mux(vl, l1, l0))
 }
 
-/// Collect a reconvergence-driven MFFC cut of `root` (starting from its children `a`, `b`)
-/// up to `MAX_REFACTOR_LEAVES` (8) leaves and `MAX_MFFC_NODES` internal AND nodes.
-/// Unlike full-MFFC collection, gracefully stops expanding once no MFFC leaf can be
-/// expanded within the 8-leaf cap instead of bailing out on wide cones.
-fn collect_mffc(
+/// Size and sorted leaves of the MFFC of `root`, whose references are then
+/// removed from `fanout`. `None`, with `fanout` unchanged, if it is too small
+/// or too wide.
+fn detach_mffc(
     nodes: &[AigNode],
     fanout: &mut [u32],
     root: usize,
     a: AigLit,
     b: AigLit,
     undo: &mut Vec<usize>,
-) -> Option<(usize, Vec<usize>, Vec<usize>)> {
-    undo.clear();
-    let mut internal: Vec<usize> = vec![root];
-    let mut internal_set: FxHashSet<usize> = FxHashSet::default();
-    internal_set.insert(root);
-    let mut cut: Vec<usize> = Vec::with_capacity(MAX_REFACTOR_LEAVES + 2);
-    for ch in [a.node_index(), b.node_index()] {
-        if ch != 0 {
-            debug_assert!(fanout[ch] > 0);
-            fanout[ch] -= 1;
-            undo.push(ch);
-            if !cut.contains(&ch) {
-                cut.push(ch);
-            }
-        }
-    }
-
-    while internal.len() < MAX_MFFC_NODES {
-        // Pick an MFFC leaf (`fanout[u] == 0` and `And`) whose expansion adds the
-        // fewest new cut leaves while keeping `cut.len() <= MAX_REFACTOR_LEAVES`.
-        let mut best_pos: Option<usize> = None;
-        let mut best_cost: isize = isize::MAX;
-        for (pos, &u) in cut.iter().enumerate() {
-            if fanout[u] != 0 {
-                continue;
-            }
-            if let AigNode::And(l, r) = nodes[u] {
-                let li = l.node_index();
-                let ri = r.node_index();
-                let mut added = 0usize;
-                if li != 0 && !internal_set.contains(&li) && !cut.contains(&li) {
-                    added += 1;
-                }
-                if ri != 0 && ri != li && !internal_set.contains(&ri) && !cut.contains(&ri) {
-                    added += 1;
-                }
-                let new_len = cut.len() - 1 + added;
-                if new_len <= MAX_REFACTOR_LEAVES {
-                    let cost = added as isize - 1;
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_pos = Some(pos);
-                        if cost < 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let Some(pos) = best_pos else {
-            break;
-        };
-        let u = cut.swap_remove(pos);
-        internal.push(u);
-        internal_set.insert(u);
-        if let AigNode::And(l, r) = nodes[u] {
-            for ch in [l.node_index(), r.node_index()] {
-                if ch != 0 {
-                    debug_assert!(fanout[ch] > 0);
-                    fanout[ch] -= 1;
-                    undo.push(ch);
-                    if !internal_set.contains(&ch) && !cut.contains(&ch) {
-                        cut.push(ch);
-                    }
-                }
-            }
-        }
-    }
-
-    if internal.len() < 3 || cut.len() > MAX_REFACTOR_LEAVES {
+) -> Option<(usize, Vec<usize>)> {
+    let mut cut = MffcCut::detach(nodes, fanout, root, [a, b], MAX_MFFC_NODES, undo);
+    if cut.nodes.len() < 3 || cut.leaves.len() > MAX_LEAVES {
         for idx in undo.drain(..) {
             fanout[idx] += 1;
         }
         return None;
     }
-    cut.sort_unstable();
-    Some((internal.len(), cut, internal))
-}
-
-/// Evaluate exact 256-bit `Tt8` truth table of `root` over `leaves` (`<= 8`).
-fn eval_mffc_tt8(nodes: &[AigNode], leaves: &[usize], root: usize) -> Tt8 {
-    fn eval(nodes: &[AigNode], u: usize, vals: &mut FxHashMap<usize, Tt8>) -> Tt8 {
-        if let Some(&v) = vals.get(&u) {
-            return v;
-        }
-        let v = match nodes[u] {
-            AigNode::And(a, b) => {
-                let mut va = eval(nodes, a.node_index(), vals);
-                if a.is_inverted() {
-                    va = tt8_not(va);
-                }
-                let mut vb = eval(nodes, b.node_index(), vals);
-                if b.is_inverted() {
-                    vb = tt8_not(vb);
-                }
-                tt8_and(va, vb)
-            }
-            _ => [0; 4],
-        };
-        vals.insert(u, v);
-        v
-    }
-    let mut vals: FxHashMap<usize, Tt8> = FxHashMap::default();
-    vals.insert(0, [0; 4]);
-    for (i, &leaf) in leaves.iter().enumerate() {
-        vals.insert(leaf, VAR_TTS_8[i]);
-    }
-    eval(nodes, root, &mut vals)
+    cut.leaves.sort_unstable();
+    Some((cut.nodes.len(), cut.leaves))
 }
 
 /// Dry-run `temp` against `aig.strash`, `fanout`, and `levels`.
@@ -875,11 +776,11 @@ impl Aig {
                     continue;
                 }
 
-                if let Some((mffc_size, leaves, _internal)) =
-                    collect_mffc(&self.nodes, &mut fanout, i, a, b, &mut undo)
+                if let Some((mffc_size, leaves)) =
+                    detach_mffc(&self.nodes, &mut fanout, i, a, b, &mut undo)
                 {
-                    let tt = eval_mffc_tt8(&self.nodes, &leaves, i);
-                    let mut leaf_lvls = [0u32; MAX_REFACTOR_LEAVES];
+                    let tt = eval_tt8(&self.nodes, i, &mut leaf_tables(&leaves));
+                    let mut leaf_lvls = [0u32; MAX_LEAVES];
                     for (idx, &leaf) in leaves.iter().enumerate() {
                         leaf_lvls[idx] = levels[leaf];
                     }
