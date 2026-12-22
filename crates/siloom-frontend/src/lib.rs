@@ -20,8 +20,8 @@ mod bsram;
 mod dff_opt;
 mod escape;
 mod forward_ports;
-mod inout;
 mod lower;
+mod pads;
 mod trivia;
 
 pub(crate) use affine::{effective_shift_affine, try_fold_affine_cmp};
@@ -215,13 +215,9 @@ pub fn elaborate_sv_source(
 ) -> Result<Netlist, FrontendError> {
     let mut driver = new_driver(opts);
     let unescaped = escape::rewrite_escaped_identifiers(src);
-    let src_after_escape = unescaped.as_deref().unwrap_or(src);
-    reject_inout_black_boxes(&inout::collect_module_inout_ports(src_after_escape), opts)?;
-    let effective =
-        inout::rewrite_inout_source(src_after_escape).map_err(FrontendError::Unsupported)?;
-    let body = effective.as_deref().unwrap_or(src_after_escape);
-    driver = driver.add_source(name, body);
-    compile_with_stubs(driver, body, opts)
+    let src = unescaped.as_deref().unwrap_or(src);
+    driver = driver.add_source(name, src);
+    compile_with_stubs(driver, src, opts)
 }
 
 /// Parse, elaborate, and lower SystemVerilog CLI/filelist arguments (`-f`, `-F`, `+incdir+`,
@@ -257,58 +253,28 @@ where
     }
     let sources = args.sources;
 
-    // Read every HDL source so identifiers and tri-states can be rewritten
-    // with knowledge of all modules, then hand the sources over in order.
-    let mut texts: Vec<Option<(String, bool)>> = Vec::with_capacity(sources.len());
-    let mut child_inout_ports = inout::ModuleInoutMap::new();
+    // A rewritten source is handed over as text. svlang then parses every
+    // source as its own unit, so with `single_unit` the sources still share
+    // macros but no longer `$unit` declarations.
     let mut all_text = String::new();
     for path in &sources {
         let is_hdl = matches!(
             path.extension().and_then(|e| e.to_str()),
             Some("v" | "sv" | "vh" | "svh")
         );
-        if !(is_hdl && path.is_file()) {
-            texts.push(None);
-            continue;
+        let mut rewritten = None;
+        if is_hdl && path.is_file() {
+            let raw = std::fs::read_to_string(path).map_err(|e| {
+                FrontendError::Driver(format!("cannot read `{}`: {e}", path.display()))
+            })?;
+            rewritten = escape::rewrite_escaped_identifiers(&raw);
+            all_text.push_str(rewritten.as_deref().unwrap_or(&raw));
+            all_text.push('\n');
         }
-        let raw_text = std::fs::read_to_string(path)
-            .map_err(|e| FrontendError::Driver(format!("cannot read `{}`: {e}", path.display())))?;
-        let (text, escaped_changed) = match escape::rewrite_escaped_identifiers(&raw_text) {
-            Some(rewritten) => (rewritten, true),
-            None => (raw_text, false),
+        driver = match rewritten {
+            Some(text) => driver.add_source(path.display().to_string(), text),
+            None => driver.add_file(path),
         };
-        all_text.push_str(&text);
-        all_text.push('\n');
-        for (m, info) in inout::collect_module_inout_ports(&text) {
-            let entry = child_inout_ports.entry(m).or_default();
-            entry.inouts.extend(info.inouts);
-            entry.outputs.extend(info.outputs);
-            if entry.ports.is_empty() {
-                entry.ports = info.ports;
-            }
-        }
-        texts.push(Some((text, escaped_changed)));
-    }
-    reject_inout_black_boxes(&child_inout_ports, opts)?;
-    // A rewritten source is handed over as text. svlang then parses every
-    // source as its own unit, so with `single_unit` the sources still share
-    // macros but no longer `$unit` declarations.
-    for (path, text) in sources.iter().zip(texts) {
-        let name = path.display().to_string();
-        let Some((text, escaped_changed)) = text else {
-            driver = driver.add_file(path);
-            continue;
-        };
-        if let Some(rewritten) =
-            inout::rewrite_inout_source_with_children(&text, &child_inout_ports)
-                .map_err(FrontendError::Unsupported)?
-        {
-            driver = driver.add_source(name, rewritten);
-        } else if escaped_changed {
-            driver = driver.add_source(name, text);
-        } else {
-            driver = driver.add_file(path);
-        }
     }
     if !args.library_args.is_empty() {
         driver
@@ -447,21 +413,24 @@ where
     })
 }
 
-/// A black-box module keeps its ports as they are written, and an `inout`
-/// port can neither be kept (svlang rejects it) nor be rewritten into the
-/// input, output and enable ports that the rest of the design would see.
+/// A black box, whether a user module or a vendor stub, keeps its ports, and
+/// svlang would cut an `inout` port in three that no cell port can represent.
 fn reject_inout_black_boxes(
-    modules: &inout::ModuleInoutMap,
-    opts: &FrontendOptions,
+    design: &ElaboratedDesign,
+    black_boxes: &FxHashSet<&str>,
 ) -> Result<(), FrontendError> {
-    for name in &opts.black_box_modules {
-        if let Some(info) = modules.get(name)
-            && let Some(port) = info.inouts.iter().next()
-        {
-            return Err(FrontendError::Unsupported(format!(
-                "black-box module `{name}` has the inout port `{port}`; inout ports are not \
-                 supported on black boxes"
-            )));
+    for inst in black_box_instances(design, black_boxes) {
+        for &port in &inst.ports {
+            let port = design.symbol(port);
+            if let SymbolKind::Port { dir, .. } = port.kind
+                && dir == SvPortDir::Inout
+            {
+                return Err(FrontendError::Unsupported(format!(
+                    "black-box module `{}` has the inout port `{}`; inout ports are not \
+                     supported on black boxes",
+                    inst.definition, port.name
+                )));
+            }
         }
     }
     Ok(())
@@ -512,6 +481,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         .map(|(n, _)| n.as_str())
         .chain(opts.black_box_modules.iter().map(String::as_str))
         .collect();
+    reject_inout_black_boxes(&elab.design, &stub_names)?;
     // A module the caller asked to keep must exist, or a misspelt name would
     // silently flatten it.
     for name in &opts.black_box_modules {
@@ -561,6 +531,9 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
             return Err(FrontendError::Lower(msg));
         }
     };
+    let pads =
+        pads::find(&sv_nl, &elab.design, comp.trees()).map_err(FrontendError::Unsupported)?;
+    pads::simplify(&mut sv_nl, &pads);
     if defer_mem_blast && !sv_nl.memories.is_empty() {
         // Temporarily mark BSRAM/RAM16-eligible memories by `MemId` with a sentinel
         // depth so `blast_memories` blasts only remaining memories and preserves
@@ -593,7 +566,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         }
         debug_assert!(kept_iter.next().is_none());
     }
-    lower_sv_netlist_with_elab(&sv_nl, Some(&elab.design), &active_blackboxes, opts)
+    lower_sv_netlist_with_elab(&sv_nl, Some(&elab.design), &active_blackboxes, &pads, opts)
 }
 
 pub(crate) fn collect_bb_input_roots(

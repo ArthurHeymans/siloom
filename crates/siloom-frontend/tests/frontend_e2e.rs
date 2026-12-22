@@ -3000,3 +3000,30 @@ fn shared_shifters_preserve_absorbed_affine_amount_and_nested_casts() {
         EquivalenceResult::Verified
     );
 }
+
+/// Only a declared `inout` is a pad, whatever other ports are called.
+#[test]
+fn sv_pads_come_from_declared_inout_ports() {
+    let opts = FrontendOptions::default();
+    let kinds = |src: &str| -> Result<usize, String> {
+        let nl = elaborate_sv_source("top.v", src, &opts).map_err(|e| e.to_string())?;
+        Ok(nl.cells_of_kind("IOBUF").count())
+    };
+    let halves = "module top(input en, input d, input p$in, output p$out, output p$oe);
+                    assign p$out = en ? d : 1'b0; assign p$oe = en;
+                  endmodule";
+    assert_eq!(kinds(halves), Ok(0));
+
+    let clash = "module top(input en, input d, input p$in, inout p, output q);
+                   assign p = en ? d : 1'bz; assign q = p ^ p$in;
+                 endmodule";
+    assert!(kinds(clash).unwrap_err().contains("`p$in`"));
+
+    let joined = "module top(inout wire a, inout wire b, output y); alias a = b; assign y = b;
+                  endmodule";
+    assert!(kinds(joined).unwrap_err().contains("alias"));
+    let joined_bits = "module top(inout wire [1:0] p, output y); alias p[0] = p[1];
+                         assign y = p[1];
+                       endmodule";
+    assert!(kinds(joined_bits).unwrap_err().contains("alias"));
+}

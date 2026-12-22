@@ -1,6 +1,6 @@
 //! Source-level sanitizer for Verilog escaped identifiers (`\foo `).
 //!
-//! `svlang` 0.6.2 misparses escaped identifiers starting with `$` (such as
+//! `svlang` 0.10.5 misparses escaped identifiers starting with `$` (such as
 //! `\$111 ` or `\$auto$verilog_backend.cc:2083:dump_module$1 ` emitted by
 //! Yosys/Amaranth/LUNA) as system function calls in RTL expressions. This pass
 //! rewrites escaped identifiers outside comments and string literals into
