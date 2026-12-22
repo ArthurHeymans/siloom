@@ -832,15 +832,21 @@ impl<'a> RefineSession<'a> {
             return;
         }
         const MAX_HOLD_FIXES: usize = 16;
-        let Ok(initial) = self.sta.full_analyze_detailed(
+        let initial = match self.sta.full_analyze_detailed(
             self.env.view,
             self.env.arch,
             &self.best.packed,
             &self.best.pr,
             self.env.sdc,
             0,
-        ) else {
-            return;
+        ) {
+            Ok(initial) => initial,
+            Err(err) => {
+                self.env.internal(format_args!(
+                    "STA failed re-analyzing the accepted design before hold repair ({err})"
+                ));
+                return;
+            }
         };
         let mut details = initial.details;
         let mut pending = TrialNets::default();
@@ -900,18 +906,19 @@ impl<'a> RefineSession<'a> {
                 if diff.is_empty() {
                     continue;
                 }
-                if archcheck(
+                if let Err(err) = archcheck(
                     self.env.view,
                     self.env.arch,
                     &self.best.packed,
                     &self.best.pr,
-                )
-                .is_err()
-                {
+                ) {
+                    self.env.internal(format_args!(
+                        "hold detour reported success but failed archcheck ({err})"
+                    ));
                     diff.rollback(&mut self.best.pr);
                     continue;
                 }
-                let Ok(candidate) = self.sta.incremental_update_detailed(
+                let candidate = match self.sta.incremental_update_detailed(
                     self.env.view,
                     self.env.arch,
                     &self.best.packed,
@@ -919,9 +926,13 @@ impl<'a> RefineSession<'a> {
                     self.env.sdc,
                     pending.include(&diff),
                     0,
-                ) else {
-                    pending.reject(diff, &mut self.best.pr);
-                    continue;
+                ) {
+                    Ok(candidate) => candidate,
+                    Err(err) => {
+                        self.env.candidate_sta_failed("a legal hold detour", &err);
+                        pending.reject(diff, &mut self.best.pr);
+                        continue;
+                    }
                 };
                 let setup_ok = candidate.report.wns_ps >= self.best.report.wns_ps.min(0)
                     && primary_wns(&candidate.report) >= primary_wns(&self.best.report).min(0);
