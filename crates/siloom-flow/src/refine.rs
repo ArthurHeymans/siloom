@@ -1,20 +1,23 @@
 //! Placement, routing, and closed-loop timing-driven refinement orchestration.
 
 use crate::physopt::PhysicalPinSwapper;
+use crate::seeds::{MAX_FALLBACK_SEEDS, SeedSource};
+use crate::trial::{Detail, Target, TimedDesign, Undo, Workbench};
 use crate::{
     Effort, FlowError, FlowResult, PnrOutcome, StageTimings, primary_wns, report_criticality,
-    sta_rejects_candidate, td_candidate_better, timing_not_worse,
+    td_candidate_better, timing_not_worse,
 };
-use siloom_ir::{CellId, NetId};
+use siloom_ir::{CellId, NetId, PinKey};
 use siloom_physdb::{
-    Arch, DelayTable, DeviceView, PackedDesign, PlacedRouted, archcheck, archcheck_into,
+    Arch, ArchCheckError, DelayTable, DeviceView, PackedDesign, PlacedRouted, TileCoord, WireId,
+    archcheck_into,
 };
 use siloom_place::{AnalyticalPlacer, PhysState, PreparedPlacement};
 use siloom_route::{
-    Criticality, FreePinAlts, RouteDiff, RouteOptions, RouteTarget, RouterCtx,
+    Criticality, FreePinAlts, RouteDiff, RouteError, RouteOptions, RouteTarget, RouterCtx,
     reroute_sink_for_hold,
 };
-use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingReport};
+use siloom_sta::{SdcConstraints, StaEngine, TimingReport};
 use siloom_synth::TechLibrary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -49,641 +52,493 @@ impl FlowConfig {
     }
 }
 
-/// A timing-driven re-placement of the best design, not yet routed.
-struct TdCandidate {
-    state: PhysState,
-    packed: PackedDesign,
-    pr: PlacedRouted,
-    free_pins: FreePinAlts,
+/// Why a placement has no legal routes.
+enum RouteFailure {
+    Route(RouteError),
+    /// The router reported success on an illegal result, which is a bug.
+    Illegal(ArchCheckError),
 }
 
-/// Currently accepted legal, analyzed design owned by a [`RefineSession`].
-struct AcceptedDesign {
-    packed: PackedDesign,
-    state: PhysState,
-    pr: PlacedRouted,
-    hpwl: u64,
-    report: TimingReport,
+/// Route every net of a placed design, letting the router pick among
+/// `free_pins`. Returns the design, its routes and the number of moved pins.
+fn route_placement(
+    target: Target<'_>,
+    router: &mut RouterCtx,
+    swapper: &PhysicalPinSwapper,
+    (mut packed, mut pr): (PackedDesign, PlacedRouted),
+    crit: Criticality<'_>,
+    free_pins: &FreePinAlts,
+) -> Result<(PackedDesign, PlacedRouted, usize), RouteFailure> {
+    let options = RouteOptions::new(32).free_pins(free_pins);
+    router
+        .route(target.route(&packed), &mut pr, crit, options)
+        .map_err(RouteFailure::Route)?;
+    let moved = swapper.apply_chosen_pin_moves(&mut packed, &router.take_pin_moves());
+    target.check(&packed, &pr).map_err(RouteFailure::Illegal)?;
+    Ok((packed, pr, moved))
 }
 
-/// A routed, archchecked, and STA-analyzed re-placement candidate ready to adopt or drop.
-struct AnalyzedCandidate {
-    cand: TdCandidate,
-    sta: StaEngine,
-    report: TimingReport,
+/// A legal, timed re-placement of the best design, ready to adopt or drop.
+struct Candidate {
+    design: TimedDesign,
+    state: PhysState,
     pin_swaps: usize,
 }
 
-/// The routes are rolled back immediately, but the timing cache still describes
-/// the last trial. The next update must include both that trial and the new one.
-/// A net present in both lists is visited once by STA's dirty mask.
-#[derive(Default)]
-struct TrialNets(Vec<NetId>);
-
-impl TrialNets {
-    fn include(&mut self, diff: &RouteDiff) -> &[NetId] {
-        self.0.extend_from_slice(diff.touched());
-        &self.0
-    }
-
-    fn accept(&mut self) {
-        self.0.clear();
-    }
-
-    fn reject(&mut self, mut diff: RouteDiff, pr: &mut PlacedRouted) {
-        diff.rollback(pr);
-        self.0.clear();
-        self.0.extend_from_slice(diff.touched());
-    }
-
-    /// No deferred invalidations may outlive a repair pass.
-    fn finish(
-        self,
-        sta: &mut StaEngine,
-        target: RouteTarget<'_>,
-        pr: &PlacedRouted,
-        sdc: &SdcConstraints,
-    ) -> Result<(), StaError> {
-        if !self.0.is_empty() {
-            sta.incremental_update(target.db, target.arch, target.packed, pr, sdc, &self.0)?;
-        }
-        Ok(())
-    }
+/// How to route a re-placed candidate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reroute {
+    /// Keep the routes of unmoved cells if only few nets are affected.
+    MovedNets,
+    Everything,
 }
 
-/// Immutable flow context plus mutable router, diagnostics, and error sinks.
-/// Separated from [`AcceptedDesign`] so route-only passes borrow both cleanly
-/// without temporary `std::mem::replace` placeholders.
-struct RefineEnv<'a> {
-    view: &'a dyn DeviceView,
-    arch: &'a dyn Arch,
+/// Post-route timing-driven refinement of the best design so far.
+struct Refinement<'a> {
+    bench: Workbench<'a>,
     placer: &'a AnalyticalPlacer,
     delay_table: &'a DelayTable,
     clock_periods: &'a BTreeMap<NetId, i32>,
-    sdc: &'a SdcConstraints,
     pin_swapper: PhysicalPinSwapper,
-    router_ctx: &'a mut RouterCtx,
     diagnostics: Vec<String>,
-    internal_errors: Vec<String>,
     auto_tighten_max_cells: usize,
-}
-
-/// Shared state for post-route timing-driven refinement passes.
-struct RefineSession<'a> {
-    env: RefineEnv<'a>,
-    sta: &'a mut StaEngine,
-    best: AcceptedDesign,
-    best_pin_swaps: usize,
+    best: TimedDesign,
+    state: PhysState,
+    hpwl: u64,
+    pin_swaps: usize,
     td_place: bool,
     td_passes: usize,
 }
 
-impl RefineEnv<'_> {
-    /// Record a bug caught by an independent check; see
-    /// [`PnrOutcome::internal_errors`].
-    fn internal(&mut self, what: std::fmt::Arguments<'_>) {
-        self.internal_errors.push(what.to_string());
+/// Reroute some nets of `design` and keep the result if timing improves.
+fn try_reroute(
+    bench: &mut Workbench<'_>,
+    design: &mut TimedDesign,
+    reroute: impl FnOnce(
+        &mut RouterCtx,
+        RouteTarget<'_>,
+        &mut PlacedRouted,
+        Criticality<'_>,
+    ) -> Result<RouteDiff, RouteError>,
+) -> bool {
+    let target = bench.target;
+    let improved = design.attempt(
+        bench,
+        "incremental reroute",
+        Detail::Report,
+        |packed, pr, report, router| {
+            let routes = reroute(router, target.route(packed), pr, report_criticality(report));
+            routes.ok().map(Undo::Routes)
+        },
+        |new, old, old_pips| {
+            td_candidate_better(
+                &new.report,
+                old.pr.total_pips(),
+                0,
+                &old.report,
+                old_pips,
+                0,
+            )
+        },
+    );
+    improved.is_some()
+}
+
+/// Incremental timing-driven repair: rip up and reroute only the most critical
+/// nets (`crit >= 800`), accepting only strict improvements.
+fn repair_setup(bench: &mut Workbench<'_>, design: &mut TimedDesign) -> usize {
+    const CRIT_THRESHOLD: u32 = 800;
+    const MAX_REPAIR_NETS: usize = 32;
+    const MAX_REPAIR_FANOUT: usize = 64;
+    const MAX_FALLBACK_NETS: usize = 4;
+    const MAX_PASSES: usize = 2;
+
+    if !has_critical_paths(&design.report) {
+        return 0;
+    }
+    let stop_when_met = primary_wns(&design.report) < 0;
+    let done = |design: &TimedDesign| stop_when_met && primary_wns(&design.report) >= 0;
+    let mut total_accepted = 0usize;
+
+    for _pass in 0..MAX_PASSES {
+        let mut crit_nets: Vec<(u32, NetId)> = design
+            .report
+            .net_criticality
+            .iter()
+            .filter_map(|(&nid, &c)| {
+                let fanout = design.packed.netlist.nets[nid].users.len();
+                (c >= CRIT_THRESHOLD && fanout <= MAX_REPAIR_FANOUT).then_some((c, nid))
+            })
+            .collect();
+        if crit_nets.is_empty() {
+            break;
+        }
+        crit_nets.sort_by_key(|&(c, nid)| (std::cmp::Reverse(c), nid));
+        crit_nets.truncate(MAX_REPAIR_NETS);
+        let dirty: Vec<NetId> = crit_nets.into_iter().map(|(_, nid)| nid).collect();
+
+        // Tier 1: reroute all critical candidates as a single batch.
+        if try_reroute(bench, design, |router, target, pr, crit| {
+            router.reroute_nets(target, pr, &dirty, crit, 10)
+        }) {
+            total_accepted += 1;
+            if done(design) {
+                break;
+            }
+            continue;
+        }
+
+        // Tier 2: batch did not strictly improve; try the top individual nets.
+        let mut pass_accepted = 0usize;
+        for net in dirty.iter().take(MAX_FALLBACK_NETS) {
+            if try_reroute(bench, design, |router, target, pr, crit| {
+                router.reroute_nets(target, pr, std::slice::from_ref(net), crit, 10)
+            }) {
+                pass_accepted += 1;
+                if done(design) {
+                    break;
+                }
+            }
+        }
+        total_accepted += pass_accepted;
+        if pass_accepted == 0 || done(design) {
+            break;
+        }
     }
 
-    /// STA failed on a legal candidate: a bug unless the failure is specific
-    /// to that candidate (see [`sta_rejects_candidate`]), which is an
-    /// ordinary rejection.
-    fn candidate_sta_failed(&mut self, what: &str, err: &StaError) {
-        if !sta_rejects_candidate(err) {
-            self.internal(format_args!("STA failed on {what} ({err})"));
+    // Single-branch ripup for top critical sinks on high-fanout nets.
+    let view = bench.target.view;
+    let mut hf_sinks: Vec<(u32, NetId, WireId)> = Vec::new();
+    for net in &design.packed.netlist.nets {
+        if net.is_clock || net.users.len() <= MAX_REPAIR_FANOUT {
+            continue;
         }
-    }
-
-    /// A refinement step returned an error after the design was legal.
-    fn candidate_step_failed(&mut self, what: &str, err: &FlowError) {
-        if !matches!(err, FlowError::Sta(sta) if sta_rejects_candidate(sta)) {
-            self.internal(format_args!("{what} failed ({err})"));
-        }
-    }
-
-    /// Speculatively run `reroute_fn` on `pr`, using the router's complete
-    /// changed-net delta (including any neighbouring nets displaced by
-    /// congestion) for both incremental STA and exact rollback on rejection.
-    fn try_dirty_reroute(
-        &mut self,
-        sta: &mut StaEngine,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-        report: &mut TimingReport,
-        pending: &mut TrialNets,
-        reroute_fn: impl FnOnce(
-            &mut RouterCtx,
-            &mut PlacedRouted,
-            &TimingReport,
-        ) -> Result<RouteDiff, siloom_route::RouteError>,
-    ) -> bool {
-        let prev_pips_count = pr.total_pips();
-        let Ok(mut diff) = reroute_fn(self.router_ctx, pr, report) else {
-            return false;
-        };
-        // Placement and pins are fixed here. Identical routes imply the same
-        // legal design and timing, even if the router visited many nets.
-        if diff.is_empty() {
-            return false;
-        }
-        if let Err(err) = archcheck(self.view, self.arch, packed, pr) {
-            self.internal(format_args!(
-                "incremental reroute reported success but failed archcheck ({err})"
-            ));
-            diff.rollback(pr);
-            return false;
-        }
-        match sta.incremental_update(
-            self.view,
-            self.arch,
-            packed,
-            pr,
-            self.sdc,
-            pending.include(&diff),
-        ) {
-            Ok(cand_report)
-                if td_candidate_better(
-                    &cand_report,
-                    pr.total_pips(),
-                    0,
-                    report,
-                    prev_pips_count,
-                    0,
-                ) =>
+        for u in &net.users {
+            if let Some(&c) = design.report.sink_criticality.get(&(u.cell, u.port))
+                && c >= 900
+                && let Some(wire) = sink_wire(view, design, (u.cell, u.port))
             {
-                *report = cand_report;
-                pending.accept();
-                return true;
+                hf_sinks.push((c, net.id, wire));
             }
-            Ok(_) => {}
-            Err(err) => self.candidate_sta_failed("a legal incremental reroute", &err),
         }
-        pending.reject(diff, pr);
-        false
     }
-
-    /// Incremental timing-driven repair: rip up and reroute only the most
-    /// critical nets (`crit >= 800`) using the persistent [`RouterCtx`],
-    /// accepting only on strict improvement.
-    fn incremental_timing_repair_on(
-        &mut self,
-        sta: &mut StaEngine,
-        packed: &PackedDesign,
-        pr: &mut PlacedRouted,
-        report: &mut TimingReport,
-    ) -> usize {
-        const CRIT_THRESHOLD: u32 = 800;
-        const MAX_REPAIR_NETS: usize = 32;
-        const MAX_REPAIR_FANOUT: usize = 64;
-        const MAX_FALLBACK_NETS: usize = 4;
-        const MAX_PASSES: usize = 2;
-
-        if report.reg_to_reg_fmax_mhz == 0 || report.net_criticality.is_empty() {
-            return 0;
-        }
-        let stop_when_met = primary_wns(report) < 0;
-        let mut total_accepted = 0usize;
-        let mut pending = TrialNets::default();
-
-        for _pass in 0..MAX_PASSES {
-            let mut crit_nets: Vec<(u32, NetId)> = report
-                .net_criticality
-                .iter()
-                .filter_map(|(&nid, &c)| {
-                    let fanout = packed.netlist.nets[nid].users.len();
-                    (c >= CRIT_THRESHOLD && fanout <= MAX_REPAIR_FANOUT).then_some((c, nid))
-                })
-                .collect();
-            if crit_nets.is_empty() {
-                break;
-            }
-            crit_nets.sort_by_key(|&(c, nid)| (std::cmp::Reverse(c), nid));
-            crit_nets.truncate(MAX_REPAIR_NETS);
-            let dirty: Vec<NetId> = crit_nets.into_iter().map(|(_, nid)| nid).collect();
-
-            // Tier 1: reroute all critical candidates as a single batch.
-            let view = self.view;
-            let arch = self.arch;
-            if self.try_dirty_reroute(
-                sta,
-                packed,
-                pr,
-                report,
-                &mut pending,
-                |rctx, pr_mut, rep| {
-                    rctx.reroute_nets(
-                        RouteTarget::new(view, arch, packed),
-                        pr_mut,
-                        &dirty,
-                        report_criticality(rep),
-                        10,
-                    )
-                },
-            ) {
-                total_accepted += 1;
-                if stop_when_met && primary_wns(report) >= 0 {
-                    break;
-                }
-                continue;
-            }
-
-            // Tier 2: batch did not strictly improve; try the top individual nets.
-            let mut pass_accepted = 0usize;
-            for &nid in dirty.iter().take(MAX_FALLBACK_NETS) {
-                let single = [nid];
-                if self.try_dirty_reroute(
-                    sta,
-                    packed,
-                    pr,
-                    report,
-                    &mut pending,
-                    |rctx, pr_mut, rep| {
-                        rctx.reroute_nets(
-                            RouteTarget::new(view, arch, packed),
-                            pr_mut,
-                            &single,
-                            report_criticality(rep),
-                            10,
-                        )
-                    },
-                ) {
-                    pass_accepted += 1;
-                    if stop_when_met && primary_wns(report) >= 0 {
-                        break;
-                    }
-                }
-            }
-            total_accepted += pass_accepted;
-            if pass_accepted == 0 || (stop_when_met && primary_wns(report) >= 0) {
+    hf_sinks.sort_by_key(|&(c, nid, w)| (std::cmp::Reverse(c), nid, w));
+    hf_sinks.dedup_by_key(|&mut (_, nid, w)| (nid, w));
+    for (_, nid, wire) in hf_sinks.into_iter().take(4) {
+        if try_reroute(bench, design, |router, target, pr, crit| {
+            router.reroute_sink_branch(target, pr, nid, wire, crit, 8)
+        }) {
+            total_accepted += 1;
+            if done(design) {
                 break;
             }
         }
+    }
+    total_accepted
+}
 
-        // Single-branch ripup for top critical sinks on high-fanout nets.
-        let mut hf_sinks: Vec<(u32, NetId, siloom_physdb::WireId)> = Vec::new();
-        for net in &packed.netlist.nets {
-            if net.is_clock || net.users.len() <= MAX_REPAIR_FANOUT {
-                continue;
-            }
-            for u in &net.users {
-                if let Some(&c) = report.sink_criticality.get(&(u.cell, u.port))
-                    && c >= 900
-                    && let Some(&bel) = pr.cell_to_bel.get(&u.cell)
-                    && let Some(wire) = self
-                        .view
-                        .bel_pin_wire(bel, packed.netlist.interner.resolve(u.port))
-                {
-                    hf_sinks.push((c, net.id, wire));
-                }
-            }
-        }
-        hf_sinks.sort_by_key(|&(c, nid, w)| (std::cmp::Reverse(c), nid, w));
-        hf_sinks.dedup_by_key(|&mut (_, nid, w)| (nid, w));
-        let view = self.view;
-        let arch = self.arch;
-        for (_, nid, sink_wire) in hf_sinks.into_iter().take(4) {
-            if self.try_dirty_reroute(
-                sta,
-                packed,
-                pr,
-                report,
-                &mut pending,
-                |rctx, pr_mut, rep| {
-                    rctx.reroute_sink_branch(
-                        RouteTarget::new(view, arch, packed),
-                        pr_mut,
-                        nid,
-                        sink_wire,
-                        report_criticality(rep),
-                        8,
-                    )
-                },
-            ) {
-                total_accepted += 1;
-                if stop_when_met && primary_wns(report) >= 0 {
-                    break;
-                }
-            }
-        }
+/// Whether the design has register paths that refinement can aim at.
+fn has_critical_paths(report: &TimingReport) -> bool {
+    report.reg_to_reg_fmax_mhz > 0 && !report.net_criticality.is_empty()
+}
 
-        if let Err(err) = pending.finish(sta, RouteTarget::new(view, arch, packed), pr, self.sdc) {
-            self.internal(format_args!(
-                "STA failed restoring the design after a rejected reroute ({err})"
+/// Wire of the BEL pin that `sink` is placed on.
+fn sink_wire(view: &dyn DeviceView, design: &TimedDesign, (cell, port): PinKey) -> Option<WireId> {
+    let bel = *design.pr.cell_to_bel.get(&cell)?;
+    view.bel_pin_wire(bel, design.packed.netlist.interner.resolve(port))
+}
+
+/// Repair negative hold slack without introducing or worsening setup violations.
+fn repair_hold(bench: &mut Workbench<'_>, design: &mut TimedDesign) {
+    const MAX_HOLD_FIXES: usize = 16;
+    if design.report.whs_ps >= 0 {
+        return;
+    }
+    let target = bench.target;
+    let mut details = match design.hold_details(target) {
+        Ok(details) => details,
+        Err(err) => {
+            bench.internal(format_args!(
+                "STA failed re-analyzing the accepted design before hold repair ({err})"
             ));
+            return;
         }
-        total_accepted
+    };
+    'repair: for _ in 0..MAX_HOLD_FIXES {
+        if design.report.whs_ps >= 0 {
+            break;
+        }
+        let mut violators: Vec<_> = std::mem::take(&mut details.sink_hold_slack_ps)
+            .into_iter()
+            .filter(|&(_, s)| s < 0)
+            .collect();
+        violators.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        for ((cid, port_name), hold_slack) in violators {
+            let Some(cell) = design.packed.netlist.cells.get(cid.0 as usize) else {
+                continue;
+            };
+            let Some(p) = cell
+                .ports
+                .iter()
+                .find(|p| design.packed.netlist.interner.resolve(p.port) == port_name)
+            else {
+                continue;
+            };
+            let siloom_ir::Signal::Net(nid) = p.signal else {
+                continue;
+            };
+            let sink = (cid, p.port);
+            let Some(wire) = sink_wire(target.view, design, sink) else {
+                continue;
+            };
+            let setup_slack = design.report.sink_slack_ps.get(&sink).copied();
+            let setup_headroom = setup_slack.unwrap_or(0).max(0);
+            let need_ps = hold_slack.saturating_neg();
+            let old_hold_tns = details.hold_tns_ps;
+            let repaired = design.attempt(
+                bench,
+                "hold detour",
+                Detail::Hold,
+                |packed, pr, _, _| {
+                    let target = target.route(packed);
+                    let routes =
+                        reroute_sink_for_hold(target, pr, nid, wire, need_ps, setup_headroom);
+                    Some(Undo::Routes(routes))
+                },
+                |new, old, _| {
+                    let setup_ok = new.report.wns_ps >= old.report.wns_ps.min(0)
+                        && primary_wns(&new.report) >= primary_wns(&old.report).min(0);
+                    // Repairing one of several tied worst endpoints only improves TNS.
+                    let improves_hold = (new.report.whs_ps, new.details.hold_tns_ps)
+                        > (old.report.whs_ps, old_hold_tns);
+                    setup_ok && improves_hold
+                },
+            );
+            if let Some(new) = repaired {
+                details = new;
+                continue 'repair;
+            }
+        }
+        break;
     }
 }
 
-impl<'a> RefineSession<'a> {
-    fn run_incremental_repair(&mut self) -> usize {
-        let accepted = self.env.incremental_timing_repair_on(
-            self.sta,
-            &self.best.packed,
-            &mut self.best.pr,
-            &mut self.best.report,
-        );
-        self.td_passes += accepted;
-        accepted
+impl Refinement<'_> {
+    fn num_cells(&self) -> usize {
+        self.best.packed.netlist.cells.len()
+    }
+
+    fn wns(&self) -> i32 {
+        primary_wns(&self.best.report)
+    }
+
+    fn repair_setup(&mut self) {
+        self.td_passes += repair_setup(&mut self.bench, &mut self.best);
     }
 
     /// Run post-route arrival-aware LUT pin swapping, accepting only on strict gain.
-    fn try_post_route_pin_swap(&mut self) -> bool {
-        let mut post_packed = self.best.packed.clone();
-        let mut post_pr = self.best.pr.clone();
-        let mut post_sta = StaEngine::default();
-        let mut post_report = self.best.report.clone();
-        match self.env.pin_swapper.refine_analyzed(
-            self.env.view,
-            self.env.arch,
-            &mut post_packed,
-            &mut post_pr,
-            self.env.sdc,
-            &mut post_sta,
-            &mut post_report,
-            self.env.router_ctx,
+    fn swap_pins(&mut self) -> bool {
+        let hpwl = self.hpwl;
+        let swaps = self.best.try_pass(
+            |design| self.pin_swapper.refine(&mut self.bench, design),
+            |&swaps, new, old, old_pips| {
+                let pips = new.pr.total_pips();
+                swaps.is_some_and(|n| n > 0)
+                    && td_candidate_better(&new.report, pips, hpwl, old, old_pips, hpwl)
+            },
+        );
+        self.pin_swaps += swaps.flatten().unwrap_or(0);
+        swaps.is_some()
+    }
+
+    /// Reroute the whole design for timing.
+    fn reroute_all(&mut self) {
+        if !has_critical_paths(&self.best.report) {
+            return;
+        }
+        let target = self.bench.target;
+        let mut pr = self.best.pr.clone();
+        if let Err(err) = self.bench.router.route(
+            target.route(&self.best.packed),
+            &mut pr,
+            report_criticality(&self.best.report),
+            RouteOptions::new(32),
         ) {
-            Ok(routed_swaps)
-                if routed_swaps > 0
-                    && td_candidate_better(
-                        &post_report,
-                        post_pr.total_pips(),
-                        self.best.hpwl,
-                        &self.best.report,
-                        self.best.pr.total_pips(),
-                        self.best.hpwl,
-                    ) =>
-            {
-                self.best.packed = post_packed;
-                self.best.pr = post_pr;
-                self.best.report = post_report;
-                *self.sta = post_sta;
-                self.best_pin_swaps += routed_swaps;
-                return true;
-            }
-            Ok(_) => {}
-            Err(err) => self.env.candidate_step_failed("post-route pin swap", &err),
+            self.diagnostics
+                .push(format!("full TD refine route failed ({err})"));
+            return;
         }
-        false
-    }
-
-    /// Full timing-driven reroute pass (used in `Effort::High`).
-    fn run_full_timing_refine(&mut self, max_passes: usize) {
-        for _ in 0..max_passes {
-            if self.best.report.reg_to_reg_fmax_mhz == 0
-                || self.best.report.net_criticality.is_empty()
-            {
-                break;
-            }
-            let mut cand = self.best.pr.clone();
-            if let Err(err) = self.env.router_ctx.route(
-                RouteTarget::new(self.env.view, self.env.arch, &self.best.packed),
-                &mut cand,
-                report_criticality(&self.best.report),
-                RouteOptions::new(32),
-            ) {
-                self.env
-                    .diagnostics
-                    .push(format!("full TD refine route failed ({err})"));
-                break;
-            }
-            if let Err(err) = archcheck(self.env.view, self.env.arch, &self.best.packed, &cand) {
-                self.env.internal(format_args!(
-                    "full TD refine route reported success but failed archcheck ({err})"
-                ));
-                break;
-            }
-            let mut cand_sta = StaEngine::default();
-            let cand_report = match cand_sta.full_analyze(
-                self.env.view,
-                self.env.arch,
-                &self.best.packed,
-                &cand,
-                self.env.sdc,
-            ) {
-                Ok(report) => report,
-                Err(err) => {
-                    self.env
-                        .candidate_sta_failed("a legal full TD refine route", &err);
-                    break;
-                }
-            };
-            if !timing_not_worse(&cand_report, &self.best.report) {
-                break;
-            }
-            let unchanged = cand.net_pips == self.best.pr.net_pips;
-            self.best.pr = cand;
-            self.best.report = cand_report;
-            *self.sta = cand_sta;
-            self.td_passes += 1;
-            if unchanged {
-                break;
-            }
+        if let Err(err) = target.check(&self.best.packed, &pr) {
+            self.bench.internal(format_args!(
+                "full TD refine route reported success but failed archcheck ({err})"
+            ));
+            return;
+        }
+        match self.best.replace_routes(target, pr, timing_not_worse) {
+            Ok(true) => self.td_passes += 1,
+            Ok(false) => {}
+            Err(err) => self.bench.sta_failed("a legal full TD refine route", &err),
         }
     }
 
-    /// Re-place the best design driven by the current criticalities, or `None`
-    /// (recorded as an internal error) when the placer fails.
-    fn td_replace(&mut self, seed: u64) -> Option<TdCandidate> {
-        let state = match self.env.placer.refine_timing_with_delay(
-            self.env.view,
-            self.env.arch,
-            &self.best.packed,
-            &self.best.state,
+    /// Re-place the best design for its current criticalities, then route and
+    /// time it. `None` if that fails; the reason is recorded.
+    fn replace(&mut self, seed: u64, reroute: Reroute) -> Option<Candidate> {
+        let target = self.bench.target;
+        let best = &self.best;
+        let state = match self.placer.refine_timing_with_delay(
+            target.view,
+            target.arch,
+            &best.packed,
+            &self.state,
             seed,
-            &self.best.report.net_criticality,
-            &self.best.report.sink_criticality,
-            self.env.clock_periods,
-            self.env.delay_table,
+            &best.report.net_criticality,
+            &best.report.sink_criticality,
+            self.clock_periods,
+            self.delay_table,
         ) {
             Ok(state) => state,
             Err(err) => {
-                self.env
+                self.bench
                     .internal(format_args!("TD refine placement failed ({err})"));
                 return None;
             }
         };
-        let packed = self.best.packed.clone();
-        let pr = state.to_placed_routed();
-        let free_pins = self.env.pin_swapper.collect_free_lut_pins(
-            self.env.view,
-            self.env.arch,
-            &packed,
-            &pr,
+        let placed = state.to_placed_routed();
+        if reroute == Reroute::MovedNets
+            && let Some(pr) = self.reroute_moved(&placed)
+        {
+            return self.timed(self.best.packed.clone(), pr, state, 0);
+        }
+        let free_pins = self.pin_swapper.collect_free_lut_pins(
+            target.view,
+            target.arch,
+            &self.best.packed,
+            &placed,
             &self.best.report.net_criticality,
             700,
         );
-        Some(TdCandidate {
-            state,
-            packed,
-            pr,
-            free_pins,
-        })
-    }
-
-    /// Route a re-placed candidate incrementally when few nets moved, falling
-    /// back to a full route. Returns `None` if neither route produces a legal design.
-    fn route_td_candidate(&mut self, mut cand: TdCandidate) -> Option<TdCandidate> {
-        const MAX_INCREMENTAL_DIRTY_NETS: usize = 2048;
-
-        let mut dirty_cells: BTreeSet<CellId> = BTreeSet::new();
-        for (&cid, &bel) in &cand.pr.cell_to_bel {
-            if self.best.pr.cell_to_bel.get(&cid) != Some(&bel) {
-                dirty_cells.insert(cid);
+        match route_placement(
+            target,
+            self.bench.router,
+            &self.pin_swapper,
+            (self.best.packed.clone(), placed),
+            report_criticality(&self.best.report),
+            &free_pins,
+        ) {
+            Ok((packed, pr, moved)) => self.timed(packed, pr, state, moved),
+            Err(RouteFailure::Route(err)) => {
+                self.diagnostics
+                    .push(format!("TD refine route failed ({err})"));
+                None
+            }
+            Err(RouteFailure::Illegal(err)) => {
+                self.bench.internal(format_args!(
+                    "TD refine route reported success but failed archcheck ({err})"
+                ));
+                None
             }
         }
-        let dirty_nets: Vec<NetId> = cand
-            .packed
-            .netlist
-            .nets
+    }
+
+    fn timed(
+        &mut self,
+        packed: PackedDesign,
+        pr: PlacedRouted,
+        state: PhysState,
+        pin_swaps: usize,
+    ) -> Option<Candidate> {
+        match TimedDesign::new(self.bench.target, packed, pr) {
+            Ok(design) => Some(Candidate {
+                design,
+                state,
+                pin_swaps,
+            }),
+            Err(err) => {
+                self.bench.sta_failed("a legal TD refine candidate", &err);
+                None
+            }
+        }
+    }
+
+    /// Route `placed` from the routes of the best design if few nets moved.
+    fn reroute_moved(&mut self, placed: &PlacedRouted) -> Option<PlacedRouted> {
+        const MAX_INCREMENTAL_DIRTY_NETS: usize = 2048;
+
+        let best = &self.best;
+        let moved: BTreeSet<CellId> = placed
+            .cell_to_bel
+            .iter()
+            .filter(|&(cell, bel)| best.pr.cell_to_bel.get(cell) != Some(bel))
+            .map(|(&cell, _)| cell)
+            .collect();
+        let nets = &best.packed.netlist.nets;
+        let dirty: BTreeSet<NetId> = nets
             .iter()
             .filter(|net| {
-                net.driver
-                    .as_ref()
-                    .is_some_and(|d| dirty_cells.contains(&d.cell))
-                    || net.users.iter().any(|u| dirty_cells.contains(&u.cell))
+                let mut pins = net.driver.iter().chain(&net.users);
+                pins.any(|pin| moved.contains(&pin.cell))
             })
             .map(|net| net.id)
             .collect();
-
-        if !dirty_nets.is_empty()
-            && dirty_nets.len() <= MAX_INCREMENTAL_DIRTY_NETS
-            && dirty_nets.len() * 4 < cand.packed.netlist.nets.len()
+        if dirty.is_empty()
+            || dirty.len() > MAX_INCREMENTAL_DIRTY_NETS
+            || dirty.len() * 4 >= nets.len()
         {
-            let dirty_set: BTreeSet<NetId> = dirty_nets.iter().copied().collect();
-            let mut inc_pr = cand.pr.clone();
-            for (&nid, pips) in &self.best.pr.net_pips {
-                if !dirty_set.contains(&nid) {
-                    inc_pr.net_pips.insert(nid, pips.clone());
-                }
-            }
-            if self
-                .env
-                .router_ctx
-                .reroute_nets(
-                    RouteTarget::new(self.env.view, self.env.arch, &cand.packed),
-                    &mut inc_pr,
-                    &dirty_nets,
-                    report_criticality(&self.best.report),
-                    12,
-                )
-                .is_ok()
-            {
-                match archcheck(self.env.view, self.env.arch, &cand.packed, &inc_pr) {
-                    Ok(()) => {
-                        cand.pr = inc_pr;
-                        return Some(cand);
-                    }
-                    Err(err) => self.env.internal(format_args!(
-                        "TD refine incremental reroute reported success but failed \
-                         archcheck ({err})"
-                    )),
-                }
+            return None;
+        }
+        let mut pr = placed.clone();
+        for (&nid, pips) in &best.pr.net_pips {
+            if !dirty.contains(&nid) {
+                pr.net_pips.insert(nid, pips.clone());
             }
         }
-
-        if self
-            .env
-            .router_ctx
-            .route(
-                RouteTarget::new(self.env.view, self.env.arch, &cand.packed),
-                &mut cand.pr,
-                report_criticality(&self.best.report),
-                RouteOptions::new(32).free_pins(&cand.free_pins),
+        let target = self.bench.target;
+        let dirty: Vec<NetId> = dirty.into_iter().collect();
+        self.bench
+            .router
+            .reroute_nets(
+                target.route(&best.packed),
+                &mut pr,
+                &dirty,
+                report_criticality(&best.report),
+                12,
             )
-            .is_ok()
-        {
-            let chosen = self.env.router_ctx.take_pin_moves();
-            self.env
-                .pin_swapper
-                .apply_chosen_pin_moves(&mut cand.packed, &chosen);
-            match archcheck(self.env.view, self.env.arch, &cand.packed, &cand.pr) {
-                Ok(()) => return Some(cand),
-                Err(err) => self.env.internal(format_args!(
-                    "TD refine route reported success but failed archcheck ({err})"
-                )),
-            }
-        }
-        None
-    }
-
-    /// Analyze a legal routed candidate and optionally run post-route pin swapping.
-    fn analyze_default_candidate(&mut self, mut cand: TdCandidate) -> Option<AnalyzedCandidate> {
-        let mut cand_sta = StaEngine::default();
-        let mut cand_report = match cand_sta.full_analyze(
-            self.env.view,
-            self.env.arch,
-            &cand.packed,
-            &cand.pr,
-            self.env.sdc,
-        ) {
-            Ok(report) => report,
+            .ok()?;
+        match target.check(&best.packed, &pr) {
+            Ok(()) => Some(pr),
             Err(err) => {
-                self.env
-                    .candidate_sta_failed("a legal TD refine candidate", &err);
-                return None;
-            }
-        };
-        let mut pin_swaps = 0usize;
-        let within_strike = self.best.report.worst_reg_period_ps > 0
-            && cand_report.worst_reg_period_ps
-                <= self.best.report.worst_reg_period_ps
-                    + (self.best.report.worst_reg_period_ps / 8).max(1_000);
-        if self.best_pin_swaps > 0 && within_strike {
-            match self.env.pin_swapper.refine_analyzed(
-                self.env.view,
-                self.env.arch,
-                &mut cand.packed,
-                &mut cand.pr,
-                self.env.sdc,
-                &mut cand_sta,
-                &mut cand_report,
-                self.env.router_ctx,
-            ) {
-                Ok(rs) => pin_swaps = rs,
-                Err(err) => {
-                    self.env.candidate_step_failed("TD refine pin swap", &err);
-                    return None;
-                }
+                self.bench.internal(format_args!(
+                    "TD refine incremental reroute reported success but failed archcheck ({err})"
+                ));
+                None
             }
         }
-        Some(AnalyzedCandidate {
-            cand,
-            sta: cand_sta,
-            report: cand_report,
-            pin_swaps,
-        })
     }
 
-    /// Make an analyzed re-placement the best design if [`td_candidate_better`]
-    /// ranks it above the current one.
-    fn adopt_if_better(&mut self, analyzed: AnalyzedCandidate) -> bool {
-        let AnalyzedCandidate {
-            cand,
-            sta,
-            report,
+    /// Make a candidate the best design if [`td_candidate_better`] ranks it above.
+    fn adopt_if_better(&mut self, candidate: Candidate) -> bool {
+        let Candidate {
+            design,
+            state,
             pin_swaps,
-        } = analyzed;
-        let hpwl = cand.state.hpwl(self.env.view, &cand.packed.netlist);
+        } = candidate;
+        let hpwl = state.hpwl(self.bench.target.view, &design.packed.netlist);
         if !td_candidate_better(
-            &report,
-            cand.pr.total_pips(),
+            &design.report,
+            design.pr.total_pips(),
             hpwl,
             &self.best.report,
             self.best.pr.total_pips(),
-            self.best.hpwl,
+            self.hpwl,
         ) {
             return false;
         }
-        self.best = AcceptedDesign {
-            packed: cand.packed,
-            state: cand.state,
-            pr: cand.pr,
-            hpwl,
-            report,
-        };
-        *self.sta = sta;
-        self.best_pin_swaps += pin_swaps;
+        self.best = design;
+        self.state = state;
+        self.hpwl = hpwl;
+        self.pin_swaps += pin_swaps;
         self.td_place = true;
         true
     }
@@ -692,393 +547,80 @@ impl<'a> RefineSession<'a> {
         const TIGHT_MARGIN_PIN_SWAP_PS: i32 = 600;
         const TIGHT_MARGIN_TD_REFINE_PS: i32 = 400;
 
-        if primary_wns(&self.best.report) < 0
-            || (self.best.report.worst_reg_period_ps > 0
-                && self.best.packed.netlist.cells.len() <= self.env.auto_tighten_max_cells)
-        {
-            self.run_incremental_repair();
+        let has_period = |r: &TimingReport| r.worst_reg_period_ps > 0;
+        let small = self.num_cells() <= self.auto_tighten_max_cells;
+        if self.wns() < 0 || (has_period(&self.best.report) && small) {
+            self.repair_setup();
         }
 
-        let auto_tighten = self.best.report.worst_reg_period_ps > 0
-            && !self.best.report.net_criticality.is_empty()
-            && self.best.packed.netlist.cells.len() <= self.env.auto_tighten_max_cells;
-        let tight_margin = self.best.report.worst_reg_period_ps > 0
-            && !self.best.report.net_criticality.is_empty()
-            && primary_wns(&self.best.report) < TIGHT_MARGIN_PIN_SWAP_PS;
+        let timed = has_period(&self.best.report) && !self.best.report.net_criticality.is_empty();
+        let auto_tighten = timed && small;
+        let tight_margin = timed && self.wns() < TIGHT_MARGIN_PIN_SWAP_PS;
 
-        if (primary_wns(&self.best.report) < 0 || auto_tighten || tight_margin)
-            && self.try_post_route_pin_swap()
-            && (primary_wns(&self.best.report) < TIGHT_MARGIN_PIN_SWAP_PS || auto_tighten)
+        if (self.wns() < 0 || auto_tighten || tight_margin)
+            && self.swap_pins()
+            && (self.wns() < TIGHT_MARGIN_PIN_SWAP_PS || auto_tighten)
         {
-            self.run_incremental_repair();
+            self.repair_setup();
         }
 
-        let max_td_rounds: u64 =
-            if primary_wns(&self.best.report) < TIGHT_MARGIN_TD_REFINE_PS || auto_tighten {
-                2
+        for round in 0..2 {
+            let timed =
+                has_period(&self.best.report) && !self.best.report.net_criticality.is_empty();
+            if !(timed && (self.wns() < TIGHT_MARGIN_TD_REFINE_PS || auto_tighten)) {
+                break;
+            }
+            let Some(mut candidate) = self.replace(10 + round, Reroute::MovedNets) else {
+                break;
+            };
+            // Spend pin swaps only on a candidate within reach of the best design.
+            let period = self.best.report.worst_reg_period_ps;
+            let within_strike = period > 0
+                && candidate.design.report.worst_reg_period_ps <= period + (period / 8).max(1_000);
+            candidate.pin_swaps = if self.pin_swaps > 0 && within_strike {
+                let swaps = self
+                    .pin_swapper
+                    .refine(&mut self.bench, &mut candidate.design);
+                let Some(swaps) = swaps else {
+                    break;
+                };
+                swaps
             } else {
                 0
             };
-
-        for refine_round in 0..max_td_rounds {
-            if !(self.best.report.worst_reg_period_ps > 0
-                && !self.best.report.net_criticality.is_empty()
-                && (primary_wns(&self.best.report) < TIGHT_MARGIN_TD_REFINE_PS || auto_tighten))
-            {
-                break;
-            }
-            let Some(cand) = self.td_replace(10 + refine_round) else {
-                break;
-            };
-            let Some(routed) = self.route_td_candidate(cand) else {
-                break;
-            };
-            let Some(analyzed) = self.analyze_default_candidate(routed) else {
-                break;
-            };
-            if !self.adopt_if_better(analyzed) {
+            if !self.adopt_if_better(candidate) {
                 break;
             }
         }
 
-        if self.td_place
-            && (primary_wns(&self.best.report) < TIGHT_MARGIN_PIN_SWAP_PS || auto_tighten)
-        {
-            self.try_post_route_pin_swap();
-            self.run_incremental_repair();
+        if self.td_place && (self.wns() < TIGHT_MARGIN_PIN_SWAP_PS || auto_tighten) {
+            self.swap_pins();
+            self.repair_setup();
         }
     }
 
     fn run_high_effort(&mut self) {
-        if primary_wns(&self.best.report) < 0 {
-            self.run_incremental_repair();
+        if self.wns() < 0 {
+            self.repair_setup();
         }
 
         if self.best.report.worst_reg_period_ps > 0 && !self.best.report.net_criticality.is_empty()
         {
-            for pass in 0..2u64 {
-                let Some(mut cand) = self.td_replace(10 + pass) else {
+            for pass in 0..2 {
+                let Some(mut candidate) = self.replace(10 + pass, Reroute::Everything) else {
                     break;
                 };
-                if let Err(err) = self.env.router_ctx.route(
-                    RouteTarget::new(self.env.view, self.env.arch, &cand.packed),
-                    &mut cand.pr,
-                    report_criticality(&self.best.report),
-                    RouteOptions::new(32).free_pins(&cand.free_pins),
-                ) {
-                    self.env
-                        .diagnostics
-                        .push(format!("TD refine route failed ({err})"));
-                    break;
+                if primary_wns(&candidate.design.report) < 0 {
+                    self.td_passes += repair_setup(&mut self.bench, &mut candidate.design);
                 }
-                let chosen = self.env.router_ctx.take_pin_moves();
-                let moved = self
-                    .env
-                    .pin_swapper
-                    .apply_chosen_pin_moves(&mut cand.packed, &chosen);
-                if let Err(err) = archcheck(self.env.view, self.env.arch, &cand.packed, &cand.pr) {
-                    self.env.internal(format_args!(
-                        "TD refine route reported success but failed archcheck ({err})"
-                    ));
-                    break;
-                }
-                let mut cand_sta = StaEngine::default();
-                let mut cand_report = match cand_sta.full_analyze(
-                    self.env.view,
-                    self.env.arch,
-                    &cand.packed,
-                    &cand.pr,
-                    self.env.sdc,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        self.env
-                            .candidate_sta_failed("a legal TD refine candidate", &err);
-                        break;
-                    }
-                };
-                if primary_wns(&cand_report) < 0 {
-                    let extra = self.env.incremental_timing_repair_on(
-                        &mut cand_sta,
-                        &cand.packed,
-                        &mut cand.pr,
-                        &mut cand_report,
-                    );
-                    self.td_passes += extra;
-                }
-                let analyzed = AnalyzedCandidate {
-                    cand,
-                    sta: cand_sta,
-                    report: cand_report,
-                    pin_swaps: moved,
-                };
-                if !self.adopt_if_better(analyzed) {
-                    break;
-                }
-                if primary_wns(&self.best.report) >= 0 {
+                if !self.adopt_if_better(candidate) || self.wns() >= 0 {
                     break;
                 }
             }
         }
 
-        self.run_full_timing_refine(1);
-        self.try_post_route_pin_swap();
-    }
-
-    /// Repair negative hold slack without introducing or worsening setup violations.
-    fn run_hold_repair(&mut self) {
-        if self.best.report.whs_ps >= 0 {
-            return;
-        }
-        const MAX_HOLD_FIXES: usize = 16;
-        let initial = match self.sta.full_analyze_detailed(
-            self.env.view,
-            self.env.arch,
-            &self.best.packed,
-            &self.best.pr,
-            self.env.sdc,
-            0,
-        ) {
-            Ok(initial) => initial,
-            Err(err) => {
-                self.env.internal(format_args!(
-                    "STA failed re-analyzing the accepted design before hold repair ({err})"
-                ));
-                return;
-            }
-        };
-        let mut details = initial.details;
-        let mut pending = TrialNets::default();
-        'repair: for _ in 0..MAX_HOLD_FIXES {
-            if self.best.report.whs_ps >= 0 {
-                break;
-            }
-            let mut violators: Vec<_> = details
-                .sink_hold_slack_ps
-                .into_iter()
-                .filter(|&(_, s)| s < 0)
-                .collect();
-            if violators.is_empty() {
-                break;
-            }
-            violators.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-            for ((cid, port_name), hold_slack) in violators {
-                let Some(cell) = self.best.packed.netlist.cells.get(cid.0 as usize) else {
-                    continue;
-                };
-                let Some(p) = cell
-                    .ports
-                    .iter()
-                    .find(|p| self.best.packed.netlist.interner.resolve(p.port) == port_name)
-                else {
-                    continue;
-                };
-                let siloom_ir::Signal::Net(nid) = p.signal else {
-                    continue;
-                };
-                let Some(&bel) = self.best.pr.cell_to_bel.get(&cid) else {
-                    continue;
-                };
-                let Some(sink_wire) = self.env.view.bel_pin_wire(bel, &port_name) else {
-                    continue;
-                };
-                let setup_headroom = self
-                    .best
-                    .report
-                    .sink_slack_ps
-                    .get(&(cid, p.port))
-                    .copied()
-                    .unwrap_or(0)
-                    .max(0);
-                let need_ps = hold_slack.saturating_neg();
-                let mut diff = reroute_sink_for_hold(
-                    RouteTarget::new(self.env.view, self.env.arch, &self.best.packed),
-                    &mut self.best.pr,
-                    nid,
-                    sink_wire,
-                    need_ps,
-                    setup_headroom,
-                );
-                if diff.is_empty() {
-                    continue;
-                }
-                if let Err(err) = archcheck(
-                    self.env.view,
-                    self.env.arch,
-                    &self.best.packed,
-                    &self.best.pr,
-                ) {
-                    self.env.internal(format_args!(
-                        "hold detour reported success but failed archcheck ({err})"
-                    ));
-                    diff.rollback(&mut self.best.pr);
-                    continue;
-                }
-                let candidate = match self.sta.incremental_update_detailed(
-                    self.env.view,
-                    self.env.arch,
-                    &self.best.packed,
-                    &self.best.pr,
-                    self.env.sdc,
-                    pending.include(&diff),
-                    0,
-                ) {
-                    Ok(candidate) => candidate,
-                    Err(err) => {
-                        self.env.candidate_sta_failed("a legal hold detour", &err);
-                        pending.reject(diff, &mut self.best.pr);
-                        continue;
-                    }
-                };
-                let setup_ok = candidate.report.wns_ps >= self.best.report.wns_ps.min(0)
-                    && primary_wns(&candidate.report) >= primary_wns(&self.best.report).min(0);
-                // Repairing one of several tied worst endpoints only improves TNS.
-                let improves_hold = (candidate.report.whs_ps, candidate.details.hold_tns_ps)
-                    > (self.best.report.whs_ps, details.hold_tns_ps);
-                if setup_ok && improves_hold {
-                    self.best.report = candidate.report;
-                    details = candidate.details;
-                    pending.accept();
-                    continue 'repair;
-                }
-                pending.reject(diff, &mut self.best.pr);
-            }
-            break;
-        }
-        let target = RouteTarget::new(self.env.view, self.env.arch, &self.best.packed);
-        if pending
-            .finish(self.sta, target, &self.best.pr, self.env.sdc)
-            .is_err()
-            && let Err(err) = self.sta.full_analyze(
-                self.env.view,
-                self.env.arch,
-                &self.best.packed,
-                &self.best.pr,
-                self.env.sdc,
-            )
-        {
-            self.env.internal(format_args!(
-                "STA failed re-analyzing the accepted design after rejected hold-repair candidate ({err})"
-            ));
-        }
-    }
-
-    fn finish(
-        self,
-        initial_reg_fmax: u32,
-        initial_wns: i32,
-        t_ref: Instant,
-        mut timings: StageTimings,
-    ) -> FlowResult<PnrOutcome> {
-        let route_stats = self.env.router_ctx.last_stats();
-        timings.refine_ms = t_ref.elapsed().as_millis();
-        let legal = archcheck_into(self.env.view, self.env.arch, self.best.packed, self.best.pr)?;
-        let one_hop_delay_ps = self.env.delay_table.est_delay_ps(
-            siloom_physdb::TileCoord { x: 0, y: 0 },
-            siloom_physdb::TileCoord { x: 1, y: 1 },
-        );
-        Ok(PnrOutcome {
-            legal,
-            hpwl: self.best.hpwl,
-            one_hop_delay_ps,
-            report: self.best.report,
-            initial_reg_fmax,
-            initial_wns,
-            pin_swaps: self.best_pin_swaps,
-            td_place: self.td_place,
-            td_passes: self.td_passes,
-            timings,
-            route_stats,
-            diagnostics: self.env.diagnostics,
-            internal_errors: self.env.internal_errors,
-        })
-    }
-}
-
-/// Fresh placement seeds [`place_route_and_refine`] may try after every
-/// initially placed seed fails. A single placement can be too congested to
-/// route, so try a few more before giving up.
-const MAX_FALLBACK_SEEDS: u64 = 3;
-
-/// Placements to try, in order: the ranked initial placements, then the fresh
-/// seeds, which the caller picks to follow the initial ones so the retry
-/// sequence is deterministic and never repeats a seed.
-struct SeedSource<P> {
-    ranked: std::collections::VecDeque<P>,
-    fresh: std::vec::IntoIter<u64>,
-    /// Fresh seeds placed so far (including ones that failed to place).
-    fresh_seeds: u64,
-    fallback_place: std::time::Duration,
-    diagnostics: Vec<String>,
-}
-
-impl<P> SeedSource<P> {
-    fn new(ranked: Vec<P>, fresh: Vec<u64>) -> Self {
-        Self {
-            ranked: ranked.into(),
-            fresh: fresh.into_iter(),
-            fresh_seeds: 0,
-            fallback_place: std::time::Duration::ZERO,
-            diagnostics: Vec::new(),
-        }
-    }
-
-    /// The best-ranked initial placement.
-    fn first(&mut self) -> P {
-        self.ranked
-            .pop_front()
-            .expect("at least one initial placement")
-    }
-
-    /// The placement to try after the current one hit `failure`: the next
-    /// ranked placement, else (if `reseed`; false for failures no placement
-    /// can fix) a freshly placed seed. A fresh seed that fails to place is
-    /// recorded and skipped. `None` once the budget is spent.
-    fn next<E: std::fmt::Display>(
-        &mut self,
-        failure: &str,
-        reseed: bool,
-        place: &mut impl FnMut(u64) -> Result<P, E>,
-    ) -> Option<P> {
-        if let Some(next) = self.ranked.pop_front() {
-            self.diagnostics.push(format!(
-                "placement {failure}; trying the next-ranked placement"
-            ));
-            return Some(next);
-        }
-        if !reseed {
-            return None;
-        }
-        for seed in self.fresh.by_ref() {
-            self.fresh_seeds += 1;
-            self.diagnostics.push(format!(
-                "placement {failure}; retrying with placement seed {seed}"
-            ));
-            let t = Instant::now();
-            let placed = place(seed);
-            self.fallback_place += t.elapsed();
-            match placed {
-                Ok(state) => return Some(state),
-                Err(err) => self
-                    .diagnostics
-                    .push(format!("placement seed {seed} failed ({err})")),
-            }
-        }
-        None
-    }
-
-    /// The error to return once no placement is left: `last`, noting how many
-    /// fresh seeds were tried so a slow failure is explained.
-    fn exhausted(&self, last: crate::FlowError) -> crate::FlowError {
-        if self.fresh_seeds == 0 {
-            last
-        } else {
-            crate::FlowError::PlacementsExhausted {
-                fresh_seeds: self.fresh_seeds,
-                last: Box::new(last),
-            }
-        }
+        self.reroute_all();
+        self.swap_pins();
     }
 }
 
@@ -1118,6 +660,71 @@ pub fn place_route_and_refine(
     )
 }
 
+/// Place the initial seeds and rank them, best first.
+fn place_seeds(
+    prepared: &PreparedPlacement<'_>,
+    placer: &AnalyticalPlacer,
+    view: &dyn DeviceView,
+    packed: &PackedDesign,
+    seeds: &[u64],
+    threads: usize,
+) -> FlowResult<Vec<PhysState>> {
+    if let &[seed] = seeds {
+        return Ok(vec![prepared.place(placer, seed)?]);
+    }
+    type SeedPlacement = (u64, PhysState, Option<i32>, i32, u64);
+    let evaluate = |seed| -> Result<SeedPlacement, siloom_place::PlaceError> {
+        let st = prepared.place(placer, seed)?;
+        let (wns, worst_reg) = prepared.wns_and_period(&st);
+        let hpwl = st.hpwl(view, &packed.netlist);
+        Ok((seed, st, wns, worst_reg, hpwl))
+    };
+    let mut results = Vec::with_capacity(seeds.len());
+    for batch in seeds.chunks(threads.max(1)) {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = batch[1..]
+                .iter()
+                .map(|&seed| s.spawn(move || evaluate(seed)))
+                .collect();
+            results.push(evaluate(batch[0]));
+            results.extend(
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("placement seed worker panicked")),
+            );
+        });
+    }
+    let mut placed: Vec<SeedPlacement> = Vec::with_capacity(results.len());
+    let mut first_err = None;
+    for result in results {
+        match result {
+            Ok(seed) => placed.push(seed),
+            Err(err) => first_err = first_err.or(Some(err)),
+        }
+    }
+    if placed.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(err.into());
+    }
+    let min_hpwl = placed.iter().map(|s| s.4).min().unwrap_or(0);
+    let hpwl_cap = min_hpwl.saturating_add(min_hpwl / 20);
+    let all_have_wns = placed.iter().all(|s| s.2.is_some());
+    placed.sort_by_key(|&(seed, _, wns, worst_reg, hpwl)| {
+        let over_cap = hpwl > hpwl_cap;
+        let primary = match (all_have_wns, wns) {
+            (true, Some(w)) => (0u8, std::cmp::Reverse(w), 0i32),
+            _ => (
+                1u8,
+                std::cmp::Reverse(0i32),
+                if worst_reg > 0 { worst_reg } else { i32::MAX },
+            ),
+        };
+        (over_cap, primary, hpwl, seed)
+    });
+    Ok(placed.into_iter().map(|(_, st, _, _, _)| st).collect())
+}
+
 /// Run placement, routing, and effort-scheduled timing refinement using explicit [`FlowConfig`].
 pub fn place_route_and_refine_with_config(
     view: &dyn DeviceView,
@@ -1129,12 +736,12 @@ pub fn place_route_and_refine_with_config(
 ) -> FlowResult<PnrOutcome> {
     let effort = config.effort;
     let threads = config.threads;
+    let target = Target { view, arch, sdc };
     let seed_at = |offset: u64| config.seed.unwrap_or(1).wrapping_add(offset);
     let placer = AnalyticalPlacer::default();
     // A single worker executes the same routing batches and seed search as many.
     let delay_table = DelayTable::build(view, arch);
-    let mut router_ctx = RouterCtx::with_delay_table(view, arch, delay_table.clone(), threads);
-    let mut sta = StaEngine::default();
+    let mut router = RouterCtx::with_delay_table(view, arch, delay_table.clone(), threads);
     let mut timings = StageTimings::default();
 
     let clock_periods = siloom_sta::resolve_clock_periods(arch, &packed_base.netlist, sdc);
@@ -1148,227 +755,137 @@ pub fn place_route_and_refine_with_config(
     } else {
         4
     };
-    let ranked_seeds: Vec<PhysState> = if num_seeds == 1 {
-        vec![prepared.place(&placer, seed_at(0))?]
-    } else {
-        type SeedPlacement = (u64, PhysState, Option<i32>, i32, u64);
-        let evaluate = |seed| -> Result<SeedPlacement, siloom_place::PlaceError> {
-            let st = prepared.place(&placer, seed)?;
-            let (wns, worst_reg) = prepared.wns_and_period(&st);
-            let hpwl = st.hpwl(view, &packed_base.netlist);
-            Ok((seed, st, wns, worst_reg, hpwl))
-        };
-        let seeds: Vec<_> = (0..num_seeds).map(seed_at).collect();
-        let mut results = Vec::with_capacity(seeds.len());
-        for batch in seeds.chunks(threads.max(1)) {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = batch[1..]
-                    .iter()
-                    .map(|&seed| s.spawn(move || evaluate(seed)))
-                    .collect();
-                results.push(evaluate(batch[0]));
-                results.extend(
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("placement seed worker panicked")),
-                );
-            });
-        }
-        let mut ok_seeds: Vec<SeedPlacement> = Vec::with_capacity(results.len());
-        let mut first_place_err = None;
-        for res in results {
-            match res {
-                Ok(s) => ok_seeds.push(s),
-                Err(e) => {
-                    if first_place_err.is_none() {
-                        first_place_err = Some(e);
-                    }
-                }
-            }
-        }
-        if ok_seeds.is_empty() {
-            return Err(first_place_err.unwrap().into());
-        }
-        let min_hpwl = ok_seeds.iter().map(|s| s.4).min().unwrap_or(0);
-        let hpwl_cap = min_hpwl.saturating_add(min_hpwl / 20);
-        let all_have_wns = ok_seeds.iter().all(|s| s.2.is_some());
-        ok_seeds.sort_by_key(|&(seed, _, wns, worst_reg, hpwl)| {
-            let over_cap = hpwl > hpwl_cap;
-            let primary = match (all_have_wns, wns) {
-                (true, Some(w)) => (0u8, std::cmp::Reverse(w), 0i32),
-                _ => (
-                    1u8,
-                    std::cmp::Reverse(0i32),
-                    if worst_reg > 0 { worst_reg } else { i32::MAX },
-                ),
-            };
-            (over_cap, primary, hpwl, seed)
-        });
-        ok_seeds.into_iter().map(|(_, st, _, _, _)| st).collect()
-    };
+    let initial: Vec<u64> = (0..num_seeds).map(seed_at).collect();
+    let ranked = place_seeds(&prepared, &placer, view, &packed_base, &initial, threads)?;
     timings.place_ms = t_place.elapsed().as_millis();
 
     let t_route = Instant::now();
-    let pre_swapper = PhysicalPinSwapper::with_library(lib.clone());
+    let pin_swapper = PhysicalPinSwapper::with_library(lib);
     let fresh = (num_seeds..num_seeds + MAX_FALLBACK_SEEDS).map(seed_at);
-    let mut seeds = SeedSource::new(ranked_seeds, fresh.collect());
-    let mut best_state = seeds.first();
+    let mut seeds = SeedSource::new(ranked, fresh.collect());
     let mut place_seed = |seed: u64| prepared.place(&placer, seed);
-    let mut internal_errors = Vec::new();
-    let best_packed;
-    let best_pr;
-    let preroute_swaps;
-    let best_hpwl;
-    loop {
-        let mut cand_packed = packed_base.clone();
-        let mut cand_pr = best_state.to_placed_routed();
-        let mut swaps = pre_swapper.assign_pins_preroute_with_delay(
+    let mut internal_errors: Vec<String> = Vec::new();
+    let mut state = seeds.first();
+    let (packed, pr, pin_swaps) = loop {
+        let mut packed = packed_base.clone();
+        let placed = state.to_placed_routed();
+        let swaps = pin_swapper.assign_pins_preroute_with_delay(
             view,
             arch,
-            &mut cand_packed,
-            &cand_pr,
+            &mut packed,
+            &placed,
             &delay_table,
         );
-        let (raw_net_crit, raw_sink_crit) =
-            prepared.sink_criticality_with_packed(&cand_packed, &best_state, &clock_periods);
-        let init_net_crit: BTreeMap<NetId, u32> = raw_net_crit
-            .into_iter()
-            .filter(|&(_, c)| c >= 600)
-            .collect();
-        let init_free_pins = pre_swapper.collect_free_lut_pins(
-            view,
-            arch,
-            &cand_packed,
-            &cand_pr,
-            &init_net_crit,
-            700,
-        );
-        match router_ctx.route(
-            RouteTarget::new(view, arch, &cand_packed),
-            &mut cand_pr,
-            Criticality::new(&init_net_crit, &raw_sink_crit),
-            RouteOptions::new(32).free_pins(&init_free_pins),
+        let (mut net_crit, sink_crit) =
+            prepared.sink_criticality_with_packed(&packed, &state, &clock_periods);
+        net_crit.retain(|_, c| *c >= 600);
+        let free_pins =
+            pin_swapper.collect_free_lut_pins(view, arch, &packed, &placed, &net_crit, 700);
+        let failure = match route_placement(
+            target,
+            &mut router,
+            &pin_swapper,
+            (packed, placed),
+            Criticality::new(&net_crit, &sink_crit),
+            &free_pins,
         ) {
-            Ok(()) => {
-                let init_pin_moves = router_ctx.take_pin_moves();
-                swaps += pre_swapper.apply_chosen_pin_moves(&mut cand_packed, &init_pin_moves);
-                match archcheck(view, arch, &cand_packed, &cand_pr) {
-                    Ok(()) => {
-                        best_hpwl = best_state.hpwl(view, &cand_packed.netlist);
-                        best_packed = cand_packed;
-                        best_pr = cand_pr;
-                        preroute_swaps = swaps;
-                        break;
-                    }
-                    Err(err) => {
-                        internal_errors.push(format!(
-                            "initial route reported success but failed archcheck ({err}); \
-                             trying the next placement seed"
-                        ));
-                        let failure = format!("failed archcheck ({err})");
-                        match seeds.next(&failure, true, &mut place_seed) {
-                            Some(next) => best_state = next,
-                            None => {
-                                internal_errors.pop();
-                                let last = terminal_seed_error(err.into(), &internal_errors);
-                                return Err(seeds.exhausted(last));
-                            }
-                        }
-                    }
+            Ok((packed, pr, moved)) => break (packed, pr, swaps + moved),
+            Err(failure) => failure,
+        };
+        let (what, reseed) = match &failure {
+            // A missing BEL pin is a property of the netlist, not of the placement.
+            RouteFailure::Route(err) => (
+                format!("did not route ({err})"),
+                !matches!(err, RouteError::MissingPin { .. }),
+            ),
+            RouteFailure::Illegal(err) => (format!("failed archcheck ({err})"), true),
+        };
+        let next = seeds.next(&what, reseed, &mut place_seed);
+        let err: FlowError = match failure {
+            RouteFailure::Route(err) => err.into(),
+            RouteFailure::Illegal(err) => {
+                if next.is_some() {
+                    internal_errors.push(format!(
+                        "initial route reported success but failed archcheck ({err}); \
+                         trying the next placement seed"
+                    ));
                 }
+                err.into()
             }
-            Err(err) => {
-                // A missing BEL pin is a property of the netlist, not of the placement.
-                let reseed = !matches!(err, siloom_route::RouteError::MissingPin { .. });
-                let failure = format!("did not route ({err})");
-                match seeds.next(&failure, reseed, &mut place_seed) {
-                    Some(next) => best_state = next,
-                    None => {
-                        let last = terminal_seed_error(err.into(), &internal_errors);
-                        return Err(seeds.exhausted(last));
-                    }
-                }
-            }
+        };
+        match next {
+            Some(next) => state = next,
+            None => return Err(seeds.exhausted(terminal_seed_error(err, &internal_errors))),
         }
-    }
+    };
+    let hpwl = state.hpwl(view, &packed.netlist);
     // Fallback seed placement counts as placement, not routing.
     timings.place_ms += seeds.fallback_place.as_millis();
     timings.route_ms = t_route
         .elapsed()
         .saturating_sub(seeds.fallback_place)
         .as_millis();
-    let mut seed_diagnostics = seeds.diagnostics;
-    if let Some((cpu, gpu, cached)) = router_ctx.lookahead_fields() {
-        seed_diagnostics.push(format!(
+    let mut diagnostics = seeds.diagnostics;
+    if let Some((cpu, gpu, cached)) = router.lookahead_fields() {
+        diagnostics.push(format!(
             "initial lookahead fields: cpu={cpu} gpu={gpu} cached={cached}"
         ));
     }
-    let route_stats = router_ctx.last_stats();
 
     let t_sta = Instant::now();
-    let initial = sta.full_analyze(view, arch, &best_packed, &best_pr, sdc)?;
+    let best = TimedDesign::new(target, packed, pr)?;
     timings.sta_ms = t_sta.elapsed().as_millis();
-    let (initial_reg_fmax, initial_wns) = (initial.reg_to_reg_fmax_mhz, initial.wns_ps);
+    let (initial_reg_fmax, initial_wns) = (best.report.reg_to_reg_fmax_mhz, best.report.wns_ps);
 
-    if effort == Effort::Fast {
-        let legal = archcheck_into(view, arch, best_packed, best_pr)?;
-        let one_hop_delay_ps = delay_table.est_delay_ps(
-            siloom_physdb::TileCoord { x: 0, y: 0 },
-            siloom_physdb::TileCoord { x: 1, y: 1 },
-        );
-        return Ok(PnrOutcome {
-            legal,
-            hpwl: best_hpwl,
-            one_hop_delay_ps,
-            report: initial,
-            initial_reg_fmax,
-            initial_wns,
-            pin_swaps: preroute_swaps,
-            td_place: false,
-            td_passes: 0,
-            timings,
-            route_stats,
-            diagnostics: seed_diagnostics,
+    let t_refine = Instant::now();
+    let mut run = Refinement {
+        bench: Workbench {
+            target,
+            router: &mut router,
             internal_errors,
-        });
-    }
-
-    let t_ref = Instant::now();
-    let mut session = RefineSession {
-        env: RefineEnv {
-            view,
-            arch,
-            placer: &placer,
-            delay_table: &delay_table,
-            clock_periods: &clock_periods,
-            sdc,
-            pin_swapper: PhysicalPinSwapper::with_library(lib),
-            router_ctx: &mut router_ctx,
-            diagnostics: seed_diagnostics,
-            internal_errors,
-            auto_tighten_max_cells: config.auto_tighten_max_cells,
         },
-        sta: &mut sta,
-        best: AcceptedDesign {
-            packed: best_packed,
-            state: best_state,
-            pr: best_pr,
-            hpwl: best_hpwl,
-            report: initial,
-        },
-        best_pin_swaps: preroute_swaps,
+        placer: &placer,
+        delay_table: &delay_table,
+        clock_periods: &clock_periods,
+        pin_swapper,
+        diagnostics,
+        auto_tighten_max_cells: config.auto_tighten_max_cells,
+        best,
+        state,
+        hpwl,
+        pin_swaps,
         td_place: false,
         td_passes: 0,
     };
-
     match effort {
-        Effort::Default => session.run_default_effort(),
-        Effort::High => session.run_high_effort(),
-        Effort::Fast => unreachable!(),
+        Effort::Fast => {}
+        Effort::Default => run.run_default_effort(),
+        Effort::High => run.run_high_effort(),
     }
-    session.run_hold_repair();
+    if effort != Effort::Fast {
+        repair_hold(&mut run.bench, &mut run.best);
+        timings.refine_ms = t_refine.elapsed().as_millis();
+    }
 
-    session.finish(initial_reg_fmax, initial_wns, t_ref, timings)
+    let route_stats = run.bench.router.last_stats();
+    let legal = archcheck_into(view, arch, run.best.packed, run.best.pr)?;
+    let one_hop_delay_ps =
+        delay_table.est_delay_ps(TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: 1 });
+    Ok(PnrOutcome {
+        legal,
+        hpwl: run.hpwl,
+        one_hop_delay_ps,
+        report: run.best.report,
+        initial_reg_fmax,
+        initial_wns,
+        pin_swaps: run.pin_swaps,
+        td_place: run.td_place,
+        td_passes: run.td_passes,
+        timings,
+        route_stats,
+        diagnostics: run.diagnostics,
+        internal_errors: run.bench.internal_errors,
+    })
 }
 
 impl PnrOutcome {
@@ -1414,77 +931,7 @@ impl PnrOutcome {
 }
 
 #[cfg(test)]
-mod seed_source_tests {
-    use super::SeedSource;
-    use crate::FlowError;
-
-    fn failure(msg: &str) -> FlowError {
-        siloom_synth::SynthError::Failed(msg.into()).into()
-    }
-
-    /// Fake placer: "places" seed `s` as `s * 10`, failing for seeds in `bad`.
-    fn placer(bad: &'static [u64], calls: &mut Vec<u64>) -> impl FnMut(u64) -> Result<u64, String> {
-        move |seed| {
-            calls.push(seed);
-            if bad.contains(&seed) {
-                Err(format!("no sites for seed {seed}"))
-            } else {
-                Ok(seed * 10)
-            }
-        }
-    }
-
-    #[test]
-    fn ranked_placements_are_used_before_any_fresh_seed() {
-        let mut calls = Vec::new();
-        let mut place = placer(&[], &mut calls);
-        let mut seeds = SeedSource::new(vec![30, 10, 20], vec![4, 5, 6]);
-        assert_eq!(seeds.first(), 30);
-        assert_eq!(seeds.next("did not route", true, &mut place), Some(10));
-        assert_eq!(seeds.next("did not route", true, &mut place), Some(20));
-        // Fresh seeds continue after the initial `1..=3`.
-        assert_eq!(seeds.next("did not route", true, &mut place), Some(40));
-        drop(place);
-        assert_eq!(calls, [4]);
-    }
-
-    #[test]
-    fn fresh_seeds_are_bounded_skip_failed_placements_and_explain_exhaustion() {
-        let mut calls = Vec::new();
-        let mut place = placer(&[3], &mut calls);
-        let mut seeds = SeedSource::new(vec![10], vec![2, 3, 4]);
-        assert_eq!(seeds.first(), 10);
-        assert_eq!(seeds.next("did not route", true, &mut place), Some(20));
-        // Seed 3 fails to place: skipped, but it counts against the budget.
-        assert_eq!(seeds.next("did not route", true, &mut place), Some(40));
-        assert_eq!(seeds.next("did not route", true, &mut place), None);
-        assert_eq!(seeds.next("did not route", true, &mut place), None);
-        drop(place);
-        assert_eq!(calls, [2, 3, 4]);
-        assert_eq!(seeds.diagnostics.len(), 4, "{:?}", seeds.diagnostics);
-        assert!(seeds.diagnostics[2].contains("placement seed 3 failed"));
-        let err = seeds.exhausted(failure("failed to route net")).to_string();
-        assert!(err.contains("including 3 extra placement seed(s)"), "{err}");
-    }
-
-    #[test]
-    fn no_fresh_seeds_for_failures_no_placement_can_fix() {
-        let mut calls = Vec::new();
-        let mut place = placer(&[], &mut calls);
-        let mut seeds = SeedSource::new(vec![10, 20], vec![3, 4, 5]);
-        seeds.first();
-        // Already-placed ranked seeds are still tried.
-        assert_eq!(seeds.next("missing pin", false, &mut place), Some(20));
-        assert_eq!(seeds.next("missing pin", false, &mut place), None);
-        drop(place);
-        assert!(calls.is_empty());
-        // Without fresh seeds the original error is returned unchanged.
-        assert_eq!(
-            seeds.exhausted(failure("missing pin")).to_string(),
-            "synthesis pass failed: missing pin"
-        );
-    }
-
+mod tests {
     #[test]
     fn hold_repair_detours_short_path_to_fix_hold_without_breaking_setup() {
         use siloom_ir::{Netlist, PortDir, Signal, TopPort};

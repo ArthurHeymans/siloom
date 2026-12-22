@@ -184,7 +184,8 @@ fn fast_i3_arch() -> TestArch {
 #[test]
 fn routed_aware_pin_swap_moves_late_routed_net_to_fastest_pin_and_improves_wns() {
     use siloom_physdb::archcheck;
-    use siloom_route::{Criticality, RouteTarget, route_once};
+    use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
+    use siloom_sta::{SdcConstraints, StaEngine};
 
     let mut nl = Netlist::new("routed_pin_swap");
     let clk_gen = nl.add_cell("clk_gen", "LUT4");
@@ -241,84 +242,88 @@ fn routed_aware_pin_swap_moves_late_routed_net_to_fastest_pin_and_improves_wns()
     pr.cell_to_bel.insert(lut_id, bel_at("LUT4", 5, 5));
     pr.cell_to_bel.insert(cap, bel_at("DFF", 5, 4));
 
-    let mut packed = PackedDesign::from_netlist(nl);
+    let packed = PackedDesign::from_netlist(nl);
     let original_nl = packed.netlist.clone();
     let sdc = SdcConstraints::parse_subset("create_clock -period 1.5 clk").unwrap();
-    let mut sta = StaEngine::default();
+    let arch = fast_i3_arch();
 
     // Route the design so real wire delays create a large arrival skew.
-    route_once(
-        RouteTarget::new(&db, &fast_i3_arch(), &packed),
-        &mut pr,
-        Criticality::NONE,
-        1,
-    )
-    .unwrap();
-    archcheck(&db, &fast_i3_arch(), &packed, &pr).unwrap();
-    let before = sta
-        .full_analyze(&db, &fast_i3_arch(), &packed, &pr, &sdc)
+    let mut router = RouterCtx::new(&db, &arch, 1);
+    router
+        .route(
+            RouteTarget::new(&db, &arch, &packed),
+            &mut pr,
+            Criticality::NONE,
+            RouteOptions::new(32),
+        )
         .unwrap();
+    archcheck(&db, &arch, &packed, &pr).unwrap();
+    let mut bench = Workbench {
+        target: Target {
+            view: &db,
+            arch: &arch,
+            sdc: &sdc,
+        },
+        router: &mut router,
+        internal_errors: Vec::new(),
+    };
+    let mut design = TimedDesign::new(bench.target, packed, pr).unwrap();
+    let before = design.report.clone();
+    let swapper = PhysicalPinSwapper::default();
+    let saved = |d: &TimedDesign| {
+        let nl = &d.packed.netlist;
+        (nl.cells.clone(), nl.nets.clone(), d.pr.net_pips.clone())
+    };
 
-    let swaps = PhysicalPinSwapper::default()
-        .run_routed_aware(&db, &fast_i3_arch(), &mut packed, &mut pr, &sdc, &mut sta)
-        .unwrap();
-    assert!(
-        swaps >= 1,
-        "expected routed-aware pin swap to accept >= 1 swap"
+    // A pass whose swaps win one by one can still lose as a whole.
+    let original = saved(&design);
+    let rejected = design.try_pass(
+        |design| swapper.refine(&mut bench, design),
+        |&swaps, _, _, _| {
+            assert!(swaps >= Some(1), "expected at least one accepted swap");
+            false
+        },
     );
-    archcheck(&db, &fast_i3_arch(), &packed, &pr).unwrap();
+    assert!(rejected.is_none());
+    assert_eq!(saved(&design), original);
+    assert_eq!(design.report, before);
 
+    assert!(swapper.refine(&mut bench, &mut design) >= Some(1));
+    archcheck(&db, &arch, &design.packed, &design.pr).unwrap();
     let after = StaEngine::default()
-        .full_analyze(&db, &fast_i3_arch(), &packed, &pr, &sdc)
+        .full_analyze(&db, &arch, &design.packed, &design.pr, &sdc)
         .unwrap();
-    assert_eq!(
-        sta.incremental_update(&db, &fast_i3_arch(), &packed, &pr, &sdc, &[])
-            .unwrap(),
-        after
-    );
+    assert_eq!(design.report, after);
 
     // Late-arriving far net `q_0` must now be assigned to fastest LUT pin `I3`.
-    let i3_sig = packed.netlist.cells[lut_id]
+    let nl = &design.packed.netlist;
+    let i3_sig = nl.cells[lut_id]
         .ports
         .iter()
-        .find(|p| packed.netlist.interner.resolve(p.port) == "I3")
+        .find(|p| nl.interner.resolve(p.port) == "I3")
         .unwrap()
         .signal;
     assert_eq!(i3_sig, Signal::Net(q_nets[0]));
 
     // Undoing the winning swap would put the late signal back on a slow
     // input. Reject it and check the LUT, backlinks and exact routed design.
-    let saved = packed.netlist.clone();
-    let routes = pr.net_pips.clone();
-    let arch = fast_i3_arch();
+    let accepted = saved(&design);
     let reverse = LutSwapCandidate {
         cell_id: lut_id,
         out_crit: 1000,
         gain_ps: 0,
         init_key: "INIT",
         width: 16,
-        table: u64::from_str_radix(&saved.cells[lut_id].params["INIT"], 2).unwrap(),
+        table: u64::from_str_radix(&nl.cells[lut_id].params["INIT"], 2).unwrap(),
         swaps: vec![(3, 0)],
     };
-    let rejected = try_routed_swaps(
-        &db,
-        &arch,
-        &mut packed,
-        &mut pr,
-        &sdc,
-        &after,
-        &[reverse],
-        &mut RouterCtx::new(&db, &arch, 1),
-    )
-    .unwrap();
-    assert!(rejected.is_none());
-    assert_eq!(packed.netlist.cells, saved.cells);
-    assert_eq!(packed.netlist.nets, saved.nets);
-    assert_eq!(pr.net_pips, routes);
+    assert_eq!(try_routed_swaps(&mut bench, &mut design, &[reverse]), None);
+    assert_eq!(saved(&design), accepted);
+    assert_eq!(bench.internal_errors, Vec::<String>::new());
 
     // Truth-table permutation must be formally equivalent to the original netlist.
     assert_eq!(
-        ConeEquivOracle::default().check_combinational(&original_nl, &packed.netlist),
+        ConeEquivOracle::default().check_combinational(&original_nl, &design.packed.netlist),
         EquivalenceResult::Verified
     );
 
