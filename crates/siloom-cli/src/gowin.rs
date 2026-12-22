@@ -3,13 +3,14 @@
 use crate::CliResult;
 use crate::args::{OptArgs, Paths, RunArgs, SourceArgs};
 use crate::preflight::{Constraints, check_board};
-use crate::run::{self, ArchiveUse, Target};
+use crate::run::{self, ArchiveUse};
 use clap::Args;
 use siloom_arch_gowin::{
     ConfigPin, GowinArch, GowinArchivedDevice, GowinCst, GowinDb, GowinDevice, GowinEmitter,
-    GowinPacker, apycula_archive_digest, promote_global_clocks,
+    apycula_archive_digest,
 };
 use siloom_archive::fnv1a_bytes;
+use siloom_cli::compile::{GowinLinks, GowinTarget};
 use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver};
 use siloom_pack::BitstreamEmitter;
 use siloom_physdb::DeviceView;
@@ -236,34 +237,24 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
         let top_ports = Some(netlist.top_ports.as_slice());
         check_board(board, &args.cst, Constraints::Cst, top_ports, false)?;
     }
-    let mut buffered = netlist.clone();
-    let buffered = (promote_global_clocks(device, &mut buffered)? > 0).then_some(&buffered);
     let sdc = run::load_sdc(args.run.sdc.as_deref())?;
 
     let arch = GowinArch::from_device(device);
-    let target = Target {
-        view,
-        arch: &arch,
+    let target = GowinTarget {
+        device: loaded.clone(),
         lib: &lib,
-        buffered,
-        packer: &GowinPacker { device, cst: &cst },
+        cst: &cst,
+        // External JSON packers lack the characterized fixed links and gate bits.
+        links: if args.fs.is_some() && args.pnr_json.is_none() {
+            GowinLinks::LongWires
+        } else {
+            GowinLinks::Fabric
+        },
     };
-    let mut routed = run::route(&target, &design, &sdc, &args.opt)?;
-    // External JSON packers lack the characterized fixed links and gate bits.
-    let loaded = if args.fs.is_some() && args.pnr_json.is_none() {
-        siloom_cli::targets::refine_gowin_enables(
-            loaded,
-            &mut routed.outcome,
-            &arch,
-            &sdc,
-            args.opt.threads,
-        )
-    } else {
-        loaded
-    };
+    let (done, loaded) = target.implement(&design, &sdc, args.opt.flow_config())?;
     let device = loaded.as_ref();
     let view: &dyn DeviceView = device;
-    let done = routed.emit(&args.run, view, &arch, &sdc, |legal| {
+    let done = run::emit(done, &args.run, view, &arch, &sdc, |legal| {
         let emitter = GowinEmitter { device };
         let image = if let Some(db) = &fuses {
             let config = emitter.configure_with_gpio(view, legal, db, &args.config_gpio)?;

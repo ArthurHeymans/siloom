@@ -1,18 +1,14 @@
-//! Steps shared by the `ice40` and `gowin` flows: design loading, place and
-//! route with optional physical remapping, emission, and the summary line.
+//! Steps shared by the `ice40` and `gowin` commands around the compile
+//! pipeline: design loading, timing policy, emission, and the summary line.
 
 use crate::CliResult;
-use crate::args::{OptArgs, RunArgs, SourceArgs, TimingPolicy};
-use siloom_flow::{
-    Effort, FlowConfig, LutOpt, OptOutcome, PnrOutcome, maybe_phys_remap,
-    place_route_and_refine_with_config,
-};
+use crate::args::{RunArgs, SourceArgs, TimingPolicy};
+use siloom_cli::compile::{self, Implementation, Input};
+use siloom_flow::{Effort, OptOutcome, PnrOutcome};
 use siloom_frontend::FrontendOptions;
 use siloom_ir::Netlist;
-use siloom_pack::Packer;
 use siloom_physdb::{Arch, DeviceView};
 use siloom_sta::SdcConstraints;
-use siloom_synth::TechLibrary;
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -45,23 +41,18 @@ pub(crate) fn load_design(
     protected_instances: &[String],
 ) -> CliResult<OptOutcome> {
     let lib = frontend.lib.clone();
-    let raw = match &src.json {
-        Some(path) => Netlist::from_yosys_json(&fs::read_to_string(path)?, None)?,
+    let input = match &src.json {
+        Some(path) => Input::Mapped(Netlist::from_yosys_json(&fs::read_to_string(path)?, None)?),
         None => {
             let opts = FrontendOptions {
                 top: src.top.clone(),
                 ..frontend
             };
-            siloom_frontend::elaborate_sv_args(src.sv_args(), &opts)?
+            Input::Rtl(siloom_frontend::elaborate_sv_args(src.sv_args(), &opts)?)
         }
     };
-    let mode = match (&src.json, run.verify) {
-        (Some(_), _) => LutOpt::Off,
-        (None, true) => LutOpt::OnVerified,
-        (None, false) => LutOpt::On,
-    };
-    let out = mode.optimize_with_protected(raw, &lib, protected_instances, effort)?;
-    if mode.is_enabled() {
+    let out = compile::map(input, &lib, protected_instances, effort, run.verify)?;
+    if out.mode.is_enabled() {
         if out.mode.is_verified() {
             println!("siloom: LUT optimization equivalence verified");
         }
@@ -88,7 +79,7 @@ pub(crate) fn load_sdc(path: Option<&str>) -> CliResult<SdcConstraints> {
     })
 }
 
-/// Result of [`Routed::emit`].
+/// Result of [`emit`].
 pub(crate) enum Emission {
     Emitted,
     RejectedByTiming(String),
@@ -114,15 +105,6 @@ pub(crate) struct Implemented {
     pub(crate) emission: Emission,
     /// Wall time from packing through writing the output.
     pub(crate) pnr_time: Duration,
-}
-
-/// Device and architecture inputs for [`route`].
-pub(crate) struct Target<'a> {
-    pub(crate) view: &'a dyn DeviceView,
-    pub(crate) arch: &'a dyn Arch,
-    pub(crate) lib: &'a TechLibrary,
-    pub(crate) packer: &'a dyn Packer,
-    pub(crate) buffered: Option<&'a Netlist>,
 }
 
 /// Evaluate the final routed design, not an intermediate refinement candidate.
@@ -219,123 +201,40 @@ fn timing_rejection(
     Ok(None)
 }
 
-/// Targets may refine the routed result before timing policy and emission.
-pub(crate) struct Routed {
-    pub(crate) outcome: PnrOutcome,
-    phys_remap: Option<bool>,
-    started: Instant,
-}
-
-pub(crate) fn route(
-    target: &Target<'_>,
-    design: &OptOutcome,
+/// Report the pipeline's messages, apply the timing policy and, unless it
+/// rejects the design, emit it.
+pub(crate) fn emit(
+    done: Implementation,
+    run: &RunArgs,
+    view: &dyn DeviceView,
+    arch: &dyn Arch,
     sdc: &SdcConstraints,
-    opt: &OptArgs,
-) -> CliResult<Routed> {
-    let t_pnr = Instant::now();
-    let Target {
-        view,
-        arch,
-        lib,
-        packer,
-        buffered,
-    } = *target;
-    let effort = Effort::from(opt.effort);
-    let flow_cfg = FlowConfig::from_effort(effort, opt.threads).with_seed(opt.seed);
-    let route = |nl: &Netlist| -> CliResult<PnrOutcome> {
-        let packed = packer.pack(nl, view)?;
-        Ok(place_route_and_refine_with_config(
-            view,
-            arch,
-            packed,
-            lib.clone(),
-            sdc,
-            flow_cfg,
-        )?)
-    };
-    let mut netlist = &design.netlist;
-    let mut baseline = route(netlist);
-    // Clock-capable pads can already reach global spines directly. Compare
-    // actual routes rather than forcing a quadrant buffer based on fanout.
-    if let Some(alt) = buffered {
-        match route(alt) {
-            Ok(mut candidate) => {
-                if baseline
-                    .as_ref()
-                    .ok()
-                    .is_none_or(|base| candidate.improves_on(base))
-                {
-                    match baseline {
-                        Ok(base) => candidate.internal_errors.extend(base.internal_errors),
-                        Err(err) => candidate
-                            .diagnostics
-                            .push(format!("unbuffered clock route failed: {err}")),
-                    }
-                    candidate
-                        .diagnostics
-                        .push("selected buffered global clocks".into());
-                    netlist = alt;
-                    baseline = Ok(candidate);
-                } else if let Ok(base) = &mut baseline {
-                    base.internal_errors.extend(candidate.internal_errors);
-                    base.diagnostics.push("kept direct clock routing".into());
-                }
-            }
-            Err(err) => eprintln!("siloom: buffered clock candidate failed: {err}"),
-        }
-    }
-    let mut outcome = baseline?;
-    let accepted = maybe_phys_remap(
-        view,
-        arch,
-        packer,
-        netlist,
-        lib,
-        sdc,
-        design.mode,
-        flow_cfg,
-        &mut outcome,
-    )?;
-    Ok(Routed {
+    emit: impl FnOnce(&siloom_physdb::LegalDesign) -> CliResult<()>,
+) -> CliResult<Implemented> {
+    let Implementation {
         outcome,
-        phys_remap: (design.mode.is_enabled() && effort != Effort::Fast).then_some(accepted),
-        started: t_pnr,
-    })
-}
-
-impl Routed {
-    pub(crate) fn emit(
-        self,
-        run: &RunArgs,
-        view: &dyn DeviceView,
-        arch: &dyn Arch,
-        sdc: &SdcConstraints,
-        emit: impl FnOnce(&siloom_physdb::LegalDesign) -> CliResult<()>,
-    ) -> CliResult<Implemented> {
-        let Self {
-            outcome,
-            phys_remap,
-            started,
-        } = self;
-        for msg in &outcome.diagnostics {
-            eprintln!("siloom: {msg}");
-        }
-        for msg in &outcome.internal_errors {
-            eprintln!("siloom: internal error (please report): {msg}");
-        }
-        let emission = if let Some(reason) = timing_rejection(run, &outcome, view, arch, sdc)? {
-            Emission::RejectedByTiming(reason)
-        } else {
-            emit(&outcome.legal)?;
-            Emission::Emitted
-        };
-        Ok(Implemented {
-            outcome,
-            phys_remap,
-            emission,
-            pnr_time: started.elapsed(),
-        })
+        phys_remap,
+        elapsed,
+    } = done;
+    let started = Instant::now();
+    for msg in &outcome.diagnostics {
+        eprintln!("siloom: {msg}");
     }
+    for msg in &outcome.internal_errors {
+        eprintln!("siloom: internal error (please report): {msg}");
+    }
+    let emission = if let Some(reason) = timing_rejection(run, &outcome, view, arch, sdc)? {
+        Emission::RejectedByTiming(reason)
+    } else {
+        emit(&outcome.legal)?;
+        Emission::Emitted
+    };
+    Ok(Implemented {
+        outcome,
+        phys_remap,
+        emission,
+        pnr_time: elapsed + started.elapsed(),
+    })
 }
 
 /// Print the one-line `siloom <target> OK: ...` summary.

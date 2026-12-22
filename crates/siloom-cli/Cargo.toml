@@ -17,6 +17,7 @@ gpu = ["siloom-route/gpu"]
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 siloom-ir.workspace = true
 siloom-board.workspace = true
 siloom-physdb.workspace = true

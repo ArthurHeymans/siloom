@@ -2,7 +2,7 @@
 
 use crate::CliResult;
 use clap::{Args, ValueEnum};
-use siloom_flow::Effort;
+use siloom_flow::{Effort, FlowConfig};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -100,6 +100,12 @@ pub(crate) struct OptArgs {
     /// Starting placement seed (defaults to 1).
     #[arg(long)]
     pub(crate) seed: Option<u64>,
+}
+
+impl OptArgs {
+    pub(crate) fn flow_config(&self) -> FlowConfig {
+        FlowConfig::from_effort(self.effort.into(), self.threads).with_seed(self.seed)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
