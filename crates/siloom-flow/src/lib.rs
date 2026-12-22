@@ -17,10 +17,9 @@ use siloom_physdb::{LegalDesign, PackedDesign, PlacedRouted};
 use siloom_route::RouteStats;
 use siloom_sta::TimingReport;
 use siloom_synth::{
-    AigLutMapper, ConeEquivOracle, EquivalenceResult, ProtectedCells, TechLibrary,
+    AigLutMapper, ConeEquivOracle, EquivalenceResult, ProtectedCells, RegisterMap, TechLibrary,
     factor_dff_controls_with_protected, optimize_dffs_with_protected, optimize_mfs2_with_protected,
     pack_luts_with_protected, scorr_dffs_with_protected, simplify_dff_d_dont_cares_with_protected,
-    verify_dff_factoring,
 };
 
 /// Failure of a flow stage.
@@ -241,9 +240,8 @@ impl LutOpt {
     /// Optimize `netlist` while preserving any cell matching `protected_instances`
     /// (e.g. Gowin `INS_LOC` targets) from sequential FF removal or deduplication.
     ///
-    /// Note: in verified mode, sequential `optimize_dffs_with_protected`
-    /// and `simplify_dff_d_dont_cares` are skipped because `ConeEquivOracle` checks
-    /// combinational equivalence across a fixed flip-flop boundary.
+    /// [`LutOpt::OnVerified`] runs exactly the same passes as [`LutOpt::On`] and
+    /// proves each stage, so verifying a build never changes it.
     pub fn optimize_with_protected(
         &self,
         mut netlist: Netlist,
@@ -266,25 +264,8 @@ impl LutOpt {
                 mode: LutOpt::Off,
             });
         }
-        let verify = self.is_verified();
-        let verify_comb = |before: &Netlist, after: &Netlist| -> FlowResult<()> {
-            let verdict = match ConeEquivOracle::default()
-                .with_library(lib.clone())
-                .check_combinational(before, after)
-            {
-                EquivalenceResult::Verified => return Ok(()),
-                EquivalenceResult::NotVerified(reason) => VerificationFailure::NotVerified(reason),
-                EquivalenceResult::Counterexample(details) => {
-                    VerificationFailure::Counterexample(details)
-                }
-            };
-            Err(FlowError::Verification {
-                stage: "LUT optimization",
-                verdict,
-            })
-        };
         let protected = ProtectedCells::new(protected_instances);
-        let original = verify.then(|| netlist.clone());
+        let mut proof = self.is_verified().then(|| StageProof::new(&netlist, lib));
         let run_map = |nl: &mut Netlist, map_lib: &TechLibrary| -> FlowResult<()> {
             let arrivals = estimate_boundary_arrivals_ps(nl, map_lib);
             let has_protected = nl
@@ -311,48 +292,26 @@ impl LutOpt {
             let _ = pack_luts_with_protected(nl, map_lib, &protected);
             Ok(())
         };
-        if !verify {
-            let _ = optimize_dffs_with_protected(&mut netlist, lib, &protected);
-            let _ = scorr_dffs_with_protected(&mut netlist, lib, &protected);
-            let _ = simplify_dff_d_dont_cares_with_protected(&mut netlist, lib, &protected);
-        }
+        let mut facts = RegisterMap::default();
+        let _ = optimize_dffs_with_protected(&mut netlist, lib, &protected, &mut facts);
+        let _ = scorr_dffs_with_protected(&mut netlist, lib, &protected, &mut facts);
+        let _ = simplify_dff_d_dont_cares_with_protected(&mut netlist, lib, &protected);
         // Keep Pass 1 in pure K=4 LUTs so DFF control factoring, care-set
         // simplification, and Pass 2 AIG optimization see an unfragmented graph,
         // while still recognizing hard muxes so `pack_luts` protects pre-existing mux leaves.
         let mut k4_lib = lib.clone();
         k4_lib.wide_mux = lib.wide_mux.protect_only();
         run_map(&mut netlist, &k4_lib)?;
-        if let Some(original) = original {
-            verify_comb(&original, &netlist)?;
+        if let Some(proof) = &mut proof {
+            proof.stage("LUT optimization", &netlist, std::mem::take(&mut facts))?;
         }
-        let pre_factor = verify.then(|| netlist.clone());
         let factored = factor_dff_controls_with_protected(&mut netlist, lib, &protected);
-        let seq_after = if !verify {
-            let (c, d) = optimize_dffs_with_protected(&mut netlist, lib, &protected);
-            let dc = simplify_dff_d_dont_cares_with_protected(&mut netlist, lib, &protected);
-            c + d + dc
-        } else {
-            0
-        };
-        let remap = factored > 0 || seq_after > 0 || lib.wide_mux.emitted_mux5().is_some();
-        if factored > 0
-            && let Some(pre_factor) = pre_factor
-        {
-            let verdict = match verify_dff_factoring(&pre_factor, &netlist, lib) {
-                EquivalenceResult::Verified => None,
-                EquivalenceResult::NotVerified(reason) => {
-                    Some(VerificationFailure::NotVerified(reason))
-                }
-                EquivalenceResult::Counterexample(details) => {
-                    Some(VerificationFailure::Counterexample(details))
-                }
-            };
-            if let Some(verdict) = verdict {
-                return Err(FlowError::Verification {
-                    stage: "DFF control factoring",
-                    verdict,
-                });
-            }
+        let (consts, dups) =
+            optimize_dffs_with_protected(&mut netlist, lib, &protected, &mut facts);
+        let simplified = simplify_dff_d_dont_cares_with_protected(&mut netlist, lib, &protected);
+        let changed_dffs = factored + consts + dups + simplified > 0;
+        if changed_dffs && let Some(proof) = &mut proof {
+            proof.stage("DFF control factoring", &netlist, facts)?;
         }
         // Technology mapping is mandatory at every effort. Only the optional
         // care-set search gets a larger budget, and it stops at a fixed point.
@@ -361,11 +320,10 @@ impl LutOpt {
             Effort::Default => 1,
             Effort::High => 2,
         };
-        let before_final = (verify && (remap || rounds > 0)).then(|| netlist.clone());
-        if remap {
+        let mut changed = changed_dffs || lib.wide_mux.emitted_mux5().is_some();
+        if changed {
             run_map(&mut netlist, lib)?;
         }
-        let mut changed = remap;
         for _ in 0..rounds {
             let mfs2 = optimize_mfs2_with_protected(&mut netlist, lib, &protected);
             if !mfs2.changed {
@@ -376,8 +334,8 @@ impl LutOpt {
                 let _ = pack_luts_with_protected(&mut netlist, lib, &protected);
             }
         }
-        if changed && let Some(before) = before_final {
-            verify_comb(&before, &netlist)?;
+        if changed && let Some(proof) = &mut proof {
+            proof.stage("final LUT mapping", &netlist, RegisterMap::default())?;
         }
         let after_luts = lut_count(&netlist);
         Ok(OptOutcome {
@@ -386,6 +344,40 @@ impl LutOpt {
             after_luts,
             mode: *self,
         })
+    }
+}
+
+/// Proves each optimization stage against the last proven netlist.
+struct StageProof {
+    oracle: ConeEquivOracle,
+    proven: Netlist,
+}
+
+impl StageProof {
+    fn new(netlist: &Netlist, lib: &TechLibrary) -> Self {
+        Self {
+            oracle: ConeEquivOracle::default().with_library(lib.clone()),
+            proven: netlist.clone(),
+        }
+    }
+
+    fn stage(
+        &mut self,
+        stage: &'static str,
+        netlist: &Netlist,
+        facts: RegisterMap,
+    ) -> FlowResult<()> {
+        let verdict = match self.oracle.check_sequential(&self.proven, netlist, &facts) {
+            EquivalenceResult::Verified => {
+                self.proven = netlist.clone();
+                return Ok(());
+            }
+            EquivalenceResult::NotVerified(reason) => VerificationFailure::NotVerified(reason),
+            EquivalenceResult::Counterexample(details) => {
+                VerificationFailure::Counterexample(details)
+            }
+        };
+        Err(FlowError::Verification { stage, verdict })
     }
 }
 

@@ -15,6 +15,7 @@ mod mapper;
 mod netlist_query;
 mod npn4_lib;
 mod refactor;
+mod register_map;
 mod resub;
 mod rewrite;
 mod sat;
@@ -32,9 +33,7 @@ pub(crate) fn splitmix64(mut x: u64) -> u64 {
 }
 
 pub use cone::{Gate, INPUTS as LUT_INPUTS, parse_lut, parse_lut_partial};
-pub use dff_factor::{
-    factor_dff_controls, factor_dff_controls_with_protected, verify_dff_factoring,
-};
+pub use dff_factor::{factor_dff_controls, factor_dff_controls_with_protected};
 pub use dff_opt::{
     optimize_dffs_with_protected, simplify_dff_d_dont_cares,
     simplify_dff_d_dont_cares_with_protected,
@@ -46,6 +45,7 @@ pub use lut_opt::{
 pub use mapper::AigLutMapper;
 pub use mapper::is_keep_attr;
 pub use netlist_query::ProtectedCells;
+pub use register_map::RegisterMap;
 pub use scorr::scorr_dffs_with_protected;
 pub use tech::{
     CombCellSpec, DffControlFactoring, DffPowerUp, FfDRouting, FlopSchema, HardMuxes, LutSpec,
@@ -212,6 +212,13 @@ impl Aig {
         self.nodes.push(AigNode::And(l, r));
         self.strash.insert((l, r), id);
         AigLit(id << 1)
+    }
+
+    /// `s ? t : f`.
+    pub(crate) fn add_mux(&mut self, s: AigLit, t: AigLit, f: AigLit) -> AigLit {
+        let a = self.add_and(s, t);
+        let b = self.add_and(s.inv(), f);
+        self.add_and(a.inv(), b.inv()).inv()
     }
 
     /// Shannon decomposition, with `inputs[0]` the least-significant index

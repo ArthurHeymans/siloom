@@ -1,7 +1,7 @@
 //! `siloom ice40`: Lattice iCE40 flow emitting `.asc` and native `.bin`.
 
 use crate::CliResult;
-use crate::args::{OptArgs, RunArgs, SourceArgs};
+use crate::args::{OptArgs, Paths, RunArgs, SourceArgs};
 use crate::preflight::{Constraints, check_board};
 use crate::run::{self, ArchiveUse, Target};
 use clap::{Args, ValueEnum};
@@ -40,7 +40,7 @@ pub(crate) struct Ice40Args {
     #[command(flatten)]
     pub(crate) source: SourceArgs,
     #[command(flatten)]
-    run: RunArgs,
+    pub(crate) run: RunArgs,
     #[command(flatten)]
     pub(crate) opt: OptArgs,
 }
@@ -105,18 +105,12 @@ fn open_archive(
 
 pub(crate) fn run(args: Ice40Args) -> CliResult<()> {
     args.source.validate()?;
-    let mut paths = vec![args.chipdb.as_str(), args.pcf.as_str()];
-    if let Some(path) = args.asc.as_deref() {
-        args.run
-            .validate_output("--asc", path, &args.source, &paths)?;
-        paths.push(path);
-    }
-    if let Some(path) = args.bin.as_deref() {
-        args.run
-            .validate_output("--bin", path, &args.source, &paths)?;
-        paths.push(path);
-    }
-    args.run.validate_timing_output(&args.source, &paths)?;
+    let mut paths = Paths::new(&args.source, &args.run)?;
+    paths.input(&args.chipdb);
+    paths.input(&args.pcf);
+    paths.output("--asc", args.asc.as_ref());
+    paths.output("--bin", args.bin.as_ref());
+    paths.check()?;
 
     let t0 = Instant::now();
     let chipdb_raw = fs::read(&args.chipdb)?;

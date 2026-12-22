@@ -108,11 +108,24 @@ pub(crate) fn dff_init_value(
     dff: GenericDff,
     lib: &TechLibrary,
 ) -> Option<bool> {
+    power_up_value(
+        nl.cells[cid].params.get("INIT").map(String::as_str),
+        dff,
+        lib,
+    )
+}
+
+/// [`dff_init_value`] from the flip-flop's `INIT` parameter alone.
+pub(crate) fn power_up_value(
+    init: Option<&str>,
+    dff: GenericDff,
+    lib: &TechLibrary,
+) -> Option<bool> {
     let hw_default = match lib.dff_power_up {
         DffPowerUp::MatchesResetValue => dff.reset.value().unwrap_or(false),
         DffPowerUp::AlwaysZero => false,
     };
-    match nl.cells[cid].params.get("INIT").map(String::as_str) {
+    match init {
         Some("0" | "1'b0") => (!hw_default).then_some(false),
         Some("1" | "1'b1") => hw_default.then_some(true),
         Some(_) => None,

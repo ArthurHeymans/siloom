@@ -82,6 +82,14 @@ pub fn ice40_tech_library() -> siloom_synth::TechLibrary {
         output: "CO",
         table: 0xe8,
     });
+    // LUT mapping keeps carry cells and hard macros. Check their identity,
+    // parameters and every input at the equivalence boundary.
+    lib.boxes.push("ALU");
+    lib.boxes.extend(
+        crate::ice40_primitive_stub_list()
+            .iter()
+            .map(|&(kind, _)| kind),
+    );
     lib
 }
 

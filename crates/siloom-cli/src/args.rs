@@ -3,6 +3,8 @@
 use crate::CliResult;
 use clap::{Args, ValueEnum};
 use siloom_flow::Effort;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum EffortArg {
@@ -146,73 +148,79 @@ pub(crate) struct RunArgs {
     pub(crate) verify: bool,
 }
 
-impl RunArgs {
-    pub(crate) fn validate_timing_output(
-        &self,
-        source: &SourceArgs,
-        target_paths: &[&str],
-    ) -> CliResult<()> {
-        if let Some(path) = self.timing_json.as_deref() {
-            self.validate_output("--timing-json", path, source, target_paths)?;
+/// Every file one run reads and writes, so no output can overwrite an input or
+/// another output.
+#[derive(Default)]
+pub(crate) struct Paths {
+    inputs: Vec<PathBuf>,
+    outputs: Vec<(&'static str, PathBuf)>,
+}
+
+impl Paths {
+    /// Files named by the arguments every target shares.
+    pub(crate) fn new(source: &SourceArgs, run: &RunArgs) -> CliResult<Self> {
+        let mut paths = Self::default();
+        // A board may be a built-in name instead of a file.
+        let board = run.board.as_ref().filter(|p| Path::new(p).is_file());
+        for path in [source.json.as_ref(), run.sdc.as_ref(), board]
+            .into_iter()
+            .flatten()
+        {
+            paths.input(path);
         }
-        if let Some(path) = self.summary_json.as_deref() {
-            self.validate_output("--summary-json", path, source, target_paths)?;
+        let sources = siloom_frontend::sv_input_files(source.sv_args())?;
+        paths.inputs.extend(sources);
+        for (flag, path) in [
+            ("--archive", &run.archive),
+            ("--timing-json", &run.timing_json),
+            ("--summary-json", &run.summary_json),
+            ("--html-report", &run.html_report),
+            ("--sdf", &run.sdf),
+            ("--checkpoint-out", &run.checkpoint_out),
+        ] {
+            paths.output(flag, path.as_ref());
         }
-        if let Some(path) = self.sdf.as_deref() {
-            self.validate_output("--sdf", path, source, target_paths)?;
-        }
-        if let Some(path) = self.checkpoint_out.as_deref() {
-            self.validate_output("--checkpoint-out", path, source, target_paths)?;
-        }
-        Ok(())
+        Ok(paths)
     }
 
-    pub(crate) fn validate_output(
-        &self,
-        flag: &str,
-        path: &str,
-        source: &SourceArgs,
-        target_paths: &[&str],
-    ) -> CliResult<()> {
-        // Output files need not exist yet. Resolve their parent directories too.
-        fn resolved(name: &str) -> std::path::PathBuf {
-            let path = std::path::Path::new(name);
-            path.canonicalize().unwrap_or_else(|_| {
-                let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-                match (absolute.parent(), absolute.file_name()) {
-                    (Some(dir), Some(file)) => dir
-                        .canonicalize()
-                        .unwrap_or_else(|_| dir.to_owned())
-                        .join(file),
-                    _ => absolute,
-                }
-            })
-        }
-        let output = resolved(path);
-        for other in [
-            source.json.as_deref(),
-            self.board
-                .as_deref()
-                .filter(|p| std::path::Path::new(p).is_file()),
-            self.html_report.as_deref(),
-            self.archive.as_deref(),
-            self.sdc.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(target_paths.iter().copied())
-        .chain(
-            source
-                .sv
-                .iter()
-                .chain(&source.filelist)
-                .chain(&source.rel_filelist)
-                .map(String::as_str),
-        ) {
-            if output == resolved(other) {
-                return Err(format!("{flag} requires a separate output path from {other}").into());
+    pub(crate) fn input(&mut self, path: impl Into<PathBuf>) {
+        self.inputs.push(path.into());
+    }
+
+    pub(crate) fn output(&mut self, flag: &'static str, path: Option<impl Into<PathBuf>>) {
+        self.outputs.extend(path.map(|p| (flag, p.into())));
+    }
+
+    /// Reject an output that names an input or an earlier output.
+    pub(crate) fn check(&self) -> CliResult<()> {
+        let mut taken: BTreeMap<PathBuf, &Path> = self
+            .inputs
+            .iter()
+            .map(|p| (resolved(p), p.as_path()))
+            .collect();
+        for (flag, path) in &self.outputs {
+            if let Some(other) = taken.insert(resolved(path), path) {
+                return Err(format!(
+                    "{flag} requires a separate output path from {}",
+                    other.display()
+                )
+                .into());
             }
         }
         Ok(())
     }
+}
+
+/// Output files need not exist yet, so resolve their directory instead.
+fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        match (absolute.parent(), absolute.file_name()) {
+            (Some(dir), Some(file)) => dir
+                .canonicalize()
+                .unwrap_or_else(|_| dir.to_owned())
+                .join(file),
+            _ => absolute,
+        }
+    })
 }

@@ -14,13 +14,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::param::widen_lut_table;
 use siloom_ir::{CellId, ConstBit, NetId, Netlist, PortDir, Signal};
 
-use crate::TechLibrary;
 use crate::cone::{INPUTS, parse_lut4, truth_mask16};
 use crate::generic::GenericDff;
 use crate::lut_opt::tt::{Tt10, eval_lut_on_10vars, fit_lut_under_care, var_tt10};
 use crate::netlist_query::{
     ProtectedCells, cell_port_signal, dff_init_value, has_inout_user, top_port_nets,
 };
+use crate::register_map::RegisterFact;
+use crate::{RegisterMap, TechLibrary};
 
 const MAX_MERGED_FANOUT: usize = 32;
 
@@ -413,11 +414,13 @@ pub fn simplify_dff_d_dont_cares_with_protected(
 
 /// Remove constant-driven flip-flops and merge structurally identical flip-flops,
 /// leaving alone any cell matched by `protected` (e.g. Gowin `INS_LOC` constraints).
-/// Returns `(const_removed, dups_merged)`.
+/// Records why each flip-flop could go in `facts` and returns
+/// `(const_removed, dups_merged)`.
 pub fn optimize_dffs_with_protected(
     nl: &mut Netlist,
     lib: &TechLibrary,
     protected: &ProtectedCells,
+    facts: &mut RegisterMap,
 ) -> (usize, usize) {
     let top_nets = top_port_nets(nl);
     let mut dead: FxHashSet<CellId> = FxHashSet::default();
@@ -498,6 +501,7 @@ pub fn optimize_dffs_with_protected(
                     nl.nets[in_n].users.retain(|u| u.cell != cid);
                 }
             }
+            facts.record(&nl.cells[cid].hier_name, RegisterFact::Constant(const_d));
             dead.insert(cid);
             const_removed += 1;
             round_changed = true;
@@ -553,7 +557,7 @@ pub fn optimize_dffs_with_protected(
                 .iter()
                 .position(|&(_, q)| top_nets.contains(&q))
                 .unwrap_or(0);
-            let (_, rep_q) = group[rep_pos];
+            let (rep_id, rep_q) = group[rep_pos];
             let mut rep_fanout = nl.nets[rep_q].users.len();
 
             for (idx, &(dup_id, dup_q)) in group.iter().enumerate() {
@@ -588,6 +592,13 @@ pub fn optimize_dffs_with_protected(
                         nl.nets[in_n].users.retain(|u| u.cell != dup_id);
                     }
                 }
+                facts.record(
+                    &nl.cells[dup_id].hier_name,
+                    RegisterFact::Same {
+                        other: nl.cells[rep_id].hier_name.clone(),
+                        inverted: false,
+                    },
+                );
                 dead.insert(dup_id);
                 dups_merged += 1;
                 round_changed = true;
@@ -692,8 +703,12 @@ mod tests {
         nl.connect(sink, "F", PortDir::Output, out).unwrap();
 
         let lib = TechLibrary::generic();
-        let (const_rem, dups) =
-            optimize_dffs_with_protected(&mut nl, &lib, &ProtectedCells::default());
+        let (const_rem, dups) = optimize_dffs_with_protected(
+            &mut nl,
+            &lib,
+            &ProtectedCells::default(),
+            &mut RegisterMap::default(),
+        );
         assert_eq!(const_rem, 1);
         assert_eq!(dups, 1);
         // Only 1 DFF + 1 LUT3 should remain.
@@ -773,14 +788,16 @@ mod tests {
         let mut lib = TechLibrary::generic();
         lib.dff_power_up = crate::DffPowerUp::AlwaysZero;
         let prot = ProtectedCells::new(&["sub/u_prot".to_string()]);
-        let (const_rem, dups) = optimize_dffs_with_protected(&mut nl, &lib, &prot);
+        let (const_rem, dups) =
+            optimize_dffs_with_protected(&mut nl, &lib, &prot, &mut RegisterMap::default());
         assert_eq!(const_rem, 0);
         assert_eq!(dups, 0);
 
         // Under MatchesResetValue (e.g. Gowin), u_dffs powers up at 1
         // so it folds to constant 1, while u_bad_init, u_latch, u_prot, u_io_ff stay.
         lib.dff_power_up = crate::DffPowerUp::MatchesResetValue;
-        let (const_rem2, dups2) = optimize_dffs_with_protected(&mut nl, &lib, &prot);
+        let (const_rem2, dups2) =
+            optimize_dffs_with_protected(&mut nl, &lib, &prot, &mut RegisterMap::default());
         assert_eq!(const_rem2, 1);
         assert_eq!(dups2, 0);
     }

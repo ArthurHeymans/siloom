@@ -293,8 +293,7 @@ pub(crate) fn route(
         lib,
         sdc,
         design.mode,
-        effort,
-        opt.threads,
+        flow_cfg,
         &mut outcome,
     )?;
     Ok(Routed {

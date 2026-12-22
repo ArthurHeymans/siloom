@@ -200,6 +200,38 @@ mod tests {
     }
 
     #[test]
+    fn outputs_must_not_overwrite_inputs_or_each_other() {
+        let root = siloom_testkit::devices::repo_root();
+        let sv = root.join("benchmarks/ice40_smoke/counter12.v");
+        let sv = sv.to_str().unwrap();
+        let check = |extra: &[&str]| {
+            let base = ["siloom", "ice40", "--chipdb", "db.txt", "--sv", sv];
+            let args = base.iter().chain(&["--pcf", "p.pcf", "--asc", "o.asc"]);
+            let Command::Ice40(args) = Cli::try_parse_from(args.chain(extra)).unwrap().command
+            else {
+                panic!("expected ice40")
+            };
+            args::Paths::new(&args.source, &args.run).unwrap().check()
+        };
+        assert!(check(&["--sdf", "a", "--summary-json", "b"]).is_ok());
+        assert!(check(&["--sdf", "x", "--summary-json", "./x"]).is_err());
+        assert!(check(&["--html-report", sv]).is_err());
+
+        // A filelist names more inputs: other lists and library files.
+        let dir = std::env::temp_dir().join(format!("siloom_paths_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let (list, nested, cells) = (file("all.f"), file("rtl.f"), file("cells.v"));
+        std::fs::write(&cells, "module cell_x; endmodule\n").unwrap();
+        std::fs::write(&nested, format!("{sv}\n")).unwrap();
+        std::fs::write(&list, format!("-f {nested}\n-v {cells}\n")).unwrap();
+        for output in [&list, &nested, &cells] {
+            assert!(check(&["-f", &list, "--sdf", output]).is_err(), "{output}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn preflight_on_checked_in_constraints() {
         let root = siloom_testkit::devices::repo_root();
         let gowin_cst = root.join("benchmarks/gowin_smoke/tangnano9k.cst");
