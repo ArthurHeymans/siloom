@@ -12,6 +12,7 @@ mod analyze;
 mod clocks;
 mod crossing;
 mod filters;
+pub mod graph;
 pub mod paths;
 mod reconstruct;
 pub mod sdc;
@@ -19,6 +20,7 @@ pub mod sdf;
 
 pub use clocks::resolve_clock_periods;
 pub use crossing::{BusSkew, ClockCrossing, CrossingCheck};
+pub use graph::TimingGraph;
 pub use sdf::export_sdf;
 
 pub use paths::{
@@ -32,10 +34,8 @@ pub use sdc::{
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use siloom_ir::{CellId, IdVec, NetId, Netlist, PinKey, PortDir, Signal};
-use siloom_physdb::{
-    ArcStart, Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId,
-};
+use siloom_ir::{CellId, IdVec, NetId, PinKey};
+use siloom_physdb::{Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId};
 use std::collections::{BTreeMap, VecDeque};
 use thiserror::Error;
 
@@ -308,7 +308,7 @@ impl StaEngine {
                 )
             }
         };
-        let cone = cache.update_physical_cone(db, arch, packed, pr, &prep.topology, update)?;
+        let cone = cache.update_physical_cone(db, packed, pr, &prep.graph, &prep.order, update)?;
         let (report, details) =
             cache.analyze_with_prep(arch, netlist, sdc, &mut prep, &cone, detail_paths)?;
         self.state = StaState::Ready { cache, prep };
@@ -394,67 +394,37 @@ impl PhysicalCache {
         Ok(delays)
     }
 
-    fn compute_driver_arrival(
-        &self,
-        arch: &dyn Arch,
-        netlist: &Netlist,
-        net_id: NetId,
-    ) -> DelayPair {
-        let net = &netlist.nets[net_id];
-        let Some(drv) = &net.driver else {
-            return DelayPair::default();
-        };
-        let cell = &netlist.cells[drv.cell];
-        let kind = netlist.interner.resolve(cell.kind);
-        let out_port = netlist.interner.resolve(drv.port);
-
-        let is_endpoint = arch.cell_role(netlist, cell).is_endpoint();
-        let is_seq_launch = is_endpoint && !arch.is_comb_output_on_endpoint(kind, out_port);
-        let mut best_max = 0i32;
-        let mut best_min = i32::MAX;
-        let mut has_input = false;
-        if is_seq_launch {
-            let clk_cd = arch.arc(kind, ArcStart::Clock, out_port).delay();
-            best_max = clk_cd.max.0;
-            best_min = clk_cd.min.0;
-            has_input = true;
-        }
-        for p in &cell.ports {
-            if p.dir == PortDir::Input
-                && let Signal::Net(_) = p.signal
-            {
-                let in_port = netlist.interner.resolve(p.port);
-                if is_endpoint && !arch.is_comb_arc_on_endpoint(kind, in_port, out_port) {
-                    continue;
-                }
-                has_input = true;
-                let sym_key = (cell.id, p.port);
-                let input = self
-                    .sinks
-                    .get(&sym_key)
-                    .map(|s| s.arrival)
-                    .unwrap_or_default();
-                let cd = arch.arc(kind, ArcStart::Pin(in_port), out_port).delay();
-                best_max = best_max.max(input.max.0.saturating_add(cd.max.0));
-                best_min = best_min.min(input.min.0.saturating_add(cd.min.0));
+    fn compute_driver_arrival(&self, graph: &TimingGraph, net: NetId) -> DelayPair {
+        let launch = graph.launch(net).map(|l| l.arc.delay());
+        let through_cell = graph.fanin(net).iter().map(|input| {
+            let arrival = self.sinks.get(&input.pin).map(|s| s.arrival);
+            let (arrival, delay) = (arrival.unwrap_or_default(), input.arc.delay());
+            DelayPair {
+                min: DelayPs(arrival.min.0.saturating_add(delay.min.0)),
+                max: DelayPs(arrival.max.0.saturating_add(delay.max.0)),
             }
-        }
-        if !has_input {
-            best_min = 0;
-        }
+        });
+        let worst = launch
+            .into_iter()
+            .chain(through_cell)
+            .reduce(|a, b| DelayPair {
+                min: a.min.min(b.min),
+                max: a.max.max(b.max),
+            });
+        let worst = worst.unwrap_or_default();
         DelayPair {
-            min: DelayPs(best_min),
-            max: DelayPs(best_max),
+            max: worst.max.max(DelayPs(0)),
+            ..worst
         }
     }
 
     fn update_physical_cone(
         &mut self,
         db: &dyn DeviceView,
-        arch: &dyn Arch,
         packed: &PackedDesign,
         pr: &PlacedRouted,
-        topology: &analyze::Topology,
+        graph: &TimingGraph,
+        order: &[NetId],
         update: Update<'_>,
     ) -> Result<Vec<Refresh>, StaError> {
         let netlist = &packed.netlist;
@@ -472,20 +442,20 @@ impl PhysicalCache {
         };
         // Each successor follows all its drivers. Propagate arrivals once without
         // rebuilding the cone or overwriting an explicitly changed route.
-        for &nid in &topology.order {
+        for &nid in order {
             let idx = nid.0 as usize;
             let delays = match pending[idx] {
                 Refresh::Clean => continue,
                 Refresh::Route => Some(Self::routed_wire_delays(db, packed, pr, nid)?),
                 Refresh::Arrival => None,
             };
-            for &next in &topology.successors[idx] {
+            for &next in graph.successors(nid) {
                 let state = &mut pending[next.0 as usize];
                 if *state == Refresh::Clean {
                     *state = Refresh::Arrival;
                 }
             }
-            let drv_d = self.compute_driver_arrival(arch, netlist, nid);
+            let drv_d = self.compute_driver_arrival(graph, nid);
             self.driver_arrival_max[nid] = drv_d.max;
             let net = &netlist.nets[nid];
             for user in &net.users {

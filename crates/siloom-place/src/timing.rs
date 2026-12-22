@@ -6,8 +6,9 @@
 
 use crate::PhysState;
 use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal, SymId};
-use siloom_physdb::{ArcStart, Arch, DelayTable, TileCoord};
-use std::collections::{BTreeMap, VecDeque};
+use siloom_physdb::{Arch, DelayTable, TileCoord};
+use siloom_sta::TimingGraph;
+use std::collections::BTreeMap;
 
 type CritEdge = (CellId, CellId, u32);
 type SinkCritMap = BTreeMap<PinKey, u32>;
@@ -107,8 +108,6 @@ impl<'a> PlacementTiming<'a> {
         let mut cell_out_nets: Vec<Vec<NetId>> = (0..num_cells).map(|_| Vec::new()).collect();
         let mut cell_reg_inputs: Vec<Vec<RegInputArc>> =
             (0..num_cells).map(|_| Vec::new()).collect();
-        let mut indeg = vec![0u32; num_nets];
-        let mut succs: Vec<Vec<NetId>> = vec![Vec::new(); num_nets];
         let mut max_clock_period_ps = 0i32;
 
         // Precompute each register cell's constrained clock period (if any).
@@ -135,6 +134,7 @@ impl<'a> PlacementTiming<'a> {
                 .collect()
         };
 
+        let graph = TimingGraph::build(arch, nl);
         for net in &nl.nets {
             let ni = net.id.0 as usize;
             let drv_kind = net.driver.as_ref().map(|d| nl.cell_kind(d.cell));
@@ -142,14 +142,12 @@ impl<'a> PlacementTiming<'a> {
             if let Some(drv) = &net.driver {
                 let dcell = &nl.cells[drv.cell];
                 let dkind = nl.interner.resolve(dcell.kind);
-                let out_port = nl.interner.resolve(drv.port);
                 net_drv_cell[ni] = Some(drv.cell);
                 cell_out_nets[drv.cell.0 as usize].push(net.id);
-                let is_ep = arch.cell_role(nl, dcell).is_endpoint();
-                let is_comb_out = is_ep && arch.is_comb_output_on_endpoint(dkind, out_port);
-                if is_ep && !is_comb_out && !arch.cell_role(nl, dcell).is_io() {
-                    reg_launch_ps[ni] =
-                        Some(arch.arc(dkind, ArcStart::Clock, out_port).delay().max.0);
+                if let Some(launch) = graph.launch(net.id)
+                    && !launch.role.is_io()
+                {
+                    reg_launch_ps[ni] = Some(launch.arc.delay().max.0);
                     let dom = match cell_clock_period[drv.cell.0 as usize]
                         .and_then(|p| launch_periods.binary_search(&p).ok())
                     {
@@ -161,53 +159,29 @@ impl<'a> PlacementTiming<'a> {
                     };
                     reg_launch_dom[ni] = Some(dom);
                 }
-                if !is_ep
-                    || is_comb_out
-                    || dcell.ports.iter().any(|p| {
-                        p.dir == PortDir::Input
-                            && arch.is_comb_arc_on_endpoint(
-                                dkind,
-                                nl.interner.resolve(p.port),
-                                out_port,
-                            )
-                    })
-                {
-                    for p in &dcell.ports {
-                        if p.dir == PortDir::Input
-                            && let Signal::Net(in_nid) = p.signal
-                        {
-                            let in_port = nl.interner.resolve(p.port);
-                            if is_ep && !arch.is_comb_arc_on_endpoint(dkind, in_port, out_port) {
-                                continue;
-                            }
-                            let cd = arch
-                                .arc(dkind, ArcStart::Pin(in_port), out_port)
-                                .delay()
-                                .max
-                                .0;
-                            let in_drv_ref = nl.nets[in_nid].driver.as_ref();
-                            let in_drv = in_drv_ref.map(|d| d.cell);
-                            let in_drv_kind = in_drv_ref.map(|d| nl.cell_kind(d.cell));
-                            let in_drv_port = in_drv_ref.map(|d| nl.interner.resolve(d.port));
-                            let dedicated =
-                                arch.is_dedicated_wire(in_drv_kind, in_drv_port, dkind, in_port);
-                            comb_fanin[ni].push(CombFanin {
-                                in_net: in_nid,
-                                in_drv,
-                                cell_arc_ps: cd,
-                                dedicated,
-                            });
-                            net_comb_sinks[in_nid.0 as usize].push(CombSink {
-                                cell: dcell.id,
-                                port: p.port,
-                                out_net: net.id,
-                                cell_arc_ps: cd,
-                                dedicated,
-                            });
-                            succs[in_nid.0 as usize].push(net.id);
-                            indeg[ni] += 1;
-                        }
-                    }
+                for input in graph.fanin(net.id) {
+                    let (cell, port) = input.pin;
+                    let cell_arc_ps = input.arc.delay().max.0;
+                    let in_drv = nl.nets[input.net].driver.as_ref();
+                    let dedicated = arch.is_dedicated_wire(
+                        in_drv.map(|d| nl.cell_kind(d.cell)),
+                        in_drv.map(|d| nl.interner.resolve(d.port)),
+                        dkind,
+                        nl.interner.resolve(port),
+                    );
+                    comb_fanin[ni].push(CombFanin {
+                        in_net: input.net,
+                        in_drv: in_drv.map(|d| d.cell),
+                        cell_arc_ps,
+                        dedicated,
+                    });
+                    net_comb_sinks[input.net.0 as usize].push(CombSink {
+                        cell,
+                        port,
+                        out_net: net.id,
+                        cell_arc_ps,
+                        dedicated,
+                    });
                 }
             }
             for u in &net.users {
@@ -254,26 +228,9 @@ impl<'a> PlacementTiming<'a> {
             }
         }
 
-        let mut q = VecDeque::new();
-        for (i, &deg) in indeg.iter().enumerate() {
-            if deg == 0 {
-                q.push_back(NetId(i as u32));
-            }
-        }
-        let mut topo_nets = Vec::with_capacity(num_nets);
-        while let Some(nid) = q.pop_front() {
-            topo_nets.push(nid);
-            for &s in &succs[nid.0 as usize] {
-                indeg[s.0 as usize] -= 1;
-                if indeg[s.0 as usize] == 0 {
-                    q.push_back(s);
-                }
-            }
-        }
-        // Fail-safe on combinational cycles: leave `topo_nets` empty so placement stays legal.
-        if topo_nets.len() != num_nets {
-            topo_nets.clear();
-        }
+        // Fail-safe on combinational cycles: without an order there is no timing
+        // guidance, but placement stays legal.
+        let topo_nets = graph.order().unwrap_or_default();
 
         Self {
             num_nets,

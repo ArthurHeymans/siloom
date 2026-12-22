@@ -773,6 +773,7 @@ dependencies = [
  "rustc-hash",
  "siloom-ir",
  "siloom-physdb",
+ "siloom-sta",
  "thiserror",
 ]
 

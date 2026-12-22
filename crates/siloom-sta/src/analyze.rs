@@ -9,6 +9,7 @@ use crate::filters::{
     ResolvedIoDelay, class_arrival_entry_mut, class_arrival_get, filter_list_matches,
     resolve_io_delays, validate_path_filter,
 };
+use crate::graph::{TimingGraph, arc_start};
 use crate::paths::{CheckKind, TimingCoverage, TimingDetails};
 use crate::reconstruct::build_worst_paths;
 use crate::sdc::{ExceptionKind, SdcConstraints};
@@ -19,7 +20,7 @@ use crate::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal, SymId};
 use siloom_physdb::{Arc, ArcStart, Arch, CellRole, ClockEdge, DelayPair};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 /// Cached topology, resolved clocks, SDC IO delays, and capture endpoints reused
 /// across incremental timing updates on the same netlist and SDC.
@@ -33,7 +34,10 @@ pub(crate) struct PreparedSta {
     derived_clocks: BTreeMap<String, i32>,
     input_delays: Vec<ResolvedIoDelay>,
     output_delays: Vec<ResolvedIoDelay>,
-    pub(super) topology: Topology,
+    pub(super) graph: TimingGraph,
+    /// Nets in topological order.
+    pub(super) order: Vec<NetId>,
+    clock_inputs: Vec<bool>,
     captures: Vec<CaptureEndpoint>,
     sink_to_net: FxHashMap<SymPinKey, NetId>,
     propagation: Option<Propagation>,
@@ -140,7 +144,7 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
                         }
                     }
                 }
-                if is_io && p.dir == PortDir::Input {
+                if is_io && p.dir != PortDir::Output {
                     for op in &cell.ports {
                         if op.dir != PortDir::Input {
                             let opname = netlist.interner.resolve(op.port);
@@ -215,11 +219,7 @@ impl PreparedSta {
     pub(super) fn matches(&self, arch: &dyn Arch, netlist: &Netlist, sdc: &SdcConstraints) -> bool {
         self.sdc == *sdc
             && self.topology_sig == compute_topology_sig(arch, netlist)
-            && self
-                .topology
-                .arcs
-                .iter()
-                .all(|(arc, known)| arc.resolve(arch, netlist) == *known)
+            && self.graph.has_delays_of(arch, netlist)
     }
 
     pub(super) fn build(
@@ -244,7 +244,8 @@ impl PreparedSta {
         let output_delays =
             resolve_io_delays(&sdc.output_delay_entries, &idx, &clock_infos, false)?;
 
-        let topology = build_topology(arch, netlist)?;
+        let graph = TimingGraph::build(arch, netlist);
+        let order = graph.order().map_err(StaError::CombinationalLoop)?;
         let captures =
             collect_capture_endpoints(arch, netlist, &input_delays, &output_delays, &net_to_clock);
 
@@ -264,7 +265,9 @@ impl PreparedSta {
             derived_clocks,
             input_delays,
             output_delays,
-            topology,
+            clock_inputs: clock_input_nets(arch, netlist),
+            graph,
+            order,
             captures,
             sink_to_net,
             propagation: None,
@@ -325,124 +328,13 @@ fn validate_sdc(
     Ok(())
 }
 
-/// Two speed grades can share an architecture name and netlist. Check each
-/// distinct arc once before reusing its delays. None means clock-to-output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct CellArc {
-    kind: SymId,
-    input: Option<SymId>,
-    output: SymId,
-}
-
-impl CellArc {
-    fn resolve(self, arch: &dyn Arch, nl: &Netlist) -> Arc {
-        arch.arc(
-            nl.interner.resolve(self.kind),
-            arc_start(nl, self.input),
-            nl.interner.resolve(self.output),
-        )
-    }
-}
-
-/// Start of an arc from input port `input`, or from the clock.
-fn arc_start(nl: &Netlist, input: Option<SymId>) -> ArcStart<'_> {
-    input.map_or(ArcStart::Clock, |p| ArcStart::Pin(nl.interner.resolve(p)))
-}
-
-#[derive(Debug)]
-pub(super) struct Topology {
-    pub(super) order: Vec<NetId>,
-    pub(super) successors: Vec<Vec<NetId>>,
-    arcs: FxHashMap<CellArc, Arc>,
-    clock_inputs: Vec<bool>,
-}
-
-fn build_topology(arch: &dyn Arch, netlist: &Netlist) -> Result<Topology, StaError> {
-    let n_nets = netlist.nets.len();
-    let mut indeg = vec![0u32; n_nets];
-    let mut net_succs: Vec<Vec<NetId>> = vec![Vec::new(); n_nets];
-    let mut arcs = FxHashMap::default();
-    let mut remember = |arc: CellArc| {
-        arcs.entry(arc)
-            .or_insert_with(|| arc.resolve(arch, netlist));
+/// For each net, whether it reaches a clock pin.
+fn clock_input_nets(arch: &dyn Arch, netlist: &Netlist) -> Vec<bool> {
+    let is_clock_pin = |u: &siloom_ir::PinRef| {
+        arch.is_clock_port(netlist.cell_kind(u.cell), netlist.interner.resolve(u.port))
     };
-    let mut clock_inputs = vec![false; n_nets];
-    for net in &netlist.nets {
-        if let Some(driver) = &net.driver {
-            let cell = &netlist.cells[driver.cell];
-            if arch.cell_role(netlist, cell).is_endpoint()
-                && !arch.is_comb_output_on_endpoint(
-                    netlist.interner.resolve(cell.kind),
-                    netlist.interner.resolve(driver.port),
-                )
-            {
-                remember(CellArc {
-                    kind: cell.kind,
-                    input: None,
-                    output: driver.port,
-                });
-            }
-        }
-        for u in &net.users {
-            let ucell = &netlist.cells[u.cell];
-            let ukind = netlist.interner.resolve(ucell.kind);
-            let uport = netlist.interner.resolve(u.port);
-            let is_ep = arch.cell_role(netlist, ucell).is_endpoint();
-            clock_inputs[net.id.0 as usize] |= arch.is_clock_port(ukind, uport);
-            for p in &ucell.ports {
-                if p.dir == PortDir::Output
-                    && let Signal::Net(on) = p.signal
-                {
-                    if is_ep
-                        && !arch.is_comb_arc_on_endpoint(
-                            ukind,
-                            uport,
-                            netlist.interner.resolve(p.port),
-                        )
-                    {
-                        continue;
-                    }
-                    remember(CellArc {
-                        kind: ucell.kind,
-                        input: Some(u.port),
-                        output: p.port,
-                    });
-                    net_succs[net.id.0 as usize].push(on);
-                    indeg[on.0 as usize] += 1;
-                }
-            }
-        }
-    }
-    let mut q = VecDeque::new();
-    for (i, &deg) in indeg.iter().enumerate() {
-        if deg == 0 {
-            q.push_back(NetId(i as u32));
-        }
-    }
-    let mut topo_nets = Vec::with_capacity(n_nets);
-    while let Some(nid) = q.pop_front() {
-        topo_nets.push(nid);
-        for &succ in &net_succs[nid.0 as usize] {
-            indeg[succ.0 as usize] -= 1;
-            if indeg[succ.0 as usize] == 0 {
-                q.push_back(succ);
-            }
-        }
-    }
-    if topo_nets.len() != n_nets {
-        let loop_net = indeg
-            .iter()
-            .enumerate()
-            .find_map(|(i, &deg)| (deg > 0).then_some(NetId(i as u32)))
-            .unwrap();
-        return Err(StaError::CombinationalLoop(loop_net));
-    }
-    Ok(Topology {
-        order: topo_nets,
-        successors: net_succs,
-        arcs,
-        clock_inputs,
-    })
+    let nets = netlist.nets.iter();
+    nets.map(|net| net.users.iter().any(is_clock_pin)).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -570,37 +462,26 @@ struct RequiredTimes {
 /// A driver input takes the minimum over *all* combinational outputs. Revisit
 /// the whole cell, including siblings of the changed output, so that a looser
 /// requirement can reveal a different limiting path.
-fn upstream_cells(arch: &dyn Arch, netlist: &Netlist, cone: &[Refresh]) -> Vec<bool> {
+fn upstream_cells(graph: &TimingGraph, netlist: &Netlist, cone: &[Refresh]) -> Vec<bool> {
     let mut dirty = vec![false; netlist.cells.len()];
-    let mut stack = Vec::new();
-    for (net, &work) in netlist.nets.iter().zip(cone) {
-        if work == Refresh::Route
-            && let Some(driver) = &net.driver
-        {
-            stack.push(driver.cell);
-        }
-    }
+    let changed = netlist.nets.iter().zip(cone);
+    let mut stack: Vec<CellId> = changed
+        .filter(|&(_, &work)| work == Refresh::Route)
+        .filter_map(|(net, _)| Some(net.driver.as_ref()?.cell))
+        .collect();
     while let Some(id) = stack.pop() {
         if std::mem::replace(&mut dirty[id.0 as usize], true) {
             continue;
         }
-        let cell = &netlist.cells[id];
-        let endpoint = arch.cell_role(netlist, cell).is_endpoint();
-        for p in &cell.ports {
-            if p.dir == PortDir::Input
+        for p in &netlist.cells[id].ports {
+            if p.dir == PortDir::Output
                 && let Signal::Net(net) = p.signal
-                && let Some(driver) = &netlist.nets[net].driver
-                && (!endpoint
-                    || cell.ports.iter().any(|out| {
-                        out.dir == PortDir::Output
-                            && arch.is_comb_arc_on_endpoint(
-                                netlist.interner.resolve(cell.kind),
-                                netlist.interner.resolve(p.port),
-                                netlist.interner.resolve(out.port),
-                            )
-                    }))
             {
-                stack.push(driver.cell);
+                let inputs = graph
+                    .fanin(net)
+                    .iter()
+                    .map(|input| &netlist.nets[input.net]);
+                stack.extend(inputs.filter_map(|net| Some(net.driver.as_ref()?.cell)));
             }
         }
     }
@@ -633,7 +514,7 @@ impl PhysicalCache {
         // Clock routes affect launch and capture even across sequential cuts.
         let clock_changed = cone
             .iter()
-            .zip(&prep.topology.clock_inputs)
+            .zip(&prep.clock_inputs)
             .any(|(&work, &clock)| clock && work == Refresh::Route);
         let previous = prep
             .propagation
@@ -659,7 +540,6 @@ impl PhysicalCache {
             need_details,
         )?;
         let bwd = self.propagate_backward_required(
-            arch,
             netlist,
             prep,
             &fwd,
@@ -869,11 +749,9 @@ impl PhysicalCache {
 
         let mut constrained_io_nets: FxHashSet<NetId> = FxHashSet::default();
         let mut estimated_timing_arcs = Vec::new();
-        let mut lookup_cell_delay = |cell: &siloom_ir::Cell, from: Option<SymId>, to: SymId| {
-            let kind = netlist.interner.resolve(cell.kind);
-            let arc = arch.arc(kind, arc_start(netlist, from), netlist.interner.resolve(to));
+        let mut cell_delay = |arc: Arc, cell: CellId, from: Option<SymId>, to: SymId| {
             if !arc.is_characterized() && previous_estimates.is_none() {
-                estimated_timing_arcs.push((cell.id, from, to));
+                estimated_timing_arcs.push((cell, from, to));
             }
             arc.delay()
         };
@@ -923,7 +801,9 @@ impl PhysicalCache {
                             && let Signal::Net(core_net) = p.signal
                         {
                             let out_port = netlist.interner.resolve(p.port);
-                            let cd = lookup_cell_delay(iob, Some(input), p.port);
+                            let kind = netlist.interner.resolve(iob.kind);
+                            let arc = arch.arc(kind, ArcStart::Pin(&in_port), out_port);
+                            let cd = cell_delay(arc, iob_id, Some(input), p.port);
                             let from_matches = compute_from_matches(
                                 Some(&idelay.clock_info.name),
                                 Some(iob_id),
@@ -977,7 +857,9 @@ impl PhysicalCache {
             {
                 let iob = &netlist.cells[drv.cell];
                 let out_port = netlist.interner.resolve(drv.port);
-                let cd = lookup_cell_delay(iob, None, drv.port);
+                let kind = netlist.interner.resolve(iob.kind);
+                let arc = arch.arc(kind, ArcStart::Clock, out_port);
+                let cd = cell_delay(arc, iob.id, None, drv.port);
                 let from_matches = compute_from_matches(
                     Some(&idelay.clock_info.name),
                     Some(iob.id),
@@ -1067,18 +949,17 @@ impl PhysicalCache {
         // 2. Seed registers, unconstrained I/O endpoints, and 0-input sources,
         // and propagate forward along `topo_nets`.
         let mut updates: Vec<(usize, ClassNetArrival)> = Vec::new();
-        for &nid in &prep.topology.order {
+        for &nid in &prep.order {
             if work.is_some_and(|mask| mask[nid.0 as usize] == Refresh::Clean) {
                 continue;
             }
             let net = &netlist.nets[nid];
             if let Some(drv) = &net.driver {
                 let dcell = &netlist.cells[drv.cell];
-                let dkind = netlist.interner.resolve(dcell.kind);
                 let out_port = netlist.interner.resolve(drv.port);
-                let is_endpoint = arch.cell_role(netlist, dcell).is_endpoint();
-                if is_endpoint && !arch.is_comb_output_on_endpoint(dkind, out_port) {
-                    if !arch.cell_role(netlist, dcell).is_io() {
+                let role = arch.cell_role(netlist, dcell);
+                if let Some(launch) = prep.graph.launch(nid) {
+                    if !role.is_io() {
                         let clk_binding = cell_pin_clock_binding(
                             arch,
                             netlist,
@@ -1099,7 +980,7 @@ impl PhysicalCache {
                         let launch_clk_min = clk_info
                             .map_or(0i64, |c| c.early_latency_ps)
                             .saturating_add(i64::from(clk_wire.min.0));
-                        let cd = lookup_cell_delay(dcell, None, drv.port);
+                        let cd = cell_delay(launch.arc, dcell.id, None, drv.port);
                         let from_matches = compute_from_matches(
                             clk_info.map(|c| c.name.as_str()),
                             Some(dcell.id),
@@ -1140,7 +1021,7 @@ impl PhysicalCache {
                             }),
                         );
                     } else if !constrained_io_nets.contains(&nid) {
-                        let cd = lookup_cell_delay(dcell, None, drv.port);
+                        let cd = cell_delay(launch.arc, dcell.id, None, drv.port);
                         let from_matches =
                             compute_from_matches(None, Some(dcell.id), Some(out_port), nid, None);
                         let cid = intern_class(ClassKey {
@@ -1175,63 +1056,57 @@ impl PhysicalCache {
 
                 let mut has_net_input = false;
                 updates.clear();
-                for p in &dcell.ports {
-                    if p.dir == PortDir::Input
-                        && let Signal::Net(in_nid) = p.signal
-                    {
-                        let in_port = netlist.interner.resolve(p.port);
-                        if is_endpoint && !arch.is_comb_arc_on_endpoint(dkind, in_port, out_port) {
-                            continue;
-                        }
-                        has_net_input = true;
-                        let route_d = self.route_delay((dcell.id, p.port));
-                        let cd = lookup_cell_delay(dcell, Some(p.port), drv.port);
-                        for &(cid, ref in_arr) in &net_arrivals[in_nid.0 as usize] {
-                            let entry = class_arrival_entry_mut(&mut updates, cid);
-                            if let Some(in_max) = in_arr.max {
-                                let cand = in_max
-                                    .saturating_add(i64::from(route_d.max.0))
-                                    .saturating_add(i64::from(cd.max.0));
-                                if entry.max.is_none_or(|cur| cand > cur) {
-                                    entry.max = Some(cand);
-                                    if track_paths {
-                                        entry.pred_max = Some(PredArc::CombStep {
-                                            cell: dcell.id,
-                                            in_port: in_port.to_owned(),
-                                            out_port: out_port.to_owned(),
-                                            in_net: in_nid,
-                                            cell_delay_ps: i64::from(cd.max.0),
-                                            wire_delay_ps: i64::from(route_d.max.0),
-                                        });
-                                    }
+                for input in prep.graph.fanin(nid) {
+                    has_net_input = true;
+                    let in_nid = input.net;
+                    let in_port = netlist.interner.resolve(input.pin.1);
+                    let route_d = self.route_delay(input.pin);
+                    let cd = cell_delay(input.arc, dcell.id, Some(input.pin.1), drv.port);
+                    for &(cid, ref in_arr) in &net_arrivals[in_nid.0 as usize] {
+                        let entry = class_arrival_entry_mut(&mut updates, cid);
+                        if let Some(in_max) = in_arr.max {
+                            let cand = in_max
+                                .saturating_add(i64::from(route_d.max.0))
+                                .saturating_add(i64::from(cd.max.0));
+                            if entry.max.is_none_or(|cur| cand > cur) {
+                                entry.max = Some(cand);
+                                if track_paths {
+                                    entry.pred_max = Some(PredArc::CombStep {
+                                        cell: dcell.id,
+                                        in_port: in_port.to_owned(),
+                                        out_port: out_port.to_owned(),
+                                        in_net: in_nid,
+                                        cell_delay_ps: i64::from(cd.max.0),
+                                        wire_delay_ps: i64::from(route_d.max.0),
+                                    });
                                 }
                             }
-                            if let Some(in_min) = in_arr.min {
-                                let cand = in_min
-                                    .saturating_add(i64::from(route_d.min.0))
-                                    .saturating_add(i64::from(cd.min.0));
-                                if entry.min.is_none_or(|cur| cand < cur) {
-                                    entry.min = Some(cand);
-                                    if track_paths {
-                                        entry.pred_min = Some(PredArc::CombStep {
-                                            cell: dcell.id,
-                                            in_port: in_port.to_owned(),
-                                            out_port: out_port.to_owned(),
-                                            in_net: in_nid,
-                                            cell_delay_ps: i64::from(cd.min.0),
-                                            wire_delay_ps: i64::from(route_d.min.0),
-                                        });
-                                    }
+                        }
+                        if let Some(in_min) = in_arr.min {
+                            let cand = in_min
+                                .saturating_add(i64::from(route_d.min.0))
+                                .saturating_add(i64::from(cd.min.0));
+                            if entry.min.is_none_or(|cur| cand < cur) {
+                                entry.min = Some(cand);
+                                if track_paths {
+                                    entry.pred_min = Some(PredArc::CombStep {
+                                        cell: dcell.id,
+                                        in_port: in_port.to_owned(),
+                                        out_port: out_port.to_owned(),
+                                        in_net: in_nid,
+                                        cell_delay_ps: i64::from(cd.min.0),
+                                        wire_delay_ps: i64::from(route_d.min.0),
+                                    });
                                 }
                             }
                         }
                     }
                 }
-                if !is_endpoint && !has_net_input && !constrained_io_nets.contains(&nid) {
+                if !role.is_endpoint() && !has_net_input && !constrained_io_nets.contains(&nid) {
                     let from_matches =
                         compute_from_matches(None, Some(dcell.id), Some(out_port), nid, None);
                     let cid = intern_class(ClassKey {
-                        kind: if arch.cell_role(netlist, dcell) == CellRole::Constant {
+                        kind: if role == CellRole::Constant {
                             LaunchKind::Constant
                         } else {
                             LaunchKind::IoUnconstrained
@@ -1987,7 +1862,6 @@ impl PhysicalCache {
 
     fn propagate_backward_required(
         &self,
-        arch: &dyn Arch,
         netlist: &Netlist,
         prep: &PreparedSta,
         fwd: &ForwardResult,
@@ -2007,7 +1881,7 @@ impl PhysicalCache {
                 if prev.implicit_period == implicit_period
                     && prev.seeds == cap_eval.endpoint_seeds =>
             {
-                let dirty = upstream_cells(arch, netlist, cone);
+                let dirty = upstream_cells(&prep.graph, netlist, cone);
                 prev.all.retain(|&(_, (id, _)), _| !dirty[id.0 as usize]);
                 prev.same_clock
                     .retain(|&(_, (id, _)), _| !dirty[id.0 as usize]);
@@ -2083,7 +1957,7 @@ impl PhysicalCache {
             }
         }
 
-        for &nid in prep.topology.order.iter().rev() {
+        for &nid in prep.order.iter().rev() {
             let net = &netlist.nets[nid];
             if let Some(dirty) = &dirty
                 && net
@@ -2127,33 +2001,13 @@ impl PhysicalCache {
                     best_req = Some(best_req.map_or(sreq, |cur| cur.min(sreq)));
                 }
 
-                if (best_req.is_some() || best_same_req.is_some())
-                    && let Some(drv) = &net.driver
-                {
-                    let dcell = &netlist.cells[drv.cell];
-                    let d_is_endpoint = arch.cell_role(netlist, dcell).is_endpoint();
-                    let dkind = netlist.interner.resolve(dcell.kind);
-                    let out_port = netlist.interner.resolve(drv.port);
-                    for p in &dcell.ports {
-                        if p.dir == PortDir::Input
-                            && let Signal::Net(in_nid) = p.signal
-                            && (!d_is_endpoint
-                                || arch.is_comb_arc_on_endpoint(
-                                    dkind,
-                                    netlist.interner.resolve(p.port),
-                                    out_port,
-                                ))
-                            && class_arrival_get(&fwd.net_arrivals[in_nid.0 as usize], cid)
-                                .is_some_and(|a| a.max.is_some())
+                if best_req.is_some() || best_same_req.is_some() {
+                    for input in prep.graph.fanin(nid) {
+                        if class_arrival_get(&fwd.net_arrivals[input.net.0 as usize], cid)
+                            .is_some_and(|a| a.max.is_some())
                         {
-                            let in_port = netlist.interner.resolve(p.port);
-                            let cd = i64::from(
-                                arch.arc(dkind, ArcStart::Pin(in_port), out_port)
-                                    .delay()
-                                    .max
-                                    .0,
-                            );
-                            let ikey = (cid, (dcell.id, p.port));
+                            let cd = i64::from(input.arc.delay().max.0);
+                            let ikey = (cid, input.pin);
                             if let Some(br) = best_req {
                                 let ireq = br.saturating_sub(cd);
                                 class_sink_req

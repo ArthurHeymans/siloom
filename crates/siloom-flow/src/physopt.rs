@@ -8,12 +8,12 @@ use siloom_physdb::{
     ArcStart, Arch, DelayTable, DeviceView, PackedDesign, PinSwaps, PlacedRouted, TileCoord, WireId,
 };
 use siloom_route::{Criticality, FreePinAlts};
-use siloom_sta::TimingReport;
+use siloom_sta::{TimingGraph, TimingReport};
 use siloom_synth::{
     AigLutMapper, LUT_INPUTS as INPUTS, SynthError, TechLibrary, is_keep_attr, parse_lut_partial,
 };
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Placement-aware critical-path LUT remapper.
 ///
@@ -275,57 +275,22 @@ impl PhysicalPinSwapper {
             })
             .collect();
 
-        // Build topological order over nets for single-pass arrival propagation.
-        let mut net_drv_cell: Vec<Option<CellId>> = vec![None; num_nets];
-        let mut indeg = vec![0u32; num_nets];
-        let mut succs: Vec<Vec<NetId>> = vec![Vec::new(); num_nets];
-        let mut net_arr: Vec<i64> = vec![0; num_nets];
-
-        for net in &packed.netlist.nets {
-            let ni = net.id.0 as usize;
-            let Some(drv) = &net.driver else {
-                continue;
-            };
-            net_drv_cell[ni] = Some(drv.cell);
-            let cell = &packed.netlist.cells[drv.cell];
-            let kind = packed.netlist.interner.resolve(cell.kind);
-            let out_port = packed.netlist.interner.resolve(drv.port);
-            if arch.cell_role(&packed.netlist, cell).is_endpoint() {
-                if !arch.cell_role(&packed.netlist, cell).is_io() {
-                    net_arr[ni] =
-                        i64::from(arch.arc(kind, ArcStart::Clock, out_port).delay().max.0);
-                }
-            } else {
-                for p in &cell.ports {
-                    if p.dir == PortDir::Input
-                        && let Signal::Net(in_nid) = p.signal
-                    {
-                        succs[in_nid.0 as usize].push(net.id);
-                        indeg[ni] += 1;
-                    }
-                }
-            }
-        }
-
-        let mut q = VecDeque::new();
-        for (ni, &deg) in indeg.iter().enumerate() {
-            if deg == 0 {
-                q.push_back(NetId(ni as u32));
-            }
-        }
-        let mut topo = Vec::with_capacity(num_nets);
-        while let Some(nid) = q.pop_front() {
-            topo.push(nid);
-            for &s in &succs[nid.0 as usize] {
-                indeg[s.0 as usize] -= 1;
-                if indeg[s.0 as usize] == 0 {
-                    q.push_back(s);
-                }
-            }
-        }
-        if topo.len() != num_nets {
+        let graph = TimingGraph::build(arch, &packed.netlist);
+        let Ok(topo) = graph.order() else {
             return 0;
-        }
+        };
+        let nets = &packed.netlist.nets;
+        let net_drv_cell: Vec<Option<CellId>> = nets
+            .iter()
+            .map(|net| net.driver.as_ref().map(|d| d.cell))
+            .collect();
+        let mut net_arr: Vec<i64> = nets
+            .iter()
+            .map(|net| match graph.launch(net.id) {
+                Some(launch) if !launch.role.is_io() => i64::from(launch.arc.delay().max.0),
+                _ => 0,
+            })
+            .collect();
 
         let clustered = clustered_cells_mask(arch, packed);
         let mut total_swaps = 0usize;
@@ -335,10 +300,24 @@ impl PhysicalPinSwapper {
                 continue;
             };
             let cell = &packed.netlist.cells[cid];
+            let c_coord = cell_coord[cid.0 as usize];
+            let wire_ps = |input: NetId| {
+                let driver = net_drv_cell[input.0 as usize];
+                match (driver.and_then(|d| cell_coord[d.0 as usize]), c_coord) {
+                    (Some(a), Some(b)) => i64::from(delay_table.est_delay_ps(a, b)),
+                    _ => 0,
+                }
+            };
             if arch.cell_role(&packed.netlist, cell).is_endpoint() {
+                // Such as the carry output of a registered logic cell.
+                for input in graph.fanin(nid) {
+                    let through = net_arr[input.net.0 as usize]
+                        + wire_ps(input.net)
+                        + i64::from(input.arc.delay().max.0);
+                    net_arr[ni] = net_arr[ni].max(through);
+                }
                 continue;
             }
-            let c_coord = cell_coord[cid.0 as usize];
             let kind = packed.netlist.interner.resolve(cell.kind);
             let parsed =
                 if clustered[cid.0 as usize] || arch.pin_swaps(cell, kind) != PinSwaps::Always {
@@ -372,15 +351,7 @@ impl PhysicalPinSwapper {
                         if let Some(ip) = InputPin::find(&packed.netlist, cid, pin)
                             && !packed.netlist.nets[ip.net].is_clock
                         {
-                            let w_ps = match (
-                                net_drv_cell[ip.net.0 as usize]
-                                    .and_then(|dc| cell_coord[dc.0 as usize]),
-                                c_coord,
-                            ) {
-                                (Some(a), Some(b)) => i64::from(delay_table.est_delay_ps(a, b)),
-                                _ => 0,
-                            };
-                            arrivals[slot] = Some(net_arr[ip.net.0 as usize] + w_ps);
+                            arrivals[slot] = Some(net_arr[ip.net.0 as usize] + wire_ps(ip.net));
                             net_ids[slot] = Some(ip.net);
                         }
                     }
@@ -452,20 +423,13 @@ impl PhysicalPinSwapper {
                     && let Signal::Net(in_nid) = p.signal
                 {
                     let in_port = packed.netlist.interner.resolve(p.port);
-                    let w_ps = match (
-                        net_drv_cell[in_nid.0 as usize].and_then(|dc| cell_coord[dc.0 as usize]),
-                        c_coord,
-                    ) {
-                        (Some(a), Some(b)) => i64::from(delay_table.est_delay_ps(a, b)),
-                        _ => 0,
-                    };
                     let cd = i64::from(
                         arch.arc(kind, ArcStart::Pin(in_port), out_port)
                             .delay()
                             .max
                             .0,
                     );
-                    best = best.max(net_arr[in_nid.0 as usize] + w_ps + cd);
+                    best = best.max(net_arr[in_nid.0 as usize] + wire_ps(in_nid) + cd);
                 }
             }
             net_arr[ni] = best;
