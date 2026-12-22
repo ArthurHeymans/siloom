@@ -144,6 +144,7 @@ impl PhysState {
         }
     }
 
+    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::new` (source ef89835b2cb9a40f).
     fn new(num_cells: usize, num_bels: usize) -> (s: Self)
         requires
             num_cells <= u32::MAX as usize,
@@ -180,7 +181,7 @@ impl PhysState {
         PhysState { cell_to_bel, bel_to_cell }
     }
 
-    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::place_cell_inner`.
+    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::place_cell_inner` (source 570fd7084c3ea50e).
     fn place_cell_inner(
         &mut self,
         cell: CellId,
@@ -250,6 +251,7 @@ impl PhysState {
         Ok(prev_bel)
     }
 
+    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::place_cell` (source 442644dfdbbf65ee).
     fn place_cell(
         &mut self,
         cell: CellId,
@@ -303,7 +305,7 @@ impl PhysState {
         Ok(())
     }
 
-    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::place_cell_permanent`.
+    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::place_cell_permanent` (source 7273004bf2530a20).
     /// Requires no open journal so prior speculative undo entries stay valid.
     fn place_cell_permanent(
         &mut self,
@@ -341,6 +343,8 @@ impl PhysState {
         self.place_cell_inner(cell, bel).map(|_| ())
     }
 
+    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::swap_cells` (source 706dc41ecfade961)
+    /// and inlines it. Mirrors `crates/siloom-place/src/state.rs::PhysState::swap_cells_inner` (source f867d24beca9bebe).
     fn swap_cells(
         &mut self,
         a: CellId,
@@ -400,6 +404,7 @@ impl PhysState {
         Ok(())
     }
 
+    /// Mirrors `crates/siloom-place/src/state.rs::PhysState::rollback` (source 4f2d7a118ae9e2b4).
     fn rollback(&mut self, journal: &mut Vec<UndoOp>)
         requires
             old(self).well_formed(),
@@ -447,7 +452,7 @@ impl PhysState {
     }
 }
 
-/// Mirrors `UndoJournal::commit`: finalizes all recorded moves and opens a
+/// Mirrors `crates/siloom-place/src/state.rs::UndoJournal::commit` (source ecb9154c0244c283): finalizes all recorded moves and opens a
 /// fresh empty journal without touching `PhysState`.
 fn commit_journal(journal: &mut Vec<UndoOp>)
     ensures

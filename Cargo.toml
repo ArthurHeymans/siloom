@@ -45,6 +45,7 @@ rmpv = "1"
 svlang = "0.10.5"
 clap = { version = "4", features = ["derive"] }
 rustc-hash = "2"
+quote = "1"
 syn = { version = "2", features = ["full", "visit"] }
 toml = "0.9"
 proptest = "1"

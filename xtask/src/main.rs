@@ -4,8 +4,8 @@
 //! - `cargo xtask ci`: run the full local/CI gate (fmt, clippy, test, doc, workspace checks,
 //!   `bench --fast`, `hw-selftest --dry-run`).
 //! - `cargo xtask check-workspace`: structurally verify manifest inheritance, crate dependency
-//!   layering, uniform `siloom-arch-*` module skeletons, no vendor-named frontend modules, and
-//!   `unsafe_code` quarantine.
+//!   layering, uniform `siloom-arch-*` module skeletons, no vendor-named frontend modules,
+//!   `unsafe_code` quarantine, unchanged sources of the Verus proofs, and the fuzz lock file.
 //! - `cargo xtask bench [--fast]`: run the synthetic QoR, `archcheck`, equal-budget worker-count
 //!   determinism (1T vs 4T), and incremental-STA oracle suite.
 //! - `cargo xtask bench --real [--compare-nextpnr]`: QoR and stage timing on real iCE40/Gowin
@@ -25,6 +25,7 @@ mod bench;
 mod fuzz;
 mod gowin;
 mod hw_selftest;
+mod mirrors;
 mod qor;
 
 use serde_json::Value;
@@ -449,6 +450,23 @@ fn check_workspace() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+    }
+
+    // 5. The Verus proofs are about copies of production code.
+    mirrors::check(&root, &mut violations)?;
+
+    // 6. The fuzz workspace has its own lock file, which `cargo xtask fuzz` and
+    //    CI use as it is.
+    let fuzz_lock = Command::new("cargo")
+        .args(["metadata", "--locked", "--format-version", "1"])
+        .current_dir(root.join("fuzz"))
+        .output()?;
+    if !fuzz_lock.status.success() {
+        violations.push(format!(
+            "fuzz/Cargo.lock cannot be used as it is; if it is out of date, run \
+             `cargo update --workspace` in fuzz/: {}",
+            String::from_utf8_lossy(&fuzz_lock.stderr).trim()
+        ));
     }
 
     if !violations.is_empty() {

@@ -64,6 +64,7 @@ spec fn seq_multiset(s: Seq<HeapEntry>) -> Multiset<HeapEntry> {
     s.to_multiset()
 }
 
+/// Mirrors `crates/siloom-route/src/heap.rs::HeapEntry::less_than` (source 337d12303d89a076).
 fn less_than(a: HeapEntry, b: HeapEntry) -> (res: bool)
     ensures
         res == entry_lt(a, b),
@@ -84,6 +85,7 @@ impl MinHeap4 {
         seq_multiset(self.data@)
     }
 
+    /// Mirrors `crates/siloom-route/src/heap.rs::MinHeap4::new` (source c683ed6229b285cb).
     fn new() -> (h: Self)
         ensures
             h.inv(),
@@ -99,6 +101,7 @@ impl MinHeap4 {
         h
     }
 
+    /// Mirrors `crates/siloom-route/src/heap.rs::MinHeap4::push` (source 834bf4d025e74312).
     fn push(&mut self, item: HeapEntry)
         requires
             old(self).inv(),
@@ -182,6 +185,7 @@ impl MinHeap4 {
         }
     }
 
+    /// Mirrors `crates/siloom-route/src/heap.rs::MinHeap4::pop` (source ad0c03f136959dd8).
     fn pop(&mut self) -> (res: Option<HeapEntry>)
         requires
             old(self).inv(),

@@ -130,7 +130,7 @@ proof fn lemma_gcd_maximal(a: nat, b: nat, d: nat)
     }
 }
 
-/// Mirrors `crates/siloom-sta/src/clocks.rs::gcd_u128`.
+/// Mirrors `crates/siloom-sta/src/clocks.rs::gcd_u128` (source 541b9c2a9e2bac28).
 fn gcd_u128(mut a: u128, mut b: u128) -> (g: u128)
     ensures
         a == 0 && b == 0 ==> g == 1,
@@ -166,7 +166,7 @@ fn gcd_u128(mut a: u128, mut b: u128) -> (g: u128)
     res
 }
 
-/// Mirrors `crates/siloom-sta/src/clocks.rs::lcm_u128`.
+/// Mirrors `crates/siloom-sta/src/clocks.rs::lcm_u128` (source 2a00a912d88a0399).
 fn lcm_u128(a: u128, b: u128) -> (res: Option<u128>)
     ensures
         match res {
@@ -242,7 +242,7 @@ spec fn gcd_spec_pos(a: nat, b: nat) -> nat {
     }
 }
 
-/// Mirrors `crates/siloom-sta/src/clocks.rs::div_ceil_i128`.
+/// Mirrors `crates/siloom-sta/src/clocks.rs::div_ceil_i128` (source c3a8261d49b3dbe3).
 fn div_ceil_i128(num: i128, den: i128) -> (q: i128)
     requires
         den > 0,
@@ -337,7 +337,7 @@ fn div_ceil_i128(num: i128, den: i128) -> (q: i128)
     }
 }
 
-/// Mirrors `crates/siloom-sta/src/clocks.rs::clamp_i64_to_i32`.
+/// Mirrors `crates/siloom-sta/src/clocks.rs::clamp_i64_to_i32` (source 709cfb63adf25a7c).
 fn clamp_i64_to_i32(v: i64) -> (c: i32)
     ensures
         v < i32::MIN as i64 ==> c == i32::MIN,
@@ -356,7 +356,7 @@ fn clamp_i64_to_i32(v: i64) -> (c: i32)
     clamped as i32
 }
 
-/// Mirrors `crates/siloom-sta/src/clocks.rs::half_cycle_offset`.
+/// Mirrors `crates/siloom-sta/src/clocks.rs::half_cycle_offset` (source 7a803c46af573d78).
 fn half_cycle_offset(p_num: u128, rise_num: u128) -> (fall_num: u128)
     requires
         p_num > 0,
@@ -385,7 +385,7 @@ fn half_cycle_offset(p_num: u128, rise_num: u128) -> (fall_num: u128)
     fall_num
 }
 
-/// Mirrors `crates/siloom-sta/src/clocks.rs::ClockInfo::scaled_rational`.
+/// Mirrors `crates/siloom-sta/src/clocks.rs::ClockInfo::scaled_rational` (source ebd21935128ab39e).
 fn scaled_rational(
     period_num: u128,
     period_den: u128,
@@ -718,7 +718,7 @@ spec fn spec_edge_basis(launch: ClockEdgeRatio, capture: ClockEdgeRatio) -> (int
     (d as int, l_num as int, c_num as int, g, base_num)
 }
 
-/// Mirrors `crates/siloom-sta/src/clocks.rs::common_edge_basis`.
+/// Mirrors `crates/siloom-sta/src/clocks.rs::common_edge_basis` (source 83b0176d96d92ae3).
 fn common_edge_basis(
     launch: ClockEdgeRatio,
     capture: ClockEdgeRatio,
@@ -786,7 +786,7 @@ fn common_edge_basis(
     Some((d, l_num, c_num, g, base_num))
 }
 
-/// Mirrors `crates/siloom-sta/src/clocks.rs::setup_edge_raw`.
+/// Mirrors `crates/siloom-sta/src/clocks.rs::setup_edge_raw` (source c24f615779e6adf2).
 fn setup_edge_raw(launch: ClockEdgeRatio, capture: ClockEdgeRatio, n_setup: u32) -> (res: Option<i64>)
     ensures
         launch.period_num == 0 || launch.period_den == 0
@@ -821,7 +821,7 @@ fn setup_edge_raw(launch: ClockEdgeRatio, capture: ClockEdgeRatio, n_setup: u32)
     }
 }
 
-/// Mirrors `crates/siloom-sta/src/clocks.rs::hold_edge_raw`.
+/// Mirrors `crates/siloom-sta/src/clocks.rs::hold_edge_raw` (source 72275d2f8cb1f139).
 fn hold_edge_raw(
     launch: ClockEdgeRatio,
     capture: ClockEdgeRatio,
