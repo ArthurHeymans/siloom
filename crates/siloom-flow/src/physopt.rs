@@ -363,9 +363,7 @@ impl PhysicalPinSwapper {
                     *delay = arch.cell_delay(kind, pin, spec.output_port).max.0;
                 }
                 if !delays[..n].iter().all(|&d| d == delays[0]) {
-                    let wires = per_pin(n, |pin| {
-                        db.bel_pin_wire(bel, packed.physical_pin_by_name(cid, pin))
-                    });
+                    let wires = per_pin(n, |pin| db.bel_pin_wire(bel, pin));
                     let mut arrivals = [None; INPUTS.len()];
                     let mut net_ids = [None; INPUTS.len()];
                     for (slot, pin) in INPUTS[..n].iter().enumerate() {
@@ -489,7 +487,7 @@ impl PhysicalPinSwapper {
     /// Uses real routed arrival times from `sta.full_analyze` to permute
     /// `I0..I{k-1}` inputs (and update `INIT`) on critical standalone LUTs so
     /// late-arriving routed nets move onto faster physical LUT pins, then
-    /// reroutes ONLY the swapped nets via [`siloom_route::PathFinderRouter::reroute_nets`].
+    /// reroutes ONLY the swapped nets via [`RouterCtx::reroute_nets`].
     ///
     /// First tries all locally-improving critical LUT swaps as a single batch
     /// (handling parallel critical paths in one reroute); if the batch fails
@@ -602,9 +600,7 @@ impl PhysicalPinSwapper {
                 if delays[..n].iter().all(|&delay| delay == delays[0]) {
                     continue;
                 }
-                let wires = per_pin(n, |pin| {
-                    db.bel_pin_wire(bel, packed.physical_pin_by_name(id, pin))
-                });
+                let wires = per_pin(n, |pin| db.bel_pin_wire(bel, pin));
                 let arrivals = per_pin(n, |pin| {
                     packed
                         .netlist
@@ -739,8 +735,7 @@ impl PhysicalPinSwapper {
             let mut has_dup_net = false;
             let mut has_clock_in = false;
             for i in (0..n).rev() {
-                let Some(w) = db.bel_pin_wire(bel, packed.physical_pin_by_name(id, INPUTS[i]))
-                else {
+                let Some(w) = db.bel_pin_wire(bel, INPUTS[i]) else {
                     continue;
                 };
                 if let Some(pin) = InputPin::find(&packed.netlist, id, INPUTS[i]) {

@@ -337,7 +337,7 @@ fn run_synthetic_case(
         RouteTarget::new(db, &arch, &packed),
         &mut pr_1t,
         Criticality::NONE,
-        RouteOptions::new(ROUTE_ITERS).parallel(true),
+        RouteOptions::new(ROUTE_ITERS),
     )?;
     let route_us = t_route.elapsed().as_micros();
 
@@ -362,7 +362,7 @@ fn run_synthetic_case(
         RouteTarget::new(db, &arch, &packed),
         &mut pr_4t,
         Criticality::NONE,
-        RouteOptions::new(ROUTE_ITERS).parallel(true),
+        RouteOptions::new(ROUTE_ITERS),
     )?;
     let h1 = fnv1a_placed_routed(&pr_1t);
     let h2 = fnv1a_placed_routed(&pr_4t);

@@ -68,7 +68,7 @@ fn main() {
                 RouteTarget::new(&db, &arch, &packed),
                 &mut pr,
                 Criticality::NONE,
-                RouteOptions::new(64).parallel(true),
+                RouteOptions::new(64),
             )
             .expect("1T route");
         black_box(pr.net_pips.len());
@@ -82,7 +82,7 @@ fn main() {
                 RouteTarget::new(&db, &arch, &packed),
                 &mut pr,
                 Criticality::NONE,
-                RouteOptions::new(64).parallel(true),
+                RouteOptions::new(64),
             )
             .expect("4T route");
         black_box(pr.net_pips.len());

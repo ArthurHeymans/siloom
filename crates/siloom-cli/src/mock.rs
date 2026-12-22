@@ -5,7 +5,7 @@ use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{MockPacker, Packer};
 use siloom_physdb::{ChipDb, MockArch, archcheck};
 use siloom_place::{BaselinePlacer, Placer};
-use siloom_route::{PathFinderRouter, RouteTarget, Router};
+use siloom_route::{Criticality, RouteTarget, route_once};
 use siloom_sta::{SdcConstraints, StaEngine};
 
 /// `DFF -> LUT4 -> LUT4 -> DFF` pipeline.
@@ -35,7 +35,12 @@ pub(crate) fn run() -> CliResult<()> {
     let packed = MockPacker.pack(&demo_netlist()?, &db)?;
     let state = BaselinePlacer.place(&db, &arch, &packed, 1)?;
     let mut pr = state.to_placed_routed();
-    PathFinderRouter::default().route(RouteTarget::new(&db, &arch, &packed), &mut pr)?;
+    route_once(
+        RouteTarget::new(&db, &arch, &packed),
+        &mut pr,
+        Criticality::NONE,
+        1,
+    )?;
     archcheck(&db, &arch, &packed, &pr)?;
 
     let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk")?;

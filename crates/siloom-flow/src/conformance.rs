@@ -92,7 +92,7 @@ pub fn assert_arch_conformance(
             RouteTarget::new(db, arch, run_a.packed()),
             &mut pr_1t,
             Criticality::NONE,
-            RouteOptions::new(64).parallel(true),
+            RouteOptions::new(64),
         )
         .expect("conformance: 1-thread quadrant router failed");
     ctx_4t
@@ -100,7 +100,7 @@ pub fn assert_arch_conformance(
             RouteTarget::new(db, arch, run_a.packed()),
             &mut pr_4t,
             Criticality::NONE,
-            RouteOptions::new(64).parallel(true),
+            RouteOptions::new(64),
         )
         .expect("conformance: 4-thread quadrant router failed");
     assert_eq!(

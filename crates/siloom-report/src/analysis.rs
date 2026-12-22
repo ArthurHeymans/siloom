@@ -544,13 +544,13 @@ impl CongestionAcc {
             let Some(&drv_bel) = pr.cell_to_bel.get(&drv.cell) else {
                 continue;
             };
-            let drv_port = packed.physical_pin(drv.cell, drv.port);
+            let drv_port = packed.netlist.interner.resolve(drv.port);
             let Some(drv_wire) = db.bel_pin_wire(drv_bel, drv_port) else {
                 continue;
             };
             let has_direct_sink = net.users.iter().any(|u| {
                 pr.cell_to_bel.get(&u.cell).is_some_and(|&sink_bel| {
-                    let sink_port = packed.physical_pin(u.cell, u.port);
+                    let sink_port = packed.netlist.interner.resolve(u.port);
                     db.bel_pin_wire(sink_bel, sink_port) == Some(drv_wire)
                 })
             });

@@ -337,7 +337,7 @@ fn replay(
             RouteTarget::new(db, arch, &candidate),
             &mut pr,
             Criticality::new(&nets, &sinks),
-            RouteOptions::new(32).parallel(true).free_pins(&free),
+            RouteOptions::new(32).free_pins(&free),
         );
         let route = t.elapsed().as_millis();
         if let Err(RouteError::Unroutable(net, iters)) = result {
