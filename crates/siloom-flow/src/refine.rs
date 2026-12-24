@@ -306,7 +306,8 @@ fn repair_hold(bench: &mut Workbench<'_>, design: &mut TimedDesign) {
                     Some(Undo::Routes(routes))
                 },
                 |new, old, _| {
-                    let setup_ok = new.report.wns_ps >= old.report.wns_ps.min(0)
+                    let raw_strict_ok = !(old.report.wns_ps >= 0 && new.report.wns_ps < 0);
+                    let setup_ok = raw_strict_ok
                         && primary_wns(&new.report) >= primary_wns(&old.report).min(0);
                     // Repairing one of several tied worst endpoints only improves TNS.
                     let improves_hold = (new.report.whs_ps, new.details.hold_tns_ps)

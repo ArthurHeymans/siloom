@@ -595,7 +595,7 @@ impl GowinDb for GowinDevice {
     }
 }
 
-pub(crate) const GOWIN_NAMES_SCHEMA_VERSION: u32 = 4;
+pub(crate) const GOWIN_NAMES_SCHEMA_VERSION: u32 = 5;
 
 /// Compact `rkyv` side-archive of Gowin vendor names (interned tile-local
 /// strings) and speed-grade timing, paired with a
@@ -777,7 +777,7 @@ pub struct GowinArchivedDevice {
 
 /// Bump when the Apycula importer changes what it produces, so `.slmar`
 /// caches built by an older importer are rebuilt.
-const APYCULA_IMPORTER_REV: &[u8] = b"gowin-apycula-v12-ram16sdp4";
+const APYCULA_IMPORTER_REV: &[u8] = b"gowin-apycula-v14-signed-hold";
 
 /// Upstream digest for a cache built from an Apycula `.msgpack.xz` DB: covers
 /// the importer revision, the raw DB bytes, and the selected family and part.

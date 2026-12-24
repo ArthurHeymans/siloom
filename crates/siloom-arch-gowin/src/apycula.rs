@@ -572,17 +572,21 @@ impl GowinDevice {
                 }
             }
         }
-        let parse_timing_quad = |arr: &[Value]| -> Option<(i32, i32)> {
+        let parse_signed_timing_quad = |arr: &[Value]| -> Option<(i32, i32)> {
             let nums: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
             if nums.len() >= 4 {
                 let min_ns = nums.iter().copied().fold(f64::INFINITY, f64::min);
                 let max_ns = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let min_ps = (min_ns * 1000.0).round().max(0.0) as i32;
-                let max_ps = (max_ns * 1000.0).round().max(0.0) as i32;
+                let min_ps = (min_ns * 1000.0).round() as i32;
+                let max_ps = (max_ns * 1000.0).round() as i32;
                 Some((min_ps, max_ps))
             } else {
                 None
             }
+        };
+        let parse_timing_quad = |arr: &[Value]| -> Option<(i32, i32)> {
+            let (min_ps, max_ps) = parse_signed_timing_quad(arr)?;
+            Some((min_ps.max(0), max_ps.max(0)))
         };
         let mut class_delay: FxHashMap<String, DelayPair> = FxHashMap::default();
         let sg_timing =
@@ -609,14 +613,27 @@ impl GowinDevice {
         }
         // Match `nextpnr-himbaechel` (`gowin_arch_gen.py`): cell output pins
         // (`LUT_OUT`, `FF_OUT`, `OF`) have fanout-only delay (~10 ps, since cell
-        // arcs already include output driver delay), and local input/mux classes
-        // (`LUT_IN`, `DI`, `SEL`) have 0 ps base delay instead of 142–300 ps fallback.
+        // arcs already include output driver delay), and local input/mux/constant/
+        // carry/longwire classes have 0 ps base delay instead of 142–300 ps fallback.
         for cls in ["LUT_OUT", "FF_OUT", "OF"] {
             class_delay
                 .entry(cls.to_owned())
                 .or_insert(DelayPair::uniform(10));
         }
-        for cls in ["LUT_IN", "DI", "SEL"] {
+        for cls in [
+            "LUT_IN",
+            "DI",
+            "SEL",
+            "CIN",
+            "COUT",
+            "VCC",
+            "VSS",
+            "LW_TAP",
+            "LW_TAP_0",
+            "LW_BRANCH",
+            "LW_SPAN",
+            "ISB",
+        ] {
             class_delay
                 .entry(cls.to_owned())
                 .or_insert(DelayPair::uniform(0));
@@ -624,15 +641,36 @@ impl GowinDevice {
         // Extract real per-speed-grade cell & setup/hold timing from Apycula `timing[speed]`.
         let mut cell_timing = GowinTiming::gw1n9c_c6i5();
         if let Some(sg) = sg_timing {
-            let read_pair = |cat: &str, key: &str| -> Option<(i32, i32)> {
-                let arr = map_get(sg, cat)?
+            let read_arr = |cat: &str, key: &str| -> Option<&[Value]> {
+                map_get(sg, cat)?
                     .as_map()
                     .and_then(|m| {
                         m.iter()
                             .find_map(|(k, v)| (k.as_str() == Some(key)).then_some(v))
                     })?
-                    .as_array()?;
-                parse_timing_quad(arr)
+                    .as_array()
+                    .map(Vec::as_slice)
+            };
+            let read_pair = |cat: &str, key: &str| -> Option<(i32, i32)> {
+                parse_timing_quad(read_arr(cat, key)?)
+            };
+            let read_signed_max = |cat: &str, key: &str| -> Option<i32> {
+                parse_signed_timing_quad(read_arr(cat, key)?).map(|(_, max_ps)| max_ps)
+            };
+            let read_dff_edge_max = |pos_key: &str,
+                                     neg_key: &str,
+                                     alt_neg_key: Option<&str>,
+                                     pos_slot: &mut i32,
+                                     neg_slot: &mut i32| {
+                if let Some(max_ps) = read_signed_max("dff", pos_key) {
+                    *pos_slot = max_ps;
+                    *neg_slot = max_ps;
+                }
+                let neg = read_signed_max("dff", neg_key)
+                    .or_else(|| alt_neg_key.and_then(|k| read_signed_max("dff", k)));
+                if let Some(max_ps) = neg {
+                    *neg_slot = max_ps;
+                }
             };
             for (i, key) in ["a_f", "b_f", "c_f", "d_f"].iter().enumerate() {
                 if let Some(p) = read_pair("lut", key) {
@@ -669,21 +707,51 @@ impl GowinDevice {
             if let Some(p) = read_pair("dff", "clk_qpos") {
                 cell_timing.dff_clk_q = p;
             }
-            if let Some((_, max_ps)) = read_pair("dff", "di_clksetpos") {
-                cell_timing.dff_setup_ps = max_ps;
-            }
-            if let Some((_, max_ps)) = read_pair("dff", "ce_clksetpos") {
-                cell_timing.ce_setup_pos_ps = max_ps;
-            }
-            // Apycula spells the falling-edge key `steneg` in current databases.
-            if let Some((_, max_ps)) =
-                read_pair("dff", "ce_clksteneg").or_else(|| read_pair("dff", "ce_clksetneg"))
-            {
-                cell_timing.ce_setup_neg_ps = max_ps;
-            }
-            if let Some((_, max_ps)) = read_pair("dff", "di_clkholdpos") {
-                cell_timing.dff_hold_ps = max_ps;
-            }
+            // Setup and hold timings are signed in Apycula (e.g. GW5A C1/I0 has
+            // negative CE/LSR hold times), so read them without clamping at 0.
+            // Apycula spells the falling-edge CE setup key `ce_clksteneg`.
+            read_dff_edge_max(
+                "di_clksetpos",
+                "di_clksetneg",
+                None,
+                &mut cell_timing.dff_setup_ps,
+                &mut cell_timing.dff_setup_neg_ps,
+            );
+            read_dff_edge_max(
+                "ce_clksetpos",
+                "ce_clksteneg",
+                Some("ce_clksetneg"),
+                &mut cell_timing.ce_setup_pos_ps,
+                &mut cell_timing.ce_setup_neg_ps,
+            );
+            read_dff_edge_max(
+                "lsr_clksetpos_syn",
+                "lsr_clksetneg_syn",
+                None,
+                &mut cell_timing.lsr_setup_pos_ps,
+                &mut cell_timing.lsr_setup_neg_ps,
+            );
+            read_dff_edge_max(
+                "di_clkholdpos",
+                "di_clkholdneg",
+                None,
+                &mut cell_timing.dff_hold_ps,
+                &mut cell_timing.dff_hold_neg_ps,
+            );
+            read_dff_edge_max(
+                "ce_clkholdpos",
+                "ce_clkholdneg",
+                None,
+                &mut cell_timing.ce_hold_pos_ps,
+                &mut cell_timing.ce_hold_neg_ps,
+            );
+            read_dff_edge_max(
+                "lsr_clkholdpos_syn",
+                "lsr_clkholdneg_syn",
+                None,
+                &mut cell_timing.lsr_hold_pos_ps,
+                &mut cell_timing.lsr_hold_neg_ps,
+            );
             if let Some(reg_p) = read_pair("bram", "clka_doa") {
                 // Conservative upper bound covering unregistered (`*_bypass`) BRAM outputs
                 // when `Arch::cell_delay` does not inspect cell params.

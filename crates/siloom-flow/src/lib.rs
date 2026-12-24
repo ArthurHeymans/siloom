@@ -422,10 +422,27 @@ impl PnrOutcome {
     pub fn improves_on(&self, base: &Self) -> bool {
         let a = &self.report;
         let b = &base.report;
-        a.unmatched_clocks == b.unmatched_clocks
-            && a.unconstrained_endpoints <= b.unconstrained_endpoints
-            && a.whs_ps.min(0) >= b.whs_ps.min(0)
-            && a.wns_ps.min(0) >= b.wns_ps.min(0)
+        if a.unmatched_clocks != b.unmatched_clocks
+            || a.unconstrained_endpoints > b.unconstrained_endpoints
+        {
+            return false;
+        }
+        // Never accept a worse hold violation.
+        if a.whs_ps.min(0) < b.whs_ps.min(0) {
+            return false;
+        }
+        // Never introduce a raw strict-mode setup failure when the incumbent
+        // already passed raw `wns_ps`.
+        if b.wns_ps >= 0 && a.wns_ps < 0 {
+            return false;
+        }
+        if a.whs_ps.min(0) > b.whs_ps.min(0) {
+            // Eliminating a hold violation (broken at every frequency) takes
+            // priority over setup deltas; a partial hold reduction must not
+            // regress setup timing.
+            return a.whs_ps >= 0 || timing_not_worse(a, b);
+        }
+        primary_wns(a).min(0) >= primary_wns(b).min(0)
             && td_candidate_better(
                 a,
                 self.pr().total_pips(),
