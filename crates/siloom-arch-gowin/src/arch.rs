@@ -353,13 +353,15 @@ impl Arch for GowinArch {
             {
                 return Vec::new();
             }
-            let (Some(idiv), Some(mdiv)) = (
+            let (Some(idiv), Some(fbdiv), Some(mdiv)) = (
                 parse_or_default("IDIV_SEL", 1),
-                parse_or_default("MDIV_SEL", 1),
+                parse_or_default("FBDIV_SEL", 1),
+                parse_or_default("MDIV_SEL", 8),
             ) else {
                 return Vec::new();
             };
-            if idiv == 0 || mdiv == 0 {
+            let vco = fbdiv.saturating_mul(mdiv);
+            if idiv == 0 || vco == 0 {
                 return Vec::new();
             }
             const OUT_PORTS: [&str; 7] = [
@@ -382,7 +384,17 @@ impl Arch for GowinArch {
                 if odiv == 0 {
                     continue;
                 }
-                out.push(("CLKIN", port, mdiv, idiv.saturating_mul(odiv)));
+                // A bypass skips the output divider, or the VCO before it.
+                let select = |stage: &str| parse_or_default(&format!("CLK{i}_{stage}_SEL"), 0);
+                let bypass = if i == 4 { 2 } else { 1 };
+                let ratio = match (select("OUT"), select("IN")) {
+                    (Some(1), _) => (1, 1),
+                    (_, Some(0)) => (vco, idiv.saturating_mul(odiv)),
+                    (_, Some(source)) if source == bypass => (1, odiv),
+                    // Output 4 can run from output 6, which is not modeled.
+                    _ => continue,
+                };
+                out.push(("CLKIN", port, ratio.0, ratio.1));
             }
             return out;
         }

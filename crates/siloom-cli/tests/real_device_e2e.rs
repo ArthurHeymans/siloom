@@ -1987,18 +1987,16 @@ fn gowin_real_e2e_inv_and_verified_and_tangnano9k_selftest_bitstream() {
             if name == "rpll_blink" {
                 assert!(frames.reused() > 0, "no unchanged frame reused");
             }
-            siloom_verify::gowin::check_fs("GW1N-9C", &native, config.logic(), config.ram())
-                .unwrap();
+            siloom_cli::targets::check_gowin_fs("GW1N-9C", &native, &config).unwrap();
             if name == "inv_and" {
                 let mut damaged = native.as_bytes().to_vec();
                 let index = damaged.len() / 2;
                 damaged[index] ^= 1;
                 assert!(
-                    siloom_verify::gowin::check_fs(
+                    siloom_cli::targets::check_gowin_fs(
                         "GW1N-9C",
                         std::str::from_utf8(&damaged).unwrap(),
-                        config.logic(),
-                        config.ram()
+                        &config
                     )
                     .is_err()
                 );
@@ -2877,7 +2875,7 @@ fn gowin_real_e2e_gw2a18c_ddr3_phy_and_gowin_pack() {
             .configure(&device, &out.legal, &db)
             .unwrap();
         let native = config.fs().expect("native DDR3 frames");
-        siloom_verify::gowin::check_fs("GW2A-18C", &native, config.logic(), config.ram()).unwrap();
+        siloom_cli::targets::check_gowin_fs("GW2A-18C", &native, &config).unwrap();
         assert!(
             fs::read(&fs_path).unwrap() == native.as_bytes(),
             "GW2A-18C DDR3 image differs from gowin_pack"

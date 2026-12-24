@@ -1,7 +1,8 @@
 //! Uncompressed Gowin frames. The data checksum excludes padding and RAM,
 //! while each frame CRC includes the padding and the previous trailer.
 use super::{Image, Result, Value, array, err};
-use crc::{CRC_16_ARC, Crc};
+use crc::{CRC_16_ARC, Crc, Digest};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 fn commands(section: &Value) -> Result<Vec<Vec<u8>>> {
@@ -19,6 +20,19 @@ fn line(out: &mut String, bytes: &[u8]) {
         write!(out, "{byte:08b}").unwrap();
     }
     out.push('\n');
+}
+
+/// Frame bytes, last bit first, with padding ones in front.
+fn pack(row: &[bool]) -> Vec<u8> {
+    let len = row.len().div_ceil(8);
+    let mut frame = vec![0u8; len];
+    if !row.len().is_multiple_of(8) {
+        frame[0] = 0xff << (row.len() % 8);
+    }
+    for (i, _) in row.iter().enumerate().filter(|(_, set)| **set) {
+        frame[len - 1 - i / 8] |= 1 << (i % 8);
+    }
+    frame
 }
 
 /// Optional frame reuse for callers compiling a succession of designs. Only
@@ -96,16 +110,7 @@ pub(super) fn encode(
             state.reused += 1;
             continue;
         }
-        let len = row.len().div_ceil(8);
-        let mut frame = vec![0u8; len];
-        if !row.len().is_multiple_of(8) {
-            frame[0] = 0xff << (row.len() % 8);
-        }
-        for (i, &set) in row.iter().enumerate() {
-            if set {
-                frame[len - 1 - i / 8] |= 1 << (i % 8);
-            }
-        }
+        let mut frame = pack(row);
         digest.update(&frame);
         frame.extend(digest.finalize().to_le_bytes());
         frame.extend([0xff; 6]);
@@ -122,8 +127,94 @@ pub(super) fn encode(
         digest = crc.digest();
         digest.update(&[0xff; 6]);
     }
+    let mut footer = footer.iter();
+    line(
+        &mut out,
+        footer.next().ok_or_else(|| err("missing footer"))?,
+    );
+    let mut digest = crc.digest();
+    if !image.slots.is_empty() {
+        slots(&mut out, &crc, &mut digest, &image.slots)?;
+    }
+    ram_columns(&mut out, &crc, digest, &image.ram_columns)?;
     for cmd in footer {
-        line(&mut out, &cmd);
+        line(&mut out, cmd);
     }
     Ok(out)
+}
+
+/// GW5A block settings. Each record checksum starts with the two last idle
+/// bytes of the record before it.
+fn slots<'c>(
+    out: &mut String,
+    crc: &'c Crc<u16>,
+    digest: &mut Digest<'c, u16>,
+    slots: &BTreeMap<u8, Vec<u8>>,
+) -> Result<()> {
+    let select = |index| [0x6a, 0, 0, 0, 0, 0, 0, index];
+    let mut start = vec![0x6d, 0, 0, 0];
+    digest.update(&select(0xff));
+    digest.update(&start);
+    line(out, &select(0xff));
+    start.extend([0xff; 16]);
+    line(out, &start);
+    for (&index, bytes) in slots {
+        digest.update(&select(index));
+        line(out, &select(index));
+        let mut record = vec![0x6b, 0x80, 0, u8::try_from(bytes.len()).map_err(err)?];
+        record.extend(bytes);
+        digest.update(&record);
+        record.extend(
+            std::mem::replace(digest, crc.digest())
+                .finalize()
+                .to_le_bytes(),
+        );
+        record.extend([0xff; 16]);
+        line(out, &record);
+        digest.update(&[0xff; 2]);
+    }
+    Ok(())
+}
+
+/// GW5A memory contents. Each run of adjacent initialized columns has its own
+/// address and frame count.
+fn ram_columns<'c>(
+    out: &mut String,
+    crc: &'c Crc<u16>,
+    mut digest: Digest<'c, u16>,
+    columns: &BTreeMap<usize, Vec<Vec<bool>>>,
+) -> Result<()> {
+    const TILES: usize = 3;
+    let columns: Vec<_> = columns.iter().collect();
+    for run in columns.chunk_by(|(a, _), (b, _)| **a + TILES == **b) {
+        let skip = u8::try_from(run[0].0 / TILES + 1).map_err(err)?;
+        let mut address = vec![0x70, 0, 0, skip];
+        address.resize(address.len() + usize::from(skip), 0);
+        let count = u8::try_from(run.len()).map_err(err)?;
+        for command in [&[0x12, 0, 0, 0][..], &address, &[0x4e, 0x80, count, 0]] {
+            digest.update(command);
+            line(out, command);
+        }
+        for frame in run.iter().flat_map(|(_, frames)| frames.iter()) {
+            let mut bytes = pack(frame);
+            digest.update(&bytes);
+            bytes.extend(
+                std::mem::replace(&mut digest, crc.digest())
+                    .finalize()
+                    .to_le_bytes(),
+            );
+            bytes.extend([0xff; 6]);
+            line(out, &bytes);
+            digest.update(&[0xff; 6]);
+        }
+        let mut end = vec![0xff; 18];
+        digest.update(&end);
+        end.extend(
+            std::mem::replace(&mut digest, crc.digest())
+                .finalize()
+                .to_le_bytes(),
+        );
+        line(out, &end);
+    }
+    Ok(())
 }

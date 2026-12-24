@@ -11,7 +11,7 @@ use siloom_arch_gowin::{
 };
 use siloom_archive::fnv1a_bytes;
 use siloom_cli::compile::{GowinLinks, GowinTarget};
-use siloom_cli::targets::{gowin_frontend_options, gowin_wire_resolver};
+use siloom_cli::targets::{check_gowin_fs, gowin_frontend_options, gowin_wire_resolver};
 use siloom_pack::BitstreamEmitter;
 use siloom_physdb::DeviceView;
 use siloom_verify::verify_gowin_pnr_json;
@@ -28,8 +28,11 @@ fn config_pin(s: &str) -> Result<ConfigPin, String> {
         "ready" => Ok(ConfigPin::Ready),
         "mspi" => Ok(ConfigPin::Mspi),
         "sspi" => Ok(ConfigPin::Sspi),
+        "jtag" => Ok(ConfigPin::Jtag),
+        "reconfig" => Ok(ConfigPin::Reconfig),
+        "cpu" => Ok(ConfigPin::Cpu),
         _ => Err(format!(
-            "unknown configuration pin `{s}`; expected mspi, sspi, done or ready"
+            "unknown configuration pin `{s}`; expected mspi, sspi, done, ready, jtag, reconfig or cpu"
         )),
     }
 }
@@ -61,7 +64,8 @@ pub(crate) struct GowinArgs {
     /// Release GW5A dual-purpose SSPI pins as GPIO (`PINCFG.SSPI`).
     #[arg(long)]
     sspi_as_gpio: bool,
-    /// Release GW2A configuration pins after boot (comma-separated names).
+    /// Release configuration pins after boot: `mspi`, `done`, `ready`, on GW2A also
+    /// `sspi`, on GW5A also `jtag`, `reconfig` and `cpu` (comma-separated).
     #[arg(long, requires = "fs", value_delimiter = ',', value_parser = config_pin)]
     config_gpio: Vec<ConfigPin>,
     /// Route unpaired DFF `D` inputs via `SEL{i} -> XD{i}` instead of passthrough `LUT1`s.
@@ -260,12 +264,7 @@ pub(crate) fn run(args: GowinArgs) -> CliResult<()> {
             let config = emitter.configure_with_gpio(view, legal, db, &args.config_gpio)?;
             let text = config.fs()?;
             if args.run.verify {
-                siloom_verify::gowin::check_fs(
-                    device.family_code(),
-                    &text,
-                    config.logic(),
-                    config.ram(),
-                )?;
+                check_gowin_fs(device.family_code(), &text, &config)?;
                 eprintln!(
                     "siloom: FS frames match configuration; checking routed JSON equivalence"
                 );
