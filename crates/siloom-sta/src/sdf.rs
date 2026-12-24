@@ -2,9 +2,8 @@
 
 use siloom_ir::{Netlist, PortDir, Signal};
 use siloom_physdb::{
-    ArcStart, Arch, ClockEdge, DelayPair, DeviceView, PackedDesign, PlacedRouted, WireId,
+    ArcStart, Arch, ClockEdge, DelayPair, DeviceView, PackedDesign, PlacedRouted, route_delays,
 };
-use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 /// Format a `DelayPair` as an SDF `(min:typ:max)` triplet in picoseconds.
@@ -27,42 +26,6 @@ fn escape_sdf_ident(s: &str) -> String {
         }
     }
     out
-}
-
-/// Compute exact driver-to-sink wire delays `(min, max)` along `pr.net_pips`
-/// for a single net, matching `StaEngine`.
-fn net_wire_delays(
-    db: &dyn DeviceView,
-    pr: &PlacedRouted,
-    drv_wire: WireId,
-    pips: &[siloom_physdb::PipId],
-) -> BTreeMap<WireId, DelayPair> {
-    let mut adj: BTreeMap<WireId, Vec<(WireId, DelayPair)>> = BTreeMap::new();
-    for &pid in pips {
-        if let (Some(u), Some(v)) = (db.pip_src(pid), db.pip_dst(pid)) {
-            let dp = db.pip_delay(pid).unwrap_or_default();
-            adj.entry(u).or_default().push((v, dp));
-        }
-    }
-    let mut delays: BTreeMap<WireId, DelayPair> = BTreeMap::new();
-    delays.insert(drv_wire, DelayPair::default());
-    let mut q = VecDeque::from([drv_wire]);
-    while let Some(u) = q.pop_front() {
-        let cur = delays[&u];
-        if let Some(edges) = adj.get(&u) {
-            for &(v, dp) in edges {
-                if let std::collections::btree_map::Entry::Vacant(e) = delays.entry(v) {
-                    e.insert(DelayPair {
-                        min: siloom_physdb::DelayPs(cur.min.0.saturating_add(dp.min.0)),
-                        max: siloom_physdb::DelayPs(cur.max.0.saturating_add(dp.max.0)),
-                    });
-                    q.push_back(v);
-                }
-            }
-        }
-    }
-    let _ = pr;
-    delays
 }
 
 fn cell_clock_port<'a>(
@@ -121,7 +84,7 @@ pub fn export_sdf(
             continue;
         };
         let pips = pr.net_pips.get(&net.id).map_or(&[][..], Vec::as_slice);
-        let wire_delays = net_wire_delays(db, pr, drv_wire, pips);
+        let wire_delays = route_delays(db, drv_wire, pips);
         let drv_inst = escape_sdf_ident(&nl.cells[drv.cell].hier_name);
         let drv_pin = escape_sdf_ident(drv_port);
 

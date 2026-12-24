@@ -4,6 +4,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -901,6 +902,38 @@ pub struct PlacedRouted {
     pub net_pips: BTreeMap<NetId, Vec<PipId>>,
 }
 
+/// Driver-to-wire delay of every wire reachable from `drv_wire` through `pips`.
+///
+/// [`archcheck`] only accepts routes that are trees, so each wire has one path.
+pub fn route_delays(
+    db: &dyn DeviceView,
+    drv_wire: WireId,
+    pips: &[PipId],
+) -> FxHashMap<WireId, DelayPair> {
+    let mut adj: FxHashMap<WireId, Vec<(WireId, DelayPair)>> = FxHashMap::default();
+    for &pip in pips {
+        if let (Some(src), Some(dst)) = (db.pip_src(pip), db.pip_dst(pip)) {
+            let delay = db.pip_delay(pip).unwrap_or_default();
+            adj.entry(src).or_default().push((dst, delay));
+        }
+    }
+    let mut delays = FxHashMap::from_iter([(drv_wire, DelayPair::default())]);
+    let mut queue = VecDeque::from([drv_wire]);
+    while let Some(src) = queue.pop_front() {
+        let base = delays[&src];
+        for &(dst, delay) in adj.get(&src).into_iter().flatten() {
+            if let Entry::Vacant(entry) = delays.entry(dst) {
+                entry.insert(DelayPair {
+                    min: DelayPs(base.min.0.saturating_add(delay.min.0)),
+                    max: DelayPs(base.max.0.saturating_add(delay.max.0)),
+                });
+                queue.push_back(dst);
+            }
+        }
+    }
+    delays
+}
+
 /// Owned proof token witnessing that `(packed, pr)` passed [`archcheck`] for a
 /// device matching `device_meta`.
 ///
@@ -1057,6 +1090,8 @@ pub enum ArchCheckError {
     UndrivenNetWithSinks(NetId),
     #[error("wire {0:?} used by multiple nets ({1:?} and {2:?})")]
     WireOverlap(WireId, NetId, NetId),
+    #[error("net {net:?} drives wire {wire:?} more than once")]
+    MultipleDrivers { net: NetId, wire: WireId },
     #[error("net {net:?} contains disconnected PIP {pip:?} not reachable from driver")]
     DisconnectedPip { net: NetId, pip: PipId },
     #[error("net {net:?} sink {cell:?}.{port} is not reachable from driver")]
@@ -1228,6 +1263,8 @@ pub fn archcheck(
         let mut adj: FxHashMap<WireId, Vec<(WireId, PipId)>> = FxHashMap::default();
         let mut used_wires: BTreeSet<WireId> = BTreeSet::new();
         used_wires.insert(drv_wire);
+        // Each wire has one mux, so a net's route is a tree rooted at its driver.
+        let mut driven = FxHashSet::from_iter([drv_wire]);
 
         for &pip_id in pips {
             let src = db
@@ -1236,6 +1273,12 @@ pub fn archcheck(
             let dst = db
                 .pip_dst(pip_id)
                 .ok_or(ArchCheckError::InvalidPip(pip_id))?;
+            if !driven.insert(dst) {
+                return Err(ArchCheckError::MultipleDrivers {
+                    net: net.id,
+                    wire: dst,
+                });
+            }
             adj.entry(src).or_default().push((dst, pip_id));
             used_wires.insert(src);
             used_wires.insert(dst);
@@ -1653,5 +1696,38 @@ mod tests {
         pr.cell_to_bel.insert(CellId(0), BelId(999_999));
         let err = archcheck(&db, &arch, &packed, &pr).unwrap_err();
         assert!(matches!(err, ArchCheckError::InvalidBel(_)));
+    }
+
+    #[test]
+    fn archcheck_rejects_a_wire_driven_twice_by_one_net() {
+        let db = ChipDb::mock_grid(1, 1);
+        let mut nl = Netlist::new("double_driver");
+        let net = nl.add_net("n");
+        let driver = nl.add_cell("driver", "LUT4");
+        let sink = nl.add_cell("sink", "LUT4");
+        nl.connect(driver, "F", PortDir::Output, net).unwrap();
+        nl.connect(sink, "I0", PortDir::Input, net).unwrap();
+        let packed = PackedDesign::from_netlist(nl);
+
+        let (from, to) = (BelId(0), BelId(1));
+        let start = db.bel_pin_wire(from, "F").unwrap();
+        let end = db.bel_pin_wire(to, "I0").unwrap();
+        let pip = |src: WireId, dst: WireId| {
+            let pip = db.pips.iter().find(|p| p.src == src && p.dst == dst);
+            pip.unwrap().id
+        };
+        let via = |track: &str| {
+            let track = db.wires.iter().find(|w| w.name == track).unwrap().id;
+            [pip(start, track), pip(track, end)]
+        };
+        let mut pr = PlacedRouted {
+            cell_to_bel: BTreeMap::from([(driver, from), (sink, to)]),
+            net_pips: BTreeMap::from([(net, via("X0Y0_T0").to_vec())]),
+        };
+        archcheck(&db, &MockArch, &packed, &pr).unwrap();
+
+        pr.net_pips.get_mut(&net).unwrap().extend(via("X0Y0_T1"));
+        let err = archcheck(&db, &MockArch, &packed, &pr).unwrap_err();
+        assert!(matches!(err, ArchCheckError::MultipleDrivers { wire, .. } if wire == end));
     }
 }

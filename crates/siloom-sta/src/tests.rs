@@ -1,6 +1,7 @@
 use super::*;
 use siloom_ir::{Netlist, PortDir, Signal};
 use siloom_physdb::{Arc, ArcStart, CellRole, ChipDb, MockArch};
+use std::collections::VecDeque;
 
 #[test]
 fn sdc_fails_loudly_on_unsupported_or_invalid_period() {
