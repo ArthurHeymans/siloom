@@ -451,7 +451,10 @@ impl Arch for GowinArch {
     fn setup_time(&self, cell_kind: &str, port: &str) -> DelayPs {
         if let Some(ff) = siloom_synth::generic::GenericDff::parse(cell_kind) {
             match port {
-                "D" | "RESET" | "SET" => DelayPs(self.timing.dff_setup_ps),
+                "D" if ff.negedge => DelayPs(self.timing.dff_setup_neg_ps),
+                "D" => DelayPs(self.timing.dff_setup_ps),
+                "RESET" | "SET" if ff.negedge => DelayPs(self.timing.lsr_setup_neg_ps),
+                "RESET" | "SET" => DelayPs(self.timing.lsr_setup_pos_ps),
                 "CE" if ff.negedge => DelayPs(self.timing.ce_setup_neg_ps),
                 "CE" => DelayPs(self.timing.ce_setup_pos_ps),
                 _ => DelayPs(0),
@@ -515,10 +518,16 @@ impl Arch for GowinArch {
         }
     }
     fn hold_time(&self, cell_kind: &str, port: &str) -> DelayPs {
-        if siloom_synth::generic::GenericDff::parse(cell_kind).is_some()
-            && matches!(port, "D" | "RESET" | "SET" | "CE")
-        {
-            DelayPs(self.timing.dff_hold_ps)
+        if let Some(ff) = siloom_synth::generic::GenericDff::parse(cell_kind) {
+            match port {
+                "D" if ff.negedge => DelayPs(self.timing.dff_hold_neg_ps),
+                "D" => DelayPs(self.timing.dff_hold_ps),
+                "CE" if ff.negedge => DelayPs(self.timing.ce_hold_neg_ps),
+                "CE" => DelayPs(self.timing.ce_hold_pos_ps),
+                "RESET" | "SET" if ff.negedge => DelayPs(self.timing.lsr_hold_neg_ps),
+                "RESET" | "SET" => DelayPs(self.timing.lsr_hold_pos_ps),
+                _ => DelayPs(0),
+            }
         } else {
             DelayPs(0)
         }

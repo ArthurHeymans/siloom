@@ -4387,7 +4387,20 @@ fn gw5a_real_ff_d_from_sel_keeps_standalone_dffs_on_odd_slices() {
     lzma_rs::xz_decompress(&mut raw.as_slice(), &mut bytes).unwrap();
     let root = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
     let dff = &root["timing"]["C1/I0"]["dff"];
-    for (cell, key) in [("DFFRE", "ce_clksetpos"), ("DFFNE", "ce_clksteneg")] {
+    for (cell, pin, key, is_hold) in [
+        ("DFFRE", "D", "di_clksetpos", false),
+        ("DFFNE", "D", "di_clksetneg", false),
+        ("DFFRE", "CE", "ce_clksetpos", false),
+        ("DFFNE", "CE", "ce_clksteneg", false),
+        ("DFFRE", "RESET", "lsr_clksetpos_syn", false),
+        ("DFFNRE", "RESET", "lsr_clksetneg_syn", false),
+        ("DFFRE", "D", "di_clkholdpos", true),
+        ("DFFNE", "D", "di_clkholdneg", true),
+        ("DFFRE", "CE", "ce_clkholdpos", true),
+        ("DFFNE", "CE", "ce_clkholdneg", true),
+        ("DFFRE", "RESET", "lsr_clkholdpos_syn", true),
+        ("DFFNRE", "RESET", "lsr_clkholdneg_syn", true),
+    ] {
         let expected = dff[key]
             .as_array()
             .unwrap()
@@ -4395,7 +4408,12 @@ fn gw5a_real_ff_d_from_sel_keeps_standalone_dffs_on_odd_slices() {
             .map(|v| (v.as_f64().unwrap() * 1000.0).round() as i32)
             .max()
             .unwrap();
-        assert_eq!(arch.setup_time(cell, "CE").0, expected);
+        let got = if is_hold {
+            arch.hold_time(cell, pin).0
+        } else {
+            arch.setup_time(cell, pin).0
+        };
+        assert_eq!(got, expected, "{cell}.{pin} ({key})");
     }
     let pr = AnalyticalPlacer::default()
         .place(&db, &arch, &packed, 1)
@@ -4426,4 +4444,84 @@ fn gw5a_real_ff_d_from_sel_keeps_standalone_dffs_on_odd_slices() {
         .check_placement_legality(&db, &packed, &bad)
         .unwrap_err();
     assert!(err.contains("contends with CE/LSR"), "{err}");
+}
+
+#[test]
+fn promote_global_clocks_skips_pll_outputs_but_buffers_fabric_clocks() {
+    let db = GowinDevice::from_gwdb(
+        "DEVICE GW5A-25A GW5A-LV25MG121NC1/I0 MG121N C1/I0 2 2 6 3 0\n\
+         W 0 0 X0Y0/W0\nW 0 0 X0Y0/W1\nW 0 0 X0Y0/W2\n\
+         W 1 0 X1Y0/W0\nW 1 0 X1Y0/W1\nW 1 0 X1Y0/W2\n\
+         B 0 0 275 PLLA PLL CLKOUT0=0 CLKOUT1=1\n\
+         B 1 0 76 BUFG BUFG0 I=3 O=4\n\
+         B 1 1 76 BUFG BUFG0 I=2 O=5\n",
+    )
+    .unwrap();
+
+    let mut nl = Netlist::new("pll_and_spi_clk");
+    let pll = nl.add_cell("u_pll", "PLLA");
+    let pll_clk = nl.add_net("clk");
+    nl.connect(pll, "CLKOUT0", PortDir::Output, pll_clk)
+        .unwrap();
+    let spi_buf = nl.add_cell("u_spi_ibuf", "IBUF");
+    let spi_clk = nl.add_net("spi_clk");
+    nl.connect(spi_buf, "O", PortDir::Output, spi_clk).unwrap();
+
+    for i in 0..4 {
+        let f_pll = nl.add_cell(format!("ff_pll_{i}"), "DFF");
+        nl.connect(f_pll, "CLK", PortDir::Input, pll_clk).unwrap();
+        let f_spi = nl.add_cell(format!("ff_spi_{i}"), "DFF");
+        nl.connect(f_spi, "CLK", PortDir::Input, spi_clk).unwrap();
+    }
+
+    let promoted = crate::promote_global_clocks(&db, &mut nl).unwrap();
+    assert_eq!(promoted, 1, "only non-PLL clock net should receive a BUFG");
+    assert_eq!(nl.cells_of_kind("BUFG").count(), 1);
+    assert!(
+        !nl.nets[pll_clk]
+            .users
+            .iter()
+            .any(|u| nl.cell_kind(u.cell) == "BUFG"),
+        "PLLA CLKOUT0 must stay off BUFG"
+    );
+    assert!(
+        nl.nets[spi_clk]
+            .users
+            .iter()
+            .any(|u| nl.cell_kind(u.cell) == "BUFG"),
+        "IBUF clock with >= 4 users should be buffered"
+    );
+}
+
+#[test]
+fn dff_setup_and_hold_times_match_pin_and_edge() {
+    let mut timing = GowinTiming::gw1n9c_c6i5();
+    assert_eq!(GowinArch::default().setup_time("DFF", "D").0, 400);
+    assert_eq!(GowinArch::default().setup_time("DFFRE", "RESET").0, 43);
+    assert_eq!(GowinArch::default().setup_time("DFFSE", "SET").0, 43);
+    assert_eq!(GowinArch::default().setup_time("DFFRE", "CE").0, 43);
+    assert_eq!(GowinArch::default().hold_time("DFF", "D").0, 0);
+    assert_eq!(GowinArch::default().hold_time("DFFRE", "CE").0, 15);
+    assert_eq!(GowinArch::default().hold_time("DFFRE", "RESET").0, 15);
+
+    // Distinct falling-edge D setup/hold (e.g. GW2A-18C C8/I7: 35 ps pos vs 11 ps neg).
+    timing.dff_setup_ps = 35;
+    timing.dff_setup_neg_ps = 11;
+    timing.dff_hold_ps = 11;
+    timing.dff_hold_neg_ps = 7;
+    timing.lsr_setup_pos_ps = 35;
+    timing.lsr_setup_neg_ps = 29;
+    timing.ce_hold_pos_ps = 11;
+    timing.ce_hold_neg_ps = 9;
+    timing.lsr_hold_pos_ps = 11;
+    timing.lsr_hold_neg_ps = 8;
+    let mut arch = GowinArch::default();
+    arch.timing = timing;
+    assert_eq!(arch.setup_time("DFF", "D").0, 35);
+    assert_eq!(arch.setup_time("DFFN", "D").0, 11);
+    assert_eq!(arch.setup_time("DFFNRE", "RESET").0, 29);
+    assert_eq!(arch.hold_time("DFF", "D").0, 11);
+    assert_eq!(arch.hold_time("DFFN", "D").0, 7);
+    assert_eq!(arch.hold_time("DFFNE", "CE").0, 9);
+    assert_eq!(arch.hold_time("DFFNRE", "RESET").0, 8);
 }

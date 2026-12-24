@@ -20,14 +20,30 @@ pub struct GowinTiming {
     pub alu_i_sum: [(i32, i32); 3],
     /// `DFF` `CLK -> Q` (`clk_qpos`).
     pub dff_clk_q: (i32, i32),
-    /// `DFF` `D` setup time (`di_clksetpos`, max corner, ps).
+    /// `DFF` `D` setup time at the rising edge (`di_clksetpos`, max corner, ps).
     pub dff_setup_ps: i32,
-    /// Clock-enable setup at the rising edge, in ps.
+    /// `DFFN` `D` setup time at the falling edge (`di_clksetneg`, max corner, ps).
+    pub dff_setup_neg_ps: i32,
+    /// Clock-enable setup at the rising edge (`ce_clksetpos`, max corner, ps).
     pub ce_setup_pos_ps: i32,
-    /// Clock-enable setup at the falling edge, in ps.
+    /// Clock-enable setup at the falling edge (`ce_clksteneg`, max corner, ps).
     pub ce_setup_neg_ps: i32,
-    /// `DFF` `D` hold time (`di_clkholdpos`, max corner, ps).
+    /// Synchronous `RESET`/`SET` setup at the rising edge (`lsr_clksetpos_syn`, max corner, ps).
+    pub lsr_setup_pos_ps: i32,
+    /// Synchronous `RESET`/`SET` setup at the falling edge (`lsr_clksetneg_syn`, max corner, ps).
+    pub lsr_setup_neg_ps: i32,
+    /// `DFF` `D` hold time at the rising edge (`di_clkholdpos`, max corner, ps).
     pub dff_hold_ps: i32,
+    /// `DFFN` `D` hold time at the falling edge (`di_clkholdneg`, max corner, ps).
+    pub dff_hold_neg_ps: i32,
+    /// Clock-enable hold at the rising edge (`ce_clkholdpos`, max corner, ps).
+    pub ce_hold_pos_ps: i32,
+    /// Clock-enable hold at the falling edge (`ce_clkholdneg`, max corner, ps).
+    pub ce_hold_neg_ps: i32,
+    /// Synchronous `RESET`/`SET` hold at the rising edge (`lsr_clkholdpos_syn`, max corner, ps).
+    pub lsr_hold_pos_ps: i32,
+    /// Synchronous `RESET`/`SET` hold at the falling edge (`lsr_clkholdneg_syn`, max corner, ps).
+    pub lsr_hold_neg_ps: i32,
     /// Wide-LUT mux `S0 -> OF` (`m0_ofx0`).
     pub mux_sel: (i32, i32),
     /// Wide-LUT mux `I0/I1 -> OF` (`fx_ofx1`).
@@ -65,9 +81,17 @@ impl GowinTiming {
             alu_i_sum: [(702, 994), (517, 728), (394, 701)],
             dff_clk_q: (333, 458),
             dff_setup_ps: 400,
+            dff_setup_neg_ps: 400,
             ce_setup_pos_ps: 43,
             ce_setup_neg_ps: 43,
+            lsr_setup_pos_ps: 43,
+            lsr_setup_neg_ps: 43,
             dff_hold_ps: 0,
+            dff_hold_neg_ps: 0,
+            ce_hold_pos_ps: 15,
+            ce_hold_neg_ps: 15,
+            lsr_hold_pos_ps: 15,
+            lsr_hold_neg_ps: 15,
             mux_sel: (220, 330),
             mux_in: (100, 150),
             bram_clk_q: (600, 900),

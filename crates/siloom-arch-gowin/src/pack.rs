@@ -1482,7 +1482,8 @@ impl Packer for GowinPacker<'_> {
 
 /// Build a candidate with `BUFG` cells on high-fanout clock nets
 /// (`>= 4` clock-pin users) when spare `BUFG` BELs exist on the device, skipping
-/// nets already driven by or feeding a `BUFG` (matching `nextpnr-himbaechel`).
+/// nets already driven by a dedicated global clock source (`BUFG`, `DHCEN`, or
+/// PLL `CLKOUT*`) or feeding a `BUFG` (matching `nextpnr-himbaechel`).
 pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<usize, PackError> {
     const MIN_CLOCK_FANOUT: usize = 4;
     let total_bufg_bels = (0..device.num_bels())
@@ -1501,7 +1502,10 @@ pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<u
             continue;
         };
         let drv_kind = nl.cell_kind(drv.cell);
-        if matches!(drv_kind, "BUFG" | "GSR" | "VCC" | "GND") {
+        let drv_port = nl.interner.resolve(drv.port);
+        if matches!(drv_kind, "BUFG" | "DHCEN" | "GSR" | "VCC" | "GND")
+            || (matches!(drv_kind, "rPLL" | "PLLVR" | "PLLA") && drv_port.starts_with("CLKOUT"))
+        {
             continue;
         }
         // Never double-buffer a net that already feeds an explicit `BUFG`.
