@@ -4,6 +4,7 @@ mod bsram;
 mod cache;
 mod cells;
 mod ddr;
+mod dsp5a;
 mod frames;
 pub use frames::FrameCache;
 mod pads;

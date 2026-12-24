@@ -5,6 +5,7 @@
 //! [`check_gowin_move_legality`] share the same per-tile validation core so they
 //! can never drift apart.
 
+use crate::arch::dsp5a_z;
 use crate::pack::net_driven_by;
 use crate::{ALU0_Z, DSP_BASE_Z, GowinFamily};
 use siloom_ir::{Cell, CellId, NetId, Netlist, PortDir, Signal};
@@ -26,8 +27,14 @@ pub(crate) fn dff_sig(nl: &Netlist, cell: &Cell) -> DffSig {
             }
         })
     };
+    // Latch and flip-flop modes also differ for the whole CLS.
+    let latch = if cell.attrs.contains_key("LATCH") {
+        " latch"
+    } else {
+        ""
+    };
     (
-        nl.interner.resolve(cell.kind).to_owned(),
+        format!("{}{latch}", nl.interner.resolve(cell.kind)),
         net_of(&["CLK"]),
         net_of(&["CE"]),
         net_of(&["SET", "RESET", "PRESET", "CLEAR"]),
@@ -88,7 +95,10 @@ pub(crate) fn is_registered_dsp(cell: &Cell) -> bool {
             .and_then(|v| siloom_ir::param::parse_int(v))
             .unwrap_or(0)
             != 0
-    })
+    }) || cell
+        .params
+        .iter()
+        .any(|(k, v)| k.contains("REG") && k.ends_with("_CLK") && v != "BYPASS")
 }
 
 fn check_single_tile(
@@ -106,6 +116,7 @@ fn check_single_tile(
     let mut mux_sel_mask: u8 = 0;
     let mut mux_of_net: [Option<NetId>; 6] = [None; 6];
     let mut dsp_mask: u8 = 0;
+    let mut dsp5a_sig: Option<([Option<NetId>; 6], Option<&str>)> = None;
     let mut dsp_macro_kind: [Option<&'static str>; 2] = [None; 2];
     let mut pair9_sig: [Option<[Option<NetId>; 7]>; 4] = [None; 4];
 
@@ -113,6 +124,31 @@ fn check_single_tile(
         let (Some(kind), Some(z)) = (db.bel_kind(bid), db.bel_z(bid)) else {
             continue;
         };
+        if let Some(base) = dsp5a_z(kind) {
+            let half = if kind == "MULT12X12" {
+                1 << (z - base)
+            } else {
+                0b11
+            };
+            if dsp_mask & half != 0 {
+                return Err(format!(
+                    "overlapping DSP primitive `{}` ({kind}) on tile X{x}Y{y}",
+                    nl.cells[cid].hier_name
+                ));
+            }
+            dsp_mask |= half;
+            // Two multipliers share the control wires and the reset mode.
+            let nets = ["CLK0", "CLK1", "CE0", "CE1", "RESET0", "RESET1"];
+            let mode = nl.cells[cid].params.get("MULT_RESET_MODE");
+            let sig = (nets.map(|p| nl.port_net(cid, p)), mode.map(String::as_str));
+            if *dsp5a_sig.get_or_insert(sig) != sig {
+                return Err(format!(
+                    "DSP `{}` on tile X{x}Y{y} has other control nets than its neighbour",
+                    nl.cells[cid].hier_name
+                ));
+            }
+            continue;
+        }
         let dm = dsp_subblock_mask(kind, z);
         if dm != 0 {
             if (dsp_mask & dm) != 0 {

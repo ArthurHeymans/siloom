@@ -647,8 +647,14 @@ pub trait Arch: Send + Sync {
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool;
     /// Optional preferred clock pin name for data/control `pin_name` on a
     /// multi-clock endpoint `cell_kind` (e.g. dual-port RAM `CLKA`/`CLKB` or
-    /// `RCLK`/`WCLK`). Defaults to `None` (uses the cell's first clock pin).
-    fn pin_clock_port(&self, _cell_kind: &str, _pin_name: &str) -> Option<&'static str> {
+    /// `RCLK`/`WCLK`, or a DSP whose parameters pick a clock for each register).
+    /// Defaults to `None` (uses the cell's first clock pin).
+    fn pin_clock_port(
+        &self,
+        _cell: &siloom_ir::Cell,
+        _cell_kind: &str,
+        _pin_name: &str,
+    ) -> Option<&'static str> {
         None
     }
     /// Whether input `port` on a timing-endpoint `cell_kind` (such as `RAM16SDP4`'s

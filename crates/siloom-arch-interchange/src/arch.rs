@@ -231,7 +231,12 @@ impl Arch for InterchangeArch {
         }
     }
 
-    fn pin_clock_port(&self, cell_kind: &str, pin_name: &str) -> Option<&'static str> {
+    fn pin_clock_port(
+        &self,
+        _cell: &siloom_ir::Cell,
+        cell_kind: &str,
+        pin_name: &str,
+    ) -> Option<&'static str> {
         if !is_interchange_ram(cell_kind) {
             return None;
         }

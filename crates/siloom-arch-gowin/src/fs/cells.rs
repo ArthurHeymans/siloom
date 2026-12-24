@@ -1,5 +1,6 @@
 //! Gowin feature selections. Numbers index the pinned database's logicinfo
 //! tables, not fuse coordinates. The tile tables resolve them to physical bits.
+use super::attrs::{self, Features};
 use super::{
     ConfigPin, Grid, Image, Layout, Result, Site, array, err, lookup, map, number, pads::Bank,
     pads5a::Pad,
@@ -154,13 +155,30 @@ impl Grid<'_> {
                         self.lut(image, site, i, init)?;
                     }
                 }
-                "RAM16SDP4" if !self.layout.is_5a() => {
+                "RAM16SDP4" => {
                     for i in 0..4 {
                         self.lut(image, site, i, param(cell, &format!("INIT_{i}"), "0"))?;
                         // CLS2 controls the shared write clock and active-low enable.
-                        let features: &[i64] = if i == 2 { &[2, 7, 15, 12] } else { &[2] };
-                        self.apply(image, site, &format!("CLS{i}"), features, None)?;
+                        let mut features = match i {
+                            2 => vec![2, 7, 15, 12],
+                            _ => vec![2],
+                        };
+                        if self.layout.is_5a() {
+                            features.iter_mut().for_each(|id| *id -= 1);
+                            if i == 0 {
+                                features.push(24);
+                            }
+                        }
+                        self.apply(image, site, &format!("CLS{i}"), &features, None)?;
                     }
+                }
+                "OSCA" => {
+                    let mut f = Features::new(self.db, &attrs::OSC)?;
+                    let divider =
+                        u64::from_str_radix(param(cell, "FREQ_DIV", "1100100"), 2).map_err(err)?;
+                    f.require("MCLKCIB", divider, u64::MAX)?;
+                    f.set("MCLKCIB_EN", "ENABLE")?;
+                    self.apply(image, site, "OSC", &f.ids, None)?;
                 }
                 "DFF" | "DFFE" | "DFFN" | "DFFNE" | "DFFR" | "DFFRE" | "DFFNR" | "DFFNRE"
                 | "DFFS" | "DFFSE" | "DFFNS" | "DFFNSE" | "DFFC" | "DFFCE" | "DFFNC" | "DFFNCE"
@@ -236,6 +254,9 @@ impl Grid<'_> {
                     if self.layout == Layout::Gw2a18c => {}
                 "rPLL" => self.pll(image, site, cell)?,
                 "PLLA" if self.layout.is_5a() => self.plla(image, site, cell)?,
+                "MULT12X12" | "MULTADDALU12X12" | "MULTALU27X18" => {
+                    self.dsp5a(image, site, kind, index(name)?, cell)?;
+                }
                 "PINCFG" if self.layout.is_5a() => {}
                 "SP" | "SDP" | "DP" | "ROM" => self.bsram(image, site, kind, cell, nl)?,
                 _ => {
