@@ -338,6 +338,137 @@ mod tests {
     }
 
     #[test]
+    fn improves_on_prioritizes_hold_fix_preserves_strict_pass_and_ignores_async_jitter() {
+        use siloom_physdb::{PackedDesign, PlacedRouted, archcheck_into};
+        use siloom_sta::ClockDomainTiming;
+
+        let make_outcome = |report: TimingReport, hpwl: u64| -> PnrOutcome {
+            let db = ChipDb::mock_grid(2, 2);
+            let legal = archcheck_into(
+                &db,
+                &MockArch,
+                PackedDesign::from_netlist(Netlist::new("empty")),
+                PlacedRouted::default(),
+            )
+            .expect("empty design is legal");
+            PnrOutcome {
+                legal,
+                hpwl,
+                one_hop_delay_ps: 100,
+                report,
+                initial_reg_fmax: 0,
+                initial_wns: 0,
+                pin_swaps: 0,
+                td_place: false,
+                td_passes: 0,
+                timings: Default::default(),
+                route_stats: Default::default(),
+                diagnostics: Vec::new(),
+                internal_errors: Vec::new(),
+            }
+        };
+
+        // Direct clock routing has a fatal hold violation (-2561 ps) while
+        // buffered clocks are hold-clean (+307 ps) with slightly worse setup.
+        let mut direct_rep = dummy_report(-4452, 17850);
+        direct_rep.whs_ps = -2561;
+        let mut buffered_rep = dummy_report(-4721, 15150);
+        buffered_rep.whs_ps = 307;
+        let direct = make_outcome(direct_rep.clone(), 4000);
+        let buffered = make_outcome(buffered_rep.clone(), 5000);
+        assert!(buffered.improves_on(&direct));
+        assert!(!direct.improves_on(&buffered));
+
+        // Partial hold reduction (-100 -> -99) must not win if it destroys setup
+        // or regresses TNS/period when setup is already negative.
+        let mut partial_base = dummy_report(100, 8000);
+        partial_base.whs_ps = -100;
+        let mut partial_bad_setup = dummy_report(-5000, 13000);
+        partial_bad_setup.whs_ps = -99;
+        assert!(
+            !make_outcome(partial_bad_setup, 4000)
+                .improves_on(&make_outcome(partial_base.clone(), 4000))
+        );
+
+        // Even eliminating hold must not introduce a new strict raw-WNS failure
+        // when the incumbent already passed raw setup (`wns_ps >= 0`).
+        let mut hold_fix_breaks_strict = dummy_report(-10, 8010);
+        hold_fix_breaks_strict.whs_ps = 200;
+        assert!(
+            !make_outcome(hold_fix_breaks_strict, 4000)
+                .improves_on(&make_outcome(partial_base, 4000))
+        );
+
+        let mut partial_neg_base = dummy_report(-500, 9000);
+        partial_neg_base.whs_ps = -100;
+        partial_neg_base.same_clock_tns_ps = -1000;
+        let mut partial_neg_worse_tns = partial_neg_base.clone();
+        partial_neg_worse_tns.whs_ps = -99;
+        partial_neg_worse_tns.same_clock_tns_ps = -2500;
+        assert!(
+            !make_outcome(partial_neg_worse_tns, 4000)
+                .improves_on(&make_outcome(partial_neg_base, 4000))
+        );
+
+        // Losing timing coverage must never win even when eliminating hold.
+        let mut dropped_cov = buffered_rep;
+        dropped_cov.unconstrained_endpoints = 1;
+        assert!(!make_outcome(dropped_cov, 5000).improves_on(&direct));
+
+        // When the base is strict-clean (whs >= 0, raw wns >= 0), a candidate
+        // that breaks raw `wns_ps` (< 0) must not win even if `primary_wns` rises.
+        let mut strict_base = dummy_report(10, 8000);
+        strict_base.fixable_wns_ps = 100;
+        strict_base.same_clock_wns_ps = 100;
+        strict_base.same_clock_tns_ps = 0;
+        strict_base.whs_ps = 200;
+        strict_base.clock_domains.insert(
+            "clk".into(),
+            ClockDomainTiming {
+                target_period_ps: 8333,
+                worst_period_ps: 8233,
+                fmax_mhz: 121,
+                wns_ps: 100,
+                tns_ps: 0,
+                endpoints: 10,
+            },
+        );
+        let mut strict_broken = strict_base.clone();
+        strict_broken.wns_ps = -10;
+        strict_broken.fixable_wns_ps = 200;
+        strict_broken.same_clock_wns_ps = 200;
+        strict_broken.clock_domains.get_mut("clk").unwrap().wns_ps = 200;
+        assert!(!make_outcome(strict_broken, 4000).improves_on(&make_outcome(strict_base, 4000)));
+
+        // When both candidates are hold-clean and already have negative raw
+        // `wns_ps` from an unfixable async crossing, raw jitter must not veto
+        // a genuine `primary_wns` improvement.
+        let mut base = dummy_report(-7850, 12288);
+        base.fixable_wns_ps = -500;
+        base.same_clock_wns_ps = -500;
+        base.same_clock_tns_ps = -2000;
+        base.whs_ps = 300;
+        base.clock_domains.insert(
+            "clk".into(),
+            ClockDomainTiming {
+                target_period_ps: 8333,
+                worst_period_ps: 8833,
+                fmax_mhz: 113,
+                wns_ps: -500,
+                tns_ps: -2000,
+                endpoints: 10,
+            },
+        );
+        let mut improved = base.clone();
+        improved.wns_ps = -7860;
+        improved.fixable_wns_ps = -250;
+        improved.same_clock_wns_ps = -250;
+        improved.same_clock_tns_ps = -1000;
+        improved.clock_domains.get_mut("clk").unwrap().wns_ps = -250;
+        assert!(make_outcome(improved, 5100).improves_on(&make_outcome(base, 5000)));
+    }
+
+    #[test]
     fn place_route_and_refine_runs_cleanly_on_mock_arch_and_is_deterministic() {
         let db = ChipDb::mock_grid(8, 8);
         let arch = MockArch;

@@ -3,6 +3,7 @@
 //! ([`PhysicalLutRemapper`]).
 
 use crate::trial::{Detail, PinUndo, Target, TimedDesign, Undo, Workbench};
+use crate::{primary_wns, timing_not_worse};
 use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal};
 use siloom_physdb::{
     ArcStart, Arch, DelayTable, DeviceView, PackedDesign, PinSwaps, PlacedRouted, TileCoord, WireId,
@@ -462,7 +463,7 @@ impl PhysicalPinSwapper {
         const MAX_PASSES: usize = 2;
 
         let Target { view: db, arch, .. } = bench.target;
-        let stop_when_met = design.report.wns_ps < 0;
+        let stop_when_met = primary_wns(&design.report) < 0;
 
         let clustered = clustered_cells_mask(arch, &design.packed);
         let mut total_accepted = 0usize;
@@ -585,7 +586,7 @@ impl PhysicalPinSwapper {
             }
             if let Some(swaps) = batch {
                 total_accepted += swaps;
-                if stop_when_met && design.report.wns_ps >= 0 {
+                if stop_when_met && primary_wns(&design.report) >= 0 {
                     break;
                 }
                 continue;
@@ -604,7 +605,7 @@ impl PhysicalPinSwapper {
                 }
             }
             total_accepted += pass_accepted;
-            if pass_accepted == 0 || (stop_when_met && design.report.wns_ps >= 0) {
+            if pass_accepted == 0 || (stop_when_met && primary_wns(&design.report) >= 0) {
                 break;
             }
         }
@@ -947,19 +948,40 @@ fn plan_local_swaps(
 }
 
 fn routed_timing_improved(next: &TimingReport, prev: &TimingReport) -> bool {
-    if prev.wns_ps < 0 || next.wns_ps < 0 {
-        if next.wns_ps != prev.wns_ps {
-            return next.wns_ps > prev.wns_ps;
-        }
-        return next.worst_reg_period_ps < prev.worst_reg_period_ps
-            || (next.worst_reg_period_ps == prev.worst_reg_period_ps
-                && worst_arrival(next) < worst_arrival(prev));
-    }
-    if next.worst_reg_period_ps > prev.worst_reg_period_ps || next.wns_ps < prev.wns_ps {
+    if next.whs_ps.min(0) < prev.whs_ps.min(0)
+        || (prev.wns_ps >= 0 && next.wns_ps < 0)
+        || !timing_not_worse(next, prev)
+    {
         return false;
     }
+    let next_wns = primary_wns(next);
+    let prev_wns = primary_wns(prev);
+    if prev_wns < 0 || next_wns < 0 {
+        return (
+            next_wns,
+            next.same_clock_tns_ps,
+            Reverse(next.worst_reg_period_ps),
+            Reverse(worst_arrival(next)),
+        ) > (
+            prev_wns,
+            prev.same_clock_tns_ps,
+            Reverse(prev.worst_reg_period_ps),
+            Reverse(worst_arrival(prev)),
+        );
+    }
+    if !prev.clock_domains.is_empty() {
+        return (
+            next_wns,
+            Reverse(next.worst_reg_period_ps),
+            Reverse(worst_arrival(next)),
+        ) > (
+            prev_wns,
+            Reverse(prev.worst_reg_period_ps),
+            Reverse(worst_arrival(prev)),
+        );
+    }
     next.worst_reg_period_ps < prev.worst_reg_period_ps
-        || next.wns_ps > prev.wns_ps
+        || next_wns > prev_wns
         || worst_arrival(next) < worst_arrival(prev)
 }
 

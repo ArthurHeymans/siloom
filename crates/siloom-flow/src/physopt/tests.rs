@@ -489,3 +489,81 @@ fn swap_table_permutes_six_input_tables() {
     // Four-input tables only use the low 16 rows.
     assert_eq!(swap_table(0xaaaa, 16, 0, 3), 0xff00);
 }
+
+#[test]
+fn routed_timing_improved_optimizes_primary_wns_with_async_crossing() {
+    use siloom_sta::ClockDomainTiming;
+
+    let mut prev = TimingReport {
+        wns_ps: -7857,
+        fixable_wns_ps: -270,
+        same_clock_wns_ps: -270,
+        same_clock_tns_ps: -1500,
+        whs_ps: 307,
+        fmax_mhz: 81,
+        reg_to_reg_fmax_mhz: 81,
+        worst_reg_period_ps: 12288,
+        clock_domains: BTreeMap::new(),
+        unconstrained_endpoints: 0,
+        unmatched_clocks: Vec::new(),
+        derived_clocks: BTreeMap::new(),
+        estimated_timing_arcs: 0,
+        bus_skew: BTreeMap::new(),
+        driver_arrival_max: BTreeMap::new(),
+        sink_arrival_max: BTreeMap::new(),
+        sink_arrival_min: BTreeMap::new(),
+        sink_slack_ps: BTreeMap::new(),
+        sink_criticality: BTreeMap::new(),
+        net_criticality: BTreeMap::new(),
+    };
+    prev.clock_domains.insert(
+        "clk".into(),
+        ClockDomainTiming {
+            target_period_ps: 8333,
+            worst_period_ps: 8603,
+            fmax_mhz: 116,
+            wns_ps: -270,
+            tns_ps: -1500,
+            endpoints: 10,
+        },
+    );
+    prev.clock_domains.insert(
+        "spi_clk".into(),
+        ClockDomainTiming {
+            target_period_ps: 14285,
+            worst_period_ps: 12288,
+            fmax_mhz: 81,
+            wns_ps: 1400,
+            tns_ps: 0,
+            endpoints: 10,
+        },
+    );
+
+    // Improving `clk` WNS must be accepted even when raw `wns_ps` (unfixable
+    // async crossing) and `worst_reg_period_ps` (`spi_clk`) stay unchanged.
+    let mut improved = prev.clone();
+    improved.fixable_wns_ps = -150;
+    improved.same_clock_wns_ps = -150;
+    improved.same_clock_tns_ps = -900;
+    improved.clock_domains.get_mut("clk").unwrap().wns_ps = -150;
+    assert!(routed_timing_improved(&improved, &prev));
+
+    // Never accept a pin swap that introduces a hold violation.
+    let mut hold_broken = improved;
+    hold_broken.whs_ps = -50;
+    assert!(!routed_timing_improved(&hold_broken, &prev));
+
+    // When raw `wns_ps` was strict-clean (>= 0), never break it.
+    let mut strict_base = prev.clone();
+    strict_base.wns_ps = 10;
+    strict_base.fixable_wns_ps = 100;
+    strict_base.same_clock_wns_ps = 100;
+    strict_base.same_clock_tns_ps = 0;
+    strict_base.clock_domains.get_mut("clk").unwrap().wns_ps = 100;
+    let mut strict_broken = strict_base.clone();
+    strict_broken.wns_ps = -10;
+    strict_broken.fixable_wns_ps = 200;
+    strict_broken.same_clock_wns_ps = 200;
+    strict_broken.clock_domains.get_mut("clk").unwrap().wns_ps = 200;
+    assert!(!routed_timing_improved(&strict_broken, &strict_base));
+}
