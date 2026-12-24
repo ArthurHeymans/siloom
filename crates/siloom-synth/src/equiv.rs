@@ -1,5 +1,6 @@
 use crate::cnf::Cnf;
 use crate::cone::{Gate, parse_gate, parse_lut, signal_lit, topological};
+use crate::truth_table::VAR_TT_6;
 use crate::{Aig, AigLit, AigNode, EquivalenceResult, RegisterMap, TechLibrary};
 use siloom_ir::{NetId, Netlist, PortDir, Signal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -568,14 +569,6 @@ fn exhaustive_check(
     x: AigLit,
     y: AigLit,
 ) -> Proof {
-    const PATTERNS: [u64; 6] = [
-        0xaaaa_aaaa_aaaa_aaaa,
-        0xcccc_cccc_cccc_cccc,
-        0xf0f0_f0f0_f0f0_f0f0,
-        0xff00_ff00_ff00_ff00,
-        0xffff_0000_ffff_0000,
-        0xffff_ffff_0000_0000,
-    ];
     let pis: Vec<(usize, u32)> = local
         .keys()
         .filter_map(|&id| match nodes[id] {
@@ -592,7 +585,7 @@ fn exhaustive_check(
     for base in (0..1usize << n).step_by(64) {
         for (k, &(id, _)) in pis.iter().enumerate() {
             values[local[&id]] = if k < 6 {
-                PATTERNS[k]
+                VAR_TT_6[k]
             } else if base & (1 << k) != 0 {
                 u64::MAX
             } else {
@@ -791,20 +784,12 @@ impl Miter {
     }
 
     fn table_model(&self) -> Option<Vec<bool>> {
-        const PATTERNS: [u64; 6] = [
-            0xaaaa_aaaa_aaaa_aaaa,
-            0xcccc_cccc_cccc_cccc,
-            0xf0f0_f0f0_f0f0_f0f0,
-            0xff00_ff00_ff00_ff00,
-            0xffff_0000_ffff_0000,
-            0xffff_ffff_0000_0000,
-        ];
         let n = self.pis.len();
         let mut values = vec![0; n];
         for base in (0..1 << n).step_by(64) {
             for (i, v) in values.iter_mut().enumerate() {
                 *v = if i < 6 {
-                    PATTERNS[i]
+                    VAR_TT_6[i]
                 } else if base & (1 << i) != 0 {
                     u64::MAX
                 } else {

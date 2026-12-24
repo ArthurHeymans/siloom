@@ -874,22 +874,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refactor_collapses_redundant_6_input_cone() {
-        // Build `((a & b) | (a & !b)) & (c | d) & (e | !e)` -> `a & (c | d)` (2 ANDs).
+    fn refactor_collapses_redundant_cone() {
+        // Build `((a & b) | (a & !b)) & (c | d)` -> `a & (c | d)` (2 ANDs).
         let mut aig = Aig::default();
         let a = aig.add_pi(0);
         let b = aig.add_pi(1);
         let c = aig.add_pi(2);
         let d = aig.add_pi(3);
-        let e = aig.add_pi(4);
         let ab = aig.add_and(a, b);
         let anb = aig.add_and(a, b.inv());
         let or_ab = aig.add_and(ab.inv(), anb.inv()).inv();
         let or_cd = aig.add_and(c.inv(), d.inv()).inv();
-        let taut_e = aig.add_and(e, e.inv()).inv(); // Wait: strashes to TRUE; make a non-trivial 5-input cone:
         let f = aig.add_and(or_ab, or_cd);
-        let g = aig.add_and(f, taut_e);
-        aig.pos.push(g);
+        aig.pos.push(f);
 
         let count_ands = |a: &Aig| {
             a.nodes()

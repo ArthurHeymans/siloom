@@ -504,10 +504,10 @@ fn sdc_parses_tcl_get_nets_and_get_ports_targets() {
     .unwrap();
     assert_eq!(sdc.clocks["clk"].target, "clk");
     assert_eq!(sdc.clocks["clk"].period_ps, 8333);
-    assert_eq!(sdc.clock_target_kinds["clk"], TargetKind::Net);
+    assert_eq!(sdc.clocks["clk"].target_kind, TargetKind::Net);
     assert_eq!(sdc.clocks["spi_clk"].target, "spi_clk_pin");
     assert_eq!(sdc.clocks["spi_clk"].period_ps, 14286);
-    assert_eq!(sdc.clock_target_kinds["spi_clk"], TargetKind::Port);
+    assert_eq!(sdc.clocks["spi_clk"].target_kind, TargetKind::Port);
 
     // Gowin IDE SDCs use `//` comments and `report_timing` reporting directives.
     let gowin_sdc = SdcConstraints::parse_subset(
