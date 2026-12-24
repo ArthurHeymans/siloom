@@ -2,7 +2,7 @@
 //! `SB_CARRY`, `SB_DFF*`, `SB_GB`, `SB_RAM40_4K*`, `VCC`, `GND`) into
 //! canonical form.
 
-use crate::canon::{CanonDffSpec, CanonicalBuilder, Reset, SyncPriority, VerifyError, const_sig};
+use crate::canon::{CanonDffSpec, CanonicalBuilder, Reset, SyncPriority, VerifyError};
 use crate::ice40::bram::{
     RDATA_BITS, RamConfig, RefPin, add_ram_box, classify_sb_ram40, reference_pin,
 };
@@ -460,7 +460,5 @@ pub fn lower_ice40_reference(reference: &Netlist) -> Result<Netlist, VerifyError
         }
     }
 
-    // Ensure no const_sig unused warning; also verify no dangling top outputs.
-    let _ = const_sig;
     Ok(builder.into_netlist())
 }

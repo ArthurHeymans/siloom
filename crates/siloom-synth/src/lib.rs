@@ -3,6 +3,7 @@
 
 use rustc_hash::FxHashMap;
 use thiserror::Error;
+use truth_table::VAR_TT_6;
 
 mod cnf;
 mod cone;
@@ -259,14 +260,6 @@ impl Aig {
     /// any positive AIG node, and is treated as an independent input. Returns
     /// `None` if a reachable PI is not covered by the leaves.
     pub fn truth_table(&self, output: AigLit, leaves: &[AigLit]) -> Option<u64> {
-        const VAR_MASKS: [u64; 6] = [
-            0xaaaa_aaaa_aaaa_aaaa,
-            0xcccc_cccc_cccc_cccc,
-            0xf0f0_f0f0_f0f0_f0f0,
-            0xff00_ff00_ff00_ff00,
-            0xffff_0000_ffff_0000,
-            0xffff_ffff_0000_0000,
-        ];
         if leaves.len() > 6 || output.node_index() >= self.nodes.len() {
             return None;
         }
@@ -277,7 +270,7 @@ impl Aig {
                 || leaf.node_index() >= self.nodes.len()
                 || leaf.node_index() == 0
                 || values
-                    .insert(leaf.node_index(), VAR_MASKS[i] & mask)
+                    .insert(leaf.node_index(), VAR_TT_6[i] & mask)
                     .is_some()
             {
                 return None;

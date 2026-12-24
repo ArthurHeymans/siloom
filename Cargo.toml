@@ -29,6 +29,7 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
+base64 = "0.22"
 crc = "3.4"
 regex = "1"
 sha2 = "0.10"

@@ -800,32 +800,31 @@ fn collect_greedy_cone(
                 continue;
             }
             let dck = nl.interner.resolve(nl.cells[dc.0 as usize].kind);
-            let (extra_luts, mux_leaves, din): (usize, Option<(CellId, CellId)>, Vec<NetId>) =
-                if is_gowin_lut(dck) {
-                    let Some(dinit) = nl.cells[dc.0 as usize]
-                        .params
-                        .get("INIT")
-                        .map(String::as_str)
-                    else {
-                        continue;
-                    };
-                    let Some((dk, _)) = parse_lut_tt(dck, dinit) else {
-                        continue;
-                    };
-                    let Some(din) = lut_input_nets(nl, dc, dk) else {
-                        continue;
-                    };
-                    (1, None, din)
-                } else if dck == "MUX2_LUT5" && cone_luts + 2 <= MAX_CONE_LUTS {
-                    let Some((l0, l1, ext)) =
-                        mux5_macro_inputs(nl, dc, &cone_set, locked_cells, top_port_nets)
-                    else {
-                        continue;
-                    };
-                    (2, Some((l0, l1)), ext)
-                } else {
+            let (mux_leaves, din): (Option<(CellId, CellId)>, Vec<NetId>) = if is_gowin_lut(dck) {
+                let Some(dinit) = nl.cells[dc.0 as usize]
+                    .params
+                    .get("INIT")
+                    .map(String::as_str)
+                else {
                     continue;
                 };
+                let Some((dk, _)) = parse_lut_tt(dck, dinit) else {
+                    continue;
+                };
+                let Some(din) = lut_input_nets(nl, dc, dk) else {
+                    continue;
+                };
+                (None, din)
+            } else if dck == "MUX2_LUT5" && cone_luts + 2 <= MAX_CONE_LUTS {
+                let Some((l0, l1, ext)) =
+                    mux5_macro_inputs(nl, dc, &cone_set, locked_cells, top_port_nets)
+                else {
+                    continue;
+                };
+                (Some((l0, l1)), ext)
+            } else {
+                continue;
+            };
             let mut added = 0usize;
             let mut seen_new = [NetId(u32::MAX); 9];
             let mut n_seen = 0usize;
@@ -840,7 +839,6 @@ fn collect_greedy_cone(
             if new_total > max_leaves {
                 continue;
             }
-            let _ = extra_luts;
             let delta = added as isize - 1;
             if best
                 .as_ref()
