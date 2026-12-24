@@ -142,7 +142,7 @@ pub(super) static IOB: Space = Space {
         ("IO_TYPE", 0), ("SLEWRATE", 1), ("PULLMODE", 2), ("DRIVE", 3), ("OPENDRAIN", 4),
         ("HYSTERESIS", 5), ("CLAMP", 6), ("DIFFRESISTOR", 7), ("SINGLERESISTOR", 8), ("VREF", 9),
         ("BANK_VCCIO", 10), ("LVDS_OUT", 16), ("PERSISTENT", 20), ("ODMUX", 22), ("ODMUX_1", 23),
-        ("PADDI", 24), ("PULL_STRENGTH", 50), ("IOB_UNKNOWN51", 51), ("IOB_UNKNOWN67", 67),
+        ("PADDI", 24), ("TRI_MUX", 27), ("PULL_STRENGTH", 50), ("IOB_UNKNOWN51", 51), ("IOB_UNKNOWN67", 67),
     ],
     values: &[
         ("LVCMOS12", 29), ("LVCMOS15", 30), ("LVCMOS18", 31), ("LVCMOS25", 32), ("LVCMOS33", 33),
@@ -150,7 +150,7 @@ pub(super) static IOB: Space = Space {
         ("0", 82), ("1", 83), ("1.2", 87), ("1.5", 89), ("1.8", 90), ("2.5", 92), ("3.3", 93),
         ("2", 95), ("4", 96), ("6", 97), ("8", 98), ("12", 99), ("16", 100), ("24", 102), ("ON", 107),
         ("OFF", 108), ("DOWN", 113), ("KEEPER", 114), ("NONE", 115), ("UP", 116), ("FAST", 117),
-        ("SLOW", 118), ("3", 136), ("MEDIUM", 186), ("STRONG", 188),
+        ("SLOW", 118), ("TMDDR", 123), ("3", 136), ("MEDIUM", 186), ("STRONG", 188),
         ("DISELMUX", 263), ("INCK_II", 266),
     ],
 };
@@ -202,5 +202,36 @@ pub(super) static DSP: Space = Space {
         ("BYPASS", 0), ("CE0", 0), ("RESET0", 0), ("SYNC", 0), ("1", 1), ("0", 2), ("CE1", 3),
         ("CLK0", 4), ("CLK1", 5), ("RESET1", 6), ("ASYNC", 8), ("ENABLE", 9), ("TRUE", 11),
         ("FALSE", 12), ("MULT0", 13), ("CE0_IN", 19), ("CE1_IN", 20),
+    ],
+};
+
+#[rustfmt::skip]
+pub(super) static IOLOGIC: Space = Space {
+    table: "IOLOGIC",
+    attrs: &[
+        ("INMODE", 0), ("OUTMODE", 1), ("GSR", 5), ("CLKOMUX_CLK", 15), ("LSRMUX_LSR", 19),
+        ("LSRIMUX_0", 20), ("LSROMUX_0", 21), ("CLKIMUX", 56), ("CLKOMUX", 57), ("OUTCLK", 58),
+        ("FCLKSEL5", 74), ("FCLKSEL0", 79), ("WRFCLKSEL", 84), ("FCLKSEL1", 85), ("FCLKSEL2", 86),
+        ("OCLKCE", 93), ("FCLKSEL6", 97), ("FCLKSEL7", 98), ("TXCLK_POL", 116), ("HWL", 117),
+        ("FCLKSEL3", 129), ("FCLKSEL4", 130),
+    ],
+    values: &[
+        ("0", 1), ("1", 2), ("SIG", 4), ("IDDRX1", 9), ("IDDRX2", 10), ("IDDRX4", 11), ("IDDRX5", 12),
+        ("ODDRX1", 13), ("ODDRX2", 14), ("ODDRX4", 15), ("ODDRX5", 16), ("DDRENABLE", 36),
+        ("ENGSR", 45), ("ENABLE", 61), ("LVDSOUT", 74), ("LVDSIN", 75), ("HCLK0", 79), ("HCLK1", 80),
+        ("HCLK2", 81), ("HCLK3", 82), ("HCLK0_", 86), ("CE", 91), ("HCLK1_", 93), ("UNK102", 102),
+        ("TRUE", 107), ("HCLK2_", 114), ("HCLK3_", 115),
+    ],
+};
+
+#[rustfmt::skip]
+pub(super) static HCLK: Space = Space {
+    table: "HCLK",
+    attrs: &[
+        ("HCLKDIV0_DIV", 14), ("HCLKDIV1_DIV", 16), ("HCLKDIV2_DIV", 29), ("HCLKDIV3_DIV", 31),
+    ],
+    values: &[
+        ("2", 13), ("3.5", 14), ("4", 15), ("5", 16), ("8", 23), ("1", 27), ("3", 28), ("6", 29),
+        ("7", 30),
     ],
 };

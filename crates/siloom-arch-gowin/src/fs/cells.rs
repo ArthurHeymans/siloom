@@ -243,6 +243,7 @@ impl Grid<'_> {
                             cell,
                             enable: cell.params.contains_key("NET_OEN")
                                 || nl.port_signal(cell.id, "OEN").is_some(),
+                            enable_from_logic: false,
                             hclk: hclk(cell),
                         },
                     );
@@ -256,6 +257,18 @@ impl Grid<'_> {
                 "PLLA" if self.layout.is_5a() => self.plla(image, site, cell)?,
                 "MULT12X12" | "MULTADDALU12X12" | "MULTALU27X18" => {
                     self.dsp5a(image, site, kind, index(name)?, cell)?;
+                }
+                k if self.layout.is_5a()
+                    && (k == "IOLOGIC_DUMMY" || crate::arch::is_gowin_iologic(k)) => {}
+                "CLKDIV" if self.layout.is_5a() => {
+                    let divider = match crate::arch::clkdiv_ratio(&cell.params) {
+                        Some((1, n)) => n.to_string(),
+                        Some(_) => "3.5".to_owned(),
+                        None => return Err(err("bad CLKDIV DIV_MODE")),
+                    };
+                    let mut f = Features::new(self.db, &attrs::HCLK)?;
+                    f.set(&format!("HCLKDIV{}_DIV", index(name)?), &divider)?;
+                    self.apply(image, site, "HCLK", &f.ids, None)?;
                 }
                 "PINCFG" if self.layout.is_5a() => {}
                 "SP" | "SDP" | "DP" | "ROM" => self.bsram(image, site, kind, cell, nl)?,
@@ -286,6 +299,18 @@ impl Grid<'_> {
             self.serializers(image, dev, design)?;
         }
         if let Layout::Gw5a25a(defaults) = self.layout {
+            self.gearboxes(image, dev, design)?;
+            for (site, letter) in super::gearbox::enables_from_logic(dev, design)? {
+                for (name, pad) in ios
+                    .iter_mut()
+                    .filter_map(|((s, n), p)| (*s == site).then_some((*n, p)))
+                {
+                    // A differential pair takes the enable from its first pad.
+                    let differential = pad.cell.params.contains_key("DIFF");
+                    pad.enable_from_logic |=
+                        name.ends_with(letter) || (differential && letter == 'A');
+                }
+            }
             return self.pads5a(image, defaults, ios);
         }
         self.io(image, ios, pins)

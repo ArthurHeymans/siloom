@@ -5,6 +5,7 @@ mod clb;
 mod ddr;
 mod dsp;
 mod dsp5a;
+mod gearbox;
 
 use bsram::{pack_bsram_cell, pack_ram16_cell};
 pub(crate) use clb::promote_small_luts_to_fast_pins;
@@ -15,10 +16,11 @@ use ddr::{
     pack_pll_cell, resolve_ins_loc_bel,
 };
 use dsp::pack_dsp_cell;
+pub(crate) use gearbox::is_input as gearbox_is_input;
 
 use crate::arch::{
-    ALU0_Z, ALUS_PER_TILE, GowinArch, gowin_mux_level, is_gowin_bsram, is_gowin_dff, is_gowin_dsp,
-    is_gowin_dsp5a, is_gowin_iologic, is_gowin_lut, is_gowin_osc,
+    ALU0_Z, ALUS_PER_TILE, GowinArch, clkdiv_ratio, gowin_mux_level, is_gowin_bsram, is_gowin_dff,
+    is_gowin_dsp, is_gowin_dsp5a, is_gowin_iologic, is_gowin_lut, is_gowin_osc,
 };
 use crate::cst::GowinCst;
 use crate::device::{GowinDb, GowinFamily};
@@ -26,8 +28,15 @@ use crate::legality::{DffSig, dff_sig};
 use rustc_hash::{FxHashMap, FxHashSet};
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_pack::{PackError, Packer};
-use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, RelativeCluster, WireId};
+use siloom_physdb::{Arch, BelId, DeviceView, PackedDesign, RelativeCluster, TileCoord, WireId};
 use std::collections::BTreeMap;
+
+/// The BEL with this name in a tile.
+fn tile_bel(device: &dyn GowinDb, tile: TileCoord, name: &str) -> Option<BelId> {
+    (0..device.num_bels())
+        .map(|i| BelId(i as u32))
+        .find(|&b| device.bel_coord(b) == Some(tile) && device.bel_name(b) == name)
+}
 
 /// Is `net` driven by `kind.port`?
 pub(crate) fn net_driven_by(nl: &Netlist, net: NetId, kind: &str, port: &str) -> Option<CellId> {
@@ -219,6 +228,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "TBUF"
                 | "BUFG"
                 | "DHCEN"
+                | "CLKDIV"
                 | "RAM16SDP4"
                 | "rPLL"
                 | "PLLVR"
@@ -510,6 +520,14 @@ impl GowinPacker<'_> {
                 "ALU" => cells.alu.push(cell_id),
                 k if is_gowin_bsram(k) => cells.bsram.push(cell_id),
                 "rPLL" | "PLLVR" | "PLLA" => cells.pll.push(cell_id),
+                "CLKDIV" => {
+                    if clkdiv_ratio(&cell.params).is_none() {
+                        return Err(PackError::Failed(format!(
+                            "CLKDIV `{}` has an unsupported DIV_MODE",
+                            cell.hier_name
+                        )));
+                    }
+                }
                 "DLL" => cells.dll.push(cell_id),
                 "DQS" => cells.dqs.push(cell_id),
                 "DHCEN" => cells.dhcen.push(cell_id),
@@ -991,6 +1009,10 @@ impl GowinPacker<'_> {
         lock_dll_for_dqs_lanes(&st.nl, self.device, &dll_to_dqs_coords, &mut st.fixed_bels)?;
         let mut absorbed_luts: FxHashSet<CellId> = FxHashSet::default();
         for iol in std::mem::take(&mut cells.iologic) {
+            if self.device.family() == GowinFamily::Gw5a {
+                gearbox::pack(&mut st.nl, iol, self.device, &mut st.fixed_bels)?;
+                continue;
+            }
             pack_iologic_cell(
                 &mut st.nl,
                 &mut st.consts,
@@ -1469,6 +1491,7 @@ impl Packer for GowinPacker<'_> {
         let mut nl = netlist.clone();
         lower_generic_hard_blocks(&mut nl)?;
         lower_aliases(&mut nl)?;
+        gearbox::unwrap_differential_pads(&mut nl)?;
         let consts = normalize_constants(&mut nl)?;
 
         // Collect `INS_LOC`-locked cells BEFORE wide-mux / Shannon inference so
