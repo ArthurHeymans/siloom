@@ -2,7 +2,7 @@
 
 use crate::{RouteDiff, RouteTarget};
 use siloom_ir::NetId;
-use siloom_physdb::{PipId, PlacedRouted, WireId};
+use siloom_physdb::{PipId, PlacedRouted, WireId, route_delays};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bounded, conflict-free detour reroute for a single hold-violating sink
@@ -22,7 +22,7 @@ pub fn reroute_sink_for_hold(
     max_setup_budget_ps: i32,
 ) -> RouteDiff {
     use std::cmp::Reverse;
-    use std::collections::{BinaryHeap, VecDeque};
+    use std::collections::BinaryHeap;
 
     let RouteTarget { db, packed, .. } = target;
     if min_delay_increase_ps <= 0 || packed.netlist.nets[net_id].is_clock {
@@ -69,37 +69,16 @@ pub fn reroute_sink_for_hold(
     // only the exclusive tail leading to `target_sink`.
     let mut parent_pip: BTreeMap<WireId, (WireId, PipId)> = BTreeMap::new();
     let mut out_deg: BTreeMap<WireId, usize> = BTreeMap::new();
-    let mut full_adj: BTreeMap<WireId, Vec<(WireId, PipId)>> = BTreeMap::new();
     for &pid in existing_pips {
         let (Some(u), Some(v)) = (db.pip_src(pid), db.pip_dst(pid)) else {
             continue;
         };
         parent_pip.insert(v, (u, pid));
         *out_deg.entry(u).or_insert(0) += 1;
-        full_adj.entry(u).or_default().push((v, pid));
     }
 
-    // Compute current (min, max) delay at `target_sink` on the existing tree.
-    let mut existing_delay: BTreeMap<WireId, (i32, i32)> = BTreeMap::new();
-    existing_delay.insert(drv_wire, (0, 0));
-    let mut q = VecDeque::from([drv_wire]);
-    while let Some(u) = q.pop_front() {
-        let (u_min, u_max) = existing_delay[&u];
-        if let Some(edges) = full_adj.get(&u) {
-            for &(v, pid) in edges {
-                let dp = db.pip_delay(pid).unwrap_or_default();
-                let next = (
-                    u_min.saturating_add(dp.min.0),
-                    u_max.saturating_add(dp.max.0),
-                );
-                if let std::collections::btree_map::Entry::Vacant(e) = existing_delay.entry(v) {
-                    e.insert(next);
-                    q.push_back(v);
-                }
-            }
-        }
-    }
-    let Some(&(cur_min_ps, cur_max_ps)) = existing_delay.get(&target_sink) else {
+    let existing_delay = route_delays(db, drv_wire, existing_pips);
+    let Some(&current) = existing_delay.get(&target_sink) else {
         return RouteDiff::default();
     };
 
@@ -130,13 +109,12 @@ pub fn reroute_sink_for_hold(
 
     // Collect all wires in the kept tree (roots for the detour) and all
     // wires occupied by other nets (forbidden so we never introduce conflicts).
-    let mut kept_wires: BTreeMap<WireId, (i32, i32)> = BTreeMap::new();
-    kept_wires.insert(drv_wire, (0, 0));
+    let mut kept_wires: BTreeMap<WireId, (i32, i32)> = BTreeMap::from([(drv_wire, (0, 0))]);
     for &pid in &kept_pips {
         if let Some(v) = db.pip_dst(pid)
             && let Some(&d) = existing_delay.get(&v)
         {
-            kept_wires.insert(v, d);
+            kept_wires.insert(v, (d.min.0, d.max.0));
         }
     }
 
@@ -158,8 +136,8 @@ pub fn reroute_sink_for_hold(
         occupied[w.0 as usize] = true;
     }
 
-    let target_min_ps = cur_min_ps.saturating_add(min_delay_increase_ps);
-    let max_allowed_ps = cur_max_ps.saturating_add(max_setup_budget_ps.max(0));
+    let target_min_ps = current.min.0.saturating_add(min_delay_increase_ps);
+    let max_allowed_ps = current.max.0.saturating_add(max_setup_budget_ps.max(0));
     let sink_coord = db.wire_coord(target_sink);
 
     // Node arena for cycle-free path reconstruction.
@@ -217,7 +195,7 @@ pub fn reroute_sink_for_hold(
         let u_max = nodes[idx].max_ps;
 
         if u == target_sink {
-            if u_min > cur_min_ps && u_max <= max_allowed_ps {
+            if u_min > current.min.0 && u_max <= max_allowed_ps {
                 let better = match best_sink_node {
                     None => true,
                     Some((b_min, b_max, _)) => {

@@ -35,8 +35,10 @@ pub use sdc::{
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use siloom_ir::{CellId, IdVec, NetId, PinKey};
-use siloom_physdb::{Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId};
-use std::collections::{BTreeMap, VecDeque};
+use siloom_physdb::{
+    Arch, DelayPair, DelayPs, DeviceView, PackedDesign, PlacedRouted, WireId, route_delays,
+};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Default fallback register hold time in picoseconds when an architecture
@@ -346,52 +348,8 @@ impl PhysicalCache {
                     pin: drv_port.to_owned(),
                 })?;
 
-        let mut adj: FxHashMap<WireId, Vec<(WireId, DelayPair)>> = FxHashMap::default();
-        if let Some(pips) = pr.net_pips.get(&net_id) {
-            for &pip_id in pips {
-                if let (Some(src), Some(dst), Some(delay)) =
-                    (db.pip_src(pip_id), db.pip_dst(pip_id), db.pip_delay(pip_id))
-                {
-                    adj.entry(src).or_default().push((dst, delay));
-                }
-            }
-        }
-
-        let mut delays: FxHashMap<WireId, DelayPair> = FxHashMap::default();
-        let mut q = VecDeque::new();
-        delays.insert(drv_wire, DelayPair::default());
-        q.push_back(drv_wire);
-
-        while let Some(w) = q.pop_front() {
-            let cur = delays[&w];
-            if let Some(nexts) = adj.get(&w) {
-                for &(nw, pd) in nexts {
-                    let cand = DelayPair {
-                        min: DelayPs(cur.min.0.saturating_add(pd.min.0)),
-                        max: DelayPs(cur.max.0.saturating_add(pd.max.0)),
-                    };
-                    if let Some(prev) = delays.get_mut(&nw) {
-                        let mut changed = false;
-                        if cand.max.0 > prev.max.0 {
-                            prev.max = cand.max;
-                            changed = true;
-                        }
-                        if cand.min.0 < prev.min.0 {
-                            prev.min = cand.min;
-                            changed = true;
-                        }
-                        if changed {
-                            q.push_back(nw);
-                        }
-                    } else {
-                        delays.insert(nw, cand);
-                        q.push_back(nw);
-                    }
-                }
-            }
-        }
-
-        Ok(delays)
+        let pips = pr.net_pips.get(&net_id).map_or(&[][..], Vec::as_slice);
+        Ok(route_delays(db, drv_wire, pips))
     }
 
     fn compute_driver_arrival(&self, graph: &TimingGraph, net: NetId) -> DelayPair {
