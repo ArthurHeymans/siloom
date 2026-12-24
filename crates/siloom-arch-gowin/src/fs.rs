@@ -224,7 +224,7 @@ impl<'a> Grid<'a> {
         features: &[i64],
         bank: Option<usize>,
     ) -> Result<()> {
-        let section = if name == "DQS" {
+        let section = if name.starts_with("DQS") || name.starts_with("DCS") {
             "longfuses"
         } else if name.starts_with("IOB") || name == "BANK" {
             "longval"

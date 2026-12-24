@@ -150,7 +150,7 @@ pub(super) static IOB: Space = Space {
     ],
     values: &[
         ("LVCMOS12", 29), ("LVCMOS15", 30), ("LVCMOS18", 31), ("LVCMOS25", 32), ("LVCMOS33", 33),
-        ("LVCMOS_D", 34), ("LVDS25", 42), ("LVDS25E", 43), ("PCI33", 51), ("ENABLE", 78), ("TRIMUX", 79), ("PADDI", 80),
+        ("LVDS25", 42), ("PCI33", 51), ("ENABLE", 78), ("TRIMUX", 79), ("PADDI", 80),
         ("0", 82), ("1", 83), ("1.2", 87), ("1.5", 89), ("1.8", 90), ("2.5", 92), ("3.3", 93),
         ("2", 95), ("4", 96), ("6", 97), ("8", 98), ("12", 99), ("16", 100), ("24", 102), ("ON", 107),
         ("OFF", 108), ("DOWN", 113), ("KEEPER", 114), ("NONE", 115), ("UP", 116), ("FAST", 117),
@@ -257,5 +257,18 @@ pub(super) static ADC: Space = Space {
     values: &[
         ("OFF", 1027), ("ON", 1028), ("PHASE_180", 1029), ("ADC", 1030), ("CLK_CLK", 1031),
         ("UNK0", 1034), ("UNK1", 1035), ("1", 1036),
+    ],
+};
+
+#[rustfmt::skip]
+pub(super) static DCS: Space = Space {
+    table: "DCS",
+    attrs: &[
+        ("2", 0), ("1", 1), ("3", 2), ("4", 3),
+    ],
+    values: &[
+        ("FALLING", 1), ("RISING", 2), ("CLK0", 3), ("CLK1", 4), ("CLK2", 5), ("CLK3", 6),
+        ("CLK0_VCC", 13), ("CLK1_VCC", 14), ("CLK2_GND", 15), ("CLK2_VCC", 16), ("CLK3_VCC", 17),
+        ("CLK0_GND", 18), ("CLK1_GND", 19), ("CLK3_GND", 20), ("GND", 21), ("VCC", 22),
     ],
 };

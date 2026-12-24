@@ -4525,3 +4525,57 @@ fn dff_setup_and_hold_times_match_pin_and_edge() {
     assert_eq!(arch.hold_time("DFFNE", "CE").0, 9);
     assert_eq!(arch.hold_time("DFFNRE", "RESET").0, 8);
 }
+
+#[test]
+fn gw5a_clocks_follow_the_configuration() {
+    let arch = GowinArch::default();
+    let params = |list: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        list.iter().map(|&(k, v)| (k.into(), v.into())).collect()
+    };
+    let clocks = |kind: &str, list: &[(&str, &str)]| arch.generated_clocks(kind, &params(list));
+
+    // The VCO runs at CLKIN * FBDIV * MDIV / IDIV. Both dividers matter.
+    assert_eq!(clocks("PLLA", &[]), [("CLKIN", "CLKOUT0", 8, 8)]);
+    assert_eq!(
+        clocks(
+            "PLLA",
+            &[
+                ("FBDIV_SEL", &format!("{:032b}", 2)),
+                ("MDIV_SEL", &format!("{:032b}", 10))
+            ]
+        ),
+        [("CLKIN", "CLKOUT0", 20, 8)]
+    );
+    assert_eq!(
+        clocks("PLLA", &[("CLK0_OUT_SEL", "1")]),
+        [("CLKIN", "CLKOUT0", 1, 1)]
+    );
+    assert_eq!(
+        clocks("PLLA", &[("CLK0_IN_SEL", "1")]),
+        [("CLKIN", "CLKOUT0", 1, 8)]
+    );
+
+    assert_eq!(clocks("DCS", &[("DCS_MODE", "GND")]), []);
+    assert_eq!(
+        clocks("DCS", &[("DCS_MODE", "CLK2_VCC")]),
+        [("CLKIN2", "CLKOUT", 1, 1)]
+    );
+    assert_eq!(clocks("DCS", &[("DCS_MODE", "RISING")]).len(), 4);
+
+    let mut nl = Netlist::new("top");
+    let dsp = nl.add_cell("dsp", "MULTADDALU12X12");
+    nl.cells[dsp].params = params(&[
+        ("A0REG_CLK", "CLK1"),
+        ("B0REG_CLK", "BYPASS"),
+        ("PREG0_CLK", "CLK0"),
+        ("OREG_CLK", "CLK1"),
+        ("OREG_CE", "CE1"),
+        ("A0REG_CE", "CE1"),
+    ]);
+    let clock = |pin| arch.pin_clock_port(&nl.cells[dsp], "MULTADDALU12X12", pin);
+    assert_eq!(clock("A03"), Some("CLK1"));
+    assert_eq!(clock("B011"), Some("CLK0"));
+    assert_eq!(clock("DOUT8"), Some("CLK1"));
+    assert_eq!(clock("CE0"), Some("CLK0"));
+    assert_eq!(clock("CE1"), Some("CLK1"));
+}

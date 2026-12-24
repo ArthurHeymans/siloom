@@ -282,6 +282,7 @@ impl Grid<'_> {
                 }
                 k if self.layout.is_5a()
                     && (k == "IOLOGIC_DUMMY" || crate::arch::is_gowin_iologic(k)) => {}
+                "DCS" if self.layout.is_5a() => self.dcs(image, site, index(name)?, cell)?,
                 "ADC" => {
                     self.adc(image, site, cell)?;
                     for (key, source) in &cell.attrs {
@@ -344,6 +345,31 @@ impl Grid<'_> {
             return self.pads5a(image, defaults, ios, adc_pads);
         }
         self.io(image, ios, pins)
+    }
+
+    fn dcs(&self, image: &mut Image, (x, y): Site, index: usize, cell: &Cell) -> Result<()> {
+        let (_, functions) = map(&self.db["extra_func"])?
+            .iter()
+            .find(|(k, _)| k[0].as_u64() == Some(y as u64) && k[1].as_u64() == Some(x as u64))
+            .ok_or_else(|| err("missing DCS metadata"))?;
+        let spine: usize = lookup(&functions["dcs"], index)
+            .and_then(|dcs| dcs["clkout"].as_str()?.strip_prefix("SPINE")?.parse().ok())
+            .ok_or_else(|| err("missing DCS spine"))?;
+        let quarter = spine / 8;
+        let mode = cell.attrs.get("DCS_MODE").map_or("RISING", String::as_str);
+        let mut f = Features::new(self.db, &attrs::DCS)?;
+        f.set(&(quarter + 1).to_string(), mode)?;
+        let table = format!("DCS{}", spine % 8);
+        for (y, row) in self.tiles.iter().enumerate() {
+            for (x, tile) in row.iter().enumerate() {
+                if lookup(&self.db["longfuses"], tile.kind)
+                    .is_some_and(|tables| !tables[table.as_str()].is_nil())
+                {
+                    self.apply(image, (x, y), &table, &f.ids, None)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn dhcen(&self, image: &mut Image, (x, y): Site, name: &str) -> Result<()> {
