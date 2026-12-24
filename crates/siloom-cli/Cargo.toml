@@ -41,4 +41,5 @@ workspace = true
 crc.workspace = true
 lzma-rs.workspace = true
 rmpv.workspace = true
+siloom-flow = { workspace = true, features = ["conformance"] }
 siloom-testkit.workspace = true

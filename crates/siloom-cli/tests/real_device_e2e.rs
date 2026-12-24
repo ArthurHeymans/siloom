@@ -23,12 +23,12 @@ use siloom_board::{
 use siloom_cli::targets::{
     gowin_frontend_options, gowin_wire_resolver, ice40_boundary_map, ice40_frontend_options,
 };
+use siloom_flow::conformance::assert_arch_conformance;
 use siloom_flow::{Effort, LutOpt, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
 use siloom_ir::Netlist;
 use siloom_pack::{BitstreamEmitter, Packer};
-use siloom_physdb::{Arch, BelId, CellRole, DeviceView, PipId, PlacedRouted, WireId, archcheck};
-use siloom_route::{Criticality, RouteOptions, RouteTarget, RouterCtx};
+use siloom_physdb::{Arch, BelId, CellRole, DeviceView, PipId, WireId, archcheck};
 use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_testkit::arch::StrictTimingArch;
 use siloom_testkit::devices::{
@@ -178,6 +178,65 @@ fn gowin_real_apycula_db_graph_integrity_and_archive_roundtrip() {
         assert_eq!(archived.pip_src(p), device.pip_src(p));
         assert_eq!(archived.pip_dst(p), device.pip_dst(p));
     }
+}
+
+#[test]
+fn ice40_real_conformance_contract_passes() {
+    let Some(chipdb_path) = find_ice40_chipdb("5k", "SILOOM_ICE40_CHIPDB") else {
+        skip_or_fail(require_real_db(), "iCE40 chipdb-5k.txt not found");
+        return;
+    };
+    let chipdb = fs::read_to_string(&chipdb_path).expect("read chipdb-5k.txt");
+    let device = Ice40Device::from_icestorm_chipdb(&chipdb, "sg48").expect("parse chipdb-5k");
+    let smoke_dir = repo_root().join("benchmarks/ice40_smoke");
+    let read = |name: &str| fs::read_to_string(smoke_dir.join(name)).unwrap();
+
+    let sv = smoke_dir.join("counter12.v").to_string_lossy().into_owned();
+    let raw = elaborate_sv_args(&[sv], &ice40_frontend_options()).expect("elaborate counter12.v");
+    let netlist = LutOpt::On
+        .optimize(raw, &ice40_tech_library())
+        .expect("optimize counter12.v")
+        .netlist;
+    assert_arch_conformance(
+        &device,
+        &StrictTimingArch::new(&Ice40Arch::for_device(&device)),
+        &Ice40Packer {
+            device: &device,
+            pcf: &Ice40Pcf::parse(&read("counter12.pcf")).unwrap(),
+        },
+        &Ice40Emitter { device: &device },
+        &netlist,
+        ice40_tech_library(),
+        &SdcConstraints::parse_subset(&read("counter12.sdc")).unwrap(),
+    );
+}
+
+#[test]
+fn gowin_real_conformance_contract_passes() {
+    let Some(db_path) = find_apycula_db("GW1N-9C", "SILOOM_GOWIN_DB") else {
+        skip_or_fail(require_real_db(), "GW1N-9C.msgpack.xz not found");
+        return;
+    };
+    let raw = fs::read(&db_path).expect("read GW1N-9C.msgpack.xz");
+    let device = GowinDevice::from_apycula_msgpack_xz(&raw, "GW1N-9C", "GW1NR-LV9QN88PC6/I5", None)
+        .expect("load GW1N-9C.msgpack.xz");
+    let hw_dir = repo_root().join("benchmarks/hw_selftest");
+    let read = |name: &str| fs::read_to_string(hw_dir.join(name)).unwrap();
+
+    let mut netlist = elaborate_for_gowin(&device, &hw_dir.join("tangnano9k_selftest.sv"));
+    promote_global_clocks(&device, &mut netlist).expect("promote global clocks");
+    assert_arch_conformance(
+        &device,
+        &StrictTimingArch::new(&GowinArch::from_device(&device)),
+        &GowinPacker {
+            device: &device,
+            cst: &GowinCst::parse(&read("tangnano9k_selftest.cst")).unwrap(),
+        },
+        &GowinEmitter { device: &device },
+        &netlist,
+        gowin_tech_library(),
+        &SdcConstraints::parse_subset(&read("tangnano9k_selftest.sdc")).unwrap(),
+    );
 }
 
 /// Registers that do not drive outputs directly verify with the map
@@ -1276,7 +1335,7 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
     let tmp_dir = std::env::temp_dir().join(format!("siloom_ice40_e2e_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp_dir);
 
-    // 1. Checked-in inv_and.json -> PnR -> archcheck -> 1T vs 4T -> siloom-verify -> icebox_vlog + icetime.
+    // 1. Checked-in inv_and.json -> PnR -> archcheck -> siloom-verify -> icebox_vlog + icetime.
     let inv_json = fs::read_to_string(smoke_dir.join("inv_and.json")).unwrap();
     let inv_pcf_txt = fs::read_to_string(smoke_dir.join("mch2022.pcf")).unwrap();
     let inv_nl = Netlist::from_yosys_json(&inv_json, None).unwrap();
@@ -1301,34 +1360,6 @@ fn ice40_real_e2e_inv_and_counter12_verify_and_tools() {
         outcome.internal_errors.is_empty(),
         "refinement caught internal errors: {:?}",
         outcome.internal_errors
-    );
-
-    // Equal-budget 1T vs 4T determinism on real UP5K device.
-    let base_pr = PlacedRouted {
-        cell_to_bel: outcome.pr().cell_to_bel.clone(),
-        net_pips: Default::default(),
-    };
-    let mut pr_1t = base_pr.clone();
-    let mut pr_4t = base_pr;
-    RouterCtx::new(&device, &arch, 1)
-        .route(
-            RouteTarget::new(&device, &arch, outcome.packed()),
-            &mut pr_1t,
-            Criticality::NONE,
-            RouteOptions::new(64),
-        )
-        .expect("1T route inv_and");
-    RouterCtx::new(&device, &arch, 4)
-        .route(
-            RouteTarget::new(&device, &arch, outcome.packed()),
-            &mut pr_4t,
-            Criticality::NONE,
-            RouteOptions::new(64),
-        )
-        .expect("4T route inv_and");
-    assert_eq!(
-        pr_1t.net_pips, pr_4t.net_pips,
-        "1T vs 4T routing diverged on real UP5K inv_and"
     );
 
     let emitter = Ice40Emitter { device: &device };
