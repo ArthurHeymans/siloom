@@ -23,6 +23,8 @@ pub enum TargetKind {
 pub struct ClockConstraint {
     pub name: String,
     pub target: String,
+    #[serde(default)]
+    pub target_kind: TargetKind,
     pub period_ps: i32,
     #[serde(default)]
     pub waveform_ps: Option<(i32, i32)>,
@@ -169,8 +171,6 @@ pub struct ClockUncertainty {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdcConstraints {
     pub clocks: BTreeMap<String, ClockConstraint>,
-    #[serde(default)]
-    pub clock_target_kinds: BTreeMap<String, TargetKind>,
     #[serde(default)]
     pub input_delay_entries: Vec<IoDelayEntry>,
     #[serde(default)]
@@ -749,12 +749,12 @@ impl SdcConstraints {
                 "duplicate clock name `{clk_name}`"
             )));
         }
-        self.clock_target_kinds.insert(clk_name.clone(), tgt_kind);
         self.clocks.insert(
             clk_name.clone(),
             ClockConstraint {
                 name: clk_name,
                 target: tgt,
+                target_kind: tgt_kind,
                 period_ps,
                 waveform_ps,
             },

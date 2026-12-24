@@ -504,12 +504,7 @@ pub(crate) fn resolve_clocks_internal(
         let info =
             ClockInfo::from_primary(clk.name.clone(), clk.period_ps, clk.waveform_ps, latency);
         clock_name_to_info.insert(clk.name.clone(), info.clone());
-        let kind = sdc
-            .clock_target_kinds
-            .get(&clk.name)
-            .copied()
-            .unwrap_or(TargetKind::Any);
-        if let Some(nid) = idx.resolve_typed_net(netlist, clk.target.as_str(), kind) {
+        if let Some(nid) = idx.resolve_typed_net(netlist, &clk.target, clk.target_kind) {
             if let Some(existing) = net_to_clock.get(&nid) {
                 if first_error.is_none() {
                     first_error = Some(StaError::InvalidClock(format!(

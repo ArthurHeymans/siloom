@@ -7,18 +7,21 @@
 //! [`LegalDesign`].
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use siloom_physdb::{
     Arch, ArchCheckError, DeviceMeta, DeviceView, LegalDesign, PackedDesign, PlacedRouted,
     archcheck_into,
 };
-use siloom_sta::{SdcConstraints, StaEngine, StaError, TimingReport};
+use siloom_sta::{SdcConstraints, StaEngine, StaError, TargetKind, TimingReport};
+use std::collections::BTreeMap;
 use std::path::Path;
 use thiserror::Error;
 
 /// Current `.slm` checkpoint schema version.
 // A v1 reader would silently discard generated clock phase. New readers
 // can still restore v1 constraints, whose generated clocks were unshifted.
-pub const CHECKPOINT_VERSION: u32 = 2;
+// A v2 reader would silently discard the selector kind of clock targets.
+pub const CHECKPOINT_VERSION: u32 = 3;
 
 #[derive(Debug, Error)]
 pub enum CheckpointError {
@@ -103,8 +106,15 @@ impl DesignCheckpoint {
     /// Load a checkpoint from `path` (does not mint a [`LegalDesign`] until
     /// [`Self::restore`] validates it against a live device).
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CheckpointError> {
-        let text = std::fs::read_to_string(path)?;
-        let cp: Self = serde_json::from_str(&text)?;
+        Self::parse(&std::fs::read_to_string(path)?)
+    }
+
+    fn parse(text: &str) -> Result<Self, CheckpointError> {
+        let mut json: Value = serde_json::from_str(text)?;
+        if json["version"].as_u64().is_some_and(|v| v < 3) {
+            move_clock_target_kinds(&mut json)?;
+        }
+        let cp: Self = serde_json::from_value(json)?;
         if !(1..=CHECKPOINT_VERSION).contains(&cp.version) {
             return Err(CheckpointError::UnsupportedVersion {
                 found: cp.version,
@@ -141,6 +151,21 @@ impl DesignCheckpoint {
     }
 }
 
+/// Up to version 2, the target kinds of clocks were in a map beside the clocks.
+fn move_clock_target_kinds(checkpoint: &mut Value) -> serde_json::Result<()> {
+    let Some(kinds) = checkpoint.pointer_mut("/sdc/clock_target_kinds") else {
+        return Ok(());
+    };
+    let kinds: BTreeMap<String, TargetKind> = serde_json::from_value(kinds.take())?;
+    for (name, kind) in kinds {
+        let clocks = checkpoint.pointer_mut("/sdc/clocks");
+        if let Some(Value::Object(clock)) = clocks.and_then(|c| c.get_mut(&name)) {
+            clock.insert("target_kind".into(), serde_json::to_value(kind)?);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,7 +198,8 @@ mod tests {
         nl.connect(d1, "D", PortDir::Input, q0).unwrap();
 
         let packed = PackedDesign::from_netlist(nl);
-        let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+        let sdc =
+            SdcConstraints::parse_subset("create_clock -period 10.0 [get_ports clk]").unwrap();
         let out = place_route_and_refine(
             &db,
             &arch,
@@ -190,8 +216,15 @@ mod tests {
 
         let serialized = serde_json::to_string(&cp).unwrap();
         let decoded: DesignCheckpoint = serde_json::from_str(&serialized).unwrap();
-        let mut legacy = decoded.clone();
-        legacy.version = 1;
+        // Version 2 kept the target kinds of clocks beside the clocks.
+        let mut json: Value = serde_json::from_str(&serialized).unwrap();
+        json["version"] = 2.into();
+        let clock = json["sdc"]["clocks"]["clk"].as_object_mut().unwrap();
+        let kind = clock.remove("target_kind").unwrap();
+        json["sdc"]["clock_target_kinds"] = serde_json::json!({ "clk": kind });
+        let legacy = DesignCheckpoint::parse(&json.to_string()).unwrap();
+        json["sdc"]["clock_target_kinds"] = Value::Null;
+        assert!(DesignCheckpoint::parse(&json.to_string()).is_err());
         let (restored, restored_sdc, restored_rep) = legacy.restore(&db, &arch).unwrap();
         assert_eq!(restored.packed().netlist.revision, 1);
         assert_eq!(restored_sdc, sdc);
