@@ -5,10 +5,10 @@
 //! physical placement without cloning `BTreeMap`s or calling full routed STA.
 
 use crate::PhysState;
-use siloom_ir::{CellId, NetId, Netlist, PinKey, PortDir, Signal, SymId};
+use siloom_ir::{CellId, NetId, Netlist, PinKey, SymId};
 use siloom_physdb::{Arch, DelayTable, TileCoord};
-use siloom_sta::TimingGraph;
-use std::collections::{BTreeMap, BTreeSet};
+use siloom_sta::{SdcConstraints, SetupTargets, TimingGraph};
+use std::collections::BTreeMap;
 
 type CritEdge = (CellId, CellId, u32);
 type SinkCritMap = BTreeMap<PinKey, u32>;
@@ -20,12 +20,17 @@ struct CombFanin {
     dedicated: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Capture {
+    group: usize,
+    setup_ps: i32,
+}
+
 struct NetSink {
     cell: CellId,
     port: SymId,
-    is_reg_ep: bool,
-    setup_ps: i32,
-    period_ps: Option<i32>,
+    /// Capture group and setup time, if the sink is a register input.
+    capture: Option<Capture>,
     dedicated: bool,
 }
 
@@ -40,15 +45,16 @@ struct CombSink {
 struct RegInputArc {
     in_net: NetId,
     in_drv: Option<CellId>,
-    setup_ps: i32,
-    period_ps: Option<i32>,
+    capture: Capture,
     dedicated: bool,
 }
 
+/// Times of one analysis, per launch group and net.
 pub(crate) struct TimingSnapshot {
-    pub arr: Vec<Option<i32>>,
-    pub req: Vec<i32>,
-    pub net_launch_period: Vec<Option<i32>>,
+    /// Arrival at the driver, if the group reaches the net.
+    pub arr: Vec<Vec<Option<i32>>>,
+    /// Required time at the driver, or `i32::MAX` if no path from here is timed.
+    pub req: Vec<Vec<i32>>,
     pub worst_reg: i32,
     pub min_constrained_slack: Option<i32>,
 }
@@ -59,11 +65,7 @@ pub(crate) struct PlacementTiming<'a> {
     net_drv_cell: Vec<Option<CellId>>,
     /// For each net driven by a register endpoint: its `CLK -> Q` delay (ps).
     reg_launch_ps: Vec<Option<i32>>,
-    /// Clock period (ps) of each launch domain, `None` if unconstrained. Paths
-    /// only need separate domains if clocks differ in period.
-    launch_periods: Vec<Option<i32>>,
-    /// Launch domain of each register-driven net.
-    reg_launch_dom: Vec<Option<u16>>,
+    targets: SetupTargets,
     /// For each net driven by a combinational cell: incoming combinational arcs.
     comb_fanin: Vec<Vec<CombFanin>>,
     /// For each net: sink pins (register endpoints and combinational inputs).
@@ -74,8 +76,6 @@ pub(crate) struct PlacementTiming<'a> {
     cell_out_nets: Vec<Vec<NetId>>,
     /// Per-cell register endpoint input arcs (for O(degree) local slack evaluation).
     cell_reg_inputs: Vec<Vec<RegInputArc>>,
-    /// Maximum constrained clock period (ps) seen across endpoints, if any.
-    max_clock_period_ps: i32,
     /// Per-device `(dx, dy)` fabric wire delay table.
     delay_table: &'a DelayTable,
     /// Architecture-supplied `(max_dx, max_dy)` reach for zero-delay dedicated wires.
@@ -83,56 +83,25 @@ pub(crate) struct PlacementTiming<'a> {
 }
 
 impl<'a> PlacementTiming<'a> {
-    pub fn with_clock_periods_and_delay(
+    pub fn new(
         arch: &dyn Arch,
         nl: &Netlist,
-        clock_periods: &BTreeMap<NetId, i32>,
+        sdc: &SdcConstraints,
         delay_table: &'a DelayTable,
     ) -> Self {
         let num_nets = nl.nets.len();
         let num_cells = nl.cells.len();
         let mut net_drv_cell = vec![None; num_nets];
         let mut reg_launch_ps = vec![None; num_nets];
-        let mut reg_launch_dom = vec![None; num_nets];
-        let periods: BTreeSet<i32> = clock_periods.values().copied().filter(|&p| p > 0).collect();
-        let launch_periods: Vec<Option<i32>> = if periods.len() > 1 {
-            periods.into_iter().map(Some).chain([None]).collect()
-        } else {
-            vec![None]
-        };
         let mut comb_fanin: Vec<Vec<CombFanin>> = (0..num_nets).map(|_| Vec::new()).collect();
         let mut net_sinks: Vec<Vec<NetSink>> = (0..num_nets).map(|_| Vec::new()).collect();
         let mut net_comb_sinks: Vec<Vec<CombSink>> = (0..num_nets).map(|_| Vec::new()).collect();
         let mut cell_out_nets: Vec<Vec<NetId>> = (0..num_cells).map(|_| Vec::new()).collect();
         let mut cell_reg_inputs: Vec<Vec<RegInputArc>> =
             (0..num_cells).map(|_| Vec::new()).collect();
-        let mut max_clock_period_ps = 0i32;
-
-        // Precompute each register cell's constrained clock period (if any).
-        let cell_clock_period: Vec<Option<i32>> = if clock_periods.is_empty() {
-            vec![None; nl.cells.len()]
-        } else {
-            nl.cells
-                .iter()
-                .map(|cell| {
-                    let kind = nl.interner.resolve(cell.kind);
-                    let mut best: Option<i32> = None;
-                    for p in &cell.ports {
-                        if p.dir == PortDir::Input
-                            && arch.is_clock_port(kind, nl.interner.resolve(p.port))
-                            && let Signal::Net(clk_nid) = p.signal
-                            && let Some(&per) = clock_periods.get(&clk_nid)
-                            && per > 0
-                        {
-                            best = Some(best.map_or(per, |b| b.min(per)));
-                        }
-                    }
-                    best
-                })
-                .collect()
-        };
 
         let graph = TimingGraph::build(arch, nl);
+        let targets = SetupTargets::build(arch, nl, sdc, &graph);
         for net in &nl.nets {
             let ni = net.id.0 as usize;
             let drv_kind = net.driver.as_ref().map(|d| nl.cell_kind(d.cell));
@@ -146,9 +115,6 @@ impl<'a> PlacementTiming<'a> {
                     && !launch.role.is_io()
                 {
                     reg_launch_ps[ni] = Some(launch.arc.delay().max.0);
-                    let period = cell_clock_period[drv.cell.0 as usize];
-                    let dom = launch_periods.iter().position(|&p| p == period);
-                    reg_launch_dom[ni] = Some(dom.unwrap_or(0) as u16);
                 }
                 for input in graph.fanin(net.id) {
                     let (cell, port) = input.pin;
@@ -182,38 +148,25 @@ impl<'a> PlacementTiming<'a> {
                 if arch.is_clock_port(ukind, uport) {
                     continue;
                 }
-                let is_reg_ep =
-                    arch.cell_role(nl, ucell).is_endpoint() && !arch.cell_role(nl, ucell).is_io();
-                let setup = if is_reg_ep {
-                    arch.setup_time(ukind, uport).0
-                } else {
-                    0
-                };
-                let period = if is_reg_ep {
-                    let p = cell_clock_period[u.cell.0 as usize];
-                    if let Some(pv) = p {
-                        max_clock_period_ps = max_clock_period_ps.max(pv);
-                    }
-                    p
-                } else {
-                    None
-                };
+                let capture = targets
+                    .capture_group((u.cell, u.port))
+                    .map(|group| Capture {
+                        group,
+                        setup_ps: arch.setup_time(ukind, uport).0,
+                    });
                 let dedicated = arch.is_dedicated_wire(drv_kind, drv_port, ukind, uport);
-                if is_reg_ep {
+                if let Some(capture) = capture {
                     cell_reg_inputs[u.cell.0 as usize].push(RegInputArc {
                         in_net: net.id,
                         in_drv: net_drv_cell[ni],
-                        setup_ps: setup,
-                        period_ps: period,
+                        capture,
                         dedicated,
                     });
                 }
                 net_sinks[ni].push(NetSink {
                     cell: u.cell,
                     port: u.port,
-                    is_reg_ep,
-                    setup_ps: setup,
-                    period_ps: period,
+                    capture,
                     dedicated,
                 });
             }
@@ -228,22 +181,32 @@ impl<'a> PlacementTiming<'a> {
             topo_nets,
             net_drv_cell,
             reg_launch_ps,
-            launch_periods,
-            reg_launch_dom,
+            targets,
             comb_fanin,
             net_sinks,
             net_comb_sinks,
             cell_out_nets,
             cell_reg_inputs,
-            max_clock_period_ps,
             delay_table,
             dedicated_zero_delay_reach: arch.dedicated_wire_zero_delay_reach(),
         }
     }
 
-    /// Setup target of a path, or `None` if its capture is unconstrained.
-    fn period_between(launch: Option<i32>, capture: Option<i32>) -> Option<i32> {
-        capture.map(|c| launch.map_or(c, |l| l.min(c)))
+    /// Slack at a register input that launch group `launch` reaches after
+    /// `arrival_ps`, or `None` if such paths are not timed. Without a clock
+    /// constraint, paths compete against the worst period in the design.
+    fn setup_slack(
+        &self,
+        launch: usize,
+        capture: Capture,
+        arrival_ps: i32,
+        worst_reg: i32,
+    ) -> Option<i32> {
+        let target = self.targets.target(launch, capture.group)?;
+        let limit = target
+            .limit_ps
+            .unwrap_or(worst_reg.saturating_mul(target.cycles));
+        Some(limit.saturating_sub(capture.setup_ps.saturating_add(arrival_ps)))
     }
 
     #[inline]
@@ -356,9 +319,14 @@ impl<'a> PlacementTiming<'a> {
             let bel = state.bel_of(c)?;
             coords.get(bel.0 as usize).copied().flatten()
         };
+        let groups = 0..snap.arr.len();
         let mut min_slack = i32::MAX;
         let mut tns = 0i64;
-        let mut record = |slack: i32| {
+        // Worst slack of one arc over the launch groups that reach it.
+        let mut record = |slack: Option<i32>| {
+            let Some(slack) = slack else {
+                return;
+            };
             min_slack = min_slack.min(slack);
             if slack < 0 {
                 tns += i64::from(slack);
@@ -370,62 +338,70 @@ impl<'a> PlacementTiming<'a> {
             let cc = cell_coord(c);
             if let Some(reg_ins) = self.cell_reg_inputs.get(ci) {
                 for ra in reg_ins {
-                    if let Some(in_arr) = snap.arr[ra.in_net.0 as usize] {
-                        let w_ps =
-                            self.est_wire_ps(ra.in_drv.and_then(cell_coord), cc, ra.dedicated);
-                        let launch = snap.net_launch_period[ra.in_net.0 as usize];
-                        let target =
-                            Self::period_between(launch, ra.period_ps).unwrap_or(snap.worst_reg);
-                        record((target - ra.setup_ps) - (in_arr + w_ps));
-                    }
+                    let in_ni = ra.in_net.0 as usize;
+                    let w_ps = self.est_wire_ps(ra.in_drv.and_then(cell_coord), cc, ra.dedicated);
+                    record(
+                        groups
+                            .clone()
+                            .filter_map(|g| {
+                                let arrival = snap.arr[g][in_ni]? + w_ps;
+                                self.setup_slack(g, ra.capture, arrival, snap.worst_reg)
+                            })
+                            .min(),
+                    );
                 }
             }
             if let Some(out_nets) = self.cell_out_nets.get(ci) {
                 for &out_nid in out_nets {
                     let ni = out_nid.0 as usize;
-                    let new_arr = if let Some(t_cq) = self.reg_launch_ps[ni] {
-                        Some(t_cq)
+                    let mut new_arr: Vec<Option<i32>> = vec![None; groups.len()];
+                    if let (Some(t_cq), Some(g)) =
+                        (self.reg_launch_ps[ni], self.targets.launch_group(out_nid))
+                    {
+                        new_arr[g] = Some(t_cq);
                     } else {
-                        let out_req = snap.req[ni];
-                        let mut best: Option<i32> = None;
                         for f in &self.comb_fanin[ni] {
-                            if let Some(in_arr) = snap.arr[f.in_net.0 as usize] {
-                                let w_ps = self.est_wire_ps(
-                                    f.in_drv.and_then(cell_coord),
-                                    cc,
-                                    f.dedicated,
-                                );
+                            let in_ni = f.in_net.0 as usize;
+                            let w_ps =
+                                self.est_wire_ps(f.in_drv.and_then(cell_coord), cc, f.dedicated);
+                            let mut worst: Option<i32> = None;
+                            for g in groups.clone() {
+                                let Some(in_arr) = snap.arr[g][in_ni] else {
+                                    continue;
+                                };
                                 let cand = in_arr + w_ps + f.cell_arc_ps;
-                                best = Some(best.map_or(cand, |b| b.max(cand)));
+                                new_arr[g] = new_arr[g].max(Some(cand));
+                                let out_req = snap.req[g][ni];
                                 if out_req < i32::MAX {
-                                    record(out_req - cand);
+                                    let slack = out_req - cand;
+                                    worst = Some(worst.map_or(slack, |w| w.min(slack)));
                                 }
                             }
+                            record(worst);
                         }
-                        best
-                    };
-                    let Some(drv_arr) = new_arr else {
-                        continue;
-                    };
+                    }
                     let fanout = self.net_sinks[ni].len() + self.net_comb_sinks[ni].len();
                     if fanout > 128 {
                         continue;
                     }
                     for s in &self.net_sinks[ni] {
-                        if s.is_reg_ep {
-                            let w_ps = self.est_wire_ps(cc, cell_coord(s.cell), s.dedicated);
-                            let launch = snap.net_launch_period[ni];
-                            let target =
-                                Self::period_between(launch, s.period_ps).unwrap_or(snap.worst_reg);
-                            record((target - s.setup_ps) - (drv_arr + w_ps));
-                        }
+                        let Some(capture) = s.capture else {
+                            continue;
+                        };
+                        let w_ps = self.est_wire_ps(cc, cell_coord(s.cell), s.dedicated);
+                        let slacks = groups.clone().filter_map(|g| {
+                            self.setup_slack(g, capture, new_arr[g]? + w_ps, snap.worst_reg)
+                        });
+                        record(slacks.min());
                     }
                     for cs in &self.net_comb_sinks[ni] {
-                        let out_req = snap.req[cs.out_net.0 as usize];
-                        if out_req < i32::MAX {
-                            let w_ps = self.est_wire_ps(cc, cell_coord(cs.cell), cs.dedicated);
-                            record((out_req - cs.cell_arc_ps) - (drv_arr + w_ps));
-                        }
+                        let w_ps = self.est_wire_ps(cc, cell_coord(cs.cell), cs.dedicated);
+                        let slacks = groups.clone().filter_map(|g| {
+                            let arrival = new_arr[g]? + w_ps;
+                            let out_req = snap.req[g][cs.out_net.0 as usize];
+                            (out_req < i32::MAX).then(|| out_req - cs.cell_arc_ps - arrival)
+                        });
+                        record(slacks.min());
                     }
                 }
             }
@@ -461,20 +437,22 @@ impl<'a> PlacementTiming<'a> {
         (res.net_crits, filtered)
     }
 
-    /// Arrivals and required times per launch domain, so that a path between two
-    /// clocks gets the shorter of their periods.
+    /// Arrivals and required times per launch group, so that every path is held
+    /// to the target of its own launch and capture.
     fn compute_timing(
         &self,
         cell_coord: impl Fn(CellId) -> Option<TileCoord>,
         want_sinks: bool,
     ) -> TimingResult {
-        let num_doms = self.launch_periods.len();
+        let num_doms = self.targets.num_launch_groups();
 
         let mut arr_dom: Vec<Vec<Option<i32>>> = vec![vec![None; self.num_nets]; num_doms];
         for &nid in &self.topo_nets {
             let ni = nid.0 as usize;
-            if let (Some(t_cq), Some(dom)) = (self.reg_launch_ps[ni], self.reg_launch_dom[ni]) {
-                arr_dom[usize::from(dom)][ni] = Some(t_cq);
+            if let (Some(t_cq), Some(dom)) =
+                (self.reg_launch_ps[ni], self.targets.launch_group(nid))
+            {
+                arr_dom[dom][ni] = Some(t_cq);
                 continue;
             }
             let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
@@ -502,18 +480,24 @@ impl<'a> PlacementTiming<'a> {
             }
             let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
             for s in &self.net_sinks[ni] {
-                if !s.is_reg_ep {
+                let Some(capture) = s.capture else {
                     continue;
-                }
+                };
                 let w_ps = self.est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
                 for (d, arr_d) in arr_dom.iter().enumerate() {
                     let Some(drv_arr) = arr_d[ni] else {
                         continue;
                     };
-                    let total = drv_arr + w_ps + s.setup_ps;
-                    worst_reg = worst_reg.max(total);
-                    if let Some(per) = Self::period_between(self.launch_periods[d], s.period_ps) {
-                        min_constrained_slack = min_constrained_slack.min(per - total);
+                    let Some(target) = self.targets.target(d, capture.group) else {
+                        continue;
+                    };
+                    let total = drv_arr + w_ps + capture.setup_ps;
+                    // A path with several cycles needs only part of its delay
+                    // per period.
+                    let per_cycle = total / target.cycles + i32::from(total % target.cycles > 0);
+                    worst_reg = worst_reg.max(per_cycle);
+                    if let Some(limit) = target.limit_ps {
+                        min_constrained_slack = min_constrained_slack.min(limit - total);
                     }
                 }
             }
@@ -526,7 +510,6 @@ impl<'a> PlacementTiming<'a> {
                 snapshot: TimingSnapshot {
                     arr: Vec::new(),
                     req: Vec::new(),
-                    net_launch_period: Vec::new(),
                     worst_reg: 0,
                     min_constrained_slack: None,
                 },
@@ -538,14 +521,15 @@ impl<'a> PlacementTiming<'a> {
             let ni = nid.0 as usize;
             let dcoord = self.net_drv_cell[ni].and_then(&cell_coord);
             for s in &self.net_sinks[ni] {
-                if !s.is_reg_ep {
+                let Some(capture) = s.capture else {
                     continue;
-                }
+                };
                 let w_ps = self.est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
                 for (d, req_d) in req_dom.iter_mut().enumerate() {
-                    let target_per = Self::period_between(self.launch_periods[d], s.period_ps)
-                        .unwrap_or(worst_reg);
-                    req_d[ni] = req_d[ni].min(target_per - s.setup_ps - w_ps);
+                    // Slack left for the arrival at the driver.
+                    if let Some(req) = self.setup_slack(d, capture, w_ps, worst_reg) {
+                        req_d[ni] = req_d[ni].min(req);
+                    }
                 }
             }
             if req_dom.iter().any(|r| r[ni] < i32::MAX) {
@@ -568,47 +552,21 @@ impl<'a> PlacementTiming<'a> {
         } else {
             i64::from(min_constrained_slack)
         };
-        let span = i64::from(worst_reg.max(self.max_clock_period_ps).max(1));
+        let span = i64::from(worst_reg.max(self.targets.max_period_ps()).max(1));
         let slack_to_crit = |slack: i32| -> u32 {
             let rel_slack = (i64::from(slack) - slack_floor).max(0);
             (((span - rel_slack) * 1000) / span).clamp(0, 1000) as u32
         };
 
         let mut net_out = BTreeMap::new();
-        let mut snap_arr = vec![None; self.num_nets];
-        let mut snap_req = vec![i32::MAX; self.num_nets];
-        let mut snap_lp = vec![None; self.num_nets];
         for i in 0..self.num_nets {
-            let mut best_slack = i32::MAX;
-            let mut best_dom: Option<usize> = None;
-            let mut max_arr: Option<(i32, usize)> = None;
-            for d in 0..num_doms {
-                let Some(a) = arr_dom[d][i] else {
-                    continue;
-                };
-                if max_arr.is_none_or(|(ma, _)| a > ma) {
-                    max_arr = Some((a, d));
-                }
-                let r = req_dom[d][i];
-                if r < i32::MAX {
-                    let sl = r - a;
-                    if sl < best_slack {
-                        best_slack = sl;
-                        best_dom = Some(d);
-                    }
-                }
-            }
-            if let Some(d) = best_dom {
-                snap_arr[i] = arr_dom[d][i];
-                snap_req[i] = req_dom[d][i];
-                snap_lp[i] = self.launch_periods[d];
-                let crit = slack_to_crit(best_slack);
-                if crit > 0 {
-                    net_out.insert(NetId(i as u32), crit);
-                }
-            } else if let Some((a, d)) = max_arr {
-                snap_arr[i] = Some(a);
-                snap_lp[i] = self.launch_periods[d];
+            let slacks = arr_dom.iter().zip(&req_dom).filter_map(|(arr, req)| {
+                let arrival = arr[i]?;
+                (req[i] < i32::MAX).then(|| req[i] - arrival)
+            });
+            let crit = slacks.min().map_or(0, slack_to_crit);
+            if crit > 0 {
+                net_out.insert(NetId(i as u32), crit);
             }
         }
 
@@ -622,19 +580,21 @@ impl<'a> PlacementTiming<'a> {
                 let drv_cell = self.net_drv_cell[i];
                 let dcoord = drv_cell.and_then(&cell_coord);
                 for s in &self.net_sinks[i] {
-                    if !s.is_reg_ep {
+                    let Some(capture) = s.capture else {
                         continue;
-                    }
+                    };
                     let w_ps = self.est_wire_ps(dcoord, cell_coord(s.cell), s.dedicated);
                     let mut worst_s_slack = i32::MAX;
                     for (d, arr_d) in arr_dom.iter().enumerate() {
-                        if let Some(drv_arr) = arr_d[i] {
-                            let target_per =
-                                Self::period_between(self.launch_periods[d], s.period_ps)
-                                    .unwrap_or(worst_reg);
-                            worst_s_slack =
-                                worst_s_slack.min((target_per - s.setup_ps) - (drv_arr + w_ps));
+                        if let Some(drv_arr) = arr_d[i]
+                            && let Some(slack) =
+                                self.setup_slack(d, capture, drv_arr + w_ps, worst_reg)
+                        {
+                            worst_s_slack = worst_s_slack.min(slack);
                         }
+                    }
+                    if worst_s_slack == i32::MAX {
+                        continue;
                     }
                     let crit = slack_to_crit(worst_s_slack);
                     if crit > 0 {
@@ -687,9 +647,8 @@ impl<'a> PlacementTiming<'a> {
             sink_crits: sink_out,
             edges: edges_out,
             snapshot: TimingSnapshot {
-                arr: snap_arr,
-                req: snap_req,
-                net_launch_period: snap_lp,
+                arr: arr_dom,
+                req: req_dom,
                 worst_reg,
                 min_constrained_slack: (min_constrained_slack < i32::MAX)
                     .then_some(min_constrained_slack),

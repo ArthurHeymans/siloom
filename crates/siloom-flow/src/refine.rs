@@ -19,7 +19,7 @@ use siloom_route::{
 };
 use siloom_sta::{SdcConstraints, StaEngine, TimingReport};
 use siloom_synth::TechLibrary;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 /// Configuration for [`place_route_and_refine_with_config`].
@@ -98,7 +98,6 @@ struct Refinement<'a> {
     bench: Workbench<'a>,
     placer: &'a AnalyticalPlacer,
     delay_table: &'a DelayTable,
-    clock_periods: &'a BTreeMap<NetId, i32>,
     pin_swapper: PhysicalPinSwapper,
     diagnostics: Vec<String>,
     auto_tighten_max_cells: usize,
@@ -395,7 +394,7 @@ impl Refinement<'_> {
             seed,
             &best.report.net_criticality,
             &best.report.sink_criticality,
-            self.clock_periods,
+            target.sdc,
             self.delay_table,
         ) {
             Ok(state) => state,
@@ -744,10 +743,8 @@ pub fn place_route_and_refine_with_config(
     let mut router = RouterCtx::with_delay_table(view, arch, delay_table.clone(), threads);
     let mut timings = StageTimings::default();
 
-    let clock_periods = siloom_sta::resolve_clock_periods(arch, &packed_base.netlist, sdc);
-
     let t_place = Instant::now();
-    let prepared = PreparedPlacement::new(view, arch, &packed_base, &clock_periods, &delay_table);
+    let prepared = PreparedPlacement::new(view, arch, &packed_base, sdc, &delay_table);
     let num_seeds: u64 = if packed_base.netlist.cells.len() < config.single_seed_cell_threshold {
         1
     } else if effort == Effort::Fast {
@@ -776,8 +773,7 @@ pub fn place_route_and_refine_with_config(
             &placed,
             &delay_table,
         );
-        let (mut net_crit, sink_crit) =
-            prepared.sink_criticality_with_packed(&packed, &state, &clock_periods);
+        let (mut net_crit, sink_crit) = prepared.sink_criticality_with_packed(&packed, &state, sdc);
         net_crit.retain(|_, c| *c >= 600);
         let free_pins =
             pin_swapper.collect_free_lut_pins(view, arch, &packed, &placed, &net_crit, 700);
@@ -846,7 +842,6 @@ pub fn place_route_and_refine_with_config(
         },
         placer: &placer,
         delay_table: &delay_table,
-        clock_periods: &clock_periods,
         pin_swapper,
         diagnostics,
         auto_tighten_max_cells: config.auto_tighten_max_cells,

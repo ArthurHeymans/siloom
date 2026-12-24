@@ -11,17 +11,20 @@
 mod analyze;
 mod clocks;
 mod crossing;
+mod exceptions;
 mod filters;
 pub mod graph;
 pub mod paths;
 mod reconstruct;
 pub mod sdc;
 pub mod sdf;
+mod targets;
 
 pub use clocks::resolve_clock_periods;
 pub use crossing::{BusSkew, ClockCrossing, CrossingCheck};
 pub use graph::TimingGraph;
 pub use sdf::export_sdf;
+pub use targets::{SetupTarget, SetupTargets};
 
 pub use paths::{
     CheckKind, DetailedTimingReport, PathStage, SourceLoc, TimingCoverage, TimingDetails,

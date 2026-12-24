@@ -957,7 +957,7 @@ fn ice40_timing_policy_reports_before_rejecting_emission() {
     let (ok, specific) = run(
         "signoff",
         &format!(
-            "{both}\nset_max_delay 9 -from [get_regs {{$alu$30$carry}}]\nset_max_delay 40 -from [get_regs {{$alu$3*}}]"
+            "{both}\nset_max_delay 1 -from [get_regs {{$alu$30$carry}}]\nset_max_delay 40 -from [get_regs {{$alu$3*}}]"
         ),
         "specific.json",
     );
