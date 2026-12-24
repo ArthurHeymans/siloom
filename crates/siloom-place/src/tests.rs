@@ -3,6 +3,8 @@ use proptest::strategy::Strategy;
 use siloom_ir::{CellId, Netlist};
 use siloom_physdb::BelId;
 
+const TWO_CLOCKS: &str = "create_clock -period 1.0 clk_fast\ncreate_clock -period 10.0 clk_slow";
+
 #[test]
 fn occupied_move_is_rejected_and_swap_rollback_is_exact() {
     let mut state = PhysState::new(2, 4);
@@ -518,15 +520,12 @@ fn multi_clock_placement_timing_prioritizes_tighter_failing_domain() {
     nl.connect(s1, "D", PortDir::Input, s_l2).unwrap();
 
     let packed = PackedDesign::from_netlist(nl);
-    let mut clock_periods = BTreeMap::new();
-    clock_periods.insert(clk_fast, 1000);
-    clock_periods.insert(clk_slow, 10000);
+    let sdc = SdcConstraints::parse_subset(TWO_CLOCKS).unwrap();
 
     let state = AnalyticalPlacer::default()
-        .place_with_options(&db, &MockArch, &packed, 1, &BTreeMap::new(), &clock_periods)
+        .place_with_options(&db, &MockArch, &packed, 1, &BTreeMap::new(), &sdc)
         .unwrap();
-    let crits =
-        placement_net_criticality_with_clocks(&db, &MockArch, &packed, &state, &clock_periods);
+    let crits = placement_net_criticality(&db, &MockArch, &packed, &state, &sdc);
     assert_eq!(
         crits[&f_l], 1000,
         "tighter fast clock path must be crit=1000"
@@ -578,15 +577,12 @@ fn multi_clock_fast_to_slow_launch_uses_tighter_period() {
     nl.connect(s1, "D", PortDir::Input, s_l2).unwrap();
 
     let packed = PackedDesign::from_netlist(nl);
-    let mut clock_periods = BTreeMap::new();
-    clock_periods.insert(clk_fast, 1000);
-    clock_periods.insert(clk_slow, 10000);
+    let sdc = SdcConstraints::parse_subset(TWO_CLOCKS).unwrap();
 
     let state = AnalyticalPlacer::default()
-        .place_with_options(&db, &MockArch, &packed, 1, &BTreeMap::new(), &clock_periods)
+        .place_with_options(&db, &MockArch, &packed, 1, &BTreeMap::new(), &sdc)
         .unwrap();
-    let crits =
-        placement_net_criticality_with_clocks(&db, &MockArch, &packed, &state, &clock_periods);
+    let crits = placement_net_criticality(&db, &MockArch, &packed, &state, &sdc);
     assert_eq!(
         crits[&x_l], 1000,
         "fast-to-slow cross-clock path must be evaluated against the tighter launch period"
@@ -595,6 +591,98 @@ fn multi_clock_fast_to_slow_launch_uses_tighter_period() {
         crits.get(&s_l2).copied().unwrap_or(0) < crits[&x_l],
         "slow-to-slow path must rank below tighter fast-to-slow path"
     );
+}
+
+/// The deeper of two paths limits the design until an exception relaxes it.
+#[test]
+fn placement_timing_follows_path_exceptions() {
+    use siloom_ir::PortDir;
+    use siloom_physdb::{ChipDb, MockArch};
+
+    let db = ChipDb::mock_grid(4, 4);
+    let mut nl = Netlist::new("exceptions");
+    let clk = nl.add_net("clk");
+    let mut path = |name: &str, depth: usize| {
+        let start = nl.add_cell(format!("{name}_start"), "DFF");
+        let end = nl.add_cell(format!("{name}_end"), "DFF");
+        let mut net = nl.add_net(format!("{name}_q"));
+        nl.connect(start, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(start, "Q", PortDir::Output, net).unwrap();
+        for i in 0..depth {
+            let lut = nl.add_cell(format!("{name}_lut{i}"), "LUT4");
+            nl.connect(lut, "I0", PortDir::Input, net).unwrap();
+            net = nl.add_net(format!("{name}_n{i}"));
+            nl.connect(lut, "F", PortDir::Output, net).unwrap();
+        }
+        nl.connect(end, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(end, "D", PortDir::Input, net).unwrap();
+        net
+    };
+    let (deep, shallow) = (path("deep", 4), path("shallow", 1));
+    let packed = PackedDesign::from_netlist(nl);
+    let state = BaselinePlacer.place(&db, &MockArch, &packed, 1).unwrap();
+    let criticality = |exception: &str| {
+        let sdc = format!("create_clock -period 1.0 clk\n{exception}");
+        let sdc = SdcConstraints::parse_subset(&sdc).unwrap();
+        let crit = placement_net_criticality(&db, &MockArch, &packed, &state, &sdc);
+        [deep, shallow].map(|net| crit.get(&net).copied())
+    };
+
+    let [deep_crit, shallow_crit] = criticality("");
+    assert_eq!(deep_crit, Some(1000));
+    assert!(shallow_crit < deep_crit);
+    let from_to = "-from [get_cells deep_start] -to [get_cells deep_end]";
+    assert_eq!(
+        criticality(&format!("set_false_path {from_to}")),
+        [None, Some(1000)]
+    );
+    let [deep_crit, shallow_crit] = criticality(&format!("set_multicycle_path -setup 8 {from_to}"));
+    assert_eq!(shallow_crit, Some(1000));
+    assert!(deep_crit < shallow_crit);
+}
+
+/// A LUT joins a deep cut path and a shallow timed one. Scoring a move must not
+/// hold the cut arrival to the requirement of the timed path.
+#[test]
+fn local_slack_keeps_cut_and_timed_paths_apart() {
+    use siloom_ir::PortDir;
+    use siloom_physdb::{ChipDb, DelayTable, MockArch};
+
+    let db = ChipDb::mock_grid(4, 4);
+    let mut nl = Netlist::new("join");
+    let clk = nl.add_net("clk");
+    let join = nl.add_cell("join", "LUT4");
+    for (name, depth, pin) in [("cut", 6, "I0"), ("timed", 0, "I1")] {
+        let start = nl.add_cell(name, "DFF");
+        let mut net = nl.add_net(format!("{name}_q"));
+        nl.connect(start, "CLK", PortDir::Input, clk).unwrap();
+        nl.connect(start, "Q", PortDir::Output, net).unwrap();
+        for i in 0..depth {
+            let lut = nl.add_cell(format!("{name}_lut{i}"), "LUT4");
+            nl.connect(lut, "I0", PortDir::Input, net).unwrap();
+            net = nl.add_net(format!("{name}_n{i}"));
+            nl.connect(lut, "F", PortDir::Output, net).unwrap();
+        }
+        nl.connect(join, pin, PortDir::Input, net).unwrap();
+    }
+    let end = nl.add_cell("end", "DFF");
+    let out = nl.add_net("out");
+    nl.connect(join, "F", PortDir::Output, out).unwrap();
+    nl.connect(end, "CLK", PortDir::Input, clk).unwrap();
+    nl.connect(end, "D", PortDir::Input, out).unwrap();
+    let packed = PackedDesign::from_netlist(nl);
+    let state = BaselinePlacer.place(&db, &MockArch, &packed, 1).unwrap();
+
+    let sdc = "create_clock -period 3.0 clk\nset_false_path -from [get_cells cut]";
+    let sdc = SdcConstraints::parse_subset(sdc).unwrap();
+    let delays = DelayTable::build(&db, &MockArch);
+    let timing = crate::timing::PlacementTiming::new(&MockArch, &packed.netlist, &sdc, &delays);
+    let coords: Vec<_> = (0..db.num_bels() as u32)
+        .map(|i| db.bel_coord(BelId(i)))
+        .collect();
+    let (_, _, snap) = timing.placement_critical_edges_with_snapshot(&state, &coords, 0);
+    let (slack, _) = timing.local_cells_slack(&snap, &state, &coords, &[join]);
+    assert_eq!(Some(slack), snap.min_constrained_slack);
 }
 
 #[test]
@@ -625,7 +713,7 @@ fn pure_combinational_anneal_restores_costs_when_timing_is_empty() {
             &packed,
             7,
             &BTreeMap::new(),
-            &BTreeMap::new(),
+            &SdcConstraints::default(),
         )
         .unwrap();
     let pr = state.to_placed_routed();
@@ -815,7 +903,7 @@ fn prepared_placement_matches_unprepared_across_seeds() {
         nl.connect(w[1], "I0", PortDir::Input, n).unwrap();
     }
     let packed = PackedDesign::from_netlist(nl);
-    let clocks = BTreeMap::new();
+    let clocks = SdcConstraints::default();
     let delay = siloom_physdb::DelayTable::build(&db, &MockArch);
     let placer = AnalyticalPlacer::default();
     let prepared = crate::PreparedPlacement::new(&db, &MockArch, &packed, &clocks, &delay);

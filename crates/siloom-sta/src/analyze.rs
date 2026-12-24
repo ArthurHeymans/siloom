@@ -4,10 +4,11 @@ use crate::clocks::{
     ClockInfo, NameIndex, are_clocks_async, clamp_i64_to_i32, div_ceil_i128, hold_edge_ps,
     resolve_clocks_internal, setup_edge_ps,
 };
+use crate::exceptions::{CheckEdge, PathChecks, PathCut, matching_exceptions, path_checks};
 use crate::filters::{
     CaptureEndpoint, ClassKey, ClassNetArrival, LaunchKind, PathCandidate, PointRef, PredArc,
-    ResolvedIoDelay, class_arrival_entry_mut, class_arrival_get, filter_list_matches,
-    resolve_io_delays, validate_path_filter,
+    ResolvedIoDelay, class_arrival_entry_mut, class_arrival_get, resolve_io_delays,
+    validate_path_filter,
 };
 use crate::graph::{TimingGraph, arc_start};
 use crate::paths::{CheckKind, TimingCoverage, TimingDetails};
@@ -338,13 +339,13 @@ fn clock_input_nets(arch: &dyn Arch, netlist: &Netlist) -> Vec<bool> {
 }
 
 #[derive(Debug, Clone)]
-struct PinClockBinding {
-    info: Option<ClockInfo>,
+pub(crate) struct PinClockBinding {
+    pub(crate) info: Option<ClockInfo>,
     edge: ClockEdge,
     clock_pin_key: SymPinKey,
 }
 
-fn cell_pin_clock_binding(
+pub(crate) fn cell_pin_clock_binding(
     arch: &dyn Arch,
     netlist: &Netlist,
     net_to_clock: &FxHashMap<NetId, ClockInfo>,
@@ -397,28 +398,6 @@ struct EndpointReqSeed {
     setup_offset_at_sink: i64,
     is_constrained: bool,
     is_same_clock: bool,
-}
-
-#[derive(Clone, Copy)]
-enum CheckEdge {
-    Cycles(u32),
-    Delay(i64),
-}
-
-impl CheckEdge {
-    fn crossing(self) -> crate::CrossingCheck {
-        match self {
-            Self::Cycles(_) => crate::CrossingCheck::Timed,
-            Self::Delay(_) => crate::CrossingCheck::AbsoluteDelay,
-        }
-    }
-}
-
-struct PathChecks {
-    setup: CheckEdge,
-    hold: Option<CheckEdge>,
-    setup_rule: Option<usize>,
-    hold_rule: Option<usize>,
 }
 
 struct CaptureEval {
@@ -731,20 +710,14 @@ impl PhysicalCache {
             let Some(idx) = exc_idx else {
                 return Vec::new();
             };
-            let pt = PointRef {
+            let point = PointRef {
                 clock_name: clk,
                 cell,
                 port,
                 net: nid,
                 io_net: io_nid,
             };
-            let mut m = Vec::new();
-            for (ei, exc) in sdc.exceptions.iter().enumerate() {
-                if let Some(spec) = filter_list_matches(&exc.from, netlist, idx, &pt) {
-                    m.push((ei as u32, spec));
-                }
-            }
-            m
+            matching_exceptions(sdc, |exc| &exc.from, netlist, idx, &point)
         };
 
         let mut constrained_io_nets: FxHashSet<NetId> = FxHashSet::default();
@@ -1215,86 +1188,23 @@ impl PhysicalCache {
             .collect();
         let eval_exceptions =
             |cid: usize, cap: &CaptureEndpoint, audit: Option<&mut [bool]>| -> Option<PathChecks> {
-                let ck = &fwd.class_keys[cid];
-                if let (Some(l_clk_name), Some(c_info)) = (&ck.clock, &cap.capture_clock)
-                    && let Some(l_info) = prep.clock_infos.get(l_clk_name)
-                    && are_clocks_async(sdc, l_info, c_info)
+                let class = &fwd.class_keys[cid];
+                let launch = class.clock.as_ref().and_then(|c| prep.clock_infos.get(c));
+                let to_specificity =
+                    |rule: usize| cap.to_specificity(&sdc.exceptions[rule], netlist, exc_idx?);
+                let checks = path_checks(
+                    sdc,
+                    launch,
+                    cap.capture_clock.as_ref(),
+                    &class.from_matches,
+                    to_specificity,
+                );
+                if let Err(PathCut::Rule(rule)) = checks
+                    && let Some(used) = audit
                 {
-                    return None;
+                    used[rule] = true;
                 }
-                let mut checks = PathChecks {
-                    setup: CheckEdge::Cycles(1),
-                    hold: Some(CheckEdge::Cycles(0)),
-                    setup_rule: None,
-                    hold_rule: None,
-                };
-                let Some(idx) = exc_idx else {
-                    return Some(checks);
-                };
-                let mut setup_spec = (false, 0);
-                let mut hold_spec = (false, 0);
-
-                for &(ei, from_spec) in &ck.from_matches {
-                    let exc = &sdc.exceptions[ei as usize];
-                    let Some(to_spec) = cap.to_specificity(exc, netlist, idx) else {
-                        continue;
-                    };
-                    let combined_spec = from_spec.saturating_add(to_spec);
-                    // A cut wins over an absolute bound, which wins over a
-                    // multicycle. Within each kind prefer specific then later rules.
-                    let (edge, winner, spec, candidate) = match exc.kind {
-                        ExceptionKind::BusSkew(_) => continue,
-                        ExceptionKind::FalsePath => {
-                            if let Some(used) = audit {
-                                used[ei as usize] = true;
-                            }
-                            return None;
-                        }
-                        ExceptionKind::FalseHold => {
-                            checks.hold_rule = Some(ei as usize);
-                            checks.hold = None;
-                            continue;
-                        }
-                        ExceptionKind::MinDelay(_) | ExceptionKind::MaxDelay(_)
-                            if ck.clock.is_none() || cap.capture_clock.is_none() =>
-                        {
-                            continue;
-                        }
-                        ExceptionKind::MulticycleSetup(n) => (
-                            Some(&mut checks.setup),
-                            &mut checks.setup_rule,
-                            &mut setup_spec,
-                            CheckEdge::Cycles(n),
-                        ),
-                        ExceptionKind::MaxDelay(d) => (
-                            Some(&mut checks.setup),
-                            &mut checks.setup_rule,
-                            &mut setup_spec,
-                            CheckEdge::Delay(i64::from(d.0)),
-                        ),
-                        ExceptionKind::MulticycleHold(m) => (
-                            checks.hold.as_mut(),
-                            &mut checks.hold_rule,
-                            &mut hold_spec,
-                            CheckEdge::Cycles(m),
-                        ),
-                        ExceptionKind::MinDelay(d) => (
-                            checks.hold.as_mut(),
-                            &mut checks.hold_rule,
-                            &mut hold_spec,
-                            CheckEdge::Delay(i64::from(d.0)),
-                        ),
-                    };
-                    let priority = (matches!(candidate, CheckEdge::Delay(_)), combined_spec);
-                    if let Some(edge) = edge
-                        && priority >= *spec
-                    {
-                        *edge = candidate;
-                        *spec = priority;
-                        *winner = Some(ei as usize);
-                    }
-                }
-                Some(checks)
+                checks.ok()
             };
 
         // Pass 1: determine whether physical reg paths or constrained clocked setup paths exist.

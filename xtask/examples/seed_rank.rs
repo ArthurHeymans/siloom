@@ -16,7 +16,7 @@ use siloom_place::{
     AnalyticalPlacer, PhysState, PreparedPlacement, placement_wns_and_period_with_delay,
 };
 use siloom_route::{Criticality, RouteError, RouteOptions, RouteTarget, RouterCtx};
-use siloom_sta::{SdcConstraints, StaEngine, resolve_clock_periods};
+use siloom_sta::{SdcConstraints, StaEngine};
 use siloom_synth::TechLibrary;
 use std::{
     cmp::Reverse,
@@ -277,9 +277,8 @@ fn replay(
     threads: usize,
 ) -> Result<()> {
     let delay = DelayTable::build(db, arch);
-    let clocks = resolve_clock_periods(arch, &packed.netlist, sdc);
     let placer = AnalyticalPlacer::default();
-    let prepared = PreparedPlacement::new(db, arch, packed, &clocks, &delay);
+    let prepared = PreparedPlacement::new(db, arch, packed, sdc, &delay);
     let swapper = PhysicalPinSwapper::with_library(lib);
     let mut router = RouterCtx::with_delay_table(db, arch, delay.clone(), threads);
     let mut out = io::stdout().lock();
@@ -312,7 +311,7 @@ fn replay(
         let mut pr = state.to_placed_routed();
         swapper.assign_pins_preroute_with_delay(db, arch, &mut candidate, &pr, &delay);
         let (post, post_period) =
-            placement_wns_and_period_with_delay(db, arch, &candidate, &state, &clocks, &delay);
+            placement_wns_and_period_with_delay(db, arch, &candidate, &state, sdc, &delay);
         let mut score = Score {
             seed,
             hpwl,
@@ -329,7 +328,7 @@ fn replay(
             optional(pre),
             optional(post)
         )?;
-        let (mut nets, sinks) = prepared.sink_criticality_with_packed(&candidate, &state, &clocks);
+        let (mut nets, sinks) = prepared.sink_criticality_with_packed(&candidate, &state, sdc);
         nets.retain(|_, c| *c >= 600);
         let free = swapper.collect_free_lut_pins(db, arch, &candidate, &pr, &nets, 700);
         let t = Instant::now();
