@@ -12,6 +12,7 @@ members = [
     "crates/siloom-route",
     "crates/siloom-synth",
     "crates/siloom-verify",
+    "crates/siloom-prove",
     "crates/siloom-frontend",
     "crates/siloom-arch-ice40",
     "crates/siloom-arch-gowin",
@@ -51,6 +52,7 @@ syn = { version = "2", features = ["full", "visit"] }
 toml = "0.9"
 proptest = "1"
 varisat = "0.2"
+batsat = "0.6"
 
 siloom-ir = { version = "0.1.0", path = "crates/siloom-ir" }
 siloom-board = { version = "0.1.0", path = "crates/siloom-board" }
@@ -63,6 +65,7 @@ siloom-gpu = { version = "0.1.0", path = "crates/siloom-gpu" }
 siloom-route = { version = "0.1.0", path = "crates/siloom-route" }
 siloom-synth = { version = "0.1.0", path = "crates/siloom-synth" }
 siloom-verify = { version = "0.1.0", path = "crates/siloom-verify" }
+siloom-prove = { version = "0.1.0", path = "crates/siloom-prove" }
 siloom-frontend = { version = "0.1.0", path = "crates/siloom-frontend" }
 siloom-arch-ice40 = { version = "0.1.0", path = "crates/siloom-arch-ice40" }
 siloom-arch-gowin = { version = "0.1.0", path = "crates/siloom-arch-gowin" }
@@ -88,3 +91,9 @@ disallowed_types = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 undocumented_unsafe_blocks = "deny"
+
+# The tests of siloom-prove spend their time in these.
+[profile.dev.package.batsat]
+opt-level = 3
+[profile.dev.package.varisat]
+opt-level = 3

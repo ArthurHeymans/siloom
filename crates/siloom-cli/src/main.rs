@@ -10,6 +10,7 @@ mod gowin;
 mod ice40;
 mod mock;
 mod preflight;
+mod prove;
 mod report;
 mod run;
 mod verify;
@@ -42,6 +43,12 @@ enum Command {
     Preflight(preflight::PreflightArgs),
     /// Independently decode emitted `.asc`, `.bin` or Gowin PNR JSON and prove functional equivalence.
     Verify(verify::VerifyArgs),
+    /// Prove that a design keeps the promises of a specification, for every input sequence.
+    #[command(after_long_help = prove::GUIDE)]
+    Prove(prove::ProveArgs),
+    /// Find out whether an edit changed what a module does: compare two versions for every input sequence.
+    #[command(after_long_help = prove::GUIDE)]
+    Diff(prove::DiffArgs),
 }
 
 fn run(command: Command) -> CliResult<()> {
@@ -51,6 +58,8 @@ fn run(command: Command) -> CliResult<()> {
         Command::Gowin(args) => gowin::run(args),
         Command::Preflight(args) => preflight::run(args),
         Command::Verify(args) => verify::run(args),
+        Command::Prove(args) => prove::prove(args),
+        Command::Diff(args) => prove::diff(args),
     }
 }
 

@@ -49,11 +49,23 @@ Unsupported resources and database revisions return errors. Use `--pnr-json` wit
 | `siloom-route` | Core | Deterministic negotiated-congestion A* router (`RouterCtx`), parallel disjoint-batch routing |
 | `siloom-flow` | Core | Reusable PnR + STA orchestration (`Effort::Fast` / `Default` / `High`), physical synthesis (LUT pin swapping, critical-cone remapping), and the arch conformance harness (`conformance` feature, for tests) |
 | `siloom-verify` | Core | Independent post-emit functional equivalence verifier (decodes iCE40 `.asc` / `.bin` & Gowin PNR JSON back to canonical netlists and checks with `ConeEquivOracle`) |
+| `siloom-prove` | Core | Proves SystemVerilog assertions for every input sequence (`siloom prove`) and compares two versions of a module (`siloom diff`): bounded search, induction and invariant search, with replayed failures and independently checked proofs |
 | `siloom-report` | Core | Offline single-file HTML report with design summary, timing paths, and congestion |
 | `siloom-arch-*` | Arch | Family-specific device DB, timing/legality `Arch`, packer, and emitter (`ice40`, `gowin`, experimental `interchange`) |
 | `siloom-cli` | App | `siloom` binary, plus a library shared with tests and `xtask`: the compile pipeline (`siloom_cli::compile`) and per-architecture frontend presets (`siloom_cli::targets`) |
 | `siloom-testkit` | Dev | Helpers shared by tests, benches and `xtask` (device-database discovery, netlist builders, bench timing) |
 | `xtask` | Tooling | Workspace hygiene (`check-workspace`), QoR/determinism benchmarks (`bench`), hardware self-test host (`hw-selftest`), full CI gate (`ci`) |
+
+## Proving a design
+
+`siloom diff` shows whether an edit changed what a module does, for every input sequence. `siloom prove` shows whether a design keeps the promises of a specification. Neither needs another tool. A design cannot weaken its own specification, and the result lists the faults that the specification would not notice. The guide is [docs/proving.md](docs/proving.md), also printed by `siloom prove --help`, so that a language model can work from the binary alone.
+
+```sh
+siloom diff --old /tmp/old_fifo.v --new src/fifo.v --top fifo
+siloom prove --spec fifo_spec.sv --hint fifo_hints.sv src/fifo.v
+```
+
+A build ignores assertions and says so.
 
 ## Reusing routing lookahead
 

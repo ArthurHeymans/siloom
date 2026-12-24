@@ -80,13 +80,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "batsat"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec82b6bbce8ea42f5003417b699267860a9f4dd869fc9ba8faceac761d5afed1"
+dependencies = [
+ "bit-vec 0.5.1",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
 dependencies = [
- "bit-vec",
+ "bit-vec 0.10.2",
 ]
+
+[[package]]
+name = "bit-vec"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f59bbe95d4e52a6398ec21238d31577f2b28a9d86807f06ca59d191d8440d0bb"
 
 [[package]]
 name = "bit-vec"
@@ -642,7 +657,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
 dependencies = [
  "bit-set",
- "bit-vec",
+ "bit-vec 0.10.2",
  "bitflags",
  "chacha20",
  "core_detect",
@@ -1048,6 +1063,7 @@ dependencies = [
  "siloom-pack",
  "siloom-physdb",
  "siloom-place",
+ "siloom-prove",
  "siloom-report",
  "siloom-route",
  "siloom-sta",
@@ -1135,6 +1151,24 @@ dependencies = [
  "siloom-sta",
  "siloom-testkit",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "siloom-prove"
+version = "0.1.0"
+dependencies = [
+ "batsat",
+ "proptest",
+ "rayon",
+ "rustc-hash 2.1.3",
+ "serde",
+ "sha2",
+ "siloom-frontend",
+ "siloom-testkit",
+ "svlang",
+ "tempfile",
+ "thiserror 2.0.21",
+ "varisat",
 ]
 
 [[package]]

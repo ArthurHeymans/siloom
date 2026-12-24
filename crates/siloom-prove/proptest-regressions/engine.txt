@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cb2dda91848ee2eada15aa2a7a8c3348fa67a3b7d67a601216d8ec9c3d8e0375 # shrinks to recipe = Recipe { inits: [0, 0, 0, 0, 0], gates: [(0, 0), (11290662881008176454, 0), (4484957193874713728, 3395367844564376943), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (34, 0), (5910238669621458139, 1104547254850871157), (38, 0), (1404200998626720053, 3859188723748645915), (42, 1823258660437341067)], nexts: [14336264544763811262, 0, 4832557610431014278, 8404050398974171002, 0], bads: [36, 40, 44], constraint: None }

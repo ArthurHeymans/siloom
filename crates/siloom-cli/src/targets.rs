@@ -39,6 +39,19 @@ pub fn ice40_frontend_options() -> FrontendOptions {
     }
 }
 
+/// Frontend options used by `siloom prove` and `siloom diff`: sources are read
+/// as for a build, and the primitives of every vendor are black boxes.
+pub fn prove_frontend_options(blast_memories_up_to: usize) -> FrontendOptions {
+    let mut black_box_stubs = owned_stubs(ice40_primitive_stub_list());
+    black_box_stubs.extend(owned_stubs(gowin_primitive_stub_list()));
+    FrontendOptions {
+        single_unit: true,
+        blast_memories_up_to,
+        black_box_stubs,
+        ..FrontendOptions::default()
+    }
+}
+
 /// Frontend options used by `siloom gowin --sv`: Gowin tech library, explicit
 /// IO buffers, all target-assisted lowering, and Gowin primitive stubs.
 ///

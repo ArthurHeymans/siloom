@@ -29,6 +29,7 @@ siloom-sta.workspace = true
 siloom-synth.workspace = true
 siloom-frontend.workspace = true
 siloom-verify.workspace = true
+siloom-prove.workspace = true
 siloom-report.workspace = true
 siloom-arch-ice40.workspace = true
 siloom-arch-gowin.workspace = true
