@@ -1,4 +1,5 @@
 //! Native Gowin configuration. Only load fuse tables when FS is requested.
+mod adc;
 mod attrs;
 mod bsram;
 mod cache;

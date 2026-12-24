@@ -1,5 +1,6 @@
 //! GW5A-25A I/O buffers and banks. Its pad pairs are all true LVDS. The A and B pads of a pair keep their fuses in
 //! different tiles, and unused pads need explicit settings too.
+use super::adc::Bus;
 use super::attrs::{self, Features};
 use super::{Grid, Image, PadDefaults, Result, Site, Value, array, err, lookup, map, number};
 use siloom_ir::Cell;
@@ -421,7 +422,17 @@ impl Grid<'_> {
         image: &mut Image,
         defaults: PadDefaults,
         mut used: BTreeMap<(Site, &str), Pad>,
+        adc: Vec<(Site, Bus)>,
     ) -> Result<()> {
+        for (i, &(site, bus)) in adc.iter().enumerate() {
+            let shared = adc[..i]
+                .iter()
+                .any(|&(s, b)| s == site || (b == bus && bus != Bus::Dynamic));
+            if shared || used.keys().any(|(s, _)| *s == site) {
+                return Err(err(format!("ADC input at {site:?} is already in use")));
+            }
+            self.adc_pads(image, site, bus)?;
+        }
         let mut clock_pairs = BTreeSet::new();
         for (&(site, _), pad) in &mut used {
             let pair = CLOCK_PAIRS.iter().find(|(s, _)| *s == site);
@@ -440,7 +451,7 @@ impl Grid<'_> {
         let mut pads = Vec::new();
         for (loc, site, name, cfg) in self.io_sites()? {
             let pin = &self.db["pin_bank"][loc];
-            if pin.is_nil() {
+            if pin.is_nil() || adc.iter().any(|(s, _)| *s == site) {
                 continue;
             }
             let bank = number(pin)?;

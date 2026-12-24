@@ -50,6 +50,8 @@ pub(crate) const DLL_Z: u16 = 293;
 pub(crate) const DHCEN_Z: u16 = 294;
 /// `z` of the first of four `CLKDIV` BELs at each GW5A chip edge.
 pub(crate) const CLKDIV_Z: u16 = 620;
+/// `z` of the GW5A `ADC` BEL.
+pub(crate) const ADC_Z: u16 = 904;
 /// `z` of GW5A `PINCFG` BEL.
 pub(crate) const PINCFG_Z: u16 = 903;
 /// Base `z` of DSP multiplier BELs (`MULT18X18_0_0_Z = 520` in nextpnr `gowin_arch_gen.py`).
@@ -152,6 +154,7 @@ fn dsp5a_clock(params: &BTreeMap<String, String>, pin: &str) -> Option<&'static 
 pub(crate) fn is_gowin_iologic(kind: &str) -> bool {
     matches!(kind, "OSER8_MEM" | "IDES8_MEM") || gearbox_is_input(kind).is_some()
 }
+
 pub(crate) fn is_gowin_lut(kind: &str) -> bool {
     matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4")
 }
@@ -290,6 +293,7 @@ impl GowinArch {
             k if is_gowin_dff(k) => p(t.dff_clk_q),
             "IBUF" | "OBUF" | "IOBUF" | "TBUF" => p(EST_IO_BUF),
             k if is_gowin_bsram(k) => p(t.bram_clk_q),
+            "ADC" => p(EST_IOLOGIC),
             "RAM16SDP4" => match in_port {
                 "CLK" => p(EST_RAM16_CLK_Q),
                 p_ if p_.starts_with("RAD0") => p(t.lut_i[0]),
@@ -324,7 +328,9 @@ impl Arch for GowinArch {
         match netlist.interner.resolve(cell.kind) {
             "GND" | "VCC" => CellRole::Constant,
             "IBUF" | "OBUF" | "IOBUF" | "TBUF" => CellRole::Io,
-            "RAM16SDP4" | "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "CLKDIV" => CellRole::Block,
+            "RAM16SDP4" | "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "CLKDIV" | "ADC" => {
+                CellRole::Block
+            }
             k if is_gowin_bsram(k) => CellRole::Block,
             k if is_gowin_dff(k) => CellRole::Register,
             k if is_gowin_iologic(k) || is_gowin_osc(k) => CellRole::Block,
@@ -340,8 +346,10 @@ impl Arch for GowinArch {
         let input = start.table_pin();
         // Shared delays and borrowed LUT arcs are intentional model entries,
         // but must not pass a coverage gate as measured delays.
-        let estimated = matches!(kind, "IBUF" | "OBUF" | "IOBUF" | "TBUF" | "RAM16SDP4")
-            || is_gowin_dsp(kind)
+        let estimated = matches!(
+            kind,
+            "IBUF" | "OBUF" | "IOBUF" | "TBUF" | "RAM16SDP4" | "ADC"
+        ) || is_gowin_dsp(kind)
             || is_gowin_iologic(kind)
             || (kind == "ALU" && input == "I2");
         match self.arc_delay(kind, input, out_port) {
@@ -374,6 +382,7 @@ impl Arch for GowinArch {
                 | "CLKIN"
                 | "CLKFB"
                 | "HCLKIN"
+                | "MDRP_CLK"
                 | "CLK0"
                 | "CLK1"
                 | "CLK2"
@@ -685,6 +694,7 @@ impl Arch for GowinArch {
             | ("BUFG", "BUFG")
             | ("DHCEN", "DHCEN")
             | ("CLKDIV", "CLKDIV")
+            | ("ADC", "ADC")
             | ("DLL", "DLL")
             | ("DQS", "DQS")
             | ("PINCFG", "PINCFG") => true,

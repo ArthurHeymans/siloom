@@ -150,6 +150,107 @@ pub(super) fn pack(
     Ok(())
 }
 
+/// Move flip-flops next to buffers with an `IOBFF` attribute into the pad's I/O
+/// logic. A flip-flop that does not fit stays in the fabric, as it would
+/// without the attribute, and so does one at a pad with `NOIOBFF`. Enable
+/// registers always do.
+pub(super) fn pack_registers(
+    nl: &mut Netlist,
+    device: &dyn GowinDb,
+    fixed_bels: &mut BTreeMap<CellId, BelId>,
+    flip_flops: &mut Vec<CellId>,
+) -> Result<(), PackError> {
+    let pads: Vec<CellId> = nl
+        .cells
+        .iter()
+        .filter(|c| c.attrs.contains_key("IOBFF") || c.attrs.contains_key("NOIOBFF"))
+        .map(|c| c.id)
+        .collect();
+    for pad in pads {
+        let requested = nl.cells[pad].attrs.remove("IOBFF");
+        let refused = nl.cells[pad].attrs.remove("NOIOBFF").is_some();
+        let Some(&pad_bel) = fixed_bels.get(&pad) else {
+            continue;
+        };
+        if refused || requested.and_then(|v| siloom_ir::param::parse_int(&v)) == Some(0) {
+            continue;
+        }
+        let letter = if device.bel_name(pad_bel) == "IOBA" {
+            'A'
+        } else {
+            'B'
+        };
+        // Register, its BEL, and whether its reset is asynchronous.
+        let mut placed: Option<(CellId, BelId, bool)> = None;
+        for input in [true, false] {
+            let register = if input {
+                nl.port_net(pad, "O")
+                    .and_then(|net| only_user(nl, net))
+                    .filter(|&(_, port)| port == "D")
+                    .map(|(cell, _)| cell)
+            } else {
+                nl.port_net(pad, "I")
+                    .filter(|&net| only_user(nl, net) == Some((pad, "I")))
+                    .and_then(|net| nl.nets[net].driver.as_ref())
+                    .filter(|d| nl.interner.resolve(d.port) == "Q")
+                    .map(|d| d.cell)
+            };
+            let Some(register) = register else {
+                continue;
+            };
+            if !flip_flops.contains(&register) || fixed_bels.contains_key(&register) {
+                continue;
+            }
+            // No level-sensitive latch is known here. Registers start with the
+            // reset value.
+            let starts_set = nl.cell_kind(register).contains(['S', 'P']);
+            let cell = &nl.cells[register];
+            let plain = cell.params.iter().all(|(key, value)| {
+                key == "INIT" && siloom_ir::param::parse_int(value) == Some(u64::from(starts_set))
+            });
+            if cell.attrs.contains_key("LATCH") || !plain {
+                continue;
+            }
+            let bel_name = format!("IOLOGIC{letter}{}", if input { 'I' } else { 'O' });
+            let bel = device
+                .bel_coord(pad_bel)
+                .and_then(|tile| tile_bel(device, tile, &bel_name));
+            let Some(bel) = bel else {
+                continue;
+            };
+            // Both registers share the control wires and the reset style.
+            let asynchronous = nl.cell_kind(register).contains(['C', 'P']);
+            let fits = placed.is_none_or(|(other, other_bel, other_asynchronous)| {
+                asynchronous == other_asynchronous
+                    && check_shared_wires(nl, device, (register, bel), (other, other_bel)).is_ok()
+            });
+            if !fits {
+                continue;
+            }
+            let kind = nl.cell_kind(register).to_owned();
+            let (new_kind, key, mode, pin, renamed, freed) = if input {
+                ("IOLOGICI_EMPTY", "IREG_TYPE", "INMODE", "Q", "Q8", "D")
+            } else {
+                ("IOLOGICO_EMPTY", "OREG_TYPE", "OUTMODE", "D", "DI", "Q")
+            };
+            nl.disconnect_port(register, freed);
+            disconnect_iob_port(nl, pad, if input { "O" } else { "I" });
+            nl.rename_port(register, pin, renamed);
+            nl.cells[register].kind = nl.interner.intern(new_kind);
+            let cell = &mut nl.cells[register];
+            cell.params.clear();
+            cell.params.insert(mode.into(), "EMPTY".into());
+            cell.attrs.insert(key.into(), kind);
+            cell.attrs
+                .insert("HAS_REG".into(), "00000000000000000000000000000001".into());
+            fixed_bels.insert(register, bel);
+            flip_flops.retain(|&c| c != register);
+            placed = Some((register, bel, asynchronous));
+        }
+    }
+    Ok(())
+}
+
 /// The only user of a net, as `(cell, port)`.
 fn only_user(nl: &Netlist, net: NetId) -> Option<(CellId, &str)> {
     match nl.nets[net].users.as_slice() {

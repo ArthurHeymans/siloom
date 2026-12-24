@@ -199,6 +199,11 @@ pub enum CstDirectiveKind {
         instance: String,
         site: String,
     },
+    /// `USE_ADC_SRC bus1 IOR20;`: analog input pair of an ADC bus.
+    AdcSource {
+        bus: u8,
+        site: String,
+    },
     Unknown {
         cmd: String,
         raw: String,
@@ -211,7 +216,10 @@ pub enum CstDirectiveKind {
 
 fn starts_with_cst_keyword(trimmed: &str) -> bool {
     let first = trimmed.split_whitespace().next().unwrap_or("");
-    matches!(first, "IO_LOC" | "IO_PORT" | "CLOCK_LOC" | "INS_LOC")
+    matches!(
+        first,
+        "IO_LOC" | "IO_PORT" | "CLOCK_LOC" | "INS_LOC" | "USE_ADC_SRC"
+    )
 }
 
 /// Split a Gowin `.cst` file into `(start_line, statement_text)` entries on `;` outside quotes,
@@ -378,6 +386,21 @@ pub fn parse_gowin_cst_directives(src: &str) -> Vec<CstDirective> {
                     }
                 }
             }
+            "USE_ADC_SRC" => {
+                let bus = toks
+                    .get(1)
+                    .and_then(|t| t.to_ascii_lowercase().strip_prefix("bus")?.parse().ok());
+                match (bus, toks.get(2)) {
+                    (Some(bus), Some(site)) if toks.len() == 3 => CstDirectiveKind::AdcSource {
+                        bus,
+                        site: site.trim().to_ascii_uppercase(),
+                    },
+                    _ => CstDirectiveKind::SyntaxError {
+                        port: None,
+                        message: format!("expected `USE_ADC_SRC bus<n> <site>;`, got `{stmt}`"),
+                    },
+                }
+            }
             other => CstDirectiveKind::Unknown {
                 cmd: other.to_owned(),
                 raw: stmt,
@@ -470,6 +493,16 @@ pub fn parse_gowin_cst(src: &str) -> ParsedConstraints {
                     port: Some(instance),
                     message: "directive `INS_LOC` is not validated by board electrical preflight"
                         .into(),
+                });
+            }
+            CstDirectiveKind::AdcSource { site, .. } => {
+                out.diagnostics.push(ReaderDiagnostic {
+                    kind: ReaderDiagnosticKind::IgnoredDirective,
+                    line: line_no,
+                    port: Some(site),
+                    message:
+                        "directive `USE_ADC_SRC` is not validated by board electrical preflight"
+                            .into(),
                 });
             }
             CstDirectiveKind::Unknown { cmd, raw } => {

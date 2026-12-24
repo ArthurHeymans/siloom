@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether anything other than ground drives the reset.
 fn resets(nl: &Netlist, cell: &Cell) -> bool {
-    ["RESET", "CLEAR"].iter().any(|pin| {
+    ["RESET", "CLEAR", "SET", "PRESET"].iter().any(|pin| {
         matches!(nl.port_signal(cell.id, pin),
             Some(Signal::Net(net)) if nl.nets[net].hier_name != "$PACKER_GND")
     })
@@ -27,6 +27,10 @@ struct Half<'a> {
     main_mode: &'a str,
     reset: bool,
     clock: Option<usize>,
+    /// Kind of the flip-flop that the block replaces.
+    register: Option<&'a str>,
+    /// The register's clock enable is absent or always on.
+    enabled: bool,
     params: &'a BTreeMap<String, String>,
 }
 
@@ -69,8 +73,42 @@ impl Half<'_> {
         }
         Ok(())
     }
+    /// A flip-flop moved from the fabric. `side` is `I` or `O`.
+    fn flip_flop(&self, f: &mut Features, side: char, kind: &str) -> Result<()> {
+        f.set(&format!("CLK{side}MUX"), "ENABLE")?;
+        if kind.starts_with("DFFN") {
+            f.set(&format!("CLK{side}MUX_1"), "0")?;
+            f.set(&format!("CLK{side}MUX_CLK"), "INV")?;
+            // The vendor's name for the falling edge.
+            if side == 'I' {
+                f.set("IREG_INREGMODE", "LATCH")?;
+            } else {
+                f.set("OREG_OUTREGMODE", "LATCH")?;
+                f.set("TREG_OUTREGMODE", "LATCH")?;
+            }
+        }
+        if side == 'O' {
+            f.set("OUTMODE", "OREG")?;
+        }
+        if self.enabled {
+            f.set(&format!("CE{side}MUX_1"), "1")?;
+        }
+        if !self.reset {
+            f.set(&format!("LSR{side}MUX_0"), "0")?;
+        }
+        if !kind.contains(['C', 'P']) {
+            f.set("SRMODE", "LSR_OVER_CE")?;
+        }
+        if kind.contains(['S', 'P']) {
+            f.set(&format!("{side}REG_REGSET"), "SET")?;
+        }
+        Ok(())
+    }
     fn output(&self, f: &mut Features) -> Result<()> {
         self.common(f)?;
+        if let Some(kind) = self.register {
+            return self.flip_flop(f, 'O', kind);
+        }
         self.clock(f, ["FCLKSEL0", "FCLKSEL1", "FCLKSEL2"])?;
         if self.clock.is_some() {
             f.set("WRFCLKSEL", "UNK102")?;
@@ -101,6 +139,9 @@ impl Half<'_> {
     }
     fn input(&self, f: &mut Features) -> Result<()> {
         self.common(f)?;
+        if let Some(kind) = self.register {
+            return self.flip_flop(f, 'I', kind);
+        }
         self.clock(f, ["FCLKSEL5", "FCLKSEL6", "FCLKSEL7"])?;
         f.set("LSRMUX_LSR", "SIG")?;
         let second = self.mode == "DDRENABLE";
@@ -190,6 +231,13 @@ impl Grid<'_> {
                     .port_signal(main.id, "FCLK")
                     .map(|_| fast_clock_line(dev, design, main))
                     .transpose()?,
+                register: ["IREG_TYPE", "OREG_TYPE"]
+                    .iter()
+                    .find_map(|key| cell.attrs.get(*key))
+                    .map(String::as_str),
+                enabled: nl
+                    .port_net(cell.id, "CE")
+                    .is_none_or(|net| nl.nets[net].hier_name == "$PACKER_VCC"),
                 params: &cell.params,
             };
             // OSER8 needs nothing from the second pad.

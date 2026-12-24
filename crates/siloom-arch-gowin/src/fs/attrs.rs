@@ -40,15 +40,18 @@ impl<'a> Features<'a> {
     }
     /// Select a value that the tables list by number, such as a divider.
     pub fn number(&mut self, attr: &str, value: u64) -> Result<bool> {
+        self.signed(attr, i64::try_from(value).map_err(err)?)
+    }
+    pub fn signed(&mut self, attr: &str, value: i64) -> Result<bool> {
         let attr = id(self.space.attrs, attr)
             .ok_or_else(|| err(format!("unknown {} attribute {attr}", self.space.table)))?;
         Ok(self.pair(attr, value))
     }
-    fn pair(&mut self, attr: u64, value: u64) -> bool {
+    fn pair(&mut self, attr: u64, value: i64) -> bool {
         let feature = self
             .rows
             .iter()
-            .find(|(k, _)| k[0].as_u64() == Some(attr) && k[1].as_u64() == Some(value))
+            .find(|(k, _)| k[0].as_u64() == Some(attr) && k[1].as_i64() == Some(value))
             .and_then(|(_, v)| v.as_i64());
         self.ids.extend(feature);
         feature.is_some()
@@ -56,7 +59,7 @@ impl<'a> Features<'a> {
     /// Select a value of attribute `base + offset`, in a run of numbered ones.
     pub fn numbered(&mut self, base: u64, offset: u64, value: &str) -> Result<()> {
         let value = id(self.space.values, value).ok_or_else(|| err("unknown value"))?;
-        self.pair(base + offset, value);
+        self.pair(base + offset, value as i64);
         Ok(())
     }
     /// Select a design's value, which must exist unless it is the default.
@@ -142,11 +145,12 @@ pub(super) static IOB: Space = Space {
         ("IO_TYPE", 0), ("SLEWRATE", 1), ("PULLMODE", 2), ("DRIVE", 3), ("OPENDRAIN", 4),
         ("HYSTERESIS", 5), ("CLAMP", 6), ("DIFFRESISTOR", 7), ("SINGLERESISTOR", 8), ("VREF", 9),
         ("BANK_VCCIO", 10), ("LVDS_OUT", 16), ("PERSISTENT", 20), ("ODMUX", 22), ("ODMUX_1", 23),
-        ("PADDI", 24), ("TRI_MUX", 27), ("PULL_STRENGTH", 50), ("IOB_UNKNOWN51", 51), ("IOB_UNKNOWN67", 67),
+        ("PADDI", 24), ("TRI_MUX", 27), ("PULL_STRENGTH", 50), ("IOB_UNKNOWN51", 51), ("IOB_UNKNOWN60", 60), ("IOB_UNKNOWN61", 61),
+        ("IOB_UNKNOWN67", 67), ("IOB_GW5_ADC_IN", 68), ("IOB_GW5_ADC_DYN_IN", 69),
     ],
     values: &[
         ("LVCMOS12", 29), ("LVCMOS15", 30), ("LVCMOS18", 31), ("LVCMOS25", 32), ("LVCMOS33", 33),
-        ("LVCMOS_D", 34), ("LVDS25", 42), ("LVDS25E", 43), ("PCI33", 51), ("TRIMUX", 79), ("PADDI", 80),
+        ("LVCMOS_D", 34), ("LVDS25", 42), ("LVDS25E", 43), ("PCI33", 51), ("ENABLE", 78), ("TRIMUX", 79), ("PADDI", 80),
         ("0", 82), ("1", 83), ("1.2", 87), ("1.5", 89), ("1.8", 90), ("2.5", 92), ("3.3", 93),
         ("2", 95), ("4", 96), ("6", 97), ("8", 98), ("12", 99), ("16", 100), ("24", 102), ("ON", 107),
         ("OFF", 108), ("DOWN", 113), ("KEEPER", 114), ("NONE", 115), ("UP", 116), ("FAST", 117),
@@ -214,6 +218,7 @@ pub(super) static IOLOGIC: Space = Space {
         ("FCLKSEL5", 74), ("FCLKSEL0", 79), ("WRFCLKSEL", 84), ("FCLKSEL1", 85), ("FCLKSEL2", 86),
         ("OCLKCE", 93), ("FCLKSEL6", 97), ("FCLKSEL7", 98), ("TXCLK_POL", 116), ("HWL", 117),
         ("FCLKSEL3", 129), ("FCLKSEL4", 130),
+        ("CLKIMUX_1", 12), ("CLKOMUX_1", 14), ("CLKIMUX_CLK", 13), ("CEIMUX_1", 9), ("CEOMUX_1", 10), ("IREG_INREGMODE", 25), ("OREG_OUTREGMODE", 27), ("TREG_OUTREGMODE", 30), ("SRMODE", 2), ("IREG_REGSET", 26), ("OREG_REGSET", 28),
     ],
     values: &[
         ("0", 1), ("1", 2), ("SIG", 4), ("IDDRX1", 9), ("IDDRX2", 10), ("IDDRX4", 11), ("IDDRX5", 12),
@@ -221,6 +226,7 @@ pub(super) static IOLOGIC: Space = Space {
         ("ENGSR", 45), ("ENABLE", 61), ("LVDSOUT", 74), ("LVDSIN", 75), ("HCLK0", 79), ("HCLK1", 80),
         ("HCLK2", 81), ("HCLK3", 82), ("HCLK0_", 86), ("CE", 91), ("HCLK1_", 93), ("UNK102", 102),
         ("TRUE", 107), ("HCLK2_", 114), ("HCLK3_", 115),
+        ("INV", 3), ("LATCH", 54), ("OREG", 49), ("LSR_OVER_CE", 52), ("SET", 55),
     ],
 };
 
@@ -233,5 +239,23 @@ pub(super) static HCLK: Space = Space {
     values: &[
         ("2", 13), ("3.5", 14), ("4", 15), ("5", 16), ("8", 23), ("1", 27), ("3", 28), ("6", 29),
         ("7", 30),
+    ],
+};
+
+#[rustfmt::skip]
+pub(super) static ADC: Space = Space {
+    table: "ADC",
+    attrs: &[
+        ("CLK_SEL", 0), ("DIV_CTL", 1), ("PHASE_SEL", 2), ("UNK0", 3), ("ADC_EN_SEL", 4),
+        ("IBIAS_CTL", 5), ("UNK1", 6), ("UNK2", 7), ("CHOP_EN", 8), ("GAIN", 9), ("CAP_CTL", 10),
+        ("BUF_0_EN", 12), ("BUF_1_EN", 13), ("BUF_2_EN", 14), ("BUF_3_EN", 15), ("BUF_4_EN", 16),
+        ("BUF_5_EN", 17), ("BUF_6_EN", 18), ("BUF_7_EN", 19), ("BUF_8_EN", 20), ("BUF_9_EN", 21),
+        ("BUF_10_EN", 22), ("BUF_11_EN", 23), ("CSR_ADC_MODE", 32), ("CSR_VSEN_CTRL", 33),
+        ("CSR_SAMPLE_CNT_SEL", 34), ("CSR_RATE_CHANGE_CTRL", 35), ("CSR_FSCAL0", 36),
+        ("CSR_FSCAL1", 37), ("CSR_OFFSET", 38),
+    ],
+    values: &[
+        ("OFF", 1027), ("ON", 1028), ("PHASE_180", 1029), ("ADC", 1030), ("CLK_CLK", 1031),
+        ("UNK0", 1034), ("UNK1", 1035), ("1", 1036),
     ],
 };
