@@ -1,11 +1,12 @@
-//! Gowin BSRAM (`SP`/`SDP`/`DP`) and distributed RAM (`RAM16SDP4`) packing.
+//! Gowin BSRAM (`SP`/`SDP`/`DP`/`ROM`) and distributed RAM (`RAM16SDP4`) packing.
 
 use super::{ConstNets, copy_cell_port, rewire_port, strip_port_brackets};
 use crate::device::{GowinDb, GowinFamily};
 use siloom_ir::{CellId, Netlist, PortDir};
 use siloom_pack::PackError;
 
-/// modes skip every 9th pin on `DI` / `DO`.
+/// Name data pins as on the 36-bit block. Widths without parity bits skip every
+/// 9th pin on `DI` / `DO`.
 fn bsram_rename_ports(nl: &mut Netlist, cell: CellId, bit_width: u64, prefix: &str, offset: usize) {
     let num = if matches!(bit_width, 9 | 18 | 36) {
         36
@@ -52,6 +53,29 @@ fn ensure_bsram_bin_param(
     Ok(val)
 }
 
+/// Read a data width parameter and store it like [`ensure_bsram_bin_param`].
+fn ensure_bsram_width(
+    nl: &mut Netlist,
+    cell: CellId,
+    key: &str,
+    default: u64,
+    is_x9: bool,
+) -> Result<u64, PackError> {
+    let width = ensure_bsram_bin_param(nl, cell, key, default, 32)?;
+    let widths: &[u64] = if is_x9 {
+        &[9, 18, 36]
+    } else {
+        &[1, 2, 4, 8, 16, 32]
+    };
+    if !widths.contains(&width) {
+        return Err(PackError::Failed(format!(
+            "BSRAM `{}` has unsupported {key}={width}",
+            nl.cells[cell].hier_name
+        )));
+    }
+    Ok(width)
+}
+
 /// Fail closed if any `BLKSEL*` pin on `cell` is driven by a non-GND net (`NEED_BLKSEL_FIX`).
 fn reject_nonzero_blksel_pins(
     nl: &Netlist,
@@ -87,11 +111,13 @@ struct BsramQuirks {
     needs_outreg_fix: bool,
     /// 32/36-bit single-port needs two-BSRAM splitting.
     lacks_single_sp32: bool,
+    /// `NEED_BLKSEL_FIX`: the block select inputs do not work reliably.
+    needs_blksel_fix: bool,
 }
 
 impl BsramQuirks {
-    /// One row per Apycula chip code; unlisted chips have no quirks.
-    fn for_chip(family_code: &str) -> Self {
+    /// One row per Apycula chip code; unlisted chips have only the family's quirks.
+    fn for_chip(family: GowinFamily, family_code: &str) -> Self {
         let (needs_sp_fix, needs_outreg_fix, lacks_single_sp32) = match family_code {
             "GW1N-1" | "GW1N-4" | "GW1N-9" | "GW2A-18" => (true, false, false),
             "GW1N-9C" => (false, true, true),
@@ -103,11 +129,82 @@ impl BsramQuirks {
             needs_sp_fix,
             needs_outreg_fix,
             lacks_single_sp32,
+            needs_blksel_fix: family != GowinFamily::Gw5a,
         }
     }
 }
 
-/// Pack a Gowin `SP` / `SPX9` / `SDP` / `SDPB` / `SDPX9B` / `DP` / `DPB` / `DPX9B` cell onto the `BSRAM` BEL pinout.
+/// Pack a `pROM`/`pROMX9` cell. A narrow ROM reads through port B alone. A
+/// 32/36-bit ROM uses both ports. The block select always matches.
+fn pack_rom_cell(
+    nl: &mut Netlist,
+    consts: &mut ConstNets,
+    cell: CellId,
+    is_x9: bool,
+    needs_outreg_fix: bool,
+) -> Result<(), PackError> {
+    nl.cells[cell]
+        .attrs
+        .insert("BSRAM_SUBTYPE".into(), if is_x9 { "X9" } else { "" }.into());
+    let width = ensure_bsram_width(nl, cell, "BIT_WIDTH", if is_x9 { 36 } else { 32 }, is_x9)?;
+    let read_mode = ensure_bsram_bin_param(nl, cell, "READ_MODE", 0, 1)?;
+    let params = &mut nl.cells[cell].params;
+    params.insert("BLK_SEL".into(), format!("{:032b}", 7));
+    params
+        .entry("RESET_MODE".into())
+        .or_insert_with(|| "SYNC".into());
+    if needs_outreg_fix && width < 16 {
+        return Err(PackError::Failed(format!(
+            "ROM `{}` (READ_MODE={read_mode} BIT_WIDTH={width}) requires NEED_BSRAM_OUTREG_FIX",
+            nl.cells[cell].hier_name
+        )));
+    }
+    let gnd = consts.get_or_create(nl, false)?;
+    let vcc = consts.get_or_create(nl, true)?;
+    let address = (0..14).map(|i| format!("AD[{i}]"));
+    for pin in ["CLK", "CE", "OCE", "RESET"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(address)
+    {
+        if nl.port_signal(cell, &pin).is_none() {
+            rewire_port(nl, cell, &pin, PortDir::Input, gnd)?;
+        }
+    }
+    for i in 0..3 {
+        rewire_port(nl, cell, &format!("BLKSEL{i}"), PortDir::Input, vcc)?;
+        rewire_port(nl, cell, &format!("BLKSELB{i}"), PortDir::Input, vcc)?;
+    }
+    rewire_port(nl, cell, "WRE", PortDir::Input, gnd)?;
+    rewire_port(nl, cell, "WREB", PortDir::Input, gnd)?;
+    let wide = matches!(width, 32 | 36);
+    for pin in ["CLK", "CE", "OCE", "RESET"] {
+        let port_b = format!("{pin}B");
+        if wide {
+            copy_cell_port(nl, cell, pin, &port_b)?;
+        } else {
+            nl.rename_port(cell, pin, &port_b);
+        }
+    }
+    for i in 0..14 {
+        let (port_a, port_b) = (format!("ADA{i}"), format!("ADB{i}"));
+        if wide {
+            nl.rename_port(cell, &format!("AD[{i}]"), &port_a);
+            copy_cell_port(nl, cell, &port_a, &port_b)?;
+        } else {
+            nl.rename_port(cell, &format!("AD[{i}]"), &port_b);
+        }
+    }
+    if !wide {
+        rewire_port(nl, cell, "CEA", PortDir::Input, gnd)?;
+    }
+    bsram_rename_ports(nl, cell, width, "DO", if wide { 0 } else { 18 });
+    strip_port_brackets(nl, cell);
+    nl.cells[cell].kind = nl.interner.intern("ROM");
+    Ok(())
+}
+
+/// Pack a Gowin `pROM` / `pROMX9` / `SP` / `SPX9` / `SDP` / `SDPB` / `SDPX9B` / `DP` / `DPB` / `DPX9B` cell onto the `BSRAM` BEL pinout.
 pub(super) fn pack_bsram_cell(
     nl: &mut Netlist,
     consts: &mut ConstNets,
@@ -119,7 +216,8 @@ pub(super) fn pack_bsram_cell(
         needs_sp_fix,
         needs_outreg_fix,
         lacks_single_sp32,
-    } = BsramQuirks::for_chip(family_code);
+        needs_blksel_fix,
+    } = BsramQuirks::for_chip(device.family(), family_code);
     let is_gw5a = device.family() == GowinFamily::Gw5a;
     let kind = nl.cell_kind(cell).to_owned();
     let cell_name = nl.cells[cell].hier_name.clone();
@@ -130,14 +228,24 @@ pub(super) fn pack_bsram_cell(
         )));
     }
 
+    // Image writers compare the reset mode exactly.
+    if let Some(mode) = nl.cells[cell].params.get_mut("RESET_MODE") {
+        *mode = mode.trim().trim_matches('"').to_ascii_uppercase();
+        if !matches!(mode.as_str(), "SYNC" | "ASYNC") {
+            return Err(PackError::Failed(format!(
+                "BSRAM `{cell_name}` has unsupported RESET_MODE `{mode}`"
+            )));
+        }
+    }
     match kind.as_str() {
+        "pROM" | "pROMX9" => pack_rom_cell(nl, consts, cell, kind == "pROMX9", needs_outreg_fix),
         "SP" | "SPX9" => {
             let is_x9 = kind == "SPX9";
             let default_bw = if is_x9 { 36 } else { 32 };
             nl.cells[cell]
                 .attrs
                 .insert("BSRAM_SUBTYPE".into(), if is_x9 { "X9" } else { "" }.into());
-            let bw = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH", default_bw, 32)?;
+            let bw = ensure_bsram_width(nl, cell, "BIT_WIDTH", default_bw, is_x9)?;
             let blk_sel = ensure_bsram_bin_param(nl, cell, "BLK_SEL", 0, 3)?;
             let read_mode = ensure_bsram_bin_param(nl, cell, "READ_MODE", 0, 1)?;
             ensure_bsram_bin_param(nl, cell, "WRITE_MODE", 0, 2)?;
@@ -157,12 +265,14 @@ pub(super) fn pack_bsram_cell(
                     "BSRAM `{cell_name}` ({kind} READ_MODE=1 BIT_WIDTH={bw}) requires NEED_BSRAM_OUTREG_FIX on {family_code}"
                 )));
             }
-            if blk_sel != 0 {
+            if needs_blksel_fix && blk_sel != 0 {
                 return Err(PackError::Failed(format!(
                     "BSRAM `{cell_name}` ({kind} BLK_SEL={blk_sel}) requires NEED_BLKSEL_FIX"
                 )));
             }
-            reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSEL"])?;
+            if needs_blksel_fix {
+                reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSEL"])?;
+            }
 
             for i in 0..3 {
                 nl.rename_port(cell, &format!("BLKSEL[{i}]"), &format!("BLKSEL{i}"));
@@ -223,8 +333,8 @@ pub(super) fn pack_bsram_cell(
                     .or_insert_with(|| legacy_blk.clone());
                 p.entry("BLK_SEL_1".into()).or_insert(legacy_blk);
             }
-            let bw0 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_0", default_bw, 32)?;
-            let bw1 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_1", default_bw, 32)?;
+            let bw0 = ensure_bsram_width(nl, cell, "BIT_WIDTH_0", default_bw, is_x9)?;
+            let bw1 = ensure_bsram_width(nl, cell, "BIT_WIDTH_1", default_bw, is_x9)?;
             let blk0 = ensure_bsram_bin_param(nl, cell, "BLK_SEL_0", 0, 3)?;
             let blk1 = ensure_bsram_bin_param(nl, cell, "BLK_SEL_1", 0, 3)?;
             let read_mode = ensure_bsram_bin_param(nl, cell, "READ_MODE", 0, 1)?;
@@ -243,12 +353,14 @@ pub(super) fn pack_bsram_cell(
                     "BSRAM `{cell_name}` ({kind} READ_MODE=1 BIT_WIDTH_1={bw1}) requires NEED_BSRAM_OUTREG_FIX on {family_code}"
                 )));
             }
-            if blk0 != 0 || blk1 != 0 {
+            if needs_blksel_fix && (blk0 != 0 || blk1 != 0) {
                 return Err(PackError::Failed(format!(
                     "BSRAM `{cell_name}` ({kind} BLK_SEL_0={blk0} BLK_SEL_1={blk1}) requires NEED_BLKSEL_FIX"
                 )));
             }
-            reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSELA", "BLKSELB", "BLKSEL"])?;
+            if needs_blksel_fix {
+                reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSELA", "BLKSELB", "BLKSEL"])?;
+            }
 
             // Tie unconnected SDPB/SDPX9B inputs to GND explicitly instead of
             // relying on unrouted BSRAM pins reading as 0 (and so post-emit
@@ -310,27 +422,9 @@ pub(super) fn pack_bsram_cell(
                 nl.cells[aux]
                     .attrs
                     .insert("AUX".into(), "00000000000000000000000000000001".into());
-                for (k, v) in &main_params {
-                    if !k.starts_with("INIT_RAM_") {
-                        nl.cells[aux].params.insert(k.clone(), v.clone());
-                    }
-                }
-                // Handle INIT_RAM_* if any non-zero bits exist (fail closed if non-zero init needs interleaving,
-                // or drop all-zero INIT_RAM_* rows which are redundant).
-                let init_keys: Vec<String> = nl.cells[cell]
-                    .params
-                    .keys()
-                    .filter(|k| k.starts_with("INIT_RAM_"))
-                    .cloned()
-                    .collect();
-                for k in init_keys {
-                    let v = nl.cells[cell].params.remove(&k).unwrap_or_default();
-                    if v.bytes().any(|b| b == b'1') {
-                        return Err(PackError::Failed(format!(
-                            "BSRAM `{cell_name}` ({kind} BIT_WIDTH={bw1}) non-zero `{k}` splitting not yet implemented on {family_code}"
-                        )));
-                    }
-                }
+                // Address bit 4 selects the half, in the contents as well, so
+                // both blocks take all `INIT_RAM_*` rows.
+                nl.cells[aux].params.extend(main_params);
 
                 // Shared control signals for aux.
                 for pname in [
@@ -430,8 +524,8 @@ pub(super) fn pack_bsram_cell(
             nl.cells[cell]
                 .attrs
                 .insert("BSRAM_SUBTYPE".into(), if is_x9 { "X9" } else { "" }.into());
-            let bw0 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_0", default_bw, 32)?;
-            let bw1 = ensure_bsram_bin_param(nl, cell, "BIT_WIDTH_1", default_bw, 32)?;
+            let bw0 = ensure_bsram_width(nl, cell, "BIT_WIDTH_0", default_bw, is_x9)?;
+            let bw1 = ensure_bsram_width(nl, cell, "BIT_WIDTH_1", default_bw, is_x9)?;
             let blk0 = ensure_bsram_bin_param(nl, cell, "BLK_SEL_0", 0, 3)?;
             let blk1 = ensure_bsram_bin_param(nl, cell, "BLK_SEL_1", 0, 3)?;
             let rm0 = ensure_bsram_bin_param(nl, cell, "READ_MODE0", 0, 1)?;
@@ -453,12 +547,14 @@ pub(super) fn pack_bsram_cell(
                     "BSRAM `{cell_name}` ({kind}) requires NEED_BSRAM_OUTREG_FIX on {family_code}"
                 )));
             }
-            if blk0 != 0 || blk1 != 0 {
+            if needs_blksel_fix && (blk0 != 0 || blk1 != 0) {
                 return Err(PackError::Failed(format!(
                     "BSRAM `{cell_name}` ({kind} BLK_SEL_0={blk0} BLK_SEL_1={blk1}) requires NEED_BLKSEL_FIX"
                 )));
             }
-            reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSELA", "BLKSELB"])?;
+            if needs_blksel_fix {
+                reject_nonzero_blksel_pins(nl, consts, cell, &["BLKSELA", "BLKSELB"])?;
+            }
 
             bsram_rename_ports(nl, cell, bw0, "DIA", 0);
             bsram_rename_ports(nl, cell, bw0, "DOA", 0);
