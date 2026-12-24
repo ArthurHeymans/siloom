@@ -240,6 +240,9 @@ fn benchmark_seeds(root: &Path, seeds: &mut Seeds) -> Res<()> {
     for design in &designs {
         let synths: &[&str] = if design.starts_with(root.join("benchmarks/ice40_smoke")) {
             &["synth_ice40"]
+        } else if design.ends_with("gw5a_pll_rom.sv") {
+            // Yosys 0.52, which CI has, cannot parse its own GW5A cell library.
+            continue;
         } else if design.starts_with(root.join("benchmarks/gowin_smoke")) {
             &["synth_gowin"]
         } else {
