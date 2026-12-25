@@ -4555,6 +4555,12 @@ fn gw5a_clocks_follow_the_configuration() {
         [("CLKIN", "CLKOUT0", 1, 8)]
     );
 
+    // The vendor wants an output that bypasses everything disabled.
+    assert_eq!(
+        clocks("PLLA", &[("CLKOUT0_EN", "FALSE"), ("CLK1_OUT_SEL", "1")]),
+        [("CLKIN", "CLKOUT1", 1, 1)]
+    );
+
     assert_eq!(clocks("DCS", &[("DCS_MODE", "GND")]), []);
     assert_eq!(
         clocks("DCS", &[("DCS_MODE", "CLK2_VCC")]),
@@ -4572,10 +4578,44 @@ fn gw5a_clocks_follow_the_configuration() {
         ("OREG_CE", "CE1"),
         ("A0REG_CE", "CE1"),
     ]);
-    let clock = |pin| arch.pin_clock_port(&nl.cells[dsp], "MULTADDALU12X12", pin);
-    assert_eq!(clock("A03"), Some("CLK1"));
-    assert_eq!(clock("B011"), Some("CLK0"));
-    assert_eq!(clock("DOUT8"), Some("CLK1"));
-    assert_eq!(clock("CE0"), Some("CLK0"));
-    assert_eq!(clock("CE1"), Some("CLK1"));
+    let clocks = |nl: &Netlist, pin| {
+        arch.pin_clock_ports(&nl.cells[dsp], "MULTADDALU12X12", pin)
+            .to_vec()
+    };
+    assert_eq!(clocks(&nl, "A03"), ["CLK1"]);
+    assert_eq!(clocks(&nl, "B011"), ["CLK0"]);
+    assert_eq!(clocks(&nl, "DOUT8"), ["CLK1"]);
+    assert_eq!(clocks(&nl, "CE0"), ["CLK0"]);
+    assert_eq!(clocks(&nl, "CE1"), ["CLK1"]);
+
+    // The adder joins two multipliers that run on different clocks.
+    nl.cells[dsp].params = params(&[("PREG0_CLK", "CLK0"), ("PREG1_CLK", "CLK1")]);
+    assert_eq!(clocks(&nl, "B111"), ["CLK1"]);
+    assert_eq!(clocks(&nl, "DOUT8"), ["CLK0", "CLK1"]);
+    assert_eq!(clocks(&nl, "CE0"), ["CLK0", "CLK1"]);
+    // `PREG0` hides `A0REG` from the output. Nothing hides `A1REG`.
+    nl.cells[dsp].params = params(&[("A0REG_CLK", "CLK0"), ("PREG0_CLK", "CLK1")]);
+    assert_eq!(clocks(&nl, "DOUT8"), ["CLK1"]);
+    nl.cells[dsp]
+        .params
+        .insert("A1REG_CLK".into(), "CLK0".into());
+    assert_eq!(clocks(&nl, "DOUT8"), ["CLK0", "CLK1"]);
+
+    // Words cross at the slow clock of a serializer, not at the first clock pin.
+    let serializer = nl.add_cell("ser", "OSER4");
+    let pins = |kind, pin| arch.pin_clock_ports(&nl.cells[serializer], kind, pin);
+    assert_eq!(pins("OSER4", "D3"), ["PCLK"]);
+    assert_eq!(pins("IDES4", "Q12"), ["PCLK"]);
+    assert_eq!(pins("ADC", "MDRP_WDATA4"), ["MDRP_CLK"]);
+    // The packer names the read port of an SDP `DO0` to `DO35`.
+    assert_eq!(pins("SDP", "DO31"), ["CLKB"]);
+    assert_eq!(pins("DP", "DOA3"), ["CLKA"]);
+    let register = nl.add_cell("reg", "IOLOGICO_EMPTY");
+    nl.cells[register]
+        .attrs
+        .insert("OREG_TYPE".into(), "DFFN".into());
+    assert_eq!(
+        arch.clock_edge(&nl, &nl.cells[register], "CLK"),
+        siloom_physdb::ClockEdge::Falling
+    );
 }

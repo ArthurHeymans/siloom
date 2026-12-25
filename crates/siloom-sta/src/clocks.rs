@@ -650,11 +650,10 @@ pub(crate) fn resolve_clocks_internal(
         seeds.sort_by_key(|n| n.0);
         seeds.into()
     };
-    let mut expanded: FxHashSet<NetId> = FxHashSet::default();
+    // Where each derived clock comes from. A net keeps the fastest clock that
+    // reaches it, so it is expanded again when it gets a faster one.
+    let mut parents: FxHashMap<NetId, NetId> = FxHashMap::default();
     while let Some(in_n) = worklist.pop_front() {
-        if !expanded.insert(in_n) {
-            continue;
-        }
         let Some(base_info) = net_to_clock.get(&in_n).cloned() else {
             continue;
         };
@@ -666,7 +665,9 @@ pub(crate) fn resolve_clocks_internal(
         };
         for (out_n, source) in edges {
             let out_n = *out_n;
-            if sdc_clock_nets.contains(&out_n) || expanded.contains(&out_n) {
+            // A clock cannot derive from itself.
+            let mut origins = std::iter::successors(Some(in_n), |net| parents.get(net).copied());
+            if sdc_clock_nets.contains(&out_n) || origins.any(|net| net == out_n) {
                 continue;
             }
             let cand_info = match source {
@@ -714,27 +715,30 @@ pub(crate) fn resolve_clocks_internal(
                 .get(&out_n)
                 .is_none_or(|cur| cand_info.is_faster_than(cur));
             if improves {
-                if matches!(source, Source::Explicit(_)) {
-                    derived_clocks.insert(cand_info.name.clone(), cand_info.period_ps);
-                    clock_name_to_info.insert(cand_info.name.clone(), cand_info.clone());
-                } else if matches!(source, Source::Generated { .. }) {
-                    derived_clocks
-                        .entry(cand_info.name.clone())
-                        .and_modify(|p| *p = (*p).min(cand_info.period_ps))
-                        .or_insert(cand_info.period_ps);
-                    clock_name_to_info
-                        .entry(cand_info.name.clone())
-                        .and_modify(|cur| {
-                            if cand_info.is_faster_than(cur) {
-                                *cur = cand_info.clone();
-                            }
-                        })
-                        .or_insert_with(|| cand_info.clone());
-                }
                 net_to_clock.insert(out_n, cand_info);
+                parents.insert(out_n, in_n);
                 worklist.push_back(out_n);
             }
         }
+    }
+    // Buffers keep the clock of their input. Every other step makes a new one.
+    for (out_n, in_n) in &parents {
+        let clock = &net_to_clock[out_n];
+        if clock.name == net_to_clock[in_n].name {
+            continue;
+        }
+        derived_clocks
+            .entry(clock.name.clone())
+            .and_modify(|p| *p = (*p).min(clock.period_ps))
+            .or_insert(clock.period_ps);
+        clock_name_to_info
+            .entry(clock.name.clone())
+            .and_modify(|cur| {
+                if clock.is_faster_than(cur) {
+                    *cur = clock.clone();
+                }
+            })
+            .or_insert_with(|| clock.clone());
     }
 
     // Verify all explicit generated clocks were reached (catches disconnected sources & cycles).

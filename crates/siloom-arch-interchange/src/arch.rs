@@ -231,14 +231,14 @@ impl Arch for InterchangeArch {
         }
     }
 
-    fn pin_clock_port(
+    fn pin_clock_ports(
         &self,
         _cell: &siloom_ir::Cell,
         cell_kind: &str,
         pin_name: &str,
-    ) -> Option<&'static str> {
+    ) -> &'static [&'static str] {
         if !is_interchange_ram(cell_kind) {
-            return None;
+            return &[];
         }
         if pin_name.starts_with("ADDRA")
             || pin_name.starts_with("DOA")
@@ -253,7 +253,7 @@ impl Arch for InterchangeArch {
                 "ENARDEN" | "REGCEAREGCE" | "RSTRAMARSTRAM" | "RSTREGARSTREG"
             )
         {
-            Some("CLKARDCLK")
+            &["CLKARDCLK"]
         } else if pin_name.starts_with("ADDRB")
             || pin_name.starts_with("DOB")
             || pin_name.starts_with("DOUTB")
@@ -264,9 +264,9 @@ impl Arch for InterchangeArch {
             || pin_name.starts_with("WEB")
             || matches!(pin_name, "ENBWREN" | "REGCEB" | "RSTRAMB" | "RSTREGB")
         {
-            Some("CLKBWRCLK")
+            &["CLKBWRCLK"]
         } else {
-            None
+            &[]
         }
     }
 

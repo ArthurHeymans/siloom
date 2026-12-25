@@ -458,6 +458,66 @@ fn generated_clock_guards_against_cycles_and_zero_ratios() {
 }
 
 #[test]
+fn clock_selector_takes_its_fastest_input() {
+    let db = ChipDb::mock_grid(2, 2);
+    let arch = siloom_testkit::arch::TestArch::new("dcs")
+        .with_timing_endpoint(|_, _| true)
+        .with_generated_clocks(|kind, _| match kind {
+            "PLL" => vec![("IN", "OUT", 2, 1)],
+            "DCS" => vec![
+                ("IN0", "OUT", 1, 1),
+                ("IN1", "OUT", 1, 1),
+                ("IN2", "OUT", 1, 1),
+            ],
+            _ => Vec::new(),
+        });
+    // The slow clock reaches the selector first. The second PLL closes a loop.
+    let mut nl = Netlist::new("top");
+    let [clk, fast, out, looped] = ["clk", "fast", "out", "looped"].map(|n| nl.add_net(n));
+    for (name, kind, inputs, output) in [
+        (
+            "dcs",
+            "DCS",
+            vec![("IN0", clk), ("IN1", fast), ("IN2", looped)],
+            out,
+        ),
+        ("pll", "PLL", vec![("IN", clk)], fast),
+        ("back", "PLL", vec![("IN", out)], looped),
+    ] {
+        let cell = nl.add_cell(name, kind);
+        for (port, net) in inputs {
+            nl.connect(cell, port, PortDir::Input, net).unwrap();
+        }
+        nl.connect(cell, "OUT", PortDir::Output, output).unwrap();
+    }
+    let packed = PackedDesign::from_netlist(nl);
+    let sdc = SdcConstraints::parse_subset("create_clock -period 10.0 clk").unwrap();
+    let report = StaEngine::default()
+        .full_analyze(&db, &arch, &packed, &PlacedRouted::default(), &sdc)
+        .unwrap();
+    // The replaced slow clock is not reported.
+    let named = |net: &str| {
+        report
+            .derived_clocks
+            .keys()
+            .filter(|n| n.ends_with(net))
+            .count()
+    };
+    assert_eq!(named("->out"), 1);
+    let period = |net: &str| {
+        let ends = |(name, _): &(&String, _)| name.ends_with(net);
+        report
+            .derived_clocks
+            .iter()
+            .filter(ends)
+            .map(|(_, &p)| p)
+            .min()
+    };
+    assert_eq!(period("->out"), Some(5_000));
+    assert_eq!(period("->looped"), Some(2_500));
+}
+
+#[test]
 fn loose_clock_criticality_not_masked_by_unconstrained_io() {
     let db = ChipDb::mock_grid(2, 2);
     let arch = MockArch;
