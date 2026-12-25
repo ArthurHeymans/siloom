@@ -26,7 +26,7 @@ use siloom_cli::targets::{
 use siloom_flow::conformance::assert_arch_conformance;
 use siloom_flow::{Effort, LutOpt, place_route_and_refine};
 use siloom_frontend::{FrontendOptions, elaborate_sv_args, elaborate_sv_source};
-use siloom_ir::Netlist;
+use siloom_ir::{Netlist, PortDir};
 use siloom_pack::{BitstreamEmitter, Packer};
 use siloom_physdb::{Arch, BelId, CellRole, DeviceView, PipId, WireId, archcheck};
 use siloom_sta::{SdcConstraints, StaEngine};
@@ -2633,6 +2633,164 @@ fn gowin_gw5a25a_native_shift_register() {
         native.len() > 1024 && native == fs::read(dir.join("reference.fs")).unwrap(),
         "GW5A image mismatch: {}",
         dir.display()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gowin_gw5a25a_packs_only_what_the_blocks_can_do() {
+    let Some(db) = find_apycula_db("GW5A-25A", "SILOOM_GOWIN_DB_GW5A25A") else {
+        skip_or_fail(require_real_db(), "GW5A-25A database unavailable");
+        return;
+    };
+    let raw = fs::read(&db).unwrap();
+    let device =
+        GowinDevice::from_apycula_msgpack_xz(&raw, "GW5A-25A", "GW5A-LV25MG121NC1/I0", None)
+            .unwrap();
+    let cst = GowinCst::parse("IO_LOC \"q\" A11;\n").unwrap();
+    let packer = GowinPacker {
+        device: &device,
+        cst: &cst,
+    };
+
+    // An I/O block has flip-flops, but no latches.
+    let in_io_block = |register: &str| {
+        let mut nl = Netlist::new("top");
+        let [clk, d, x, q] = ["clk", "d", "x", "q"].map(|name| nl.add_net(name));
+        let cell = nl.add_cell("r", register);
+        let pad = nl.add_cell("o", "OBUF");
+        for (cell, port, dir, net) in [
+            (cell, "CLK", PortDir::Input, clk),
+            (cell, "D", PortDir::Input, d),
+            (cell, "Q", PortDir::Output, x),
+            (pad, "I", PortDir::Input, x),
+            (pad, "O", PortDir::Output, q),
+        ] {
+            nl.connect(cell, port, dir, net).unwrap();
+        }
+        nl.cells[pad].attrs.insert("IOBFF".into(), "1".into());
+        for (name, dir, net) in [
+            ("clk", PortDir::Input, clk),
+            ("d", PortDir::Input, d),
+            ("q", PortDir::Output, q),
+        ] {
+            siloom_testkit::netlist::add_top_port(&mut nl, name, dir, &[net]);
+        }
+        let packed = packer.pack(&nl, &device).unwrap();
+        let nl = &packed.netlist;
+        nl.cells
+            .iter()
+            .any(|c| nl.cell_kind(c.id) == "IOLOGICO_EMPTY")
+    };
+    assert!(in_io_block("DFF"));
+    assert!(!in_io_block("DL"));
+
+    // `SOA` only reaches `SIA` of the next block.
+    let mut nl = Netlist::new("top");
+    let [from, to] = ["from", "to"].map(|name| nl.add_cell(name, "MULTALU27X18"));
+    let net = nl.add_net("s");
+    nl.connect(from, "SOA0", PortDir::Output, net).unwrap();
+    nl.connect(to, "A0", PortDir::Input, net).unwrap();
+    let packer = GowinPacker {
+        device: &device,
+        cst: &GowinCst::parse("").unwrap(),
+    };
+    let error = packer.pack(&nl, &device).map(|_| ()).unwrap_err();
+    assert!(error.to_string().contains("SOA0"), "{error}");
+
+    // Fourteen blocks fit on each side of the middle. A longer chain starts
+    // at the left and steps over the gap.
+    let mut nl = Netlist::new("top");
+    let blocks: Vec<_> = (0..16)
+        .map(|i| nl.add_cell(format!("m{i}"), "MULTALU27X18"))
+        .collect();
+    for (i, pair) in blocks.windows(2).enumerate() {
+        for bit in 0..48 {
+            let net = nl.add_net(format!("c{i}_{bit}"));
+            nl.connect(pair[0], &format!("CASO{bit}"), PortDir::Output, net)
+                .unwrap();
+            nl.connect(pair[1], &format!("CASI{bit}"), PortDir::Input, net)
+                .unwrap();
+        }
+    }
+    let packed = packer.pack(&nl, &device).unwrap();
+    let start = device.bel_coord(packed.fixed_bels[&blocks[0]]).unwrap();
+    let offsets: Vec<_> = packed.clusters[0].members.iter().map(|m| m.1).collect();
+    assert_eq!(start.x, 1);
+    assert_eq!(offsets[11..], [36, 39, 48, 51]);
+}
+
+#[test]
+fn gowin_gw5a25a_native_pll_and_block_ram() {
+    let Some(db) = find_apycula_db("GW5A-25A", "SILOOM_GOWIN_DB_GW5A25A") else {
+        skip_or_fail(require_real_db(), "GW5A-25A database unavailable");
+        return;
+    };
+    let raw = fs::read(&db).unwrap();
+    let device =
+        GowinDevice::from_apycula_msgpack_xz(&raw, "GW5A-25A", "GW5A-LV25MG121NC1/I0", None)
+            .unwrap();
+    let source = repo_root().join("benchmarks/gowin_smoke/gw5a_pll_rom.sv");
+    let netlist = elaborate_for_gowin(&device, &source);
+    let cst = GowinCst::parse("IO_LOC \"clk\" E2;\nIO_LOC \"q\" A11;\n").unwrap();
+    let packer = GowinPacker {
+        device: &device,
+        cst: &cst,
+    };
+    let outcome = place_route_and_refine(
+        &device,
+        &GowinArch::from_device(&device),
+        packer.pack(&netlist, &device).unwrap(),
+        gowin_tech_library(),
+        &SdcConstraints::default(),
+        Effort::Fast,
+        1,
+    )
+    .unwrap();
+    let emitter = GowinEmitter { device: &device };
+    let fuses = siloom_arch_gowin::GowinFuseDb::open("GW5A-25A", &raw).unwrap();
+    let config = emitter.configure(&device, &outcome.legal, &fuses).unwrap();
+    let native = config.fs().unwrap();
+    assert_eq!(config.slots().len(), 1, "one PLL slot");
+    assert!(!config.ram_columns().is_empty(), "no memory contents");
+
+    let check = |image: &str| siloom_cli::targets::check_gowin_fs("GW5A-25A", image, &config);
+    check(&native).unwrap();
+    // Damage the PLL settings and the memory contents, which follow the logic.
+    let lines: Vec<&str> = native.lines().collect();
+    for record in ["01101011", "01001110"] {
+        let at = lines.iter().rposition(|l| l.starts_with(record)).unwrap()
+            + usize::from(record == "01001110");
+        let mut damaged: Vec<String> = lines.iter().map(|&l| l.to_owned()).collect();
+        let flipped = if &damaged[at][40..41] == "0" {
+            "1"
+        } else {
+            "0"
+        };
+        damaged[at].replace_range(40..41, flipped);
+        assert!(
+            check(&(damaged.join("\n") + "\n")).is_err(),
+            "damage in line {at} not found"
+        );
+    }
+
+    if !tool_in_path("gowin_pack") {
+        skip_or_fail(require_real_db(), "gowin_pack unavailable");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("siloom_gw5_pll_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let json = emitter.emit_config(&device, &outcome.legal).unwrap();
+    fs::write(dir.join("top.json"), json).unwrap();
+    let status = Command::new("gowin_pack")
+        .current_dir(&dir)
+        .args(["-d", "GW5A-25A", "-o", "reference.fs", "top.json"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        native == fs::read_to_string(dir.join("reference.fs")).unwrap(),
+        "GW5A PLL and memory image mismatch"
     );
     fs::remove_dir_all(dir).unwrap();
 }

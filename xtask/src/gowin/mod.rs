@@ -2,6 +2,7 @@
 mod calibrate;
 mod compare;
 mod fanout;
+mod fixtures;
 mod longwire;
 mod primer;
 mod silicon;
@@ -39,6 +40,8 @@ enum Benchmark {
     },
     /// Compare two Siloom builds with cold, warm and corrupt caches.
     Compare(compare::Options),
+    /// Compare native GW5A images with `gowin_pack` on Apicula's examples.
+    Fixtures(fixtures::Options),
     /// Find the clock at which fixed paths fail on the Primer 20K.
     Silicon {
         #[command(subcommand)]
@@ -59,6 +62,7 @@ pub fn run(args: &[String]) -> Result<()> {
         Benchmark::Calibrate(options) => calibrate::run(&options),
         Benchmark::Fanout { nano, fanout } => fanout::run(&nano, &fanout),
         Benchmark::Compare(options) => compare::run(options),
+        Benchmark::Fixtures(options) => fixtures::run(options),
         Benchmark::Silicon { step } => silicon::run(step),
     }
 }
