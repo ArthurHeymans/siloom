@@ -323,7 +323,12 @@ impl Arch for Ice40Arch {
         )
     }
 
-    fn pin_clock_port(&self, _cell_kind: &str, pin_name: &str) -> Option<&'static str> {
+    fn pin_clock_port(
+        &self,
+        _cell: &siloom_ir::Cell,
+        _cell_kind: &str,
+        pin_name: &str,
+    ) -> Option<&'static str> {
         if pin_name.starts_with("RADDR")
             || pin_name.starts_with("RDATA")
             || matches!(pin_name, "RCLKE" | "RE")

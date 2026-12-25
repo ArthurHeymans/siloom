@@ -4,6 +4,7 @@ mod bsram;
 mod clb;
 mod ddr;
 mod dsp;
+mod dsp5a;
 
 use bsram::{pack_bsram_cell, pack_ram16_cell};
 pub(crate) use clb::promote_small_luts_to_fast_pins;
@@ -17,7 +18,7 @@ use dsp::pack_dsp_cell;
 
 use crate::arch::{
     ALU0_Z, ALUS_PER_TILE, GowinArch, gowin_mux_level, is_gowin_bsram, is_gowin_dff, is_gowin_dsp,
-    is_gowin_iologic, is_gowin_lut, is_gowin_osc,
+    is_gowin_dsp5a, is_gowin_iologic, is_gowin_lut, is_gowin_osc,
 };
 use crate::cst::GowinCst;
 use crate::device::{GowinDb, GowinFamily};
@@ -376,6 +377,38 @@ fn lower_generic_hard_blocks(nl: &mut Netlist) -> Result<(), PackError> {
             _ => {}
         }
     }
+    Ok(())
+}
+
+/// Lower primitives that are another primitive in disguise: a `ROM16` is a
+/// LUT, and a latch is a flip-flop with a mode bit.
+///
+/// Timing treats a latch as a flip-flop that captures when the gate opens. That
+/// is safe for setup, but hold is not checked at the closing edge.
+fn lower_aliases(nl: &mut Netlist) -> Result<(), PackError> {
+    for ci in 0..nl.cells.len() {
+        let cell = CellId(ci as u32);
+        let kind = nl.cell_kind(cell).to_owned();
+        if kind == "ROM16" {
+            let params = &mut nl.cells[cell].params;
+            let init = params.remove("INIT_0").unwrap_or_else(|| "0".repeat(16));
+            params.insert("INIT".into(), init);
+            for i in 0..4 {
+                nl.rename_port(cell, &format!("AD[{i}]"), &format!("I{i}"));
+            }
+            nl.rename_port(cell, "DO", "F");
+            nl.cells[cell].kind = nl.interner.intern("LUT4");
+        } else if let Some(suffix) = kind.strip_prefix("DL")
+            && is_gowin_dff(&format!("DFF{suffix}"))
+            && !suffix.contains(['R', 'S'])
+        {
+            // Older libraries name the gate `G`.
+            nl.rename_port(cell, "G", "CLK");
+            nl.cells[cell].attrs.insert("LATCH".into(), "1".into());
+            nl.cells[cell].kind = nl.interner.intern(&format!("DFF{suffix}"));
+        }
+    }
+    nl.check_consistency()?;
     Ok(())
 }
 
@@ -916,9 +949,22 @@ impl GowinPacker<'_> {
         for osc in std::mem::take(&mut cells.osc) {
             pack_osc_cell(&mut st.nl, osc)?;
         }
+        let mut dsp5a = Vec::new();
         for dsp in std::mem::take(&mut cells.dsp) {
-            pack_dsp_cell(&mut st.nl, &mut st.consts, dsp)?;
+            if is_gowin_dsp5a(st.nl.cell_kind(dsp)) {
+                dsp5a.push(dsp);
+            } else {
+                pack_dsp_cell(&mut st.nl, &mut st.consts, dsp)?;
+            }
         }
+        dsp5a::pack(
+            &mut st.nl,
+            &st.consts,
+            dsp5a,
+            self.device,
+            &mut st.fixed_bels,
+            &mut st.clusters,
+        )?;
         for ram16 in std::mem::take(&mut cells.ram16) {
             pack_ram16_cell(&mut st.nl, ram16)?;
         }
@@ -1422,6 +1468,7 @@ impl Packer for GowinPacker<'_> {
     fn pack(&self, netlist: &Netlist, _db: &dyn DeviceView) -> Result<PackedDesign, PackError> {
         let mut nl = netlist.clone();
         lower_generic_hard_blocks(&mut nl)?;
+        lower_aliases(&mut nl)?;
         let consts = normalize_constants(&mut nl)?;
 
         // Collect `INS_LOC`-locked cells BEFORE wide-mux / Shannon inference so

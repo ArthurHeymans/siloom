@@ -127,7 +127,7 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
                         ) << 1)
                         | u64::from(arch.is_comb_input_on_endpoint(kind, pname)),
                 );
-                if let Some(cp) = arch.pin_clock_port(kind, pname) {
+                if let Some(cp) = arch.pin_clock_port(cell, kind, pname) {
                     mix_u64(&mut h, 1);
                     mix_bytes(&mut h, cp.as_bytes());
                     mix_u64(&mut h, 0xff);
@@ -353,7 +353,7 @@ pub(crate) fn cell_pin_clock_binding(
     pin_name: &str,
 ) -> Option<PinClockBinding> {
     let kind = netlist.interner.resolve(cell.kind);
-    let preferred_clk = arch.pin_clock_port(kind, pin_name);
+    let preferred_clk = arch.pin_clock_port(cell, kind, pin_name);
     let mut first_clk: Option<PinClockBinding> = None;
     for p in &cell.ports {
         if p.dir == PortDir::Input {

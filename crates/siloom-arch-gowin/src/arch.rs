@@ -77,7 +77,73 @@ pub(crate) fn is_gowin_bsram(kind: &str) -> bool {
 }
 
 pub(crate) fn is_gowin_dsp(kind: &str) -> bool {
-    matches!(kind, "MULT9X9" | "MULT18X18" | "MULTALU18X18")
+    matches!(kind, "MULT9X9" | "MULT18X18" | "MULTALU18X18") || is_gowin_dsp5a(kind)
+}
+
+/// GW5A DSP primitives. `MULT27X36` is packed into two `MULTALU27X18`.
+pub(crate) fn is_gowin_dsp5a(kind: &str) -> bool {
+    dsp5a_z(kind).is_some() || kind == "MULT27X36"
+}
+
+/// Base `z` of a GW5A DSP BEL (as in nextpnr `gowin_arch_gen.py`). One tile
+/// holds two `MULT12X12` or one of the others.
+pub(crate) fn dsp5a_z(kind: &str) -> Option<u16> {
+    match kind {
+        "MULT12X12" => Some(640),
+        "MULTADDALU12X12" => Some(642),
+        "MULTALU27X18" => Some(643),
+        _ => None,
+    }
+}
+
+/// Clock of the register nearest to a GW5A DSP pin: the first enabled one after
+/// an input, the last one before an output. Each register picks its own clock.
+fn dsp5a_clock(params: &BTreeMap<String, String>, pin: &str) -> Option<&'static str> {
+    let clock = |register: &str| match params.get(&format!("{register}_CLK")).map(String::as_str) {
+        Some("CLK0") => Some("CLK0"),
+        Some("CLK1") => Some("CLK1"),
+        _ => None,
+    };
+    let bus = pin.trim_end_matches(|c: char| c.is_ascii_digit());
+    // Unregistered paths take any clock that is in use.
+    let any = || {
+        params
+            .keys()
+            .find_map(|key| clock(key.strip_suffix("_CLK")?))
+    };
+    if matches!(bus, "CE" | "RESET") {
+        // Each register also picks its enable and reset. A pin that serves both
+        // clocks is only checked against one.
+        let serves = |register: &&str| match params.get(&format!("{register}_{bus}")) {
+            Some(chosen) => chosen == pin,
+            None => pin.ends_with('0'),
+        };
+        return params
+            .keys()
+            .filter_map(|key| key.strip_suffix("_CLK"))
+            .filter(serves)
+            .find_map(clock)
+            .or_else(any);
+    }
+    // MULTADDALU12X12 has two of each operand: `A0`, `A1`, `B0` and `B1`.
+    let operand = pin.get(..2).unwrap_or(pin);
+    let mut path = vec![
+        format!("{operand}REG"),
+        format!("{pin}_IREG"),
+        format!("{pin}_PREG"),
+        format!("{bus}REG"),
+        format!("{bus}_IREG"),
+        format!("{bus}_PREG"),
+        "PREG".to_owned(),
+        format!("PREG{}", operand.trim_start_matches(['A', 'B'])),
+        "OREG".to_owned(),
+    ];
+    if bus == "DOUT" {
+        path = ["OREG", "PREG", "PREG0", "PREG1"].map(str::to_owned).into();
+    }
+    path.iter()
+        .find_map(|register| clock(register))
+        .or_else(any)
 }
 
 pub(crate) fn is_gowin_iologic(kind: &str) -> bool {
@@ -307,7 +373,15 @@ impl Arch for GowinArch {
         )
     }
 
-    fn pin_clock_port(&self, _cell_kind: &str, pin_name: &str) -> Option<&'static str> {
+    fn pin_clock_port(
+        &self,
+        cell: &siloom_ir::Cell,
+        cell_kind: &str,
+        pin_name: &str,
+    ) -> Option<&'static str> {
+        if is_gowin_dsp5a(cell_kind) {
+            return dsp5a_clock(&cell.params, pin_name);
+        }
         if pin_name.starts_with("ADB")
             || pin_name.starts_with("DIB")
             || pin_name.starts_with("DOB")
@@ -596,6 +670,7 @@ impl Arch for GowinArch {
             ("BSRAM", "SP" | "SDP" | "DP" | "ROM") => true,
             ("RAM16SDP4", "RAM16SDP4") => true,
             ("rPLL", "rPLL") | ("PLLVR", "PLLVR") | ("PLLA", "PLLA") => true,
+            (b, c) if dsp5a_z(b).is_some() => b == c,
             ("MULT9X9", "MULT9X9")
             | ("MULT18X18", "MULT18X18")
             | ("MULTALU18X18", "MULTALU18X18") => true,

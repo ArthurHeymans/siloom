@@ -237,8 +237,19 @@ pub(crate) struct ParsedTile {
 }
 
 /// Map an Apycula DSP BEL name (`MULT9X9{mac}{idx}`, `MULT18X18{mac}{idx}`,
-/// `MULTALU18X18{mac}`) to `(bel_kind, z)` matching nextpnr `gowin_arch_gen.py`.
+/// `MULTALU18X18{mac}`, on GW5A `MULT12X120{idx}`, `MULTADDALU12X1200` and
+/// `MULTALU27X1800`) to `(bel_kind, z)` matching nextpnr `gowin_arch_gen.py`.
 fn dsp_bel_spec(bname: &str) -> Option<(&'static str, u16)> {
+    for (kind, count) in [
+        ("MULT12X12", 2),
+        ("MULTADDALU12X12", 1),
+        ("MULTALU27X18", 1),
+    ] {
+        if let Some(rest) = bname.strip_prefix(kind) {
+            let index = rest.strip_prefix('0')?.parse::<u16>().ok()?;
+            return (index < count).then_some((kind, crate::arch::dsp5a_z(kind)? + index));
+        }
+    }
     if let Some(rest) = bname.strip_prefix("MULT9X9") {
         let b = rest.as_bytes();
         if b.len() == 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit() {

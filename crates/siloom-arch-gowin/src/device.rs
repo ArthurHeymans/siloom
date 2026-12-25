@@ -777,7 +777,7 @@ pub struct GowinArchivedDevice {
 
 /// Bump when the Apycula importer changes what it produces, so `.slmar`
 /// caches built by an older importer are rebuilt.
-const APYCULA_IMPORTER_REV: &[u8] = b"gowin-apycula-v14-signed-hold";
+const APYCULA_IMPORTER_REV: &[u8] = b"gowin-apycula-v15-gw5a-blocks";
 
 /// Upstream digest for a cache built from an Apycula `.msgpack.xz` DB: covers
 /// the importer revision, the raw DB bytes, and the selected family and part.

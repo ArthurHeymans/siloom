@@ -42,13 +42,22 @@ impl<'a> Features<'a> {
     pub fn number(&mut self, attr: &str, value: u64) -> Result<bool> {
         let attr = id(self.space.attrs, attr)
             .ok_or_else(|| err(format!("unknown {} attribute {attr}", self.space.table)))?;
+        Ok(self.pair(attr, value))
+    }
+    fn pair(&mut self, attr: u64, value: u64) -> bool {
         let feature = self
             .rows
             .iter()
             .find(|(k, _)| k[0].as_u64() == Some(attr) && k[1].as_u64() == Some(value))
             .and_then(|(_, v)| v.as_i64());
         self.ids.extend(feature);
-        Ok(feature.is_some())
+        feature.is_some()
+    }
+    /// Select a value of attribute `base + offset`, in a run of numbered ones.
+    pub fn numbered(&mut self, base: u64, offset: u64, value: &str) -> Result<()> {
+        let value = id(self.space.values, value).ok_or_else(|| err("unknown value"))?;
+        self.pair(base + offset, value);
+        Ok(())
     }
     /// Select a design's value, which must exist unless it is the default.
     pub fn require(&mut self, attr: &str, value: u64, default: u64) -> Result<()> {
@@ -143,5 +152,55 @@ pub(super) static IOB: Space = Space {
         ("OFF", 108), ("DOWN", 113), ("KEEPER", 114), ("NONE", 115), ("UP", 116), ("FAST", 117),
         ("SLOW", 118), ("3", 136), ("MEDIUM", 186), ("STRONG", 188),
         ("DISELMUX", 263), ("INCK_II", 266),
+    ],
+};
+
+#[rustfmt::skip]
+pub(super) static OSC: Space = Space {
+    table: "OSC",
+    attrs: &[
+        ("MCLKCIB", 0), ("MCLKCIB_EN", 4),
+    ],
+    values: &[
+        ("ENABLE", 1),
+    ],
+};
+
+#[rustfmt::skip]
+pub(super) static DSP: Space = Space {
+    table: "5A_DSP",
+    attrs: &[
+        ("PSEL_IREG_CE", 0), ("PSEL_IREG_CLK", 1), ("PSEL_IREG_RESET", 2), ("CSEL_IREG_CE", 6),
+        ("CSEL_IREG_CLK", 7), ("CSEL_IREG_RESET", 8), ("CASISEL_IREG_CE", 9), ("CASISEL_IREG_CLK", 10),
+        ("CASISEL_IREG_RESET", 11), ("PADDSUB_IREG_CE", 12), ("PADDSUB_IREG_CLK", 13),
+        ("PADDSUB_IREG_RESET", 14), ("ACCSEL_0_IREG_CE", 15), ("ACCSEL_0_IREG_CLK", 16),
+        ("ACCSEL_0_IREG_RESET", 17), ("ACCSEL_1_IREG_CE", 18), ("ACCSEL_1_IREG_CLK", 19),
+        ("ACCSEL_1_IREG_RESET", 20), ("ADDSUB0_IREG_CE", 21), ("ADDSUB0_IREG_CLK", 22),
+        ("ADDSUB0_IREG_RESET", 23), ("ADDSUB1_IREG_CE", 24), ("ADDSUB1_IREG_CLK", 25),
+        ("ADDSUB1_IREG_RESET", 26), ("C_IREG_CE", 27), ("C_IREG_CLK", 28), ("C_IREG_RESET", 29),
+        ("C_PREG_CE", 30), ("C_PREG_CLK", 31), ("C_PREG_RESET", 32), ("ACCSEL_0_PREG_CE", 39),
+        ("ACCSEL_0_PREG_CLK", 40), ("ACCSEL_0_PREG_RESET", 41), ("ACCSEL_1_PREG_CE", 42),
+        ("ACCSEL_1_PREG_CLK", 43), ("ACCSEL_1_PREG_RESET", 44), ("ADDSUB0_PREG_CE", 45),
+        ("ADDSUB0_PREG_CLK", 46), ("ADDSUB0_PREG_RESET", 47), ("ADDSUB1_PREG_CE", 48),
+        ("ADDSUB1_PREG_CLK", 49), ("ADDSUB1_PREG_RESET", 50), ("CASISEL_PREG_CE", 51),
+        ("CASISEL_PREG_CLK", 52), ("CASISEL_PREG_RESET", 53), ("CSEL_PREG_CE", 54),
+        ("CSEL_PREG_CLK", 55), ("CSEL_PREG_RESET", 56), ("A1REG_CE", 60), ("A1REG_CLK", 61),
+        ("A1REG_RESET", 62), ("B1REG_CE", 63), ("B1REG_CLK", 64), ("B1REG_RESET", 65), ("P0REG_CE", 66),
+        ("P0REG_CLK", 67), ("P0REG_RESET", 68), ("P1REG_CE", 69), ("P1REG_CLK", 70),
+        ("P1REG_RESET", 71), ("A0REG_CE", 72), ("A0REG_CLK", 73), ("A0REG_RESET", 74), ("B0REG_CE", 75),
+        ("B0REG_CLK", 76), ("B0REG_RESET", 77), ("MULT27X36", 97), ("MULT12_1_EN", 98),
+        ("MULT12X12_EN", 99), ("MULT_RESET_MODE", 100), ("FB_PREG_EN", 101), ("SOA_PREG_EN", 102),
+        ("DYN_P_ADDSUB", 103), ("P_ADDSUB", 104), ("DYN_A_SEL", 105), ("A_SEL", 106),
+        ("DYN_P_SEL", 107), ("P_SEL", 108), ("DYN_C_SEL", 109), ("C_SEL", 110), ("DYN_CASI_SEL", 111),
+        ("CASI_SEL", 112), ("DYN_ACC_SEL", 113), ("ACC_SEL", 114), ("DYN_ADD_SUB_0", 115),
+        ("ADD_SUB_0", 116), ("DYN_ADD_SUB_1", 117), ("ADD_SUB_1", 118), ("CASO", 119), ("ALU", 120),
+        ("ALU_OP0_MUX", 122), ("CE0_MUX", 123), ("CE1_MUX", 124), ("O0REG_CLK", 173),
+        ("O1REG_CLK", 174), ("O0REG_CE", 175), ("O1REG_CE", 176), ("O0REG_RESET", 177),
+        ("O1REG_RESET", 178),
+    ],
+    values: &[
+        ("BYPASS", 0), ("CE0", 0), ("RESET0", 0), ("SYNC", 0), ("1", 1), ("0", 2), ("CE1", 3),
+        ("CLK0", 4), ("CLK1", 5), ("RESET1", 6), ("ASYNC", 8), ("ENABLE", 9), ("TRUE", 11),
+        ("FALSE", 12), ("MULT0", 13), ("CE0_IN", 19), ("CE1_IN", 20),
     ],
 };
