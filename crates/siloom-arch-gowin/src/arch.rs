@@ -103,54 +103,81 @@ pub(crate) fn dsp5a_z(kind: &str) -> Option<u16> {
     }
 }
 
-/// Clock of the register nearest to a GW5A DSP pin: the first enabled one after
-/// an input, the last one before an output. Each register picks its own clock.
-fn dsp5a_clock(params: &BTreeMap<String, String>, pin: &str) -> Option<&'static str> {
-    let clock = |register: &str| match params.get(&format!("{register}_CLK")).map(String::as_str) {
-        Some("CLK0") => Some("CLK0"),
-        Some("CLK1") => Some("CLK1"),
-        _ => None,
+/// Clocks of the registers nearest to a GW5A DSP pin. Each register picks its own
+/// clock, enable and reset.
+fn dsp5a_clocks(params: &BTreeMap<String, String>, pin: &str) -> &'static [&'static str] {
+    // Clocks of the enabled registers that `select` takes.
+    let clocks = |select: &dyn Fn(&str) -> bool| -> &'static [&'static str] {
+        let uses = |clock: &str| {
+            params
+                .iter()
+                .any(|(key, value)| value == clock && key.strip_suffix("_CLK").is_some_and(select))
+        };
+        match (uses("CLK0"), uses("CLK1")) {
+            (true, true) => &["CLK0", "CLK1"],
+            (true, false) => &["CLK0"],
+            (false, true) => &["CLK1"],
+            (false, false) => &[],
+        }
     };
     let bus = pin.trim_end_matches(|c: char| c.is_ascii_digit());
-    // Unregistered paths take any clock that is in use.
-    let any = || {
-        params
-            .keys()
-            .find_map(|key| clock(key.strip_suffix("_CLK")?))
-    };
-    if matches!(bus, "CE" | "RESET") {
-        // Each register also picks its enable and reset. A pin that serves both
-        // clocks is only checked against one.
-        let serves = |register: &&str| match params.get(&format!("{register}_{bus}")) {
-            Some(chosen) => chosen == pin,
-            None => pin.ends_with('0'),
-        };
-        return params
-            .keys()
-            .filter_map(|key| key.strip_suffix("_CLK"))
-            .filter(serves)
-            .find_map(clock)
-            .or_else(any);
-    }
     // MULTADDALU12X12 has two of each operand: `A0`, `A1`, `B0` and `B1`.
     let operand = pin.get(..2).unwrap_or(pin);
-    let mut path = vec![
-        format!("{operand}REG"),
-        format!("{pin}_IREG"),
-        format!("{pin}_PREG"),
-        format!("{bus}REG"),
-        format!("{bus}_IREG"),
-        format!("{bus}_PREG"),
-        "PREG".to_owned(),
-        format!("PREG{}", operand.trim_start_matches(['A', 'B'])),
-        "OREG".to_owned(),
-    ];
-    if bus == "DOUT" {
-        path = ["OREG", "PREG", "PREG0", "PREG1"].map(str::to_owned).into();
-    }
-    path.iter()
-        .find_map(|register| clock(register))
-        .or_else(any)
+    let multiplier = operand.trim_start_matches(['A', 'B']);
+    // The first stage with a register, seen from the pin.
+    let stages: Vec<Vec<String>> = match bus {
+        "CE" | "RESET" => {
+            return clocks(&|register| match params.get(&format!("{register}_{bus}")) {
+                Some(chosen) => chosen == pin,
+                None => pin.ends_with('0'),
+            });
+        }
+        "DOUT" | "CASO" => {
+            let output = clocks(&|register| register == "OREG");
+            if !output.is_empty() {
+                return output;
+            }
+            // Without an output register, the last register of each path.
+            return clocks(&|register| {
+                let next = match register.strip_suffix("_IREG") {
+                    Some("PSEL" | "PADDSUB") => "PREG".to_owned(),
+                    Some(control) => format!("{control}_PREG"),
+                    None if register.ends_with("PREG") || register.starts_with("PREG") => {
+                        return true;
+                    }
+                    // `A1REG` feeds `PREG1`, `AREG` feeds `PREG`.
+                    None => format!("PREG{}", register[1..].trim_end_matches("REG")),
+                };
+                clocks(&|other| other == next).is_empty()
+            });
+        }
+        "ASEL" => vec![
+            vec!["AREG".into()],
+            vec!["PREG".into()],
+            vec!["OREG".into()],
+        ],
+        "A" | "B" | "D" | "PSEL" | "PADDSUB" => vec![
+            vec![
+                format!("{operand}REG"),
+                format!("{bus}REG"),
+                format!("{bus}_IREG"),
+            ],
+            vec!["PREG".into(), format!("PREG{multiplier}")],
+            vec!["OREG".into()],
+        ],
+        // These join behind the multiplier register.
+        _ => vec![
+            vec![format!("{pin}_IREG"), format!("{bus}_IREG")],
+            vec![format!("{pin}_PREG"), format!("{bus}_PREG")],
+            vec!["OREG".into()],
+        ],
+    };
+    stages
+        .iter()
+        .map(|stage| clocks(&|register| stage.iter().any(|r| r == register)))
+        .find(|found| !found.is_empty())
+        // Without one, the path goes through. Any register can be at its end.
+        .unwrap_or_else(|| clocks(&|_| true))
 }
 
 pub(crate) fn is_gowin_iologic(kind: &str) -> bool {
@@ -413,33 +440,44 @@ impl Arch for GowinArch {
         )
     }
 
-    fn pin_clock_port(
+    fn pin_clock_ports(
         &self,
         cell: &siloom_ir::Cell,
         cell_kind: &str,
         pin_name: &str,
-    ) -> Option<&'static str> {
+    ) -> &'static [&'static str] {
         if is_gowin_dsp5a(cell_kind) {
-            return dsp5a_clock(&cell.params, pin_name);
+            return dsp5a_clocks(&cell.params, pin_name);
+        }
+        if cell_kind == "ADC" && pin_name.starts_with("MDRP_") {
+            return &["MDRP_CLK"];
+        }
+        // Serializers take and give words at the slow clock. DDR registers have
+        // only one clock.
+        if is_gowin_iologic(cell_kind)
+            && (pin_name.starts_with(['D', 'Q'])
+                || pin_name.starts_with("TX")
+                || matches!(pin_name, "RESET" | "CALIB"))
+        {
+            return &["PCLK"];
         }
         if pin_name.starts_with("ADB")
             || pin_name.starts_with("DIB")
             || pin_name.starts_with("DOB")
-            || pin_name.starts_with("DO[")
-            || pin_name == "DO"
+            || (pin_name.starts_with("DO") && !pin_name.starts_with("DOA"))
             || pin_name.starts_with("BLKSELB")
             || matches!(pin_name, "CEB" | "WREB" | "RESETB" | "OCE" | "OCEB")
         {
-            Some("CLKB")
+            &["CLKB"]
         } else if pin_name.starts_with("ADA")
             || pin_name.starts_with("DI")
             || pin_name.starts_with("DOA")
             || pin_name.starts_with("BLKSELA")
             || matches!(pin_name, "CEA" | "WREA" | "RESETA" | "OCEA")
         {
-            Some("CLKA")
+            &["CLKA"]
         } else {
-            None
+            &[]
         }
     }
     fn is_comb_input_on_endpoint(&self, cell_kind: &str, port: &str) -> bool {
@@ -503,7 +541,9 @@ impl Arch for GowinArch {
                     Some(v) => v.eq_ignore_ascii_case("true"),
                     None => i == 0,
                 };
-                if !enabled {
+                // The vendor wants an output that bypasses everything disabled.
+                let select = |stage: &str| parse_or_default(&format!("CLK{i}_{stage}_SEL"), 0);
+                if !enabled && select("OUT") != Some(1) {
                     continue;
                 }
                 let odiv_key = format!("ODIV{i}_SEL");
@@ -514,7 +554,6 @@ impl Arch for GowinArch {
                     continue;
                 }
                 // A bypass skips the output divider, or the VCO before it.
-                let select = |stage: &str| parse_or_default(&format!("CLK{i}_{stage}_SEL"), 0);
                 let bypass = if i == 4 { 2 } else { 1 };
                 let ratio = match (select("OUT"), select("IN")) {
                     (Some(1), _) => (1, 1),
@@ -619,6 +658,15 @@ impl Arch for GowinArch {
                 "CE" => DelayPs(self.timing.ce_setup_pos_ps),
                 _ => DelayPs(0),
             }
+        } else if matches!(cell_kind, "IOLOGICI_EMPTY" | "IOLOGICO_EMPTY") {
+            // Not characterized. Take the fabric flip-flop's slower edge.
+            let t = &self.timing;
+            DelayPs(match port {
+                "DI" => t.dff_setup_ps.max(t.dff_setup_neg_ps),
+                "CE" => t.ce_setup_pos_ps.max(t.ce_setup_neg_ps),
+                "RESET" | "SET" => t.lsr_setup_pos_ps.max(t.lsr_setup_neg_ps),
+                _ => 0,
+            })
         } else if (cell_kind == "RAM16SDP4"
             && (port == "WRE" || port.starts_with("DI") || port.starts_with("WAD")))
             || (matches!(
@@ -698,7 +746,11 @@ impl Arch for GowinArch {
         cell: &siloom_ir::Cell,
         _clock_port: &str,
     ) -> siloom_physdb::ClockEdge {
-        let kind = netlist.interner.resolve(cell.kind);
+        // A register in an I/O block keeps its flip-flop kind in an attribute.
+        let kind = ["IREG_TYPE", "OREG_TYPE"]
+            .iter()
+            .find_map(|key| cell.attrs.get(*key))
+            .map_or(netlist.interner.resolve(cell.kind), String::as_str);
         if siloom_synth::generic::GenericDff::parse(kind).is_some_and(|ff| ff.negedge) {
             siloom_physdb::ClockEdge::Falling
         } else {

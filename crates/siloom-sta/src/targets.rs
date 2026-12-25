@@ -5,7 +5,7 @@
 //! launches and captures that the constraints treat alike and gives each pair
 //! of groups one target. Both follow the same exception rules.
 
-use crate::analyze::cell_pin_clock_binding;
+use crate::analyze::cell_pin_clock_bindings;
 use crate::clocks::{ClockInfo, NameIndex, clamp_i64_to_i32, resolve_clocks_internal};
 use crate::exceptions::{CheckEdge, matching_exceptions, path_checks};
 use crate::filters::PointRef;
@@ -87,8 +87,11 @@ impl SetupTargets {
         let idx = NameIndex::build(nl, arch);
         let net_to_clock = resolve_clocks_internal(arch, nl, sdc, &idx).net_to_clock;
         let path_end = |cell: CellId, port: &str, net: NetId, side: Side| {
-            let binding = cell_pin_clock_binding(arch, nl, &net_to_clock, &nl.cells[cell], port);
-            let clock = binding.and_then(|b| b.info);
+            // The fastest clock sets the target of a pin that has several.
+            let clock = cell_pin_clock_bindings(arch, nl, &net_to_clock, &nl.cells[cell], port)
+                .into_iter()
+                .filter_map(|binding| binding?.info)
+                .reduce(|a, b| if b.is_faster_than(&a) { b } else { a });
             let point = PointRef {
                 clock_name: clock.as_ref().map(|c| c.name.as_str()),
                 cell: Some(cell),

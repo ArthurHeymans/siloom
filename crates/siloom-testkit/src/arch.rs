@@ -254,8 +254,13 @@ impl Arch for StrictTimingArch<'_> {
     fn is_clock_port(&self, cell_kind: &str, port: &str) -> bool {
         self.inner.is_clock_port(cell_kind, port)
     }
-    fn pin_clock_port(&self, cell: &Cell, cell_kind: &str, pin_name: &str) -> Option<&'static str> {
-        self.inner.pin_clock_port(cell, cell_kind, pin_name)
+    fn pin_clock_ports(
+        &self,
+        cell: &Cell,
+        cell_kind: &str,
+        pin_name: &str,
+    ) -> &'static [&'static str] {
+        self.inner.pin_clock_ports(cell, cell_kind, pin_name)
     }
     fn is_comb_input_on_endpoint(&self, cell_kind: &str, port: &str) -> bool {
         self.inner.is_comb_input_on_endpoint(cell_kind, port)

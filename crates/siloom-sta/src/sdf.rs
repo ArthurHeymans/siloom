@@ -35,7 +35,8 @@ fn cell_clock_port<'a>(
     pin_name: &str,
 ) -> Option<&'a str> {
     let kind = nl.interner.resolve(cell.kind);
-    let preferred = arch.pin_clock_port(cell, kind, pin_name);
+    // SDF has one clock per check.
+    let preferred = arch.pin_clock_ports(cell, kind, pin_name).first().copied();
     let mut first = None;
     for p in &cell.ports {
         if p.dir == PortDir::Input {

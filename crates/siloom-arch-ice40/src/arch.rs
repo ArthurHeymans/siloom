@@ -323,25 +323,25 @@ impl Arch for Ice40Arch {
         )
     }
 
-    fn pin_clock_port(
+    fn pin_clock_ports(
         &self,
         _cell: &siloom_ir::Cell,
         _cell_kind: &str,
         pin_name: &str,
-    ) -> Option<&'static str> {
+    ) -> &'static [&'static str] {
         if pin_name.starts_with("RADDR")
             || pin_name.starts_with("RDATA")
             || matches!(pin_name, "RCLKE" | "RE")
         {
-            Some("RCLK")
+            &["RCLK"]
         } else if pin_name.starts_with("WADDR")
             || pin_name.starts_with("WDATA")
             || pin_name.starts_with("MASK")
             || matches!(pin_name, "WCLKE" | "WE")
         {
-            Some("WCLK")
+            &["WCLK"]
         } else {
-            None
+            &[]
         }
     }
 

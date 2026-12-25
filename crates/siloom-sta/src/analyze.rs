@@ -127,13 +127,12 @@ fn compute_topology_sig(arch: &dyn Arch, netlist: &Netlist) -> u64 {
                         ) << 1)
                         | u64::from(arch.is_comb_input_on_endpoint(kind, pname)),
                 );
-                if let Some(cp) = arch.pin_clock_port(cell, kind, pname) {
+                for clock in arch.pin_clock_ports(cell, kind, pname) {
                     mix_u64(&mut h, 1);
-                    mix_bytes(&mut h, cp.as_bytes());
+                    mix_bytes(&mut h, clock.as_bytes());
                     mix_u64(&mut h, 0xff);
-                } else {
-                    mix_u64(&mut h, 0);
                 }
+                mix_u64(&mut h, 0);
                 if p.dir != PortDir::Output {
                     for op in &cell.ports {
                         if op.dir == PortDir::Output {
@@ -345,37 +344,41 @@ pub(crate) struct PinClockBinding {
     clock_pin_key: SymPinKey,
 }
 
-pub(crate) fn cell_pin_clock_binding(
+/// One binding for each clock that times the pin, so usually one. A single
+/// `None` if the cell has no connected clock.
+pub(crate) fn cell_pin_clock_bindings(
     arch: &dyn Arch,
     netlist: &Netlist,
     net_to_clock: &FxHashMap<NetId, ClockInfo>,
     cell: &siloom_ir::Cell,
     pin_name: &str,
-) -> Option<PinClockBinding> {
+) -> Vec<Option<PinClockBinding>> {
     let kind = netlist.interner.resolve(cell.kind);
-    let preferred_clk = arch.pin_clock_port(cell, kind, pin_name);
-    let mut first_clk: Option<PinClockBinding> = None;
-    for p in &cell.ports {
-        if p.dir == PortDir::Input {
-            let pname = netlist.interner.resolve(p.port);
-            if arch.is_clock_port(kind, pname)
-                && let Signal::Net(nid) = p.signal
-            {
-                let binding = PinClockBinding {
-                    info: net_to_clock.get(&nid).cloned(),
-                    edge: arch.clock_edge(netlist, cell, pname),
-                    clock_pin_key: (cell.id, p.port),
-                };
-                if preferred_clk == Some(pname) {
-                    return Some(binding);
+    let own = arch.pin_clock_ports(cell, kind, pin_name);
+    let clocks = || {
+        cell.ports.iter().filter_map(|p| {
+            let name = netlist.interner.resolve(p.port);
+            match p.signal {
+                Signal::Net(net) if p.dir == PortDir::Input && arch.is_clock_port(kind, name) => {
+                    Some((name, p.port, net))
                 }
-                if first_clk.is_none() {
-                    first_clk = Some(binding);
-                }
+                _ => None,
             }
-        }
+        })
+    };
+    let bind = |(name, port, net): (&str, _, NetId)| {
+        Some(PinClockBinding {
+            info: net_to_clock.get(&net).cloned(),
+            edge: arch.clock_edge(netlist, cell, name),
+            clock_pin_key: (cell.id, port),
+        })
+    };
+    let bindings: Vec<_> = clocks().filter(|c| own.contains(&c.0)).map(bind).collect();
+    if bindings.is_empty() {
+        vec![clocks().next().and_then(bind)]
+    } else {
+        bindings
     }
-    first_clk
 }
 
 #[derive(Debug)]
@@ -933,66 +936,67 @@ impl PhysicalCache {
                 let role = arch.cell_role(netlist, dcell);
                 if let Some(launch) = prep.graph.launch(nid) {
                     if !role.is_io() {
-                        let clk_binding = cell_pin_clock_binding(
+                        for clk_binding in cell_pin_clock_bindings(
                             arch,
                             netlist,
                             &prep.net_to_clock,
                             dcell,
                             out_port,
-                        );
-                        let clk_info = clk_binding.as_ref().and_then(|b| b.info.as_ref());
-                        let launch_edge =
-                            clk_binding.as_ref().map_or(ClockEdge::Rising, |b| b.edge);
-                        let clk_wire = clk_binding
-                            .as_ref()
-                            .map(|b| self.route_delay(b.clock_pin_key))
-                            .unwrap_or_default();
-                        let launch_clk_max = clk_info
-                            .map_or(0i64, |c| c.late_latency_ps)
-                            .saturating_add(i64::from(clk_wire.max.0));
-                        let launch_clk_min = clk_info
-                            .map_or(0i64, |c| c.early_latency_ps)
-                            .saturating_add(i64::from(clk_wire.min.0));
-                        let cd = cell_delay(launch.arc, dcell.id, None, drv.port);
-                        let from_matches = compute_from_matches(
-                            clk_info.map(|c| c.name.as_str()),
-                            Some(dcell.id),
-                            Some(out_port),
-                            nid,
-                            None,
-                        );
-                        let cid = intern_class(ClassKey {
-                            kind: LaunchKind::Reg,
-                            clock: clk_info.map(|c| c.name.clone()),
-                            launch_edge,
-                            from_matches,
-                        });
-                        let seed_max = launch_clk_max.saturating_add(i64::from(cd.max.0));
-                        let seed_min = launch_clk_min.saturating_add(i64::from(cd.min.0));
-                        let clock_port_name = clk_binding
-                            .as_ref()
-                            .map(|b| netlist.interner.resolve(b.clock_pin_key.1).to_owned());
-                        seed_net(
-                            &mut net_arrivals,
-                            nid,
-                            cid,
-                            Some(seed_max),
-                            Some(seed_min),
-                            track_paths.then(|| PredArc::Startpoint {
-                                cell: Some(dcell.id),
-                                clock_port: clock_port_name.clone(),
-                                out_port: Some(out_port.to_owned()),
-                                io_net: None,
-                                delay_ps: seed_max,
-                            }),
-                            track_paths.then(|| PredArc::Startpoint {
-                                cell: Some(dcell.id),
-                                clock_port: clock_port_name,
-                                out_port: Some(out_port.to_owned()),
-                                io_net: None,
-                                delay_ps: seed_min,
-                            }),
-                        );
+                        ) {
+                            let clk_info = clk_binding.as_ref().and_then(|b| b.info.as_ref());
+                            let launch_edge =
+                                clk_binding.as_ref().map_or(ClockEdge::Rising, |b| b.edge);
+                            let clk_wire = clk_binding
+                                .as_ref()
+                                .map(|b| self.route_delay(b.clock_pin_key))
+                                .unwrap_or_default();
+                            let launch_clk_max = clk_info
+                                .map_or(0i64, |c| c.late_latency_ps)
+                                .saturating_add(i64::from(clk_wire.max.0));
+                            let launch_clk_min = clk_info
+                                .map_or(0i64, |c| c.early_latency_ps)
+                                .saturating_add(i64::from(clk_wire.min.0));
+                            let cd = cell_delay(launch.arc, dcell.id, None, drv.port);
+                            let from_matches = compute_from_matches(
+                                clk_info.map(|c| c.name.as_str()),
+                                Some(dcell.id),
+                                Some(out_port),
+                                nid,
+                                None,
+                            );
+                            let cid = intern_class(ClassKey {
+                                kind: LaunchKind::Reg,
+                                clock: clk_info.map(|c| c.name.clone()),
+                                launch_edge,
+                                from_matches,
+                            });
+                            let seed_max = launch_clk_max.saturating_add(i64::from(cd.max.0));
+                            let seed_min = launch_clk_min.saturating_add(i64::from(cd.min.0));
+                            let clock_port_name = clk_binding
+                                .as_ref()
+                                .map(|b| netlist.interner.resolve(b.clock_pin_key.1).to_owned());
+                            seed_net(
+                                &mut net_arrivals,
+                                nid,
+                                cid,
+                                Some(seed_max),
+                                Some(seed_min),
+                                track_paths.then(|| PredArc::Startpoint {
+                                    cell: Some(dcell.id),
+                                    clock_port: clock_port_name.clone(),
+                                    out_port: Some(out_port.to_owned()),
+                                    io_net: None,
+                                    delay_ps: seed_max,
+                                }),
+                                track_paths.then(|| PredArc::Startpoint {
+                                    cell: Some(dcell.id),
+                                    clock_port: clock_port_name,
+                                    out_port: Some(out_port.to_owned()),
+                                    io_net: None,
+                                    delay_ps: seed_min,
+                                }),
+                            );
+                        }
                     } else if !constrained_io_nets.contains(&nid) {
                         let cd = cell_delay(launch.arc, dcell.id, None, drv.port);
                         let from_matches =
@@ -2152,30 +2156,32 @@ fn collect_capture_endpoints(
                     } else {
                         let setup = i64::from(arch.setup_time(kind, pname).0);
                         let hold = i64::from(arch.hold_time(kind, pname).0);
-                        let binding =
-                            cell_pin_clock_binding(arch, netlist, net_to_clock, cell, pname);
-                        let (capture_clock, capture_edge, capture_clock_pin) = match binding {
-                            Some(b) => (b.info, b.edge, Some(b.clock_pin_key)),
-                            None => (None, ClockEdge::Rising, None),
-                        };
-                        captures.push(CaptureEndpoint {
-                            sink_key: key,
-                            sym_key: Some((cell.id, p.port)),
-                            cell: Some(cell.id),
-                            in_port: Some(pname.to_owned()),
-                            io_out_port: None,
-                            net: nid,
-                            io_net: None,
-                            capture_clock,
-                            capture_edge,
-                            capture_clock_pin,
-                            is_io,
-                            output_delay: None,
-                            io_cell_delay: DelayPair::default(),
-                            io_arc_estimated: false,
-                            setup_time_ps: setup,
-                            hold_time_ps: hold,
-                        });
+                        for binding in
+                            cell_pin_clock_bindings(arch, netlist, net_to_clock, cell, pname)
+                        {
+                            let (capture_clock, capture_edge, capture_clock_pin) = match binding {
+                                Some(b) => (b.info, b.edge, Some(b.clock_pin_key)),
+                                None => (None, ClockEdge::Rising, None),
+                            };
+                            captures.push(CaptureEndpoint {
+                                sink_key: key.clone(),
+                                sym_key: Some((cell.id, p.port)),
+                                cell: Some(cell.id),
+                                in_port: Some(pname.to_owned()),
+                                io_out_port: None,
+                                net: nid,
+                                io_net: None,
+                                capture_clock,
+                                capture_edge,
+                                capture_clock_pin,
+                                is_io,
+                                output_delay: None,
+                                io_cell_delay: DelayPair::default(),
+                                io_arc_estimated: false,
+                                setup_time_ps: setup,
+                                hold_time_ps: hold,
+                            });
+                        }
                     }
                 }
             }
