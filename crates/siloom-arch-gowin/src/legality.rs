@@ -116,7 +116,7 @@ fn check_single_tile(
     let mut mux_sel_mask: u8 = 0;
     let mut mux_of_net: [Option<NetId>; 6] = [None; 6];
     let mut dsp_mask: u8 = 0;
-    let mut dsp5a_sig: Option<([Option<NetId>; 6], Option<&str>)> = None;
+    let mut dsp5a_sig: Option<([Option<NetId>; 6], &str)> = None;
     let mut dsp_macro_kind: [Option<&'static str>; 2] = [None; 2];
     let mut pair9_sig: [Option<[Option<NetId>; 7]>; 4] = [None; 4];
 
@@ -140,7 +140,8 @@ fn check_single_tile(
             // Two multipliers share the control wires and the reset mode.
             let nets = ["CLK0", "CLK1", "CE0", "CE1", "RESET0", "RESET1"];
             let mode = nl.cells[cid].params.get("MULT_RESET_MODE");
-            let sig = (nets.map(|p| nl.port_net(cid, p)), mode.map(String::as_str));
+            let mode = mode.map_or("SYNC", String::as_str);
+            let sig = (nets.map(|p| nl.port_net(cid, p)), mode);
             if *dsp5a_sig.get_or_insert(sig) != sig {
                 return Err(format!(
                     "DSP `{}` on tile X{x}Y{y} has other control nets than its neighbour",

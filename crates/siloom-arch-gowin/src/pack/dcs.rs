@@ -2,7 +2,7 @@
 //! one quarter of the chip. The device model joins the outputs of the four
 //! that make up one chip-wide clock, so each `DCS` of a design becomes four
 //! cells with the same inputs.
-use super::strip_port_brackets;
+use super::{ConstNets, strip_port_brackets};
 use crate::arch::dcs_sources;
 use crate::device::GowinDb;
 use siloom_ir::{CellId, Netlist, PortDir};
@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 pub(super) fn pack(
     nl: &mut Netlist,
+    consts: &ConstNets,
     device: &dyn GowinDb,
     cells: Vec<CellId>,
     fixed_bels: &mut BTreeMap<CellId, BelId>,
@@ -37,21 +38,44 @@ pub(super) fn pack(
     for (cell, bels) in cells.into_iter().zip(clocks.into_values()) {
         strip_port_brackets(nl, cell);
         let name = nl.cells[cell].hier_name.clone();
+        if fixed_bels.contains_key(&cell) {
+            return Err(PackError::Failed(format!(
+                "DCS `{name}` cannot be placed with INS_LOC"
+            )));
+        }
         let own = &mut nl.cells[cell];
         let mode = own
             .attrs
             .get("DCS_MODE")
             .or(own.params.get("DCS_MODE"))
-            .map_or("RISING", String::as_str)
+            .map_or("RISING", |mode| mode.trim().trim_matches('"'))
             .to_ascii_uppercase();
-        if dcs_sources(&mode).is_none() {
+        let Some(sources) = dcs_sources(&mode) else {
             return Err(PackError::Failed(format!(
                 "DCS `{name}` has unsupported DCS_MODE `{mode}`"
             )));
-        }
+        };
         // Timing analysis reads parameters, image writers read the attribute.
         own.params.insert("DCS_MODE".into(), mode.clone());
         own.attrs.insert("DCS_MODE".into(), mode.clone());
+        // No constant reaches the clock inputs. Leave one open if the selector
+        // can never pick it.
+        for i in 0..4 {
+            let input = format!("CLKIN{i}");
+            if !consts.is_const(nl.port_net(cell, &input)) {
+                continue;
+            }
+            let select = nl.port_net(cell, &format!("CLKSEL{i}"));
+            let dynamic = sources.len() > 1;
+            let never = !sources.contains(&input.as_str())
+                || (dynamic && (select.is_none() || consts.is_gnd(select)));
+            if !never {
+                return Err(PackError::Failed(format!(
+                    "DCS `{name}` can select {input}, which is a constant"
+                )));
+            }
+            nl.disconnect_port(cell, &input);
+        }
         let inputs: Vec<_> = nl.cells[cell]
             .ports
             .iter()

@@ -2698,6 +2698,35 @@ fn gowin_gw5a25a_packs_only_what_the_blocks_can_do() {
     let error = packer.pack(&nl, &device).map(|_| ()).unwrap_err();
     assert!(error.to_string().contains("SOA0"), "{error}");
 
+    // No constant reaches a clock selector. An input that cannot be selected
+    // stays open.
+    let selector = |select: &str| {
+        let mut nl = Netlist::new("top");
+        let [clk, out] = ["clk", "out"].map(|name| nl.add_net(name));
+        let cell = nl.add_cell("dcs", "DCS");
+        nl.connect(cell, "CLKIN0", PortDir::Input, clk).unwrap();
+        nl.connect(cell, "CLKSEL[1]", PortDir::Input, clk).unwrap();
+        nl.connect(cell, "CLKOUT", PortDir::Output, out).unwrap();
+        for pin in [
+            "CLKIN1",
+            "CLKIN2",
+            "CLKIN3",
+            "CLKSEL[0]",
+            "CLKSEL[2]",
+            "CLKSEL[3]",
+        ] {
+            if pin != select {
+                let zero = siloom_ir::Signal::Const(siloom_ir::ConstBit::Zero);
+                nl.connect_signal(cell, pin, PortDir::Input, zero).unwrap();
+            }
+        }
+        packer.pack(&nl, &device).map(|_| ())
+    };
+    // `CLKSEL[1]` is driven, so `CLKIN1` must not be a constant.
+    assert!(selector("CLKIN1").is_ok());
+    let error = selector("").unwrap_err();
+    assert!(error.to_string().contains("can select CLKIN1"), "{error}");
+
     // Fourteen blocks fit on each side of the middle. A longer chain starts
     // at the left and steps over the gap.
     let mut nl = Netlist::new("top");

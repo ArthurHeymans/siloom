@@ -312,6 +312,21 @@ impl<'a> Bank<'a> {
             (Some(_), "IBUF") => LVDS_INPUT,
             (Some(_), _) => LVDS_OUTPUT,
         };
+        // A setting that this kind of pad lacks must not be dropped in silence.
+        for (key, value) in &pad.cell.attrs {
+            let attr = attribute(key);
+            if [INPUT, OUTPUT, BIDIRECTIONAL]
+                .iter()
+                .any(|table| table.iter().any(|row| row.0 == attr))
+                && !table.iter().any(|row| row.0 == attr)
+                && !matches!(value.as_str(), "OFF" | "NONE")
+            {
+                return Err(err(format!(
+                    "{} `{}` has no setting {key}={value}",
+                    pad.kind, pad.cell.hier_name
+                )));
+            }
+        }
         for &(attr, default) in table {
             let default = match (attr, pad.kind) {
                 ("PULLMODE", _) if vendor33 => "NONE",

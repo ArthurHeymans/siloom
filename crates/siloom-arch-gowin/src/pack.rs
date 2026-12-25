@@ -1032,7 +1032,13 @@ impl GowinPacker<'_> {
         let mut absorbed_luts: FxHashSet<CellId> = FxHashSet::default();
         for iol in std::mem::take(&mut cells.iologic) {
             if self.device.family() == GowinFamily::Gw5a {
-                gearbox::pack(&mut st.nl, iol, self.device, &mut st.fixed_bels)?;
+                gearbox::pack(
+                    &mut st.nl,
+                    &mut st.consts,
+                    iol,
+                    self.device,
+                    &mut st.fixed_bels,
+                )?;
                 continue;
             }
             pack_iologic_cell(
@@ -1050,7 +1056,13 @@ impl GowinPacker<'_> {
         }
         self.lock_dhcens(st, std::mem::take(&mut cells.dhcen))?;
         let selectors = std::mem::take(&mut cells.dcs);
-        dcs::pack(&mut st.nl, self.device, selectors, &mut st.fixed_bels)?;
+        dcs::pack(
+            &mut st.nl,
+            &st.consts,
+            self.device,
+            selectors,
+            &mut st.fixed_bels,
+        )?;
         if !absorbed_luts.is_empty() {
             let remap = st.nl.remove_cells(|c| absorbed_luts.contains(&c.id));
             st.fixed_bels = std::mem::take(&mut st.fixed_bels)
@@ -1567,8 +1579,8 @@ impl Packer for GowinPacker<'_> {
 
 /// Build a candidate with `BUFG` cells on high-fanout clock nets
 /// (`>= 4` clock-pin users) when spare `BUFG` BELs exist on the device, skipping
-/// nets already driven by a dedicated global clock source (`BUFG`, `DHCEN`, or
-/// PLL `CLKOUT*`) or feeding a `BUFG` (matching `nextpnr-himbaechel`).
+/// nets already driven by a dedicated global clock source (`BUFG`, `DHCEN`, `DCS`,
+/// `CLKDIV`, or PLL `CLKOUT*`) or feeding a `BUFG` (matching `nextpnr-himbaechel`).
 pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<usize, PackError> {
     const MIN_CLOCK_FANOUT: usize = 4;
     let total_bufg_bels = (0..device.num_bels())
@@ -1588,8 +1600,10 @@ pub fn promote_global_clocks(device: &dyn GowinDb, nl: &mut Netlist) -> Result<u
         };
         let drv_kind = nl.cell_kind(drv.cell);
         let drv_port = nl.interner.resolve(drv.port);
-        if matches!(drv_kind, "BUFG" | "DHCEN" | "GSR" | "VCC" | "GND")
-            || (matches!(drv_kind, "rPLL" | "PLLVR" | "PLLA") && drv_port.starts_with("CLKOUT"))
+        if matches!(
+            drv_kind,
+            "BUFG" | "DHCEN" | "DCS" | "CLKDIV" | "GSR" | "VCC" | "GND"
+        ) || (matches!(drv_kind, "rPLL" | "PLLVR" | "PLLA") && drv_port.starts_with("CLKOUT"))
         {
             continue;
         }
