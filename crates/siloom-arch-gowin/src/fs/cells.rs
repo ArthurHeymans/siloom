@@ -1,5 +1,6 @@
 //! Gowin feature selections. Numbers index the pinned database's logicinfo
 //! tables, not fuse coordinates. The tile tables resolve them to physical bits.
+use super::adc::Bus;
 use super::attrs::{self, Features};
 use super::{
     ConfigPin, Grid, Image, Layout, Result, Site, array, err, lookup, map, number, pads::Bank,
@@ -56,6 +57,21 @@ fn index(bel: &str) -> Result<usize> {
         .map(|n| n as usize)
         .ok_or_else(|| err(format!("bad BEL {bel}")))
 }
+/// Decode an ADC input as the packer writes it, `<bus>/X<x>Y<y>`.
+fn adc_source(source: &str) -> Result<(Site, Bus)> {
+    let parse = || {
+        let (bus, site) = source.split_once("/X")?;
+        let (x, y) = site.split_once('Y')?;
+        let bus = match bus {
+            "0" => Bus::Left,
+            "1" => Bus::Right,
+            "2" => Bus::Dynamic,
+            _ => return None,
+        };
+        Some(((x.parse().ok()?, y.parse().ok()?), bus))
+    };
+    parse().ok_or_else(|| err(format!("bad ADC input {source}")))
+}
 fn param<'a>(cell: &'a Cell, key: &str, default: &'a str) -> &'a str {
     cell.params.get(key).map_or(default, String::as_str)
 }
@@ -91,6 +107,7 @@ impl Grid<'_> {
         let nl = &design.packed().netlist;
         let mut slices = BTreeMap::<(Site, usize), Slice>::new();
         let mut ios = BTreeMap::new();
+        let mut adc_pads: Vec<(Site, Bus)> = Vec::new();
         // The route from this input goes through the HCLK-to-global mux.
         let hclk = |cell: &Cell| {
             nl.port_net(cell.id, "O")
@@ -235,6 +252,11 @@ impl Grid<'_> {
                         }
                     }
                 }
+                "IBUF" if param(cell, "DIFF_TYPE", "") == "TLVDS_IBUF_ADC" => {
+                    if param(cell, "DIFF", "") == "P" {
+                        adc_pads.push((site, Bus::Dynamic));
+                    }
+                }
                 "IBUF" | "OBUF" | "IOBUF" | "TBUF" => {
                     ios.insert(
                         (site, name),
@@ -260,6 +282,14 @@ impl Grid<'_> {
                 }
                 k if self.layout.is_5a()
                     && (k == "IOLOGIC_DUMMY" || crate::arch::is_gowin_iologic(k)) => {}
+                "ADC" => {
+                    self.adc(image, site, cell)?;
+                    for (key, source) in &cell.attrs {
+                        if key.starts_with("ADC_IO_") {
+                            adc_pads.push(adc_source(source)?);
+                        }
+                    }
+                }
                 "CLKDIV" if self.layout.is_5a() => {
                     let divider = match crate::arch::clkdiv_ratio(&cell.params) {
                         Some((1, n)) => n.to_string(),
@@ -311,7 +341,7 @@ impl Grid<'_> {
                         name.ends_with(letter) || (differential && letter == 'A');
                 }
             }
-            return self.pads5a(image, defaults, ios);
+            return self.pads5a(image, defaults, ios, adc_pads);
         }
         self.io(image, ios, pins)
     }

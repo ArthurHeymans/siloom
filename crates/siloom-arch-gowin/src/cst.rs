@@ -17,6 +17,8 @@ pub struct GowinCst {
     pub clock_locs: BTreeMap<String, String>,
     /// Instance location constraints (`INS_LOC "<hier_name>" <site>;`, e.g. `PLL_L[0]`).
     pub ins_locs: BTreeMap<String, String>,
+    /// Analog input pairs (`USE_ADC_SRC bus1 IOR20;`) as bus and pad pair.
+    pub adc_sources: Vec<(u8, String)>,
     /// Release GW5A dual-purpose I2C pins as GPIO (`PINCFG.I2C`).
     pub i2c_as_gpio: bool,
     /// Release GW5A dual-purpose SSPI pins as GPIO (`PINCFG.SSPI`).
@@ -87,11 +89,12 @@ impl GowinCst {
                     }
                     out.ins_locs.insert(instance, site);
                 }
+                CstDirectiveKind::AdcSource { bus, site } => out.adc_sources.push((bus, site)),
                 CstDirectiveKind::Unknown { raw, .. } => {
                     return Err(GowinError::CstParse {
                         line,
                         msg: format!(
-                            "expected `IO_LOC`, `IO_PORT`, `CLOCK_LOC`, or `INS_LOC` constraint, got `{raw}`"
+                            "expected `IO_LOC`, `IO_PORT`, `CLOCK_LOC`, `INS_LOC`, or `USE_ADC_SRC` constraint, got `{raw}`"
                         ),
                     });
                 }

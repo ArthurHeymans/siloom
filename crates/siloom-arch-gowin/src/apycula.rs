@@ -236,6 +236,16 @@ pub(crate) struct ParsedTile {
     pub(crate) clock_pips: BTreeMap<String, Vec<String>>,
 }
 
+/// Pin-to-wire maps of an `extra_func` block, merged from its `sides`.
+fn pin_wires(block: &Value, sides: &[&str]) -> BTreeMap<String, String> {
+    sides
+        .iter()
+        .filter_map(|side| map_get(block, side)?.as_map())
+        .flatten()
+        .filter_map(|(pin, wire)| Some((pin.as_str()?.to_owned(), wire.as_str()?.to_owned())))
+        .collect()
+}
+
 /// Index of a block in its tile, and its pin wires.
 type IndexedPins = (u16, BTreeMap<String, String>);
 
@@ -429,6 +439,8 @@ impl GowinDevice {
             FxHashMap::default();
         let mut pincfg_bels: FxHashMap<(usize, usize), BTreeMap<String, String>> =
             FxHashMap::default();
+        let mut adc_bels: FxHashMap<(usize, usize), BTreeMap<String, String>> =
+            FxHashMap::default();
         // GW5A clock dividers: index within the edge, and pin wires.
         let mut clkdiv_bels: FxHashMap<(usize, usize), Vec<IndexedPins>> = FxHashMap::default();
         let mut hclk_pips: FxHashMap<(usize, usize), BTreeMap<String, Vec<String>>> =
@@ -526,19 +538,14 @@ impl GowinDevice {
                         dhcen_bels.insert((ru, cu), entries);
                     }
                 }
-                if let Some(pll_v) = map_get(v, "pll") {
-                    let mut pm = BTreeMap::new();
-                    for sub in ["inputs", "outputs"] {
-                        if let Some(m) = map_get(pll_v, sub).and_then(Value::as_map) {
-                            for (pk, pv) in m {
-                                if let (Some(pn), Some(wn)) = (pk.as_str(), pv.as_str()) {
-                                    pm.insert(pn.to_owned(), wn.to_owned());
-                                }
-                            }
-                        }
-                    }
-                    if !pm.is_empty() {
-                        plla_bels.insert((ru, cu), pm);
+                for (function, sides, bels) in [
+                    ("pll", ["inputs", "outputs"].as_slice(), &mut plla_bels),
+                    ("adc", &["inputs", "outputs"], &mut adc_bels),
+                    ("pincfg", &["ins"], &mut pincfg_bels),
+                ] {
+                    let pins = map_get(v, function).map(|f| pin_wires(f, sides));
+                    if let Some(pins) = pins.filter(|p| !p.is_empty()) {
+                        bels.insert((ru, cu), pins);
                     }
                 }
                 if family == GowinFamily::Gw5a
@@ -551,29 +558,8 @@ impl GowinDevice {
                             .as_u64()
                             .and_then(|i| u16::try_from(i).ok())
                             .ok_or_else(|| db_err("bad CLKDIV index"))?;
-                        let pins = ["inputs", "outputs"]
-                            .iter()
-                            .filter_map(|side| map_get(pins, side)?.as_map())
-                            .flatten()
-                            .filter_map(|(pin, wire)| {
-                                Some((pin.as_str()?.to_owned(), wire.as_str()?.to_owned()))
-                            })
-                            .collect();
+                        let pins = pin_wires(pins, &["inputs", "outputs"]);
                         clkdiv_bels.entry((ru, cu)).or_default().push((index, pins));
-                    }
-                }
-                if let Some(pc_ins) = map_get(v, "pincfg")
-                    .and_then(|p| map_get(p, "ins"))
-                    .and_then(Value::as_map)
-                {
-                    let mut pm = BTreeMap::new();
-                    for (pk, pv) in pc_ins {
-                        if let (Some(pn), Some(wn)) = (pk.as_str(), pv.as_str()) {
-                            pm.insert(pn.to_owned(), wn.to_owned());
-                        }
-                    }
-                    if !pm.is_empty() {
-                        pincfg_bels.insert((ru, cu), pm);
                     }
                 }
                 if let Some(hp_map) = map_get(v, "hclk_pips").and_then(Value::as_map) {
@@ -1300,6 +1286,12 @@ impl GowinDevice {
                 {
                     let pins = portmap_pins(pm, |w| get_wire(r, c, w));
                     push_bel(c as u16, r as u16, crate::PLL_Z, "PLLA", "PLL", pins);
+                }
+
+                // GW5A `ADC` BEL from `extra_func[(r, c)]["adc"]`.
+                if let Some(pm) = adc_bels.get(&(r, c)) {
+                    let pins = portmap_pins(pm, |w| get_wire(r, c, w));
+                    push_bel(c as u16, r as u16, crate::arch::ADC_Z, "ADC", "ADC", pins);
                 }
 
                 // GW5A `CLKDIV` BELs from `extra_func[(r, c)]["clkdiv"]`.

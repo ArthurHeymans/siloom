@@ -229,6 +229,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "BUFG"
                 | "DHCEN"
                 | "CLKDIV"
+                | "ADC"
                 | "RAM16SDP4"
                 | "rPLL"
                 | "PLLVR"
@@ -528,6 +529,7 @@ impl GowinPacker<'_> {
                         )));
                     }
                 }
+                "ADC" => self.pack_adc(st, cell_id)?,
                 "DLL" => cells.dll.push(cell_id),
                 "DQS" => cells.dqs.push(cell_id),
                 "DHCEN" => cells.dhcen.push(cell_id),
@@ -561,7 +563,7 @@ impl GowinPacker<'_> {
                     cells.dff.push(cell_id);
                 }
                 "IBUF" | "OBUF" | "IOBUF" | "TBUF" | "ELVDS_IBUF" | "ELVDS_OBUF" | "ELVDS_TBUF"
-                | "TLVDS_IBUF" | "TLVDS_OBUF" | "TLVDS_TBUF" => {
+                | "TLVDS_IBUF" | "TLVDS_IBUF_ADC" | "TLVDS_OBUF" | "TLVDS_TBUF" => {
                     self.lock_io_buffer(st, ci, &kind, &port_net_to_info, &mut cells)?;
                 }
                 other => {
@@ -574,6 +576,22 @@ impl GowinPacker<'_> {
         }
 
         Ok(cells)
+    }
+
+    /// Name the pins of the ADC and record the analog inputs that the
+    /// constraints select. No net connects the two.
+    fn pack_adc(&self, st: &mut PackState, cell: CellId) -> Result<(), PackError> {
+        strip_port_brackets(&mut st.nl, cell);
+        for (i, (bus, pair)) in self.cst.adc_sources.iter().enumerate() {
+            let pad = self.device.pin_bel(&format!("{pair}A"))?;
+            let at = self.device.bel_coord(pad).ok_or_else(|| {
+                PackError::Failed(format!("USE_ADC_SRC {pair} is not a pad pair"))
+            })?;
+            st.nl.cells[cell]
+                .attrs
+                .insert(format!("ADC_IO_{i}"), format!("{bus}/X{}Y{}", at.x, at.y));
+        }
+        Ok(())
     }
 
     /// Lock an IO buffer (`IBUF`/`OBUF`/`IOBUF`/`TBUF`, plus explicit `ELVDS_*`/`TLVDS_*`)
@@ -595,7 +613,7 @@ impl GowinPacker<'_> {
                 "OBUF" => ("OBUF", None, "O", None, PortDir::Output, false),
                 "TBUF" => ("TBUF", None, "O", None, PortDir::Output, false),
                 "IOBUF" => ("IOBUF", None, "IO", None, PortDir::Inout, true),
-                "ELVDS_IBUF" | "TLVDS_IBUF" => {
+                "ELVDS_IBUF" | "TLVDS_IBUF" | "TLVDS_IBUF_ADC" => {
                     ("IBUF", Some(kind), "I", Some("IB"), PortDir::Input, true)
                 }
                 "ELVDS_OBUF" | "TLVDS_OBUF" => {
@@ -1516,6 +1534,9 @@ impl Packer for GowinPacker<'_> {
         let mut cells = self.classify_cells(&mut st)?;
         self.place_diff_companions(&mut st, std::mem::take(&mut cells.diff_n_companions))?;
         self.apply_ins_locs(&mut st)?;
+        if self.device.family() == GowinFamily::Gw5a {
+            gearbox::pack_registers(&mut st.nl, self.device, &mut st.fixed_bels, &mut cells.dff)?;
+        }
         self.pack_hard_blocks(&mut st, &mut cells)?;
 
         // Wide-LUT `MUX2_LUT5..8` trees (rooted at the widest mux, LUT4 leaves).
