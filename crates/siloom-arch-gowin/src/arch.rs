@@ -59,6 +59,23 @@ pub(crate) fn is_gowin_osc(kind: &str) -> bool {
     )
 }
 
+/// Block RAM primitives and the physical kinds they are packed into.
+pub(crate) fn is_gowin_bsram(kind: &str) -> bool {
+    matches!(
+        kind,
+        "SP" | "SPX9"
+            | "SDP"
+            | "SDPB"
+            | "SDPX9B"
+            | "DP"
+            | "DPB"
+            | "DPX9B"
+            | "ROM"
+            | "pROM"
+            | "pROMX9"
+    )
+}
+
 pub(crate) fn is_gowin_dsp(kind: &str) -> bool {
     matches!(kind, "MULT9X9" | "MULT18X18" | "MULTALU18X18")
 }
@@ -116,7 +133,9 @@ pub fn gowin_tech_library() -> siloom_synth::TechLibrary {
         ("DP", 800),
         ("DPB", 800),
         ("DPX9B", 800),
+        ("ROM", 800),
         ("pROM", 800),
+        ("pROMX9", 800),
     ];
     // LUT mapping preserves carry cells and hard macros. Check their
     // identity, parameters and every input at the equivalence boundary.
@@ -192,7 +211,7 @@ impl GowinArch {
             k if gowin_mux_level(k).is_some() => p(t.mux_in),
             k if is_gowin_dff(k) => p(t.dff_clk_q),
             "IBUF" | "OBUF" | "IOBUF" | "TBUF" => p(EST_IO_BUF),
-            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" => p(t.bram_clk_q),
+            k if is_gowin_bsram(k) => p(t.bram_clk_q),
             "RAM16SDP4" => match in_port {
                 "CLK" => p(EST_RAM16_CLK_Q),
                 p_ if p_.starts_with("RAD0") => p(t.lut_i[0]),
@@ -228,8 +247,8 @@ impl Arch for GowinArch {
         match netlist.interner.resolve(cell.kind) {
             "GND" | "VCC" => CellRole::Constant,
             "IBUF" | "OBUF" | "IOBUF" | "TBUF" => CellRole::Io,
-            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" | "RAM16SDP4"
-            | "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" => CellRole::Block,
+            "RAM16SDP4" | "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" => CellRole::Block,
+            k if is_gowin_bsram(k) => CellRole::Block,
             k if is_gowin_dff(k) => CellRole::Register,
             k if is_gowin_iologic(k) || is_gowin_osc(k) => CellRole::Block,
             k if is_gowin_dsp(k) && is_registered_dsp(cell) => CellRole::Block,
@@ -562,7 +581,7 @@ impl Arch for GowinArch {
             | ("DLL", "DLL")
             | ("DQS", "DQS")
             | ("PINCFG", "PINCFG") => true,
-            ("BSRAM", "SP" | "SDP" | "DP") => true,
+            ("BSRAM", "SP" | "SDP" | "DP" | "ROM") => true,
             ("RAM16SDP4", "RAM16SDP4") => true,
             ("rPLL", "rPLL") | ("PLLVR", "PLLVR") | ("PLLA", "PLLA") => true,
             ("MULT9X9", "MULT9X9")

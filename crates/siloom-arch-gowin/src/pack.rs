@@ -16,7 +16,7 @@ use ddr::{
 use dsp::pack_dsp_cell;
 
 use crate::arch::{
-    ALU0_Z, ALUS_PER_TILE, GowinArch, gowin_mux_level, is_gowin_dff, is_gowin_dsp,
+    ALU0_Z, ALUS_PER_TILE, GowinArch, gowin_mux_level, is_gowin_bsram, is_gowin_dff, is_gowin_dsp,
     is_gowin_iologic, is_gowin_lut, is_gowin_osc,
 };
 use crate::cst::GowinCst;
@@ -218,14 +218,6 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "TBUF"
                 | "BUFG"
                 | "DHCEN"
-                | "SP"
-                | "SPX9"
-                | "SDP"
-                | "SDPB"
-                | "SDPX9B"
-                | "DP"
-                | "DPB"
-                | "DPX9B"
                 | "RAM16SDP4"
                 | "rPLL"
                 | "PLLVR"
@@ -234,16 +226,14 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "DQS"
                 | "PINCFG"
                 | "GSR"
-        ) && !is_gowin_osc(kind.as_str())
+        ) && !is_gowin_bsram(kind.as_str())
+            && !is_gowin_osc(kind.as_str())
             && !is_gowin_dsp(kind.as_str())
             && !is_gowin_iologic(kind.as_str())
         {
             continue;
         }
-        let is_bsram = matches!(
-            kind.as_str(),
-            "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B"
-        );
+        let is_bsram = is_gowin_bsram(kind.as_str());
         for pi in 0..nl.cells[ci].ports.len() {
             let p = nl.cells[ci].ports[pi].clone();
             let Signal::Const(cb) = p.signal else {
@@ -485,9 +475,7 @@ impl GowinPacker<'_> {
                 "BUFG" => {}
                 k if gowin_mux_level(k).is_some() => {}
                 "ALU" => cells.alu.push(cell_id),
-                "SP" | "SPX9" | "SDP" | "SDPB" | "SDPX9B" | "DP" | "DPB" | "DPX9B" => {
-                    cells.bsram.push(cell_id)
-                }
+                k if is_gowin_bsram(k) => cells.bsram.push(cell_id),
                 "rPLL" | "PLLVR" | "PLLA" => cells.pll.push(cell_id),
                 "DLL" => cells.dll.push(cell_id),
                 "DQS" => cells.dqs.push(cell_id),
