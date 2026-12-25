@@ -87,12 +87,11 @@ impl<'a> Block<'a> {
         }
         Ok(())
     }
-    /// One-bit selects. An absent one sets no fuse.
-    fn selects(&mut self, names: &[&str]) -> Result<()> {
-        for name in names {
-            let Some(raw) = self.param(name) else {
-                continue;
-            };
+    /// One-bit selects with their defaults. The vendor also sets the fuses of a
+    /// default. Apicula sets none for a parameter that is left out.
+    fn selects(&mut self, selects: &[(&str, &str)]) -> Result<()> {
+        for &(name, default) in selects {
+            let raw = self.param(name).unwrap_or(default);
             let value = match siloom_ir::param::parse_int(raw) {
                 Some(0) => "0",
                 Some(1) => "1",
@@ -129,7 +128,7 @@ impl<'a> Block<'a> {
             "DYN_ACC_SEL",
             "FB_PREG_EN",
         ])?;
-        self.selects(&["ADD_SUB_0", "ADD_SUB_1", "ACC_SEL"])?;
+        self.selects(&[("ADD_SUB_0", "0"), ("ADD_SUB_1", "0")])?;
         self.preload()
     }
 }
@@ -173,7 +172,7 @@ impl Grid<'_> {
                 block.features.set("MULT12X12_EN", "TRUE")?;
                 block.accumulator()?;
                 block.registers(MULTADDALU12X12)?;
-                block.selects(&["CASI_SEL"])?;
+                block.selects(&[("CASI_SEL", "0"), ("ACC_SEL", "0")])?;
             }
             "MULTALU27X18" => {
                 block.accumulator()?;
@@ -185,13 +184,16 @@ impl Grid<'_> {
                     "DYN_P_ADDSUB",
                     "DYN_C_SEL",
                 ])?;
-                block.selects(&["A_SEL", "P_SEL", "P_ADDSUB", "C_SEL"])?;
+                block.selects(&[("A_SEL", "0"), ("P_SEL", "0"), ("P_ADDSUB", "0")])?;
+                if block.param("MULT12X12_EN").is_some_and(|v| v != "FALSE") {
+                    return Err(err("MULTALU27X18 with MULT12X12_EN is not supported"));
+                }
                 if cell.attrs.contains_key("MULT27X36_MAIN") {
                     block.features.set("MULT27X36", "ENABLE")?;
                 } else if cell.attrs.contains_key("MULT27X36_AUX") {
                     block.features.set("CASI_SEL", "1")?;
                 } else {
-                    block.selects(&["CASI_SEL"])?;
+                    block.selects(&[("CASI_SEL", "0"), ("C_SEL", "1"), ("ACC_SEL", "0")])?;
                 }
             }
             _ => return Err(err(format!("unknown DSP {kind}"))),

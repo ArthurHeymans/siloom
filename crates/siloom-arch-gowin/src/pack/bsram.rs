@@ -107,7 +107,8 @@ fn reject_nonzero_blksel_pins(
 struct BsramQuirks {
     /// `NEED_SP_FIX`: no BSRAM support at all.
     needs_sp_fix: bool,
-    /// `NEED_BSRAM_OUTREG_FIX`: `READ_MODE=1` below 16 bits.
+    /// `NEED_BSRAM_OUTREG_FIX`: below 16 bits the output register does not work,
+    /// and the output is not held while CE is low.
     needs_outreg_fix: bool,
     /// 32/36-bit single-port needs two-BSRAM splitting.
     lacks_single_sp32: bool,
@@ -153,9 +154,12 @@ fn pack_rom_cell(
     params
         .entry("RESET_MODE".into())
         .or_insert_with(|| "SYNC".into());
-    if needs_outreg_fix && width < 16 {
+    // A narrow ROM on these chips has no working output register, and does not
+    // hold its output while CE is low (measured on GW2A-18C, 8 bits).
+    if needs_outreg_fix && width < 16 && (read_mode == 1 || !consts.is_vcc(nl.port_net(cell, "CE")))
+    {
         return Err(PackError::Failed(format!(
-            "ROM `{}` (READ_MODE={read_mode} BIT_WIDTH={width}) requires NEED_BSRAM_OUTREG_FIX",
+            "ROM `{}` (READ_MODE={read_mode} BIT_WIDTH={width}) needs READ_MODE=0 and CE tied high on this chip",
             nl.cells[cell].hier_name
         )));
     }

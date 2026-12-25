@@ -3,7 +3,7 @@
 use super::adc::Bus;
 use super::attrs::{self, Features};
 use super::{
-    ConfigPin, Grid, Image, Layout, Result, Site, array, err, lookup, map, number, pads::Bank,
+    ConfigPin, Grid, Image, Layout, Result, Site, array, err, lookup, number, pads::Bank,
     pads5a::Pad,
 };
 use crate::GowinDb;
@@ -348,9 +348,8 @@ impl Grid<'_> {
     }
 
     fn dcs(&self, image: &mut Image, (x, y): Site, index: usize, cell: &Cell) -> Result<()> {
-        let (_, functions) = map(&self.db["extra_func"])?
-            .iter()
-            .find(|(k, _)| k[0].as_u64() == Some(y as u64) && k[1].as_u64() == Some(x as u64))
+        let functions = self
+            .functions((x, y))?
             .ok_or_else(|| err("missing DCS metadata"))?;
         let spine: usize = lookup(&functions["dcs"], index)
             .and_then(|dcs| dcs["clkout"].as_str()?.strip_prefix("SPINE")?.parse().ok())
@@ -374,11 +373,10 @@ impl Grid<'_> {
 
     fn dhcen(&self, image: &mut Image, (x, y): Site, name: &str) -> Result<()> {
         let idx = index(name)?;
-        let meta = map(&self.db["extra_func"])?
-            .iter()
-            .find(|(k, _)| k[0].as_u64() == Some(y as u64) && k[1].as_u64() == Some(x as u64))
+        let functions = self
+            .functions((x, y))?
             .ok_or_else(|| err("missing DHCEN metadata"))?;
-        let pip = &meta.1["dhcen"][idx]["pip"];
+        let pip = &functions["dhcen"][idx]["pip"];
         let field = match pip[1].as_str() {
             Some("HCLK_IN0") => 25,
             Some("HCLK_IN1") => 27,

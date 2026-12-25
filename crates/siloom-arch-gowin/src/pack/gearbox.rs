@@ -1,6 +1,6 @@
 //! GW5A input and output registers and serializers in the I/O tiles.
 use super::ddr::{check_shared_wires, disconnect_iob_port};
-use super::{strip_port_brackets, tile_bel};
+use super::{ConstNets, strip_port_brackets, tile_bel};
 use crate::device::GowinDb;
 use siloom_ir::{CellId, NetId, Netlist, PortDir, Signal};
 use siloom_pack::PackError;
@@ -65,6 +65,7 @@ pub(crate) fn is_input(kind: &str) -> Option<bool> {
 /// the two, which are not part of the routing fabric.
 pub(super) fn pack(
     nl: &mut Netlist,
+    consts: &mut ConstNets,
     cell: CellId,
     device: &dyn GowinDb,
     fixed_bels: &mut BTreeMap<CellId, BelId>,
@@ -83,7 +84,7 @@ pub(super) fn pack(
     let pad = if gear.input {
         detach_input(nl, cell, gear)
     } else {
-        detach_output(nl, cell)
+        detach_output(nl, consts, cell)
     }
     .map_err(fail)?;
 
@@ -259,7 +260,11 @@ fn only_user(nl: &Netlist, net: NetId) -> Option<(CellId, &str)> {
     }
 }
 
-fn detach_output(nl: &mut Netlist, cell: CellId) -> Result<CellId, &'static str> {
+fn detach_output(
+    nl: &mut Netlist,
+    consts: &mut ConstNets,
+    cell: CellId,
+) -> Result<CellId, &'static str> {
     let output = ["Q0", "Q"]
         .into_iter()
         .find(|pin| nl.port_net(cell, pin).is_some())
@@ -282,8 +287,22 @@ fn detach_output(nl: &mut Netlist, cell: CellId) -> Result<CellId, &'static str>
             return Err("Q1 can only drive the OEN pin of its own pad");
         }
         disconnect_iob_port(nl, pad, "OEN");
+        // Image writers take connected TX inputs to mean that the pad gets its
+        // enable from here, so tie the ones that the design leaves open.
+        let inputs: &[&str] = match nl.cell_kind(cell) {
+            "OSER4" => &["TX0", "TX1"],
+            "OSER8" => &["TX0", "TX1", "TX2", "TX3"],
+            _ => &["TX"],
+        };
+        for pin in inputs {
+            if nl.port_signal(cell, pin).is_none() {
+                consts
+                    .get_or_create(nl, false)
+                    .and_then(|gnd| Ok(nl.connect(cell, pin, PortDir::Input, gnd)?))
+                    .map_err(|_| "its TX inputs cannot be tied")?;
+            }
+        }
     } else {
-        // Connected TX inputs mean that the pad takes its enable from here.
         for pin in ["TX", "TX0", "TX1", "TX2", "TX3"] {
             nl.disconnect_port(cell, pin);
         }

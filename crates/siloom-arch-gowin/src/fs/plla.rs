@@ -2,6 +2,7 @@
 //! in the logic frames. Each PLL has a numbered slot that follows them.
 use super::attrs::{self, Features};
 use super::{Grid, Image, Result, Site, err, lookup, map, number};
+use rmpv::Value;
 use siloom_ir::Cell;
 
 /// Key of the PLL slot layout among the tile tables.
@@ -99,14 +100,16 @@ impl Grid<'_> {
         let fbdiv = p.number("FBDIV_SEL", 1)?;
         let mdiv = p.number("MDIV_SEL", 8)?;
         let reference = input / idiv as f64;
+        // The fraction counts eighths. Apicula leaves it out of the loop filter.
         let vco = reference * fbdiv as f64 * mdiv as f64;
+        let exact = vco + reference * fbdiv as f64 * p.number("MDIV_FRAC_SEL", 0)? as f64 / 8.;
         // The bands below start at 1 MHz.
         if reference < 1. {
             return Err(err(format!("PLLA reference {reference} MHz is too low")));
         }
-        if !(3.0..=800.).contains(&input) || !(800.0..=1600.).contains(&vco) {
+        if !(3.0..=800.).contains(&input) || !(800.0..=1600.).contains(&exact) {
             return Err(err(format!(
-                "PLLA input {input} MHz or VCO {vco} MHz outside device range"
+                "PLLA input {input} MHz or VCO {exact} MHz outside device range"
             )));
         }
 
@@ -208,11 +211,17 @@ impl Grid<'_> {
         Ok(())
     }
 
+    /// Special blocks at a tile, from the database.
+    pub(super) fn functions(&self, (x, y): Site) -> Result<Option<&Value>> {
+        let at = |k: &Value| k[0].as_u64() == Some(y as u64) && k[1].as_u64() == Some(x as u64);
+        let mut tiles = map(&self.db["extra_func"])?.iter();
+        Ok(tiles.find(|(k, _)| at(k)).map(|(_, functions)| functions))
+    }
+
     /// Slot number of the block of this `kind` at a tile.
     pub(super) fn slot(&self, (x, y): Site, kind: &str) -> Result<u8> {
-        let (_, functions) = map(&self.db["extra_func"])?
-            .iter()
-            .find(|(k, _)| k[0].as_u64() == Some(y as u64) && k[1].as_u64() == Some(x as u64))
+        let functions = self
+            .functions((x, y))?
             .ok_or_else(|| err(format!("no {kind} at X{x}Y{y}")))?;
         u8::try_from(number(&functions[kind]["slot_idx"])?).map_err(err)
     }

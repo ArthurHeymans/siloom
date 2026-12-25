@@ -1,6 +1,6 @@
 //! GW5A-25A analog-to-digital converter and its input pads.
 use super::attrs::{self, Features};
-use super::{Grid, Image, Result, Site, err, lookup, map};
+use super::{Grid, Image, Result, Site, err, lookup};
 use siloom_ir::Cell;
 
 /// Key of the ADC slot layout among the tile tables.
@@ -63,7 +63,8 @@ impl Grid<'_> {
         let rate = number("CSR_RATE_CHANGE_CTRL", 4)?;
         f.number(
             "CSR_RATE_CHANGE_CTRL",
-            if rate > 4 { 80 } else { 4 << rate },
+            // Apicula has 80 here, which is not in the tables.
+            if rate > 4 { 128 } else { 4 << rate },
         )?;
         // Two's complement in 12 bits, or in 32 bits for a plain integer.
         let offset = match number("CSR_OFFSET", 0xb64)? as i64 {
@@ -75,8 +76,14 @@ impl Grid<'_> {
             return Err(err(format!("ADC offset {offset} out of range")));
         }
         let scale = number("CSR_FSCAL", 730)?;
-        f.number("CSR_FSCAL0", scale)?;
-        f.number("CSR_FSCAL1", scale)?;
+        // One range for temperatures and one for voltages.
+        let ranges = [
+            f.number("CSR_FSCAL0", scale)?,
+            f.number("CSR_FSCAL1", scale)?,
+        ];
+        if !ranges.contains(&true) {
+            return Err(err(format!("ADC has no CSR_FSCAL setting {scale}")));
+        }
         for (key, default, value) in [
             ("CSR_ADC_MODE", 1, "1"),
             ("CLK_SEL", 0, "CLK_CLK"),
@@ -84,11 +91,18 @@ impl Grid<'_> {
             ("ADC_EN_SEL", 0, "ADC"),
             ("CHOP_EN", 1, "ON"),
         ] {
-            if number(key, default)? == 1 {
-                f.set(key, value)?;
+            match number(key, default)? {
+                0 => {}
+                1 => {
+                    f.set(key, value)?;
+                }
+                other => return Err(err(format!("bad ADC {key}={other}"))),
             }
         }
         let buffers = number("BUF_EN", 0)?;
+        if buffers >> 12 != 0 {
+            return Err(err(format!("bad ADC BUF_EN={buffers}")));
+        }
         for i in (0..12).filter(|i| buffers & (1 << i) != 0) {
             f.set(&format!("BUF_{i}_EN"), "ON")?;
         }
@@ -105,21 +119,23 @@ impl Grid<'_> {
         if bytes.iter().any(|&b| b != 0) {
             image.slots.insert(slot, bytes);
         }
-        let tables = lookup(&self.db["shortval"], self.tile((x, y))?.kind);
-        if tables.is_some_and(|t| !t["ADC"].is_nil()) {
-            self.apply(image, (x, y), "ADC", &f.ids, None)?;
+        // Some buffers have their fuses in other tiles, which Apicula leaves out.
+        for (y, row) in self.tiles.iter().enumerate() {
+            for (x, tile) in row.iter().enumerate() {
+                let tables = lookup(&self.db["shortval"], tile.kind);
+                if tables.is_some_and(|t| !t["ADC"].is_nil()) {
+                    self.apply(image, (x, y), "ADC", &f.ids, None)?;
+                }
+            }
         }
         Ok(())
     }
 
     /// Switch both pads of a pair from digital I/O to an analog bus.
     pub(super) fn adc_pads(&self, image: &mut Image, site: Site, bus: Bus) -> Result<()> {
-        let wired = map(&self.db["extra_func"])?
-            .iter()
-            .find(|(k, _)| {
-                k[0].as_u64() == Some(site.1 as u64) && k[1].as_u64() == Some(site.0 as u64)
-            })
-            .and_then(|(_, functions)| functions["adcio"]["bus"].as_str());
+        let wired = self
+            .functions(site)?
+            .and_then(|functions| functions["adcio"]["bus"].as_str());
         let expected = match bus {
             Bus::Left => "BUS0",
             Bus::Right => "BUS1",
