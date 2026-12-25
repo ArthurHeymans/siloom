@@ -4,6 +4,7 @@ use crate::device::{GowinDb, GowinFamily};
 use crate::legality::{
     check_gowin_move_legality, check_gowin_placement_legality, is_registered_dsp,
 };
+use crate::pack::gearbox_is_input;
 use crate::timing::{EST_DSP, EST_IO_BUF, EST_IOLOGIC, EST_RAM16_CLK_Q, GowinTiming};
 use siloom_ir::{CellId, Netlist};
 use siloom_physdb::{
@@ -47,6 +48,8 @@ pub(crate) const DQS_Z: u16 = 292;
 pub(crate) const DLL_Z: u16 = 293;
 /// `z` of `DHCEN0..5` HCLK dynamic enable BELs.
 pub(crate) const DHCEN_Z: u16 = 294;
+/// `z` of the first of four `CLKDIV` BELs at each GW5A chip edge.
+pub(crate) const CLKDIV_Z: u16 = 620;
 /// `z` of GW5A `PINCFG` BEL.
 pub(crate) const PINCFG_Z: u16 = 903;
 /// Base `z` of DSP multiplier BELs (`MULT18X18_0_0_Z = 520` in nextpnr `gowin_arch_gen.py`).
@@ -147,11 +150,20 @@ fn dsp5a_clock(params: &BTreeMap<String, String>, pin: &str) -> Option<&'static 
 }
 
 pub(crate) fn is_gowin_iologic(kind: &str) -> bool {
-    matches!(kind, "OSER8" | "IDES8" | "OSER8_MEM" | "IDES8_MEM")
+    matches!(kind, "OSER8_MEM" | "IDES8_MEM") || gearbox_is_input(kind).is_some()
 }
-
 pub(crate) fn is_gowin_lut(kind: &str) -> bool {
     matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4")
+}
+
+/// Output over input frequency of a `CLKDIV`, as `(multiply, divide)`.
+pub(crate) fn clkdiv_ratio(params: &BTreeMap<String, String>) -> Option<(u64, u64)> {
+    match params.get("DIV_MODE").map_or("2", String::as_str) {
+        "3.5" => Some((2, 7)),
+        mode => siloom_ir::param::parse_int(mode)
+            .filter(|n| (1..=8).contains(n))
+            .map(|n| (1, n)),
+    }
 }
 
 /// Wide-LUT level of a `MUX2_LUT5..8` cell kind.
@@ -287,9 +299,8 @@ impl GowinArch {
                 _ => return Err(p(t.lut_i[0])),
             },
             k if is_gowin_dsp(k) => p(EST_DSP),
-            "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "DHCEN" | "PINCFG" | "GSR" | "BUFG" => {
-                DelayPair::uniform(0)
-            }
+            "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "DHCEN" | "CLKDIV" | "PINCFG" | "GSR"
+            | "BUFG" => DelayPair::uniform(0),
             k if is_gowin_iologic(k) => p(EST_IOLOGIC),
             k if is_gowin_osc(k) => DelayPair::uniform(0),
             _ => return Err(UNMODELED_KIND_DELAY),
@@ -313,7 +324,7 @@ impl Arch for GowinArch {
         match netlist.interner.resolve(cell.kind) {
             "GND" | "VCC" => CellRole::Constant,
             "IBUF" | "OBUF" | "IOBUF" | "TBUF" => CellRole::Io,
-            "RAM16SDP4" | "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" => CellRole::Block,
+            "RAM16SDP4" | "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "CLKDIV" => CellRole::Block,
             k if is_gowin_bsram(k) => CellRole::Block,
             k if is_gowin_dff(k) => CellRole::Register,
             k if is_gowin_iologic(k) || is_gowin_osc(k) => CellRole::Block,
@@ -362,6 +373,7 @@ impl Arch for GowinArch {
                 | "CLKB"
                 | "CLKIN"
                 | "CLKFB"
+                | "HCLKIN"
                 | "CLK0"
                 | "CLK1"
                 | "CLK2"
@@ -410,6 +422,12 @@ impl Arch for GowinArch {
         cell_kind: &str,
         params: &BTreeMap<String, String>,
     ) -> Vec<(&'static str, &'static str, u64, u64)> {
+        if cell_kind == "CLKDIV" {
+            return clkdiv_ratio(params)
+                .map(|(m, d)| ("HCLKIN", "CLKOUT", m, d))
+                .into_iter()
+                .collect();
+        }
         if cell_kind == "PLLA" {
             if let Some(fb) = params.get("CLKFB_SEL")
                 && !fb.eq_ignore_ascii_case("internal")
@@ -655,8 +673,10 @@ impl Arch for GowinArch {
             ("LUT4", "LUT1" | "LUT2" | "LUT3" | "LUT4") => true,
             ("DFF", k) if is_gowin_dff(k) => true,
             ("IOB", "IBUF" | "OBUF" | "IOBUF" | "TBUF") => true,
-            ("IOLOGICO", "OSER8" | "OSER8_MEM" | "IOLOGIC_DUMMY") => true,
-            ("IOLOGICI", "IDES8" | "IDES8_MEM" | "IOLOGIC_DUMMY") => true,
+            ("IOLOGICO", "OSER8_MEM" | "IOLOGIC_DUMMY") => true,
+            ("IOLOGICO", k) if gearbox_is_input(k) == Some(false) => true,
+            ("IOLOGICI", "IDES8_MEM" | "IOLOGIC_DUMMY") => true,
+            ("IOLOGICI", k) if gearbox_is_input(k) == Some(true) => true,
             ("IOLOGIC", k) if is_gowin_iologic(k) => true,
             ("ALU", "ALU")
             | ("VCC", "VCC")
@@ -664,6 +684,7 @@ impl Arch for GowinArch {
             | ("GSR", "GSR")
             | ("BUFG", "BUFG")
             | ("DHCEN", "DHCEN")
+            | ("CLKDIV", "CLKDIV")
             | ("DLL", "DLL")
             | ("DQS", "DQS")
             | ("PINCFG", "PINCFG") => true,

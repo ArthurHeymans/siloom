@@ -1,4 +1,4 @@
-//! GW5A I/O buffers and banks. The A and B pads of a pair keep their fuses in
+//! GW5A-25A I/O buffers and banks. Its pad pairs are all true LVDS. The A and B pads of a pair keep their fuses in
 //! different tiles, and unused pads need explicit settings too.
 use super::attrs::{self, Features};
 use super::{Grid, Image, PadDefaults, Result, Site, Value, array, err, lookup, map, number};
@@ -107,20 +107,20 @@ fn setting<'a>(cell: &'a Cell, attr: &str) -> Option<&'a str> {
 /// Supply that a standard needs.
 fn supply(io_type: &str) -> Result<&'static str> {
     Ok(match io_type {
-        "LVCMOS12" | "LVCMOS12D" => "1.2",
-        "LVCMOS15" | "LVCMOS15D" => "1.5",
-        "LVCMOS18" | "LVCMOS18D" => "1.8",
-        "LVCMOS25" | "LVCMOS25D" | "LVDS25" | "LVDS25E" => "2.5",
-        "LVCMOS33" | "LVCMOS33D" | "LVTTL33" => "3.3",
+        "LVCMOS12" => "1.2",
+        "LVCMOS15" => "1.5",
+        "LVCMOS18" => "1.8",
+        "LVCMOS25" | "LVDS25" => "2.5",
+        "LVCMOS33" | "LVTTL33" => "3.3",
         other => return Err(err(format!("unsupported GW5A IO_TYPE={other}"))),
     })
 }
-/// The tables name one emulated standard for all LVCMOS voltages.
+/// Both names select the same buffer.
 fn table_type(io_type: &str) -> &str {
-    match io_type {
-        "LVTTL33" => "LVCMOS33",
-        t if t.starts_with("LVCMOS") && t.ends_with('D') => "LVCMOS_D",
-        other => other,
+    if io_type == "LVTTL33" {
+        "LVCMOS33"
+    } else {
+        io_type
     }
 }
 
@@ -131,6 +131,8 @@ pub(super) struct Pad<'a> {
     pub cell: &'a Cell,
     /// A signal or constant drives the output enable.
     pub enable: bool,
+    /// The I/O logic of this pad provides the output enable.
+    pub enable_from_logic: bool,
     /// The input drives a clock through the HCLK mux.
     pub hclk: bool,
 }
@@ -193,7 +195,7 @@ struct Bank<'a> {
     outputs: bool,
     /// Supply of the differential outputs.
     lvds: Option<&'static str>,
-    true_lvds: bool,
+    lvds_type: Option<&'a str>,
 }
 impl<'a> Bank<'a> {
     fn add(&mut self, pad: &Pad<'a>) -> Result<()> {
@@ -225,7 +227,7 @@ impl<'a> Bank<'a> {
                     self.outputs = true;
                 }
             }
-            Some(diff) if pad.output() => {
+            Some(_) if pad.output() => {
                 let io_type = setting(pad.cell, "IO_TYPE")
                     .ok_or_else(|| err("a differential output needs an IO_TYPE"))?;
                 let vccio = supply(io_type)?;
@@ -235,7 +237,7 @@ impl<'a> Bank<'a> {
                     ));
                 }
                 self.lvds = Some(vccio);
-                self.true_lvds |= diff.starts_with("TLVDS_");
+                self.lvds_type = Some(io_type);
             }
             Some(_) => {}
         }
@@ -256,10 +258,14 @@ impl<'a> Bank<'a> {
             )));
         }
         Ok(match self.lvds {
-            Some(lvds) if self.outputs && lvds != own => {
-                return Err(err(format!(
-                    "a bank cannot supply {own} V and {lvds} V outputs"
-                )));
+            // Single-ended outputs decide, if the pairs can run from more.
+            Some(lvds) if self.outputs => {
+                if own < lvds {
+                    return Err(err(format!(
+                        "differential outputs need {lvds} V in a bank at {own} V"
+                    )));
+                }
+                own
             }
             Some(lvds) => lvds,
             None if self.outputs || self.vccio.is_some() || !self.used => own,
@@ -276,8 +282,11 @@ impl<'a> Bank<'a> {
     fn features<'v>(&self, db: &'v Value) -> Result<Features<'v>> {
         let mut f = Features::new(db, &attrs::IOB)?;
         self.common(&mut f)?;
+        if let Some(io_type) = self.lvds_type {
+            f.set("IO_TYPE", table_type(io_type))?;
+        }
         if self.used {
-            f.set("LVDS_OUT", if self.true_lvds { "ON" } else { "OFF" })?;
+            f.set("LVDS_OUT", if self.lvds.is_some() { "ON" } else { "OFF" })?;
             f.set("PULL_STRENGTH", self.pull_strength.unwrap_or("MEDIUM"))?;
         }
         Ok(f)
@@ -302,16 +311,9 @@ impl<'a> Bank<'a> {
             (Some(_), "IBUF") => LVDS_INPUT,
             (Some(_), _) => LVDS_OUTPUT,
         };
-        let emulated = pad
-            .differential()
-            .is_some_and(|diff| diff.starts_with("ELVDS_"));
         for &(attr, default) in table {
-            if emulated && matches!(attr, "PULL_STRENGTH" | "IOB_UNKNOWN51") {
-                continue;
-            }
             let default = match (attr, pad.kind) {
                 ("PULLMODE", _) if vendor33 => "NONE",
-                ("PULLMODE", "IBUF") if emulated && name == "IOBA" => "UP",
                 ("HYSTERESIS", "IBUF") if vendor33 => "ON",
                 ("OPENDRAIN", "IBUF") if vendor33 => continue,
                 ("SLEWRATE", "OBUF" | "TBUF" | "IOBUF") if vendor33 => "SLOW",
@@ -347,24 +349,20 @@ impl<'a> Bank<'a> {
                 }
             }
             Some(_) => {
-                let io_type = own_type.unwrap_or(if emulated { "LVDS25E" } else { "LVDS25" });
-                f.set("IO_TYPE", table_type(io_type))?;
+                f.set("IO_TYPE", own_type.unwrap_or("LVDS25"))?;
                 if pad.output() {
                     f.set("BANK_VCCIO", self.vccio()?)?;
-                    if !emulated && name == "IOBA" {
+                    if name == "IOBA" {
                         f.set("LVDS_OUT", "ON")?;
-                    }
-                }
-                if emulated {
-                    f.set("LVDS_OUT", "OFF")?;
-                    if pad.kind == "OBUF" {
-                        f.set("DRIVE", "8")?;
                     }
                 }
                 if pad.kind == "IOBUF" {
                     f.set("PADDI", "PADDI")?;
                 }
             }
+        }
+        if pad.enable_from_logic {
+            f.set("TRI_MUX", "TMDDR")?;
         }
         // The other cases leave the multiplexer to the routed enable.
         if pad.kind == "IOBUF" && !pad.enable {

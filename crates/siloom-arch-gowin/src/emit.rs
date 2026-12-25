@@ -13,6 +13,44 @@ pub struct GowinEmitter<'a> {
     pub device: &'a dyn GowinDb,
 }
 
+/// Which of the four fast clock lines the route to an I/O logic cell uses.
+pub(crate) fn fast_clock_line(
+    device: &dyn GowinDb,
+    design: &siloom_physdb::LegalDesign,
+    cell: &siloom_ir::Cell,
+) -> Result<usize, EmitError> {
+    let fail = |why: &str| EmitError::Failed(format!("I/O logic cell `{}` {why}", cell.hier_name));
+    let pr = design.pr();
+    let wire = pr
+        .cell_to_bel
+        .get(&cell.id)
+        .and_then(|&bel| device.bel_pin_wire(bel, "FCLK"))
+        .ok_or_else(|| fail("has no physical FCLK pin"))?;
+    let net = design
+        .packed()
+        .netlist
+        .port_net(cell.id, "FCLK")
+        .ok_or_else(|| fail("has an unconnected FCLK port"))?;
+    let source = pr
+        .net_pips
+        .get(&net)
+        .into_iter()
+        .flatten()
+        .find(|&&pip| device.pip_dst(pip) == Some(wire))
+        .map(|&pip| device.pip_name(pip))
+        .ok_or_else(|| fail("has an unrouted FCLK port"))?;
+    let name = source.rsplit('/').next().unwrap_or_default();
+    // GW5A puts the number of the chip edge first (`HCLK23`).
+    name.strip_prefix("HCLK_OUT")
+        .or_else(|| {
+            name.strip_prefix("HCLK")?
+                .strip_prefix(['0', '1', '2', '3'])
+        })
+        .and_then(|line| line.parse().ok())
+        .filter(|&line| line < 4)
+        .ok_or_else(|| fail(&format!("has unsupported FCLK source `{source}`")))
+}
+
 impl GowinEmitter<'_> {
     pub(crate) fn validate(
         &self,
@@ -99,52 +137,10 @@ impl BitstreamEmitter for GowinEmitter<'_> {
                 "BEL_STRENGTH".into(),
                 json!("00000000000000000000000000000001"),
             );
-            if crate::is_gowin_iologic(kind) {
-                // Find the exact HCLK PIP feeding this BEL's FCLK pin wire.
-                let fclk_wire = self.device.bel_pin_wire(bel_id, "FCLK").ok_or_else(|| {
-                    EmitError::Failed(format!(
-                        "IOLOGIC cell `{}` at {bel_str} has no physical FCLK pin wire",
-                        cell.hier_name
-                    ))
-                })?;
-                let fclk_net = nl.port_net(cell.id, "FCLK").ok_or_else(|| {
-                    EmitError::Failed(format!(
-                        "IOLOGIC cell `{}` at {bel_str} has unconnected FCLK port",
-                        cell.hier_name
-                    ))
-                })?;
-                let pips = pr.net_pips.get(&fclk_net).ok_or_else(|| {
-                    EmitError::Failed(format!(
-                        "IOLOGIC cell `{}` at {bel_str} has unrouted FCLK net",
-                        cell.hier_name
-                    ))
-                })?;
-                let fclk_src = pips
-                    .iter()
-                    .find_map(|&pid| {
-                        if self.device.pip_dst(pid) == Some(fclk_wire) {
-                            let pname = self.device.pip_name(pid);
-                            pname.rsplit('/').next().map(str::to_owned)
-                        } else {
-                            None
-                        }
-                    })
-                    .ok_or_else(|| {
-                        EmitError::Failed(format!(
-                            "IOLOGIC cell `{}` at {bel_str} has no routed PIP driving its FCLK pin",
-                            cell.hier_name
-                        ))
-                    })?;
-                let valid_fclk = matches!(
-                    fclk_src.as_str(),
-                    "HCLK_OUT0" | "HCLK_OUT1" | "HCLK_OUT2" | "HCLK_OUT3"
-                );
-                if !valid_fclk {
-                    return Err(EmitError::Failed(format!(
-                        "IOLOGIC cell `{}` at {bel_str} has unsupported FCLK source `{fclk_src}`",
-                        cell.hier_name
-                    )));
-                }
+            // DDR registers run on their fabric clock and have no `FCLK`.
+            if crate::is_gowin_iologic(kind) && nl.port_signal(cell.id, "FCLK").is_some() {
+                let line = fast_clock_line(self.device, design, cell)?;
+                let fclk_src = format!("HCLK_OUT{line}");
                 if let Some(existing) = attrs.get("IOLOGIC_FCLK").and_then(|v| v.as_str())
                     && existing != fclk_src
                 {

@@ -33,7 +33,7 @@ pub(super) fn pack_pll_cell(
 /// Disconnect an IO buffer port that IOLOGIC drives or reads over a dedicated
 /// path, keeping the `NET_<port>` class `gowin_pack` reads (nextpnr runs
 /// `make_iob_nets` before `disconnectPort`).
-fn disconnect_iob_port(nl: &mut Netlist, iob: CellId, port: &str) {
+pub(super) fn disconnect_iob_port(nl: &mut Netlist, iob: CellId, port: &str) {
     if let Some(sig) = nl.port_signal(iob, port) {
         let class = iob_net_class(nl, sig);
         nl.cells[iob]
@@ -41,6 +41,49 @@ fn disconnect_iob_port(nl: &mut Netlist, iob: CellId, port: &str) {
             .insert(format!("NET_{port}"), class.into());
         nl.disconnect_port(iob, port);
     }
+}
+
+/// Fail if two cells of one tile drive a physical wire from different nets.
+/// Comparing wires instead of pin names catches aliases such as `RESET` and
+/// `CLEAR`, which would send the router into an unresolvable short.
+pub(super) fn check_shared_wires(
+    nl: &Netlist,
+    device: &dyn GowinDb,
+    a: (CellId, BelId),
+    b: (CellId, BelId),
+) -> Result<(), PackError> {
+    let inputs = |(cell, bel): (CellId, BelId)| -> Vec<(String, siloom_physdb::WireId, NetId)> {
+        nl.cells[cell]
+            .ports
+            .iter()
+            .filter(|p| p.dir == PortDir::Input)
+            .filter_map(|p| {
+                let Signal::Net(net) = p.signal else {
+                    return None;
+                };
+                let pin = nl.interner.resolve(p.port).to_owned();
+                let wire = device.bel_pin_wire(bel, &pin)?;
+                Some((pin, wire, net))
+            })
+            .collect()
+    };
+    let others = inputs(b);
+    for (pin_a, wire_a, net_a) in inputs(a) {
+        for (pin_b, wire_b, net_b) in &others {
+            if wire_a == *wire_b && net_a != *net_b {
+                return Err(PackError::Failed(format!(
+                    "{} `{}`.{pin_a} and {} `{}`.{pin_b} share physical wire {wire_a:?} but are driven by different nets (`{}` vs `{}`)",
+                    nl.cell_kind(a.0),
+                    nl.cells[a.0].hier_name,
+                    nl.cell_kind(b.0),
+                    nl.cells[b.0].hier_name,
+                    nl.nets[net_a].hier_name,
+                    nl.nets[*net_b].hier_name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn lut_pin_index(kind: &str, port: &str) -> Option<usize> {
@@ -487,8 +530,9 @@ pub(super) fn disconnect_dqs_dedicated_ports(nl: &mut Netlist, cell: CellId) {
 ///   (`IOLOGICBO`/`IOLOGICBI`) with an `IOLOGIC_DUMMY` cell (rejecting non-diff `IOBB`).
 /// - For `_MEM` modes, validate every `DQS` clock/pointer input comes from the `DQS`
 ///   serving this pad's exact byte lane.
-/// - Remap `IDES8`/`IDES8_MEM` logical `Q0..Q7` to physical BEL pins `Q2..Q9`
-///   (`Q8..Q15` on GW5A).
+/// - Remap `IDES8`/`IDES8_MEM` logical `Q0..Q7` to physical BEL pins `Q2..Q9`.
+///
+/// GW5A uses [`super::gearbox`] instead.
 pub(super) fn pack_iologic_cell(
     nl: &mut Netlist,
     consts: &mut ConstNets,
@@ -503,11 +547,11 @@ pub(super) fn pack_iologic_cell(
     let kind = nl.cell_kind(cell).to_owned();
     let is_out = matches!(kind.as_str(), "OSER8" | "OSER8_MEM");
     let is_mem = matches!(kind.as_str(), "OSER8_MEM" | "IDES8_MEM");
-    if device.family() == GowinFamily::Gw5a {
-        return Err(PackError::Failed(format!(
-            "{kind} `{cell_name}` is not yet supported on GW5A family `{}`",
-            device.family_code()
-        )));
+    if !matches!(kind.as_str(), "OSER8" | "IDES8" | "OSER8_MEM" | "IDES8_MEM") {
+        return Err(PackError::UnsupportedPrimitive(
+            kind,
+            device.family_code().into(),
+        ));
     }
     let Some(iol_fclk) = nl.port_net(cell, "FCLK") else {
         return Err(PackError::Failed(format!(
@@ -620,19 +664,13 @@ pub(super) fn pack_iologic_cell(
     }
     let primary_name = if is_out { "IOLOGICAO" } else { "IOLOGICAI" };
     let aux_name = if is_out { "IOLOGICBO" } else { "IOLOGICBI" };
-    let Some(primary_bel) = (0..device.num_bels())
-        .map(|i| BelId(i as u32))
-        .find(|&b| device.bel_coord(b) == Some(coord) && device.bel_name(b) == primary_name)
-    else {
+    let Some(primary_bel) = super::tile_bel(device, coord, primary_name) else {
         return Err(PackError::Failed(format!(
             "{kind} `{cell_name}` requires `{primary_name}` at ({},{}), which does not exist",
             coord.x, coord.y
         )));
     };
-    let Some(aux_bel) = (0..device.num_bels())
-        .map(|i| BelId(i as u32))
-        .find(|&b| device.bel_coord(b) == Some(coord) && device.bel_name(b) == aux_name)
-    else {
+    let Some(aux_bel) = super::tile_bel(device, coord, aux_name) else {
         return Err(PackError::Failed(format!(
             "{kind} `{cell_name}` requires companion `{aux_name}` at ({},{}), which does not exist",
             coord.x, coord.y
@@ -680,56 +718,12 @@ pub(super) fn pack_iologic_cell(
     }
     fixed_bels.insert(cell, primary_bel);
 
-    // If the opposite-direction IOLOGIC half (`IOLOGICAO` <-> `IOLOGICAI`) is already
-    // placed on this tile, compare all connected input ports by their resolved physical
-    // wire (`LSR0`, `CLK0`, `FCLKA`, etc.) — catching pin aliases such as `RESET` vs `SET`
-    // or `CLEAR` on `LSR0` so the router never spins on an unresolvable wire short.
+    // The opposite-direction half (`IOLOGICAO` <-> `IOLOGICAI`) may already be placed here.
     let mate_name = if is_out { "IOLOGICAI" } else { "IOLOGICAO" };
     if let Some((&mate_cid, &mate_bel)) = fixed_bels.iter().find(|&(&cid, &b)| {
         cid != cell && device.bel_coord(b) == Some(coord) && device.bel_name(b) == mate_name
     }) {
-        let cell_inputs: Vec<(String, siloom_physdb::WireId, NetId)> = nl.cells[cell]
-            .ports
-            .iter()
-            .filter(|p| p.dir == PortDir::Input)
-            .filter_map(|p| {
-                let Signal::Net(nid) = p.signal else {
-                    return None;
-                };
-                let pname = nl.interner.resolve(p.port).to_owned();
-                let wire = device.bel_pin_wire(primary_bel, &pname)?;
-                Some((pname, wire, nid))
-            })
-            .collect();
-        let mate_inputs: Vec<(String, siloom_physdb::WireId, NetId)> = nl.cells[mate_cid]
-            .ports
-            .iter()
-            .filter(|p| p.dir == PortDir::Input)
-            .filter_map(|p| {
-                let Signal::Net(nid) = p.signal else {
-                    return None;
-                };
-                let pname = nl.interner.resolve(p.port).to_owned();
-                let wire = device.bel_pin_wire(mate_bel, &pname)?;
-                Some((pname, wire, nid))
-            })
-            .collect();
-        for (p1, w1, n1) in &cell_inputs {
-            for (p2, w2, n2) in &mate_inputs {
-                if w1 == w2 && n1 != n2 {
-                    return Err(PackError::Failed(format!(
-                        "{kind} `{cell_name}`.{p1} and {} `{}`.{p2} on ({},{}) share physical wire {:?} but are driven by different nets (`{}` vs `{}`)",
-                        nl.cell_kind(mate_cid),
-                        nl.cells[mate_cid].hier_name,
-                        coord.x,
-                        coord.y,
-                        w1,
-                        nl.nets[*n1].hier_name,
-                        nl.nets[*n2].hier_name
-                    )));
-                }
-            }
-        }
+        check_shared_wires(nl, device, (cell, primary_bel), (mate_cid, mate_bel))?;
     }
 
     // Non-GW2A families (e.g. GW1N-9C) expose `DAADJ0`/`DAADJ1` on IOLOGIC BELs;
@@ -939,13 +933,9 @@ pub(super) fn pack_iologic_cell(
                 nl.disconnect_port(cell, p);
             }
         }
-        // 5. Remap IDES8 / IDES8_MEM logical Q0..Q7 -> physical Q2..Q9 (Q8..Q15 on GW5A),
+        // 5. Remap IDES8 / IDES8_MEM logical Q0..Q7 -> physical Q2..Q9,
         // matching nextpnr `pack_iologic.cc:reconnect_ides_outs`.
-        let offset: usize = if device.family() == GowinFamily::Gw5a {
-            8
-        } else {
-            2
-        };
+        let offset = 2;
         for bit in (0..8usize).rev() {
             let old_name = format!("Q{bit}");
             let new_name = format!("Q{}", bit + offset);

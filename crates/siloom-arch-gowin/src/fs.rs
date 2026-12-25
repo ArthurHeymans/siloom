@@ -6,6 +6,7 @@ mod cells;
 mod ddr;
 mod dsp5a;
 mod frames;
+mod gearbox;
 pub use frames::FrameCache;
 mod pads;
 mod pads5a;
