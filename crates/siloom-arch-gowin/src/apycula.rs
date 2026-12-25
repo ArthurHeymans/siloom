@@ -236,6 +236,38 @@ pub(crate) struct ParsedTile {
     pub(crate) clock_pips: BTreeMap<String, Vec<String>>,
 }
 
+/// Index of a block in its tile, and its pin wires.
+type IndexedPins = (u16, BTreeMap<String, String>);
+
+struct DcsEntry {
+    index: u16,
+    inputs: BTreeMap<String, String>,
+    spine: String,
+}
+impl DcsEntry {
+    fn parse(index: &Value, desc: &Value) -> Option<Self> {
+        let mut inputs = BTreeMap::new();
+        for (list, pin) in [("clk", "CLKIN"), ("clksel", "CLKSEL")] {
+            for (i, wire) in map_get(desc, list)?.as_array()?.iter().enumerate() {
+                inputs.insert(format!("{pin}{i}"), wire.as_str()?.to_owned());
+            }
+        }
+        let selforce = map_get(desc, "selforce")?.as_str()?.to_owned();
+        inputs.insert("SELFORCE".into(), selforce);
+        Some(Self {
+            index: index.as_u64()?.try_into().ok()?,
+            inputs,
+            spine: map_get(desc, "clkout")?.as_str()?.to_owned(),
+        })
+    }
+    /// Which chip-wide clock this selector is a quarter of. Each quarter has
+    /// eight spines, and selectors drive the last two.
+    fn clock(&self) -> Option<usize> {
+        let spine: usize = self.spine.strip_prefix("SPINE")?.parse().ok()?;
+        (spine % 8).checked_sub(6)
+    }
+}
+
 /// Pin-to-wire maps of an `extra_func` block, merged from its `sides`.
 fn pin_wires(block: &Value, sides: &[&str]) -> BTreeMap<String, String> {
     sides
@@ -245,9 +277,6 @@ fn pin_wires(block: &Value, sides: &[&str]) -> BTreeMap<String, String> {
         .filter_map(|(pin, wire)| Some((pin.as_str()?.to_owned(), wire.as_str()?.to_owned())))
         .collect()
 }
-
-/// Index of a block in its tile, and its pin wires.
-type IndexedPins = (u16, BTreeMap<String, String>);
 
 /// Map an Apycula DSP BEL name (`MULT9X9{mac}{idx}`, `MULT18X18{mac}{idx}`,
 /// `MULTALU18X18{mac}`, on GW5A `MULT12X120{idx}`, `MULTADDALU12X1200` and
@@ -441,6 +470,8 @@ impl GowinDevice {
             FxHashMap::default();
         let mut adc_bels: FxHashMap<(usize, usize), BTreeMap<String, String>> =
             FxHashMap::default();
+        // GW5A clock selectors: index in the tile, pin wires, driven spine.
+        let mut dcs_bels: FxHashMap<(usize, usize), Vec<DcsEntry>> = FxHashMap::default();
         // GW5A clock dividers: index within the edge, and pin wires.
         let mut clkdiv_bels: FxHashMap<(usize, usize), Vec<IndexedPins>> = FxHashMap::default();
         let mut hclk_pips: FxHashMap<(usize, usize), BTreeMap<String, Vec<String>>> =
@@ -547,6 +578,16 @@ impl GowinDevice {
                     if let Some(pins) = pins.filter(|p| !p.is_empty()) {
                         bels.insert((ru, cu), pins);
                     }
+                }
+                if family == GowinFamily::Gw5a
+                    && let Some(bels) = map_get(v, "dcs").and_then(Value::as_map)
+                {
+                    let entries = bels
+                        .iter()
+                        .map(|(index, desc)| DcsEntry::parse(index, desc))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| db_err("malformed DCS block"))?;
+                    dcs_bels.insert((ru, cu), entries);
                 }
                 if family == GowinFamily::Gw5a
                     && let Some(bels) = map_get(v, "clkdiv")
@@ -1286,6 +1327,40 @@ impl GowinDevice {
                 {
                     let pins = portmap_pins(pm, |w| get_wire(r, c, w));
                     push_bel(c as u16, r as u16, crate::PLL_Z, "PLLA", "PLL", pins);
+                }
+
+                // GW5A `DCS` BELs from `extra_func[(r, c)]["dcs"]`. The four that
+                // make up one clock share a virtual output wire, which leads to
+                // their spines. `DUMMY` marks a PIP without fuses.
+                for entry in dcs_bels.get(&(r, c)).into_iter().flatten() {
+                    let clock = entry
+                        .clock()
+                        .ok_or_else(|| db_err("unexpected DCS spine"))?;
+                    let output = format!("DCS_DUMMY{clock}");
+                    let shared = get_wire(0, 0, &output);
+                    let spine = get_wire(r, c, &entry.spine);
+                    let mut pins = portmap_pins(&entry.inputs, |w| get_wire(r, c, w));
+                    pins.insert("CLKOUT".into(), shared);
+                    push_bel(
+                        c as u16,
+                        r as u16,
+                        crate::arch::DCS_Z + entry.index,
+                        "DCS",
+                        &format!("DCS{}", entry.index),
+                        pins,
+                    );
+                    pips.push(GowinPip {
+                        src: shared,
+                        dst: spine,
+                        tile: TileCoord {
+                            x: c as u16,
+                            y: r as u16,
+                        },
+                        dst_local: entry.spine.clone(),
+                        src_local: output,
+                        delay: DelayPair::uniform(0),
+                        is_clock: true,
+                    });
                 }
 
                 // GW5A `ADC` BEL from `extra_func[(r, c)]["adc"]`.

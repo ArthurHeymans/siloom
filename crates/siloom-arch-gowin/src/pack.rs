@@ -2,6 +2,7 @@
 
 mod bsram;
 mod clb;
+mod dcs;
 mod ddr;
 mod dsp;
 mod dsp5a;
@@ -230,6 +231,7 @@ fn normalize_constants(nl: &mut Netlist) -> Result<ConstNets, PackError> {
                 | "DHCEN"
                 | "CLKDIV"
                 | "ADC"
+                | "DCS"
                 | "RAM16SDP4"
                 | "rPLL"
                 | "PLLVR"
@@ -446,6 +448,7 @@ struct CellsByKind {
     dll: Vec<CellId>,
     dqs: Vec<CellId>,
     dhcen: Vec<CellId>,
+    dcs: Vec<CellId>,
     iologic: Vec<CellId>,
     /// IO pad BEL of each `DQS` whose `DQSIN` taps a pad net.
     dqs_pad_bel: FxHashMap<CellId, BelId>,
@@ -529,6 +532,7 @@ impl GowinPacker<'_> {
                         )));
                     }
                 }
+                "DCS" => cells.dcs.push(cell_id),
                 "ADC" => self.pack_adc(st, cell_id)?,
                 "DLL" => cells.dll.push(cell_id),
                 "DQS" => cells.dqs.push(cell_id),
@@ -1045,6 +1049,8 @@ impl GowinPacker<'_> {
             disconnect_dqs_dedicated_ports(&mut st.nl, dqs);
         }
         self.lock_dhcens(st, std::mem::take(&mut cells.dhcen))?;
+        let selectors = std::mem::take(&mut cells.dcs);
+        dcs::pack(&mut st.nl, self.device, selectors, &mut st.fixed_bels)?;
         if !absorbed_luts.is_empty() {
             let remap = st.nl.remove_cells(|c| absorbed_luts.contains(&c.id));
             st.fixed_bels = std::mem::take(&mut st.fixed_bels)

@@ -50,6 +50,8 @@ pub(crate) const DLL_Z: u16 = 293;
 pub(crate) const DHCEN_Z: u16 = 294;
 /// `z` of the first of four `CLKDIV` BELs at each GW5A chip edge.
 pub(crate) const CLKDIV_Z: u16 = 620;
+/// `z` of the first of two GW5A `DCS` BELs in a tile.
+pub(crate) const DCS_Z: u16 = 286;
 /// `z` of the GW5A `ADC` BEL.
 pub(crate) const ADC_Z: u16 = 904;
 /// `z` of GW5A `PINCFG` BEL.
@@ -157,6 +159,19 @@ pub(crate) fn is_gowin_iologic(kind: &str) -> bool {
 
 pub(crate) fn is_gowin_lut(kind: &str) -> bool {
     matches!(kind, "LUT1" | "LUT2" | "LUT3" | "LUT4")
+}
+
+/// Inputs that a `DCS` in this mode can pass on, or `None` for an unknown mode.
+pub(crate) fn dcs_sources(mode: &str) -> Option<&'static [&'static str]> {
+    Some(match mode {
+        "RISING" | "FALLING" => &["CLKIN0", "CLKIN1", "CLKIN2", "CLKIN3"],
+        "CLK0" | "CLK0_GND" | "CLK0_VCC" => &["CLKIN0"],
+        "CLK1" | "CLK1_GND" | "CLK1_VCC" => &["CLKIN1"],
+        "CLK2" | "CLK2_GND" | "CLK2_VCC" => &["CLKIN2"],
+        "CLK3" | "CLK3_GND" | "CLK3_VCC" => &["CLKIN3"],
+        "GND" | "VCC" => &[],
+        _ => return None,
+    })
 }
 
 /// Output over input frequency of a `CLKDIV`, as `(multiply, divide)`.
@@ -303,8 +318,8 @@ impl GowinArch {
                 _ => return Err(p(t.lut_i[0])),
             },
             k if is_gowin_dsp(k) => p(EST_DSP),
-            "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "DHCEN" | "CLKDIV" | "PINCFG" | "GSR"
-            | "BUFG" => DelayPair::uniform(0),
+            "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "DHCEN" | "CLKDIV" | "DCS" | "PINCFG"
+            | "GSR" | "BUFG" => DelayPair::uniform(0),
             k if is_gowin_iologic(k) => p(EST_IOLOGIC),
             k if is_gowin_osc(k) => DelayPair::uniform(0),
             _ => return Err(UNMODELED_KIND_DELAY),
@@ -328,7 +343,7 @@ impl Arch for GowinArch {
         match netlist.interner.resolve(cell.kind) {
             "GND" | "VCC" => CellRole::Constant,
             "IBUF" | "OBUF" | "IOBUF" | "TBUF" => CellRole::Io,
-            "RAM16SDP4" | "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "CLKDIV" | "ADC" => {
+            "RAM16SDP4" | "rPLL" | "PLLVR" | "PLLA" | "DLL" | "DQS" | "CLKDIV" | "DCS" | "ADC" => {
                 CellRole::Block
             }
             k if is_gowin_bsram(k) => CellRole::Block,
@@ -382,6 +397,10 @@ impl Arch for GowinArch {
                 | "CLKIN"
                 | "CLKFB"
                 | "HCLKIN"
+                | "CLKIN0"
+                | "CLKIN1"
+                | "CLKIN2"
+                | "CLKIN3"
                 | "MDRP_CLK"
                 | "CLK0"
                 | "CLK1"
@@ -431,6 +450,15 @@ impl Arch for GowinArch {
         cell_kind: &str,
         params: &BTreeMap<String, String>,
     ) -> Vec<(&'static str, &'static str, u64, u64)> {
+        if cell_kind == "DCS" {
+            // Timing analysis keeps the fastest of the selectable clocks.
+            let mode = params.get("DCS_MODE").map_or("RISING", String::as_str);
+            return dcs_sources(mode)
+                .unwrap_or_default()
+                .iter()
+                .map(|&input| (input, "CLKOUT", 1, 1))
+                .collect();
+        }
         if cell_kind == "CLKDIV" {
             return clkdiv_ratio(params)
                 .map(|(m, d)| ("HCLKIN", "CLKOUT", m, d))
@@ -695,6 +723,7 @@ impl Arch for GowinArch {
             | ("DHCEN", "DHCEN")
             | ("CLKDIV", "CLKDIV")
             | ("ADC", "ADC")
+            | ("DCS", "DCS")
             | ("DLL", "DLL")
             | ("DQS", "DQS")
             | ("PINCFG", "PINCFG") => true,
