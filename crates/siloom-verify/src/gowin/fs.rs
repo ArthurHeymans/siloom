@@ -2,6 +2,7 @@
 //! checks the transport and exact fuse map, not the silicon meaning of a fuse.
 use crate::VerifyError;
 use crc::{CRC_16_ARC, Crc};
+use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, VerifyError>;
 fn bad(msg: &str) -> VerifyError {
@@ -36,9 +37,131 @@ impl Lines<'_> {
     }
 }
 
-/// Check the device ID, boot commands, every logic/RAM bit, all frame CRCs
-/// and both copies of the checksum against the pre-serialization grid.
-pub fn check_fs(family: &str, fs: &str, logic: &[Vec<bool>], ram: &[Vec<bool>]) -> Result<()> {
+/// Bytes covered by a CRC, taken from consecutive records.
+struct Covered<'c> {
+    crc: &'c Crc<u16>,
+    bytes: Vec<u8>,
+}
+impl Covered<'_> {
+    fn command(&mut self, lines: &mut Lines, expected: &[u8]) -> Result<()> {
+        lines.expect(expected)?;
+        self.bytes.extend(expected);
+        Ok(())
+    }
+    /// Read `len` bytes, a CRC and `idle` ones. The next CRC starts with the
+    /// first `carry` idle bytes.
+    fn record(
+        &mut self,
+        lines: &mut Lines,
+        len: usize,
+        idle: usize,
+        carry: usize,
+    ) -> Result<Vec<u8>> {
+        let mut record = lines.bytes(len + 2 + idle)?;
+        let trailer = record.split_off(len);
+        self.bytes.extend(&record);
+        if trailer[..2] != self.crc.checksum(&self.bytes).to_le_bytes()
+            || trailer[2..].iter().any(|&b| b != 0xff)
+        {
+            return Err(bad("CRC or trailer mismatch after the logic frames"));
+        }
+        self.bytes = vec![0xff; carry];
+        Ok(record)
+    }
+}
+
+/// Returns the bytes that count towards the next CRC.
+fn check_slots(
+    lines: &mut Lines,
+    crc: &Crc<u16>,
+    slots: &BTreeMap<u8, Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let mut covered = Covered { crc, bytes: vec![] };
+    if slots.is_empty() {
+        return Ok(vec![]);
+    }
+    covered.command(lines, &[0x6a, 0, 0, 0, 0, 0, 0, 0xff])?;
+    let mut start = vec![0x6d, 0, 0, 0];
+    covered.bytes.extend(&start);
+    start.extend([0xff; 16]);
+    lines.expect(&start)?;
+    for (&slot, contents) in slots {
+        covered.command(lines, &[0x6a, 0, 0, 0, 0, 0, 0, slot])?;
+        let record = covered.record(lines, 4 + contents.len(), 16, 2)?;
+        if record[..3] != [0x6b, 0x80, 0]
+            || usize::from(record[3]) != contents.len()
+            || record[4..] != contents[..]
+        {
+            return Err(bad(&format!("slot {slot} mismatch")));
+        }
+    }
+    Ok(covered.bytes)
+}
+
+fn check_ram_columns(
+    lines: &mut Lines,
+    crc: &Crc<u16>,
+    idle: Vec<u8>,
+    columns: &BTreeMap<usize, Vec<Vec<bool>>>,
+) -> Result<()> {
+    // Three tiles for each block, two rows of blocks, 72 bits for each.
+    const FRAMES: usize = 256;
+    const WIDTH: usize = 144;
+    let mut covered = Covered { crc, bytes: idle };
+    let mut rest = columns.iter().peekable();
+    while let Some((&first, frames)) = rest.next() {
+        let mut run = vec![frames];
+        while let Some((_, frames)) = rest.next_if(|(x, _)| **x == first + 3 * run.len()) {
+            run.push(frames);
+        }
+        covered.command(lines, &[0x12, 0, 0, 0])?;
+        let skip = first / 3 + 1;
+        let mut address = vec![0x70, 0, 0, skip as u8];
+        address.resize(4 + skip, 0);
+        covered.command(lines, &address)?;
+        covered.command(lines, &[0x4e, 0x80, run.len() as u8, 0])?;
+        for frames in run {
+            if frames.len() != FRAMES || frames.iter().any(|f| f.len() != WIDTH) {
+                return Err(bad("wrong memory dimensions"));
+            }
+            for frame in frames {
+                let record = covered.record(lines, WIDTH / 8, 6, 6)?;
+                let set = |i: usize| record[i / 8] & (128 >> (i % 8)) != 0;
+                if (0..WIDTH).any(|i| set(i) != frame[WIDTH - 1 - i]) {
+                    return Err(bad(&format!("memory mismatch in column {first}")));
+                }
+            }
+        }
+        let end = covered.record(lines, 18, 0, 0)?;
+        if end != [0xff; 18] {
+            return Err(bad("bad end of memory contents"));
+        }
+    }
+    Ok(())
+}
+
+/// The configuration that an FS file must carry.
+#[derive(Clone, Copy)]
+pub struct FsContents<'a> {
+    /// Logic fuses by device row.
+    pub logic: &'a [Vec<bool>],
+    /// Memory frames that follow the logic frames.
+    pub ram: &'a [Vec<bool>],
+    /// GW5A memory frames of each block column, by its tile column.
+    pub ram_columns: &'a BTreeMap<usize, Vec<Vec<bool>>>,
+    /// GW5A PLL and ADC settings by slot number.
+    pub slots: &'a BTreeMap<u8, Vec<u8>>,
+}
+
+/// Check the device ID, boot commands, every logic, memory and slot bit, all
+/// CRCs and both copies of the checksum against the pre-serialization grid.
+pub fn check_fs(family: &str, fs: &str, contents: FsContents) -> Result<()> {
+    let FsContents {
+        logic,
+        ram,
+        ram_columns,
+        slots,
+    } = contents;
     let (id, cols, rows, ram_rows) = match family {
         "GW1N-9C" => (0x1100481bu32, 2836, 712, 512),
         "GW2A-18C" => (0x0000081b, 3376, 1342, 768),
@@ -52,6 +175,9 @@ pub fn check_fs(family: &str, fs: &str, logic: &[Vec<bool>], ram: &[Vec<bool>]) 
         return Err(bad("wrong bitmap dimensions"));
     }
     let transposed = family == "GW5A-25A";
+    if !transposed && !(ram_columns.is_empty() && slots.is_empty()) {
+        return Err(bad("this device has no slots or memory columns"));
+    }
     let (frames, width) = if transposed {
         (cols, rows)
     } else {
@@ -134,6 +260,8 @@ pub fn check_fs(family: &str, fs: &str, logic: &[Vec<bool>], ram: &[Vec<bool>]) 
     marker[18..].copy_from_slice(&[0x34, 0x73]);
     lines.expect(&marker)?;
     if transposed {
+        let idle = check_slots(&mut lines, &crc, slots)?;
+        check_ram_columns(&mut lines, &crc, idle, ram_columns)?;
         lines.expect(&[0x68, 0, 0, 0, 0, 0, 0, 0])?;
     }
     let [hi, lo] = sum.to_be_bytes();

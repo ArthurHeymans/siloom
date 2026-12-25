@@ -60,7 +60,7 @@ pub fn compare(db: &str, json: &str, cst: &str, output: Option<&String>) -> Resu
         }
         let config = emitter.configure(device, &out.legal, &fuses)?;
         let image = config.fs()?;
-        siloom_verify::gowin::check_fs(family, &image, config.logic(), config.ram())?;
+        siloom_cli::targets::check_gowin_fs(family, &image, &config)?;
         if view.is_some_and(|v| !v.used_by(&out.legal, &bank)) {
             return Err(format!("incomplete {label} route").into());
         }

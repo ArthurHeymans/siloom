@@ -1,17 +1,21 @@
 //! Native Gowin configuration. Only load fuse tables when FS is requested.
+mod attrs;
+mod bsram;
 mod cache;
 mod cells;
 mod ddr;
 mod frames;
 pub use frames::FrameCache;
 mod pads;
+mod pads5a;
 mod parking;
 mod pll;
-mod ram;
+mod plla;
 use crate::GowinEmitter;
 use rmpv::Value;
 use siloom_pack::EmitError;
 use siloom_physdb::{DeviceView, LegalDesign};
+use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, EmitError>;
 type Site = (usize, usize);
@@ -38,6 +42,41 @@ fn lookup(v: &Value, key: usize) -> Option<&Value> {
         .iter()
         .find(|(k, _)| k.as_u64() == Some(key as u64))
         .map(|(_, v)| v)
+}
+
+/// Fuses of the table records that `features` select. In a record, positive
+/// feature numbers are requirements, negative numbers are defaults disabled by
+/// the matching feature. Bank records have a leading bank id.
+fn selected<'v>(
+    entries: &'v Value,
+    features: &[i64],
+    bank: Option<usize>,
+) -> Result<impl Iterator<Item = Result<&'v Value>>> {
+    Ok(map(entries)?.iter().filter_map(move |(key, bits)| {
+        let matches = || -> Result<bool> {
+            let mut ids = array(key)?.iter();
+            if let Some(b) = bank
+                && ids.next().and_then(Value::as_u64) != Some(b as u64)
+            {
+                return Ok(false);
+            }
+            for value in ids {
+                let id = value.as_i64().ok_or_else(|| err("bad feature"))?;
+                if id == 0 {
+                    break;
+                }
+                if features.contains(&id.abs()) != (id > 0) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        match matches() {
+            Ok(true) => Some(Ok(bits)),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }))
 }
 
 struct Tile<'a> {
@@ -68,6 +107,27 @@ impl Layout {
             Self::Gw5a25a(_) => "GW5A-25A",
         }
     }
+    /// `CFG` feature that turns a configuration pin into a GPIO.
+    fn release(self, pin: ConfigPin) -> Result<i64> {
+        Ok(match (self, pin) {
+            (Self::Gw2a18c, ConfigPin::Done) => 1,
+            (Self::Gw2a18c, ConfigPin::Ready) => 18,
+            (Self::Gw2a18c, ConfigPin::Mspi) => 19,
+            (Self::Gw2a18c, ConfigPin::Sspi) => 21,
+            (Self::Gw5a25a(_), ConfigPin::Done) => 1,
+            (Self::Gw5a25a(_), ConfigPin::Ready) => 18,
+            (Self::Gw5a25a(_), ConfigPin::Mspi) => 19,
+            (Self::Gw5a25a(_), ConfigPin::Jtag) => 17,
+            (Self::Gw5a25a(_), ConfigPin::Reconfig) => 20,
+            (Self::Gw5a25a(_), ConfigPin::Cpu) => 27,
+            _ => {
+                return Err(err(format!(
+                    "{} cannot release the {pin:?} pins",
+                    self.name()
+                )));
+            }
+        })
+    }
 }
 struct Grid<'a> {
     layout: Layout,
@@ -76,7 +136,12 @@ struct Grid<'a> {
 }
 struct Image {
     rows: Vec<Vec<bool>>,
+    /// GW1N and GW2A memory contents, appended to the logic frames.
     init: Vec<Vec<bool>>,
+    /// GW5A memory contents: 256 frames for each initialized block column.
+    ram_columns: BTreeMap<usize, Vec<Vec<bool>>>,
+    /// GW5A PLL and ADC settings by slot number.
+    slots: BTreeMap<u8, Vec<u8>>,
     direct: std::collections::BTreeSet<(Site, usize)>,
 }
 
@@ -124,6 +189,8 @@ impl<'a> Grid<'a> {
             Image {
                 rows: vec![vec![false; width]; y],
                 init: Vec::new(),
+                ram_columns: BTreeMap::new(),
+                slots: BTreeMap::new(),
                 direct: Default::default(),
             },
         ))
@@ -146,8 +213,6 @@ impl<'a> Grid<'a> {
         }
         Ok(())
     }
-    // Positive feature numbers are requirements, negative numbers are defaults
-    // disabled by the matching feature. Bank records have a leading bank id.
     fn apply(
         &self,
         image: &mut Image,
@@ -166,25 +231,11 @@ impl<'a> Grid<'a> {
         let kind = self.tile(site)?.kind;
         let table = lookup(&self.db[section], kind)
             .ok_or_else(|| err(format!("no {section} for {kind}")))?;
-        let entries =
-            map(&table[name]).map_err(|_| err(format!("no {name} for tile {kind} at {site:?}")))?;
-        'record: for (key, bits) in entries {
-            let mut ids = array(key)?.iter();
-            if let Some(b) = bank
-                && ids.next().and_then(Value::as_u64) != Some(b as u64)
-            {
-                continue;
-            }
-            for value in ids {
-                let id = value.as_i64().ok_or_else(|| err("bad feature"))?;
-                if id == 0 {
-                    break;
-                }
-                if features.contains(&id.abs()) != (id > 0) {
-                    continue 'record;
-                }
-            }
-            self.set(image, site, bits)?;
+        if table[name].is_nil() {
+            return Err(err(format!("no {name} for tile {kind} at {site:?}")));
+        }
+        for bits in selected(&table[name], features, bank)? {
+            self.set(image, site, bits?)?;
         }
         Ok(())
     }
@@ -220,10 +271,7 @@ impl<'a> Grid<'a> {
             k[0].as_u64() == Some(site.1 as u64) && k[1].as_u64() == Some(site.0 as u64)
         }) && !hclk[dest][src].is_nil()
         {
-            if self.layout.is_5a()
-                || dest.starts_with("HCLK_BANK_OUT")
-                || dest.starts_with("HCLK_TO_IHCLK")
-            {
+            if dest.starts_with("HCLK_BANK_OUT") || dest.starts_with("HCLK_TO_IHCLK") {
                 return Err(bad());
             }
             self.set(image, site, &hclk[dest][src])?;
@@ -355,13 +403,18 @@ impl GowinFuseDb {
     }
 }
 
-/// Dual-purpose GW2A configuration pins explicitly released after boot.
+/// Dual-purpose configuration pins explicitly released after boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigPin {
     Done,
     Ready,
     Mspi,
+    /// GW2A only. On GW5A the design's `PINCFG` cell releases SSPI and I2C.
     Sspi,
+    /// GW5A only, like the pins below.
+    Jtag,
+    Reconfig,
+    Cpu,
 }
 
 /// Resolved physical fuses before wire-format transforms.
@@ -375,6 +428,14 @@ impl GowinConfig<'_> {
     }
     pub fn ram(&self) -> &[Vec<bool>] {
         &self.image.init
+    }
+    /// GW5A memory contents: 256 frames for each block column, by its tile column.
+    pub fn ram_columns(&self) -> &BTreeMap<usize, Vec<Vec<bool>>> {
+        &self.image.ram_columns
+    }
+    /// GW5A PLL and ADC settings by slot number.
+    pub fn slots(&self) -> &BTreeMap<u8, Vec<u8>> {
+        &self.image.slots
     }
     pub fn fs(&self) -> Result<String> {
         frames::encode(&self.fuses.0, &self.image, self.fuses.1, None)
@@ -413,11 +474,10 @@ impl GowinEmitter<'_> {
         pins: &[ConfigPin],
     ) -> Result<GowinConfig<'a>> {
         self.validate(view, design)?;
-        if !pins.is_empty() && fuses.1 != Layout::Gw2a18c {
-            return Err(err(
-                "dual-purpose configuration pin selection requires GW2A-18C",
-            ));
-        }
+        let released = pins
+            .iter()
+            .map(|&pin| fuses.1.release(pin))
+            .collect::<Result<Vec<_>>>()?;
         if self.device.family_code() != fuses.1.name() {
             return Err(err("fuse database does not match design"));
         }
@@ -430,8 +490,7 @@ impl GowinEmitter<'_> {
                 }
             }
         }
-        let mut driven =
-            std::collections::BTreeMap::<Site, std::collections::BTreeSet<String>>::new();
+        let mut driven = BTreeMap::<Site, std::collections::BTreeSet<String>>::new();
         for route in design.pr().net_pips.values() {
             let mut spine = None;
             let mut regions = [false; 2];
@@ -476,20 +535,11 @@ impl GowinEmitter<'_> {
             grid.park(&mut image, &driven)?;
         }
         grid.place(&mut image, self.device, design, pins)?;
-        if !pins.is_empty() {
-            let fields: Vec<_> = pins
-                .iter()
-                .map(|p| match p {
-                    ConfigPin::Done => 1,
-                    ConfigPin::Ready => 18,
-                    ConfigPin::Mspi => 19,
-                    ConfigPin::Sspi => 21,
-                })
-                .collect();
+        if !released.is_empty() {
             for (y, row) in grid.tiles.iter().enumerate() {
                 for (x, tile) in row.iter().enumerate() {
                     if lookup(&db["shortval"], tile.kind).is_some_and(|t| !t["CFG"].is_nil()) {
-                        grid.apply(&mut image, (x, y), "CFG", &fields, None)?;
+                        grid.apply(&mut image, (x, y), "CFG", &released, None)?;
                     }
                 }
             }

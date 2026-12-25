@@ -4,7 +4,7 @@
 mod bsram;
 pub mod decode;
 mod fs;
-pub use fs::check_fs;
+pub use fs::{FsContents, check_fs};
 pub mod json;
 pub mod prims;
 

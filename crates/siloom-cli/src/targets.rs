@@ -259,3 +259,18 @@ pub(crate) fn refine_gowin_enables(
         .push(format!("selected {name} for {} enable sinks", bank.sinks()));
     device
 }
+
+/// Decode a native Gowin image and check it against the fuses it came from.
+pub fn check_gowin_fs(
+    family: &str,
+    image: &str,
+    config: &siloom_arch_gowin::GowinConfig,
+) -> Result<(), siloom_verify::VerifyError> {
+    let contents = siloom_verify::gowin::FsContents {
+        logic: config.logic(),
+        ram: config.ram(),
+        ram_columns: config.ram_columns(),
+        slots: config.slots(),
+    };
+    siloom_verify::gowin::check_fs(family, image, contents)
+}

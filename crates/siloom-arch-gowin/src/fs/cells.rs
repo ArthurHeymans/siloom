@@ -2,6 +2,7 @@
 //! tables, not fuse coordinates. The tile tables resolve them to physical bits.
 use super::{
     ConfigPin, Grid, Image, Layout, Result, Site, array, err, lookup, map, number, pads::Bank,
+    pads5a::Pad,
 };
 use crate::GowinDb;
 use siloom_ir::Cell;
@@ -89,6 +90,12 @@ impl Grid<'_> {
         let nl = &design.packed().netlist;
         let mut slices = BTreeMap::<(Site, usize), Slice>::new();
         let mut ios = BTreeMap::new();
+        // The route from this input goes through the HCLK-to-global mux.
+        let hclk = |cell: &Cell| {
+            nl.port_net(cell.id, "O")
+                .and_then(|net| design.pr().net_pips.get(&net))
+                .is_some_and(|pips| pips.iter().any(|&p| dev.pip_name(p).contains("HCLK_GCLK")))
+        };
         for cell in &nl.cells {
             let kind = nl.interner.resolve(cell.kind);
             if matches!(
@@ -210,8 +217,17 @@ impl Grid<'_> {
                         }
                     }
                 }
-                "IBUF" | "OBUF" | "IOBUF" => {
-                    ios.insert((site, name), (kind, cell));
+                "IBUF" | "OBUF" | "IOBUF" | "TBUF" => {
+                    ios.insert(
+                        (site, name),
+                        Pad {
+                            kind,
+                            cell,
+                            enable: cell.params.contains_key("NET_OEN")
+                                || nl.port_signal(cell.id, "OEN").is_some(),
+                            hclk: hclk(cell),
+                        },
+                    );
                 }
                 "DHCEN" if self.layout == Layout::Gw2a18c => self.dhcen(image, site, name)?,
                 "DLL" if self.layout == Layout::Gw2a18c => self.dll(image, site, cell)?,
@@ -219,8 +235,9 @@ impl Grid<'_> {
                 "OSER8" | "OSER8_MEM" | "IDES8_MEM" | "IOLOGIC_DUMMY"
                     if self.layout == Layout::Gw2a18c => {}
                 "rPLL" => self.pll(image, site, cell)?,
+                "PLLA" if self.layout.is_5a() => self.plla(image, site, cell)?,
                 "PINCFG" if self.layout.is_5a() => {}
-                "SDP" if !self.layout.is_5a() => self.sdp(image, site, cell, nl)?,
+                "SP" | "SDP" | "DP" | "ROM" => self.bsram(image, site, kind, cell, nl)?,
                 _ => {
                     return Err(err(format!(
                         "unsupported {kind} at {site:?}; use --pnr-json"
@@ -247,7 +264,10 @@ impl Grid<'_> {
         if self.layout == Layout::Gw2a18c {
             self.serializers(image, dev, design)?;
         }
-        self.io(image, ios, nl, pins)
+        if let Layout::Gw5a25a(defaults) = self.layout {
+            return self.pads5a(image, defaults, ios);
+        }
+        self.io(image, ios, pins)
     }
 
     fn dhcen(&self, image: &mut Image, (x, y): Site, name: &str) -> Result<()> {
@@ -286,126 +306,20 @@ impl Grid<'_> {
         Ok(())
     }
 
-    fn sdp(
-        &self,
-        image: &mut Image,
-        (x, y): Site,
-        cell: &Cell,
-        nl: &siloom_ir::Netlist,
-    ) -> Result<()> {
-        // Both ports share the byte-enable selection. The packer only
-        // models symmetric SDP; reject any other layout at emission too.
-        let width = |key| usize::from_str_radix(param(cell, key, ""), 2).map_err(err);
-        let width_a = width("BIT_WIDTH_0")?;
-        if width_a != width("BIT_WIDTH_1")? {
-            return Err(err("asymmetric SDP port widths are unsupported"));
-        }
-        let mut features = vec![15, 16]; // GSR disabled, block enabled
-        for port in 0..2 {
-            let sel = param(cell, &format!("BLK_SEL_{port}"), "000");
-            if sel.len() != 3 || !sel.bytes().all(|c| matches!(c, b'0' | b'1')) {
-                return Err(err("bad BLK_SEL"));
-            }
-            for (i, b) in sel.bytes().rev().enumerate() {
-                if b == b'0' {
-                    features.push(6 + 4 * port + i as i64);
-                }
-            }
-            let width = width_a;
-            let field = match width {
-                1 => 47,
-                2 => 48,
-                4 => 49,
-                8 | 9 => 50,
-                16 | 18 | 32 | 36 => {
-                    if width >= 32 {
-                        features.push(13 + port);
-                    }
-                    // Wide ports repurpose low address bits as byte enables.
-                    if port == 0
-                        && (0..width / 8).all(|i| {
-                            nl.port_net(cell.id, &format!("ADA{i}")).is_some_and(|net| {
-                                matches!(
-                                    nl.nets[net].hier_name.as_str(),
-                                    "$PACKER_GND" | "$PACKER_VCC"
-                                )
-                            })
-                        })
-                    {
-                        features.extend([56, 58, 62, 64]);
-                    }
-                    continue;
-                }
-                _ => return Err(err(format!("unsupported SDP width {width}"))),
-            };
-            features.push(field + 4 * port);
-        }
-        match param(cell, "RESET_MODE", "SYNC")
-            .to_ascii_uppercase()
-            .as_str()
-        {
-            "SYNC" => {}
-            "ASYNC" => features.push(17),
-            _ => return Err(err("unsupported RESET_MODE")),
-        }
-        if siloom_ir::param::parse_int(param(cell, "READ_MODE", "0")) != Some(0) {
-            return Err(err("registered SDP not supported"));
-        }
-        if cell.params.keys().any(|k| k.starts_with("INIT_RAM_")) {
-            self.ram_init(image, (x, y), cell)?;
-        }
-        for col in x..x + 3 {
-            self.apply(image, (col, y), "BSRAM_SDP", &features, None)?;
-        }
-        Ok(())
-    }
-
     fn io(
         &self,
         image: &mut Image,
-        mut used: BTreeMap<(Site, &str), (&str, &Cell)>,
-        nl: &siloom_ir::Netlist,
+        mut used: BTreeMap<(Site, &str), Pad>,
         pins: &[ConfigPin],
     ) -> Result<()> {
-        let mut banks = BTreeMap::<usize, Bank>::new();
-        let mut sites = BTreeMap::new();
-        for (y, row) in self.tiles.iter().enumerate() {
-            for (x, tile) in row.iter().enumerate() {
-                for (bel, _) in map(&tile.data["bels"])? {
-                    if let Some(bank) = bel
-                        .as_str()
-                        .and_then(|s| s.strip_prefix("BANK"))
-                        .and_then(|s| s.parse::<usize>().ok())
-                    {
-                        sites.insert(bank, (x, y));
-                        banks.insert(bank, Bank::default());
-                    }
-                }
-            }
-        }
+        let sites = self.bank_sites()?;
+        let mut banks: BTreeMap<usize, Bank> =
+            sites.keys().map(|&b| (b, Bank::default())).collect();
         let mut pads = Vec::new();
-        for (key, cfg) in map(&self.db["io_cfg"])? {
-            let loc = key.as_str().ok_or_else(|| err("bad IO name"))?;
-            let pos = loc[3..loc.len() - 1].parse::<usize>().map_err(err)? - 1;
-            let site = match &loc[2..3] {
-                "T" => (pos, 0),
-                "B" => (pos, self.tiles.len() - 1),
-                "L" => (0, pos),
-                "R" => (self.tiles[0].len() - 1, pos),
-                _ => return Err(err(loc)),
-            };
-            let name = match loc.as_bytes().last() {
-                Some(b'A') => "IOBA",
-                Some(b'B') => "IOBB",
-                _ => return Err(err(loc)),
-            };
-            let pin = &self.db["pin_bank"][loc];
-            if pin.is_nil() && self.layout.is_5a() {
-                continue;
-            }
-            let bank = number(pin)?;
+        for (loc, site, name, cfg) in self.io_sites()? {
+            let bank = number(&self.db["pin_bank"][loc])?;
             let pad = used.remove(&(site, name));
-            if let Some((kind, cell)) = pad {
+            if let Some(Pad { kind, cell, .. }) = pad {
                 if self.layout == Layout::Gw2a18c {
                     for function in array(cfg)? {
                         let function = function
@@ -429,66 +343,25 @@ impl Grid<'_> {
                         }
                     }
                 }
-                if let Some(side) = cell.params.get("DIFF") {
-                    let bel = &self.tile(site)?.data["bels"][name];
-                    let true_lvds = cell
-                        .params
-                        .get("DIFF_TYPE")
-                        .is_some_and(|t| t.starts_with("TLVDS_"));
-                    if bel["is_diff"].as_bool() != Some(true)
-                        || bel["is_true_lvds"].as_bool() != Some(true_lvds)
-                        || bel["is_diff_p"].as_bool() != Some(side == "P")
-                    {
-                        return Err(err(format!("invalid differential pad location {loc}")));
-                    }
-                }
+                self.check_pair(loc, site, name, cell)?;
                 banks
                     .get_mut(&bank)
                     .ok_or_else(|| err("missing IO bank"))?
                     .add(self.layout, kind, cell)?;
             }
-            pads.push((site, name, bank, pad, cfg));
+            pads.push((site, name, bank, pad));
         }
         if !used.is_empty() {
             return Err(err("unmapped IO site"));
         }
         for (bank, site) in sites {
-            let ids = banks[&bank].features(self.layout);
+            let ids = banks[&bank].features();
             self.apply(image, site, "BANK", &ids, Some(bank))?;
-            if self.layout.is_5a()
-                && let Some(tables) = lookup(&self.db["longval"], self.tile(site)?.kind)
-                && let Some(name) = ["IOBA", "IOBB"].into_iter().find(|&n| !tables[n].is_nil())
-            {
-                self.apply(image, site, name, &ids, None)?;
-            }
         }
-        for (site, name, bank, pad, cfg) in pads {
+        for (site, name, bank, pad) in pads {
             let state = banks.get(&bank).ok_or_else(|| err("missing bank"))?;
-            if let Layout::Gw5a25a(defaults) = self.layout {
-                let ids = state.gw5_pad(defaults, pad, cfg)?;
-                let offset = &self.tile(site)?.data["bels"][name]["fuse_cell_offset"];
-                let site = if offset.is_nil() {
-                    site
-                } else {
-                    (site.0 + number(&offset[1])?, site.1 + number(&offset[0])?)
-                };
-                let name = if site == (91, 2) && name == "IOBB" {
-                    "IOBA"
-                } else {
-                    name
-                };
-                self.apply(image, site, name, &ids, None)?;
-                continue;
-            }
             let ids = match pad {
-                Some((kind, cell)) => {
-                    let oen = cell.params.contains_key("NET_OEN")
-                        || cell
-                            .ports
-                            .iter()
-                            .any(|p| nl.interner.resolve(p.port) == "OEN");
-                    state.pad(self.layout, kind, name, cell, oen)?
-                }
+                Some(p) => state.pad(self.layout, p.kind, name, p.cell, p.enable)?,
                 None => state.base().to_vec(),
             };
             self.apply(image, site, name, &ids, None)?;
