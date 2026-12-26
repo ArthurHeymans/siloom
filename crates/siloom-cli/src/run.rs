@@ -45,10 +45,19 @@ pub(crate) fn load_design(
         Some(path) => Input::Mapped(Netlist::from_yosys_json(&fs::read_to_string(path)?, None)?),
         None => {
             let opts = FrontendOptions {
-                top: src.top.clone(),
+                top: src.rtl.top.clone(),
                 ..frontend
             };
-            Input::Rtl(siloom_frontend::elaborate_sv_args(src.sv_args(), &opts)?)
+            let (rtl, unchecked) =
+                siloom_frontend::elaborate_sv_args_listing_assertions(src.sv_args(), &opts)?;
+            if let Some(first) = unchecked.first() {
+                eprintln!(
+                    "warning: a build does not check assertions; {} in this design (first at \
+                     {first}). Use `siloom prove`.",
+                    unchecked.len()
+                );
+            }
+            Input::Rtl(rtl)
         }
     };
     let out = compile::map(input, &lib, protected_instances, effort, run.verify)?;

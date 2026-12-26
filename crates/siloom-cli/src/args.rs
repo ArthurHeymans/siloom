@@ -33,6 +33,13 @@ pub(crate) struct SourceArgs {
     /// SystemVerilog / Verilog source file(s) (pure-Rust `svlang` frontend).
     #[arg(long = "sv", alias = "verilog")]
     pub(crate) sv: Vec<String>,
+    #[command(flatten)]
+    pub(crate) rtl: RtlArgs,
+}
+
+/// How SystemVerilog sources are found and configured.
+#[derive(Debug, Clone, Args)]
+pub(crate) struct RtlArgs {
     /// SystemVerilog filelist (`-f`, repeatable).
     #[arg(short = 'f')]
     pub(crate) filelist: Vec<String>,
@@ -48,14 +55,14 @@ pub(crate) struct SourceArgs {
     /// Top-level SystemVerilog parameter override (`-G NAME=VAL`, repeatable).
     #[arg(short = 'G', long = "param")]
     pub(crate) params: Vec<String>,
-    /// Explicit top-level module name for `--sv`.
+    /// Explicit top-level module name.
     #[arg(long)]
     pub(crate) top: Option<String>,
 }
 
-impl SourceArgs {
-    /// `svlang` driver arguments (`+define+`, `+incdir+`, `-G`, `-f`/`-F` filelists, then source files).
-    pub(crate) fn sv_args(&self) -> Vec<String> {
+impl RtlArgs {
+    /// `svlang` driver arguments (`+define+`, `+incdir+`, `-G`, `-f`/`-F` filelists, then `sources`).
+    pub(crate) fn sv_args(&self, sources: &[String]) -> Vec<String> {
         let defines = self.defines.iter().map(|d| format!("+define+{d}"));
         let incdirs = self.incdirs.iter().map(|i| format!("+incdir+{i}"));
         let params = self
@@ -72,14 +79,21 @@ impl SourceArgs {
                     .chain(rel_filelists)
                     .flat_map(|(flag, f)| [flag.to_owned(), f.clone()]),
             )
-            .chain(self.sv.iter().cloned())
+            .chain(sources.iter().cloned())
             .collect()
+    }
+}
+
+impl SourceArgs {
+    pub(crate) fn sv_args(&self) -> Vec<String> {
+        self.rtl.sv_args(&self.sv)
     }
 
     /// Require exactly one of `--json` or SystemVerilog sources.
     pub(crate) fn validate(&self) -> CliResult<()> {
-        let has_sv =
-            !(self.sv.is_empty() && self.filelist.is_empty() && self.rel_filelist.is_empty());
+        let has_sv = !(self.sv.is_empty()
+            && self.rtl.filelist.is_empty()
+            && self.rtl.rel_filelist.is_empty());
         match (self.json.is_some(), has_sv) {
             (true, true) => Err("cannot combine --json with --sv/--verilog/-f/-F".into()),
             (false, false) => Err("missing --json <path> or --sv <path>".into()),

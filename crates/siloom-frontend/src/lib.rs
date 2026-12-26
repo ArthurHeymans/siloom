@@ -17,13 +17,17 @@ use rustc_hash::FxHashSet;
 mod affine;
 mod blaster;
 mod bsram;
+mod checks;
 mod dff_opt;
 mod escape;
+mod foreign_names;
 mod forward_ports;
+mod half_cycles;
 mod lower;
 mod pads;
 mod trivia;
 
+pub use checks::{CheckedRtl, Trust, elaborate_checks};
 use lower::{BlackBoxes, Source};
 
 use std::num::NonZeroUsize;
@@ -33,7 +37,7 @@ use siloom_ir::Netlist;
 use siloom_synth::TechLibrary;
 use svlang::netlist::{LowerConfig, LowerOutcome};
 use svlang::semantic::elab_ir::{ElaboratedDesign, PortDir as SvPortDir, SymbolKind};
-use svlang::{BitState, Compilation, Driver, Severity};
+use svlang::{BitState, Compilation, Driver, Elaborated, Severity};
 use thiserror::Error;
 
 /// Errors returned by the SystemVerilog frontend.
@@ -216,7 +220,7 @@ pub fn elaborate_sv_source(
     let unescaped = escape::rewrite_escaped_identifiers(src);
     let src = unescaped.as_deref().unwrap_or(src);
     driver = driver.add_source(name, src);
-    compile_with_stubs(driver, src, opts)
+    compile_and_lower(&parse_with_stubs(driver, src, opts)?, opts)
 }
 
 /// Parse, elaborate, and lower SystemVerilog CLI/filelist arguments (`-f`, `-F`, `+incdir+`,
@@ -230,8 +234,33 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    Ok(elaborate_sv_args_listing_assertions(args, opts)?.0)
+}
+
+/// Like [`elaborate_sv_args`], and also list the `file:line` of every
+/// assertion in the design, none of which a netlist can hold.
+pub fn elaborate_sv_args_listing_assertions<I, S>(
+    args: I,
+    opts: &FrontendOptions,
+) -> Result<(Netlist, Vec<String>), FrontendError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let (driver, text) = args_driver(expand_sv_args(args)?, &[], opts)?;
+    let comp = parse_with_stubs(driver, &text, opts)?;
+    let netlist = compile_and_lower(&comp, opts)?;
+    Ok((netlist, checks::assertion_sites(comp.trees())))
+}
+
+/// A [`Driver`] for `args`, with the files of `first` ahead of the others, and
+/// the text of every HDL file.
+fn args_driver(
+    args: SvArgs,
+    first: &[PathBuf],
+    opts: &FrontendOptions,
+) -> Result<(Driver, String), FrontendError> {
     let mut driver = new_driver(opts);
-    let args = expand_sv_args(args)?;
     for dir in args.include_dirs {
         driver = driver.include_dir(dir);
     }
@@ -250,13 +279,11 @@ where
     if args.separate_units {
         driver = driver.separate_units(true);
     }
-    let sources = args.sources;
-
     // A rewritten source is handed over as text. svlang then parses every
     // source as its own unit, so with `single_unit` the sources still share
     // macros but no longer `$unit` declarations.
     let mut all_text = String::new();
-    for path in &sources {
+    for path in first.iter().chain(&args.sources) {
         let is_hdl = matches!(
             path.extension().and_then(|e| e.to_str()),
             Some("v" | "sv" | "vh" | "svh")
@@ -280,7 +307,7 @@ where
             .add_args(&args.library_args)
             .map_err(|e| FrontendError::Driver(e.to_string()))?;
     }
-    compile_with_stubs(driver, &all_text, opts)
+    Ok((driver, all_text))
 }
 
 /// Every file that `args` name for [`elaborate_sv_args`]: sources, library
@@ -314,24 +341,24 @@ fn new_driver(opts: &FrontendOptions) -> Driver {
 }
 
 /// Add the black-box stub of every module in `opts` that `design_text`
-/// mentions, then compile and lower.
-fn compile_with_stubs(
+/// mentions, then parse.
+fn parse_with_stubs(
     mut driver: Driver,
     design_text: &str,
     opts: &FrontendOptions,
-) -> Result<Netlist, FrontendError> {
+) -> Result<Compilation, FrontendError> {
     for (mod_name, stub_src) in &opts.black_box_stubs {
         if design_text.contains(mod_name.as_str()) {
             driver = driver.add_source(format!("$stub_{mod_name}.v"), stub_src.clone());
         }
     }
-    let comp = driver
+    driver
         .compile()
-        .map_err(|e| FrontendError::Driver(e.to_string()))?;
-    compile_and_lower(&comp, opts)
+        .map_err(|e| FrontendError::Driver(e.to_string()))
 }
 
 /// Driver arguments with filelists expanded.
+#[derive(Clone)]
 struct SvArgs {
     /// Source files in the order they were named.
     sources: Vec<PathBuf>,
@@ -461,7 +488,8 @@ pub(crate) fn black_box_instances<'a>(
         .collect()
 }
 
-fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netlist, FrontendError> {
+/// Elaborate, and reject a design with errors or one svlang would misread.
+fn elaborate_checked(comp: &Compilation) -> Result<Elaborated, FrontendError> {
     let (diags, elab) = comp.check();
     let errs: Vec<String> = diags
         .iter()
@@ -474,6 +502,26 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         return Err(FrontendError::Compile(errs.join("\n")));
     }
     forward_ports::check(comp.trees(), &elab.design).map_err(FrontendError::Unsupported)?;
+    Ok(elab)
+}
+
+/// The netlist of a finished lowering, or its diagnostics as an error.
+fn lowered(outcome: LowerOutcome) -> Result<svlang::netlist::Netlist, FrontendError> {
+    let join = |ds: Vec<svlang::netlist::NetlistDiag>| {
+        ds.iter()
+            .map(|d| format!("{}:{}: {}", d.file, d.loc.line, d.message))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match outcome {
+        LowerOutcome::Lowered(nl) => Ok(nl),
+        LowerOutcome::Unsupported(ds) => Err(FrontendError::Unsupported(join(ds))),
+        LowerOutcome::Error(ds) => Err(FrontendError::Lower(join(ds))),
+    }
+}
+
+fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netlist, FrontendError> {
+    let elab = elaborate_checked(comp)?;
     let stub_names: FxHashSet<&str> = opts
         .black_box_stubs
         .iter()
@@ -511,25 +559,11 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         black_box_modules: active_blackboxes.clone(),
         ..LowerConfig::default()
     };
-    let mut sv_nl = match svlang::netlist::lower_design(comp.trees(), &elab.design, &cfg) {
-        LowerOutcome::Lowered(nl) => nl,
-        LowerOutcome::Unsupported(ds) => {
-            let msg = ds
-                .iter()
-                .map(|d| format!("{}:{}: {}", d.file, d.loc.line, d.message))
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(FrontendError::Unsupported(msg));
-        }
-        LowerOutcome::Error(ds) => {
-            let msg = ds
-                .iter()
-                .map(|d| format!("{}:{}: {}", d.file, d.loc.line, d.message))
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(FrontendError::Lower(msg));
-        }
-    };
+    let mut sv_nl = lowered(svlang::netlist::lower_design(
+        comp.trees(),
+        &elab.design,
+        &cfg,
+    ))?;
     let pads =
         pads::find(&sv_nl, &elab.design, comp.trees()).map_err(FrontendError::Unsupported)?;
     pads::simplify(&mut sv_nl, &pads);
