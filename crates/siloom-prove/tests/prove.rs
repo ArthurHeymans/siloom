@@ -383,6 +383,27 @@ fn a_design_cannot_hide_behind_a_name_it_shares_with_the_specification() {
         siloom_prove::prove(&spec, &[], &design, &options),
         "the name of a bound instance",
     );
+    let holder = "module s(input clk, a); child base(); endmodule
+         module holds(input clk); wire y; d dut(.y);
+           same: assert property (@(posedge clk) y == s.a);
+         endmodule
+         bind child holds h(.clk(s.clk));";
+    let held = "module child; endmodule module d(output y); assign y = 0; endmodule";
+    let design = [write("held.sv", held).display().to_string()];
+    refusal(
+        siloom_prove::prove(&[write("holder.sv", holder)], &[], &design, &options),
+        "a design in a bound module",
+    );
+    let direct = "module s(input clk, a); wire y; d dut(.clk, .y);
+           same: assert property (@(posedge clk) y == a);
+         endmodule
+         bind d other more();";
+    let bound = "module d(input clk, output y); assign y = 0; endmodule module other; endmodule";
+    let design = [write("direct_d.sv", bound).display().to_string()];
+    refusal(
+        siloom_prove::prove(&[write("direct.sv", direct)], &[], &design, &options),
+        "a bound module of the design",
+    );
     let below = "module child; endmodule
          module d(input clk, a, output y); child u(); assign y = u.g.ans; endmodule";
     let design = [write("below.sv", below).display().to_string()];
@@ -486,6 +507,12 @@ fn a_design_cannot_reach_out_through_a_member() {
             format!("module part; typedef enum logic {{ans, other}} e; endmodule {design}");
         refusal(small(&spec(hidden), &design), name);
     }
+    // svlang takes a function in no module for one of the top.
+    for (around, call) in [("package p; {} endpackage", "p::f()"), ("{}", "f()")] {
+        let function = around.replace("{}", "function f(); return s.a; endfunction");
+        let design = format!("{function} {}", design("", call));
+        refusal(small(&spec(""), &design), around);
+    }
     // An interface that the design makes is a part of it.
     let link = spec("").replace(
         "module s(",
@@ -495,6 +522,104 @@ fn a_design_cannot_reach_out_through_a_member() {
         small(&link, &design("link u();", "u.v")),
         "an interface that names the specification",
     );
+}
+
+/// The copy in which nothing leads out of the design has to be complete: only
+/// what is connected to a port can be found, and all checks are compared.
+#[test]
+fn nothing_but_the_ports_leads_out_of_the_design() {
+    let link = "interface link; logic v; function get(); return v; endfunction endinterface";
+    let spec = |inside: &str| {
+        format!(
+            "{link} module s(input clk, a); wire y; {inside}
+               same: assert property (@(posedge clk) y == a);
+             endmodule"
+        )
+    };
+    // An interface next to the design, with and without another one connected.
+    let beside = spec("link bus(); assign bus.v = a; d dut(.clk, .y);");
+    let call = "module d(input clk, output y); assign y = bus.get(); endmodule";
+    refusal(small(&beside, call), "an interface beside the design");
+    let both =
+        spec("link bus(), own(); assign bus.v = a; assign own.v = 0; d dut(.clk, .y, .bus(own));");
+    let call = "module d(input clk, output y, link bus); assign y = bus.get(); endmodule";
+    refusal(small(&both, call), "an interface with the name of the port");
+    // What only the specification imports, a function outside of it cannot use.
+    let imports = "package p; function f(); return 1; endfunction endpackage
+         module s(input clk, a); import p::*; wire y; d dut(.clk, .y);
+           same: assert property (@(posedge clk) y == f());
+         endmodule";
+    let call = "function g(); return f(); endfunction
+         module d(input clk, output y); assign y = g(); endmodule";
+    assert!(small(imports, call).is_err());
+    let outside = imports
+        .replace("import p::*; ", "")
+        .replace("module s", "import p::*; module s");
+    let own = "module d(input clk, output y); assign y = 1; endmodule";
+    refusal(small(&outside, own), "an import for the design as well");
+    let header = outside.replace("import p::*; module s(", "module s import p::*; (");
+    let report = small(&header, own).unwrap();
+    assert!(matches!(report.verdict, Verdict::Proved { .. }));
+    // Through a module of the specification, with a modport.
+    let wrapped = format!(
+        "{} module wrap(link b, output y); d dut(.b(b.dev), .y); endmodule
+         module s(input clk, a); link b(); assign b.v = a; wire y; wrap w(.b, .y);
+           same: assert property (@(posedge clk) y == a);
+         endmodule",
+        link.replace("endinterface", "modport dev(input v); endinterface")
+    );
+    let mut top = options();
+    top.frontend.top = Some("s".into());
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let spec_file = write("wrapped.sv", &wrapped);
+    let design = "module d(link b, output y); assign y = b.v; endmodule";
+    let design = [write("d.sv", design).display().to_string()];
+    let report = siloom_prove::prove(&[spec_file], &[], &design, &top).unwrap();
+    assert!(matches!(report.verdict, Verdict::Proved { .. }));
+    // A variable that nothing drives has a name of its own.
+    let undriven = "module d(input clk, a, output reg y);
+           always @* begin : block static logic unused; y = a; end
+         endmodule";
+    let report = small(&spec("d dut(.*);"), undriven).unwrap();
+    assert!(matches!(report.verdict, Verdict::Proved { .. }));
+    // With the name of the top in front, a connection is the same.
+    let full = spec("link bus(); assign bus.v = a; d dut(.clk, .y, .bus(s.bus));");
+    let read = "module d(input clk, output y, link bus); assign y = bus.v; endmodule";
+    let report = small(&full, read).unwrap();
+    assert!(matches!(report.verdict, Verdict::Proved { .. }));
+    // `s.a` is a constant of `part` where the design is on its own.
+    let part = "module part; typedef enum logic {a, other} e; endmodule";
+    let assumes = format!(
+        "module d(input clk, a, output y); part s(); assign y = a;
+           zero: assume property (@(posedge clk) s.a == 0);
+         endmodule {part}"
+    );
+    let plain = spec("d dut(.*);");
+    refusal(small(&plain, &assumes), "a check that means something else");
+}
+
+/// svlang counts assertions without a name, so a hint shifts the numbers.
+#[test]
+fn a_hint_beside_assertions_without_a_name_is_accepted() {
+    let spec = "module s(input clk, a); wire y; d dut(.*);
+           same: assert property (@(posedge clk) y == a);
+         endmodule";
+    let design = "module part(input clk, a, output y); assign y = a;
+           assert property (@(posedge clk) y == a);
+         endmodule
+         module d(input clk, a, output y); wire half;
+           part first(.clk, .a, .y(half));
+           part second(.clk, .a(half), .y);
+         endmodule";
+    let hint = "module h(input clk); assert property (@(posedge clk) s.dut.half == s.a); endmodule
+         bind s.dut.first h more(.clk);";
+    let report = small_with_hint(spec, design, hint).unwrap();
+    assert!(matches!(report.verdict, Verdict::Proved { .. }));
 }
 
 /// svlang takes a port `s` for the module `s`, if that is the top.
@@ -557,11 +682,9 @@ fn a_design_of_several_modules_is_accepted() {
          endmodule";
     let report = small(spec, design).unwrap();
     assert!(matches!(report.verdict, Verdict::Proved { .. }));
-    // Only a path through a scope that the specification has too is ambiguous.
-    refusal(
-        small(spec, &design.replace("other", "s")),
-        "a scope of both",
-    );
+    // In the design, a name that both have is its own.
+    let report = small(spec, &design.replace("other", "s")).unwrap();
+    assert!(matches!(report.verdict, Verdict::Proved { .. }));
 }
 
 /// A small design in a small specification.
@@ -783,7 +906,10 @@ fn designs_that_name_the_specification_are_refused() {
     for source in ["genblk1.hidden", "genblk2.get()"] {
         let drives = format!("module d(input clk, inout y); assign y = {source}; endmodule");
         let why = refusal(small(bus, &drives), source);
-        assert!(why.contains("only use its ports"), "{why}");
+        assert!(
+            why.contains("nothing of the specification but its ports"),
+            "{why}"
+        );
     }
     let outside = "function logic f(input logic x); return x; endfunction\n";
     let design = "module d(input clk, output y); assign y = 0; endmodule";

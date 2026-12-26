@@ -107,11 +107,15 @@ endmodule
 
 `siloom` refuses a proof that rests on anything else:
 
-- A design may use nothing of the specification but its own ports. A name with a
-  dot, such as `g.x`, is refused if the specification has an instance, a module
-  or a block `g` as well, and so is a module of the specification in the design.
-  If the design means its own `g`, rename one of them. Members of structs and
-  interfaces are fine, unless something else in the module has that name too.
+- A design may use nothing of the specification but its own ports. `siloom` builds
+  it a second time where no name leads out of it, and refuses it if anything is
+  missing or different. A module of the specification in the design is refused as
+  well: pass its file with the design.
+- A specification may not use `$root`: start a path with the name of the top
+  module. It may not import a package outside of a module, which would be for the
+  design as well: write `module spec import cfg::*; (input logic clk);`. What it
+  binds into the design may not be or have a module of the design, and cannot be
+  read from outside.
 - A design file may not use `bind`. The target of a `defparam` may not start with
   the name of an instance, module or block of the specification.
 - With the hints, the design, the specification and the clocks have to be the
@@ -220,11 +224,9 @@ that is still `open>N` may be wrong as well.
 - Two-valued logic: no X or Z, except that unknown start values can be anything.
 - Vendor primitives are black boxes. Their outputs can take any value.
   `siloom diff` refuses them: compare the modules around them.
-- The reading of the source by `svlang` is trusted, as it is for a build.
-- The rules above keep a design from reading the specification by mistake, or as
-  a shortcut. They are no proof against an author who studies `svlang` to get
-  around them. Look at a design that has names of the specification for no
-  reason.
+- The reading of the source by `svlang` is trusted, as it is for a build. That
+  includes the values of parameters, which it works out before the design is
+  taken out of its surroundings.
 
 ## Keep a claim from changing
 
