@@ -15,12 +15,12 @@
 
 use rustc_hash::FxHashSet;
 mod affine;
+mod airlock;
 mod blaster;
 mod bsram;
 mod checks;
 mod dff_opt;
 mod escape;
-mod foreign_names;
 mod forward_ports;
 mod half_cycles;
 mod lower;

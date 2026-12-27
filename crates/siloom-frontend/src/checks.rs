@@ -22,7 +22,7 @@ use svlang::{
     SampledKind, SvaClock, SvaEdge, SymbolId, SyntaxKind, TokenKind, Tree,
 };
 
-use crate::foreign_names::reject_foreign_names;
+use crate::airlock::{sealed, unseal};
 use crate::half_cycles::needs_half_cycles;
 use crate::{
     FrontendError, FrontendOptions, SvArgs, args_driver, black_box_instances, elaborate_checked,
@@ -117,9 +117,10 @@ where
         let trees = rtl.comp.trees();
         reject_overrides(trees, &opts)?;
         reject_binds(trees, spec)?;
+        reject_root(trees, spec)?;
         reject_open_claims(trees, &rtl.elab.design, spec)?;
         reject_reaching_defparams(trees, &rtl.elab.design, spec)?;
-        reject_foreign_names(trees, &rtl.elab.design, spec)?;
+        reject_dependent_design(&rtl, spec, &opts)?;
     }
     let claims = Claims::of(&rtl, spec);
     let before_hints = rtl.elab.design.instances.iter();
@@ -131,7 +132,7 @@ where
         let trees = with_hints.comp.trees();
         reject_overrides(trees, &opts)?;
         reject_defparams(trees, &hints)?;
-        reject_changes(&rtl, &with_hints, spec)?;
+        reject_changes(&rtl, &with_hints)?;
         let registers = compile_checks(&mut rtl.netlist)?;
         had_half_cycles = needs_half_cycles(&rtl.netlist, registers)?;
         rtl = with_hints;
@@ -195,7 +196,21 @@ struct Rtl {
     black_boxes: Vec<String>,
 }
 
+/// What two readings are compared by.
+#[derive(Clone, Copy)]
+struct View<'a> {
+    design: &'a ElaboratedDesign,
+    netlist: &'a Netlist,
+}
+
 impl Rtl {
+    fn view(&self) -> View<'_> {
+        View {
+            design: &self.elab.design,
+            netlist: &self.netlist,
+        }
+    }
+
     fn read(spec: &[PathBuf], args: SvArgs, opts: &FrontendOptions) -> Result<Self, FrontendError> {
         let (driver, text) = args_driver(args, spec, opts)?;
         let comp = parse_with_stubs(driver, &text, opts)?;
@@ -211,31 +226,8 @@ impl Rtl {
             .collect();
         black_boxes.sort();
         black_boxes.dedup();
-        let config = LowerConfig {
-            top: opts.top.clone(),
-            black_box_modules: black_boxes.clone(),
-            ..LowerConfig::default()
-        };
-        let mut netlist = lowered(svlang::netlist::lower_design(
-            comp.trees(),
-            &elab.design,
-            &config,
-        ))?;
-        // Two drivers of one bus with different values, which the two-valued
-        // model would not show otherwise. svlang leaves out a check whose
-        // name is taken, so the others wait outside.
-        let own = std::mem::take(&mut netlist.checks);
-        netlist.add_tristate_checks(!spec.is_empty(), false, 0);
-        let bus_checks = own.len()..own.len() + netlist.checks.len();
-        netlist.checks.splice(0..0, own);
-        netlist.blast_memories(opts.blast_memories_up_to);
-        if let Some(memory) = netlist.memories.first() {
-            return Err(FrontendError::Unsupported(format!(
-                "memory `{}` has {} words, more than the limit of {}; set a smaller depth \
-                 parameter for the proof or raise the limit",
-                memory.name, memory.depth, opts.blast_memories_up_to
-            )));
-        }
+        let (netlist, bus_checks) =
+            netlist_of(comp.trees(), &elab.design, &black_boxes, spec, opts)?;
         Ok(Self {
             comp,
             elab,
@@ -244,6 +236,40 @@ impl Rtl {
             black_boxes,
         })
     }
+}
+
+/// The netlist of `design`, and which of its checks say that the drivers of a
+/// bus agree.
+fn netlist_of(
+    trees: &[Tree],
+    design: &ElaboratedDesign,
+    black_boxes: &[String],
+    spec: &[PathBuf],
+    opts: &FrontendOptions,
+) -> Result<(Netlist, Range<usize>), FrontendError> {
+    let config = LowerConfig {
+        top: opts.top.clone(),
+        black_box_modules: black_boxes.to_vec(),
+        ..LowerConfig::default()
+    };
+    let mut netlist = lowered(svlang::netlist::lower_design(trees, design, &config))?;
+    unseal(&mut netlist);
+    // Two drivers of one bus with different values, which the two-valued
+    // model would not show otherwise. svlang leaves out a check whose
+    // name is taken, so the others wait outside.
+    let own = std::mem::take(&mut netlist.checks);
+    netlist.add_tristate_checks(!spec.is_empty(), false, 0);
+    let bus_checks = own.len()..own.len() + netlist.checks.len();
+    netlist.checks.splice(0..0, own);
+    netlist.blast_memories(opts.blast_memories_up_to);
+    if let Some(memory) = netlist.memories.first() {
+        return Err(FrontendError::Unsupported(format!(
+            "memory `{}` has {} words, more than the limit of {}; set a smaller depth \
+                 parameter for the proof or raise the limit",
+            memory.name, memory.depth, opts.blast_memories_up_to
+        )));
+    }
+    Ok((netlist, bus_checks))
 }
 
 /// `path` relative to the working directory if it is below it, so that one
@@ -359,6 +385,23 @@ fn without_comments(text: &str) -> String {
     out
 }
 
+/// Refuse `$root` in a specification. In the copy that [`sealed`] makes, no
+/// path from the root leads anywhere, whoever writes it.
+fn reject_root(trees: &[Tree], spec: &[PathBuf]) -> Result<(), FrontendError> {
+    for tree in trees {
+        for token in tree.tokens.iter().filter(|token| &*token.text == "$root") {
+            let file = token.origin.file as usize;
+            if is_one_of(tree, file, spec) {
+                return Err(FrontendError::Unsupported(format!(
+                    "{}: `$root` in a specification; start with the name of the top module",
+                    location(tree, file, token.origin.offset)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse the ways in which a design file could replace part of the
 /// specification without touching it.
 fn reject_overrides(trees: &[Tree], opts: &FrontendOptions) -> Result<(), FrontendError> {
@@ -391,6 +434,22 @@ fn reject_overrides(trees: &[Tree], opts: &FrontendOptions) -> Result<(), Fronte
         }
     }
     Ok(())
+}
+
+/// A name for the check `label` that stays when there are more checks. svlang
+/// counts those without a name in the source: `u._assert_2`.
+fn check_name(label: &str, loc: &Loc) -> String {
+    let (around, name) = label.rsplit_once('.').unwrap_or(("", label));
+    let kinds = ["_assert_", "_assume_", "_cover_", "_restrict_"];
+    let mut numbers = kinds.iter().filter_map(|kind| name.strip_prefix(kind));
+    if numbers.any(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        let Loc {
+            file, line, column, ..
+        } = loc;
+        format!("{around} at line {line}, column {column} of file {file} (check)")
+    } else {
+        format!("{label} (check)")
+    }
 }
 
 /// The instance that has the check `label`.
@@ -473,23 +532,10 @@ fn compile_checks(netlist: &mut Netlist) -> Result<usize, FrontendError> {
 /// There are many ways to do that: an output port, a second driver of a bus,
 /// an initial value written by path, a macro. So this does not look for them,
 /// but expects to find the same design with the hints as without.
-fn reject_changes(without: &Rtl, with: &Rtl, spec: &[PathBuf]) -> Result<(), FrontendError> {
-    let mut terms = Terms::default();
-    let mut all = |rtl: &Rtl| -> Result<BTreeMap<String, usize>, FrontendError> {
-        let of_value = terms.of_values(&rtl.netlist)?;
-        let mut all = terms.definitions(&rtl.netlist, &of_value);
-        terms.add_claims(rtl, &of_value, spec, &mut all);
-        Ok(all)
-    };
-    let (before, after) = (all(without)?, all(with)?);
-    let changed = before
-        .iter()
-        .find(|(name, term)| after.get(*name) != Some(term));
-    if let Some((name, _)) = changed {
-        return Err(FrontendError::Unsupported(format!(
-            "`{name}` is different with the hints; a hint may only observe"
-        )));
-    }
+fn reject_changes(without: &Rtl, with: &Rtl) -> Result<(), FrontendError> {
+    let changed =
+        |name: &str| format!("`{name}` is different with the hints; a hint may only observe");
+    let (before, after) = compare(without.view(), with.view(), changed)?;
     // One step of the model is one edge of the clock, so another edge would
     // make it another model.
     let has_clock = before.keys().any(|name| name.starts_with(CLOCK));
@@ -501,6 +547,98 @@ fn reject_changes(without: &Rtl, with: &Rtl, spec: &[PathBuf]) -> Result<(), Fro
             "a hint works on {clock}, which neither the design nor the specification does"
         ))),
         None => Ok(()),
+    }
+}
+
+/// Refuse a design that is another one, or none, without the specification
+/// around it.
+fn reject_dependent_design(
+    rtl: &Rtl,
+    spec: &[PathBuf],
+    opts: &FrontendOptions,
+) -> Result<(), FrontendError> {
+    let trees = rtl.comp.trees();
+    let is_spec = |inst: &Instance| is_defined_in(inst, trees, spec);
+    let instances = &rtl.elab.design.instances;
+    let borrowed = instances.iter().find(|inst| {
+        let parent = inst.parent.map(|parent| rtl.elab.design.instance(parent));
+        let is_in_design = parent.is_some_and(|parent| !is_spec(parent));
+        is_in_design && is_spec(inst) && !inst.is_interface && !inst.is_bound
+    });
+    if let Some(inst) = borrowed {
+        return Err(FrontendError::Unsupported(format!(
+            "the design uses the module `{}` of the specification; pass its file with the design",
+            inst.definition
+        )));
+    }
+    // It is not in the copy, with what is bound there.
+    let hidden = instances.iter().find(|inst| {
+        let mut is_in_bound = false;
+        let mut at = *inst;
+        while let Some(parent) = at.parent.map(|parent| rtl.elab.design.instance(parent)) {
+            is_in_bound |= at.is_bound && !is_spec(parent);
+            at = parent;
+        }
+        is_in_bound && !is_spec(inst)
+    });
+    if let Some(inst) = hidden {
+        return Err(FrontendError::Unsupported(format!(
+            "`{}` is a module of the design that the specification binds into the design, or part \
+             of what it binds there; make it in the top module of the specification",
+            inst.path
+        )));
+    }
+    let why = "a design may use nothing of the specification but its ports, and a specification \
+               may not read what it binds into the design";
+    let design = sealed(&rtl.elab.design, trees, spec);
+    let (netlist, _) = netlist_of(trees, &design, &rtl.black_boxes, spec, opts)
+        .map_err(|e| FrontendError::Unsupported(format!("{why}: {e}")))?;
+    let alone = View {
+        design: &design,
+        netlist: &netlist,
+    };
+    let changed = |name: &str| format!("{why}: `{name}` is different without it");
+    let (before, after) = compare(alone, rtl.view(), changed)?;
+    // Nor may there be more with it, but for what it binds there.
+    let bound = |name: &str| {
+        instances
+            .iter()
+            .any(|i| i.is_bound && is_below(name, &i.path))
+    };
+    let is_new =
+        |name: &&String| !before.contains_key(*name) && !name.starts_with(CLOCK) && !bound(name);
+    match after.keys().find(is_new) {
+        Some(name) => Err(FrontendError::Unsupported(format!(
+            "{why}: `{name}` is only there with it"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A number for what each signal, register, check and clock is, by name.
+type Meanings = BTreeMap<String, usize>;
+
+/// What there is in each of two readings. Everything in `before` has to be the
+/// same in `after`.
+fn compare(
+    before: View,
+    after: View,
+    changed: impl Fn(&str) -> String,
+) -> Result<(Meanings, Meanings), FrontendError> {
+    let mut terms = Terms::default();
+    let mut all = |rtl: View| -> Result<Meanings, FrontendError> {
+        let of_value = terms.of_values(rtl.netlist)?;
+        let mut all = terms.definitions(rtl.netlist, &of_value);
+        terms.add_claims(rtl, &of_value, &mut all);
+        Ok(all)
+    };
+    let (before, after) = (all(before)?, all(after)?);
+    let other = before
+        .iter()
+        .find(|(name, term)| after.get(*name) != Some(term));
+    match other {
+        Some((name, _)) => Err(FrontendError::Unsupported(changed(name))),
+        None => Ok((before, after)),
     }
 }
 
@@ -680,7 +818,7 @@ impl Terms {
 
     /// `text`, the debug form of a property or expression, with a number that
     /// stands for its meaning in place of every reference to a table.
-    fn expression(&mut self, text: &str, rtl: &Rtl, of_value: &[usize]) -> String {
+    fn expression(&mut self, text: &str, rtl: View, of_value: &[usize]) -> String {
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
         while let Some(at) = rest.find("Id(") {
@@ -711,7 +849,7 @@ impl Terms {
                 };
                 out.push_str(&term.to_string());
             } else if before.ends_with("SymbolId(") {
-                out.push_str(&rtl.elab.design.symbol(SymbolId(index)).full_path);
+                out.push_str(&rtl.design.symbol(SymbolId(index)).full_path);
             } else {
                 out.push_str(&id[..digits]);
             }
@@ -720,16 +858,12 @@ impl Terms {
         out
     }
 
-    /// What the specification claims, the parameters, and the clocks.
-    fn add_claims(
-        &mut self,
-        rtl: &Rtl,
-        of_value: &[usize],
-        spec: &[PathBuf],
-        all: &mut BTreeMap<String, usize>,
-    ) {
-        let nl = &rtl.netlist;
-        let design = &rtl.elab.design;
+    /// All checks, the parameters, and the clocks.
+    fn add_claims(&mut self, rtl: View, of_value: &[usize], all: &mut BTreeMap<String, usize>) {
+        let View {
+            design,
+            netlist: nl,
+        } = rtl;
         let of = |value: ValueId| of_value[value.0 as usize];
         for symbol in &design.symbols {
             if matches!(symbol.kind, SymbolKind::Param { .. } | SymbolKind::Genvar) {
@@ -737,10 +871,6 @@ impl Terms {
                 all.insert(symbol.full_path.clone(), term);
             }
         }
-        let in_spec = |loc: &Loc| {
-            let file = nl.files.get(loc.file as usize);
-            file.is_some_and(|f| spec.iter().any(|p| p.display().to_string() == *f))
-        };
         let edge = |clock: ClockSpec| match clock.edge {
             Edge::Posedge => "posedge",
             Edge::Negedge => "negedge",
@@ -762,14 +892,12 @@ impl Terms {
                 loc,
             } = check;
             clocks.extend(clock);
-            if in_spec(loc) {
+            // One without a name is refused later.
+            if let Some(label) = label {
                 let clock = clock.map(|c| (of(c.signal), c.edge));
                 let (enable, expr) = (of(*enable), of(*expr));
                 let term = format!("{kind:?} {immediate} {enable} {expr} {clock:?} {loc:?}");
-                all.insert(
-                    format!("{} (check)", label.as_deref().unwrap_or("")),
-                    self.number(term),
-                );
+                all.insert(check_name(label, loc), self.number(term));
             }
         }
         for (i, property) in nl.properties.iter().enumerate() {
@@ -790,12 +918,10 @@ impl Terms {
                     edge,
                 }));
             }
-            if in_spec(&property.loc) {
-                let enable = nl.property_enables.get(i).copied().flatten().map(of);
-                let term = self.expression(&format!("{at_root:?}"), rtl, of_value);
-                let term = self.number(format!("{enable:?} {term}"));
-                all.insert(format!("{} (check)", nl.property_names[i]), term);
-            }
+            let enable = nl.property_enables.get(i).copied().flatten().map(of);
+            let term = self.expression(&format!("{at_root:?}"), rtl, of_value);
+            let term = self.number(format!("{enable:?} {term}"));
+            all.insert(check_name(&nl.property_names[i], &property.loc), term);
         }
         for clock in clocks {
             all.insert(clock_name(clock), 0);
@@ -887,11 +1013,16 @@ fn reject_open_claims(
             };
             let is_silent = matches!(
                 tree.kind(item),
-                SyntaxKind::ImportDecl
-                    | SyntaxKind::BindDirective
-                    | SyntaxKind::TimeunitDecl
-                    | SyntaxKind::EmptyItem
+                SyntaxKind::BindDirective | SyntaxKind::TimeunitDecl | SyntaxKind::EmptyItem
             );
+            if in_spec(first as usize) && tree.kind(item) == SyntaxKind::ImportDecl {
+                let origin = tree.tokens[first as usize].origin;
+                return Err(FrontendError::Unsupported(format!(
+                    "{}: an import outside of a module is one for the design as well; import in \
+                     the module, as in `module spec import cfg::*; (input logic clk);`",
+                    location(tree, origin.file as usize, origin.offset)
+                )));
+            }
             // The design could read this without a port.
             let has_variable = tree.kind(item) == SyntaxKind::PackageDecl
                 && tree
@@ -916,11 +1047,19 @@ fn reject_open_claims(
     }
     // Declared outside of any module, or imported there from a package.
     let unit = &design.unit_scope;
-    let imported = unit
-        .imports
+    let mut imported: BTreeSet<&str> = BTreeSet::new();
+    let mut more = vec![unit];
+    while let Some(scope) = more.pop() {
+        // What a package imports, svlang finds in it as well.
+        for (name, _) in &scope.imports {
+            if packages.contains(name) && imported.insert(name) {
+                more.extend(design.packages.get(name));
+            }
+        }
+    }
+    let imported = imported
         .iter()
-        .filter(|(name, _)| packages.contains(name));
-    let imported = imported.filter_map(|(name, _)| design.packages.get(name));
+        .filter_map(|name| design.packages.get(*name));
     for scope in imported.chain([unit]) {
         open.extend(scope.params.iter().map(|(name, ..)| name.as_str()));
         open.extend(scope.array_params.iter().map(|(name, ..)| name.as_str()));
@@ -972,11 +1111,19 @@ fn reject_reaching_defparams(
     }
     for tree in trees {
         let mut in_defparam = false;
+        let mut depth = 0;
         for (i, token) in tree.tokens.iter().enumerate() {
             let file = token.origin.file as usize;
             let name = plain(&token.text);
             in_defparam = name == "defparam" || in_defparam && name != ";";
-            let starts_path = i > 0 && matches!(&*tree.tokens[i - 1].text, "defparam" | ",");
+            match name {
+                "(" | "[" | "{" | "'{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                "defparam" => depth = 0,
+                _ => {}
+            }
+            let starts_path =
+                depth == 0 && i > 0 && matches!(&*tree.tokens[i - 1].text, "defparam" | ",");
             if in_defparam && starts_path && scopes.contains(name) && !is_one_of(tree, file, spec) {
                 return Err(FrontendError::Unsupported(format!(
                     "{}: the target of this `defparam` can be `{name}` of the specification; \
