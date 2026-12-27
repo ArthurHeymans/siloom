@@ -250,6 +250,7 @@ fn netlist_of(
     let config = LowerConfig {
         top: opts.top.clone(),
         black_box_modules: black_boxes.to_vec(),
+        max_loop_iters: opts.max_loop_iters,
         ..LowerConfig::default()
     };
     let mut netlist = lowered(svlang::netlist::lower_design(trees, design, &config))?;
