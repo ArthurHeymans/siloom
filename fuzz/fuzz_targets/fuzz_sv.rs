@@ -18,6 +18,9 @@ fuzz_target!(|data: &[u8]| {
         "gowin" => gowin_frontend_options(None),
         _ => return,
     };
+    // Mutated loops often never end. Reaching the normal limit takes longer here
+    // than libFuzzer waits; the longest loop of the seeds has 2048 rounds.
+    opts.max_loop_iters = 4096;
     opts.top = (!top.is_empty()).then(|| top.to_owned());
     let _ = elaborate_sv_source("fuzz.sv", src, &opts);
 });

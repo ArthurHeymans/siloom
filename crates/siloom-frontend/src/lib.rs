@@ -167,6 +167,8 @@ pub struct FrontendOptions {
     pub iobuf_kind: Option<String>,
     /// Maximum memory depth (words) to blast into registers before failing closed.
     pub blast_memories_up_to: usize,
+    /// Fail a loop with more rounds than this, which probably never ends.
+    pub max_loop_iters: usize,
     /// Target-architecture lowering capabilities (carry chains, extended DFFs, block RAM).
     pub target: TargetCapabilities,
     /// Optional `(module_name, verilog_stub)` vendor primitive stubs; only stubs
@@ -200,6 +202,7 @@ impl Default for FrontendOptions {
             io_buffers: None,
             iobuf_kind: None,
             blast_memories_up_to: 64,
+            max_loop_iters: 65_536,
             target: TargetCapabilities::default(),
             black_box_stubs: Vec::new(),
             black_box_modules: Vec::new(),
@@ -557,6 +560,7 @@ fn compile_and_lower(comp: &Compilation, opts: &FrontendOptions) -> Result<Netli
         // remaining small/multi-port arrays fall back to register blasting.
         blast_memories_up_to: (!defer_mem_blast).then_some(opts.blast_memories_up_to),
         black_box_modules: active_blackboxes.clone(),
+        max_loop_iters: opts.max_loop_iters,
         ..LowerConfig::default()
     };
     let mut sv_nl = lowered(svlang::netlist::lower_design(
