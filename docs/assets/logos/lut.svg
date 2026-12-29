@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none" color="#d95230" role="img" aria-labelledby="title desc">
+  <title id="title">siloom LUT</title>
+  <desc id="desc">A four-input LUT drawn as copper traces, with annular pads and an S routed inside. Transparent background.</desc>
+  <g stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <!-- LUT body: the usual mux trapezoid. -->
+    <path d="M42 12L94 38V90L42 116Z"/>
+    <!-- Four inputs and one output. -->
+    <path d="M42 34H17.5M42 54H17.5M42 74H17.5M42 94H17.5M94 64H111.5"/>
+    <!-- S-shaped route inside the LUT. -->
+    <path d="M77.4 51H61.8L56.6 56.2V58.8L61.8 64H72.2L77.4 69.2V71.8L72.2 77H56.6"/>
+  </g>
+  <!-- Annular pads are true holes: no background-colored circles. -->
+  <g stroke="currentColor" stroke-width="3.5">
+    <circle cx="12" cy="34" r="4.5"/>
+    <circle cx="12" cy="54" r="4.5"/>
+    <circle cx="12" cy="74" r="4.5"/>
+    <circle cx="12" cy="94" r="4.5"/>
+    <circle cx="117" cy="64" r="4.5"/>
+  </g>
+</svg>
