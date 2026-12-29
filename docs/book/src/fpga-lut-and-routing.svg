@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 275" role="img" aria-labelledby="lr-title lr-desc">
+  <title id="lr-title">Actual LUT4 logic cell, flip-flop, and programmable routing switches</title>
+  <desc id="lr-desc">Left side shows a 4-input LUT made of a 16-bit SRAM truth table feeding a 16-to-1 multiplexer selected by inputs A, B, C, and D, followed by a D flip-flop clocked by CLK. Right side shows a grid of horizontal and vertical wire tracks joined by programmable interconnect points (PIPs), with one active routed path highlighted in copper to the next LUT4.</desc>
+  <defs>
+    <marker id="lr-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+    <marker id="lr-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#5b5850"/></marker>
+  </defs>
+  <rect width="720" height="275" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12">
+    <!-- Left card: Logic Slice (LUT4 + DFF) -->
+    <rect x="18" y="16" width="382" height="243" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.6"/>
+    <path d="M18 22Q18 16 24 16H394Q400 16 400 22V44H18Z" fill="#963208"/>
+    <text x="209" y="35" text-anchor="middle" fill="white" font-weight="650" font-size="12.5">Logic cell: 4-input LUT + flip-flop</text>
+
+    <!-- 16-bit SRAM truth table column -->
+    <rect x="30" y="62" width="84" height="128" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="72" y="80" text-anchor="middle" font-weight="650" font-size="11.5" fill="#963208">16-bit SRAM</text>
+    <g font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5" fill="#5b5850" text-anchor="middle">
+      <rect x="38" y="88" width="68" height="18" rx="2" fill="white" stroke="#d78a64"/>
+      <text x="72" y="101">bit 0: 0</text>
+      <rect x="38" y="110" width="68" height="18" rx="2" fill="white" stroke="#d78a64"/>
+      <text x="72" y="123">bit 1: 1</text>
+      <text x="72" y="143" font-size="12">...</text>
+      <rect x="38" y="150" width="68" height="18" rx="2" fill="white" stroke="#d78a64"/>
+      <text x="72" y="163">bit 15: 1</text>
+    </g>
+    <text x="72" y="184" text-anchor="middle" font-size="10.5" fill="#963208">Truth table</text>
+
+    <!-- Lines from SRAM to MUX -->
+    <g stroke="#d78a64" stroke-width="1.5">
+      <line x1="114" y1="97" x2="146" y2="97"/>
+      <line x1="114" y1="119" x2="146" y2="119"/>
+      <line x1="114" y1="140" x2="146" y2="140"/>
+      <line x1="114" y1="159" x2="146" y2="159"/>
+    </g>
+
+    <!-- 16:1 MUX trapezoid -->
+    <polygon points="146,74 206,96 206,158 146,180" fill="#fbeee6" stroke="#b83d0b" stroke-width="1.8"/>
+    <text x="174" y="124" text-anchor="middle" font-weight="700" font-size="12" fill="#963208">16:1</text>
+    <text x="174" y="140" text-anchor="middle" font-weight="650" font-size="11.5" fill="#963208">MUX</text>
+
+    <!-- Select inputs A, B, C, D coming into bottom of MUX -->
+    <g stroke="#5b5850" stroke-width="1.6" fill="none" marker-end="url(#lr-gray)">
+      <path d="M154 218V179"/>
+      <path d="M168 218V174"/>
+      <path d="M182 218V169"/>
+      <path d="M196 218V164"/>
+    </g>
+    <g font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="700" fill="#1b1a17" text-anchor="middle">
+      <text x="154" y="233">A</text>
+      <text x="168" y="233">B</text>
+      <text x="182" y="233">C</text>
+      <text x="196" y="233">D</text>
+    </g>
+    <text x="175" y="249" text-anchor="middle" font-size="11" fill="#5b5850">4 LUT inputs</text>
+
+    <!-- Output F from MUX to DFF -->
+    <path d="M206 127H280" stroke="#b83d0b" stroke-width="2.2" fill="none" marker-end="url(#lr-tip)"/>
+    <text x="242" y="144" text-anchor="middle" font-weight="650" font-size="11.5" fill="#963208">F (comb)</text>
+
+    <!-- Bypass wire tap (optional combinational out) -->
+    <circle cx="242" cy="127" r="3" fill="#b83d0b"/>
+    <path d="M242 127V78H384" stroke="#8a8578" stroke-width="1.5" stroke-dasharray="4 3" fill="none" marker-end="url(#lr-gray)"/>
+    <text x="312" y="72" text-anchor="middle" font-size="10.5" fill="#5b5850">optional comb bypass</text>
+
+    <!-- D Flip-Flop box -->
+    <rect x="283" y="96" width="82" height="90" rx="4" fill="#34312b"/>
+    <text x="324" y="116" text-anchor="middle" fill="white" font-weight="650" font-size="12">DFF</text>
+    <text x="294" y="132" fill="#d78a64" font-weight="650" font-size="11.5">D</text>
+    <text x="351" y="132" fill="#d78a64" font-weight="650" font-size="11.5">Q</text>
+    <!-- Clock triangle -->
+    <polygon points="283,160 296,167 283,174" fill="none" stroke="#d78a64" stroke-width="1.6"/>
+    <path d="M254 167H283" stroke="#5b5850" stroke-width="1.6"/>
+    <text x="246" y="171" text-anchor="end" font-size="11" font-weight="650" fill="#5b5850">CLK</text>
+    <text x="324" y="206" text-anchor="middle" font-size="11" fill="#5b5850">Captures on</text>
+    <text x="324" y="220" text-anchor="middle" font-size="11" fill="#5b5850">clock edge</text>
+
+    <!-- Output Q going right into routing fabric -->
+    <path d="M365 127H444" stroke="#b83d0b" stroke-width="2.4" fill="none"/>
+
+    <!-- Right card: Routing tracks & PIPs -->
+    <rect x="422" y="16" width="280" height="243" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M422 22Q422 16 428 16H696Q702 16 702 22V44H422Z" fill="#5b5850"/>
+    <text x="562" y="35" text-anchor="middle" fill="white" font-weight="650" font-size="12.5">Routing wires &amp; PIP switches</text>
+
+    <!-- Wire track grid -->
+    <g stroke="#c3bfb4" stroke-width="1.8">
+      <!-- Horizontal tracks -->
+      <line x1="444" y1="86" x2="608" y2="86"/>
+      <line x1="444" y1="127" x2="608" y2="127"/>
+      <line x1="444" y1="168" x2="608" y2="168"/>
+      <line x1="444" y1="204" x2="608" y2="204"/>
+      <!-- Vertical tracks -->
+      <line x1="478" y1="64" x2="478" y2="220"/>
+      <line x1="526" y1="64" x2="526" y2="220"/>
+      <line x1="574" y1="64" x2="574" y2="220"/>
+    </g>
+
+    <!-- Highlighted active net path through PIPs -->
+    <path d="M422 127H478V86H574V168H618" stroke="#b83d0b" stroke-width="2.8" fill="none" marker-end="url(#lr-tip)"/>
+
+    <!-- Unused PIP circles -->
+    <g fill="white" stroke="#8a8578" stroke-width="1.5">
+      <circle cx="478" cy="168" r="4"/>
+      <circle cx="526" cy="86" r="4"/>
+      <circle cx="526" cy="127" r="4"/>
+      <circle cx="526" cy="168" r="4"/>
+      <circle cx="574" cy="127" r="4"/>
+      <circle cx="574" cy="204" r="4"/>
+    </g>
+
+    <!-- Active PIP switches (copper filled) -->
+    <g fill="#b83d0b" stroke="white" stroke-width="1.5">
+      <circle cx="478" cy="127" r="5.5"/>
+      <circle cx="478" cy="86" r="5.5"/>
+      <circle cx="574" cy="86" r="5.5"/>
+      <circle cx="574" cy="168" r="5.5"/>
+    </g>
+
+    <!-- Destination LUT box -->
+    <rect x="622" y="140" width="66" height="56" rx="4" fill="#fbeee6" stroke="#b83d0b" stroke-width="1.6"/>
+    <text x="655" y="164" text-anchor="middle" font-weight="650" fill="#963208">Next</text>
+    <text x="655" y="182" text-anchor="middle" font-weight="650" fill="#963208">LUT4</text>
+
+    <!-- Legend at bottom of right card -->
+    <circle cx="450" cy="238" r="5" fill="#b83d0b"/>
+    <text x="462" y="242" font-size="11.5" fill="#1b1a17">Closed PIP (on)</text>
+    <circle cx="574" cy="238" r="4.5" fill="white" stroke="#8a8578" stroke-width="1.5"/>
+    <text x="586" y="242" font-size="11.5" fill="#5b5850">Open PIP (off)</text>
+  </g>
+</svg>

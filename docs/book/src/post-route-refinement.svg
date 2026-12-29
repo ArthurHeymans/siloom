@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 315" role="img" aria-labelledby="rr-title rr-desc">
+  <title id="rr-title">Post-route timing optimizations: LUT pin swapping and RTL critical-cone remapping</title>
+  <desc id="rr-desc">Left panel shows LUT pin swapping moving a late-arriving critical signal from a slow LUT input pin to a faster physical input pin, permuting the truth table, and re-timing with fresh STA. Right panel shows RTL critical-cone remapping restructuring a deep chain of LUTs into a shallower tree, re-running packing, placement, and routing, and keeping the candidate if it improves on the baseline.</desc>
+  <defs>
+    <marker id="rr-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#8a8578"/></marker>
+    <marker id="rr-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+  </defs>
+  <rect width="720" height="315" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12">
+    <!-- Left card: LUT pin swapping -->
+    <rect x="18" y="18" width="334" height="279" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.6"/>
+    <path d="M18 24Q18 18 24 18H346Q352 18 352 24V46H18Z" fill="#963208"/>
+    <text x="185" y="37" text-anchor="middle" fill="white" font-weight="650" font-size="12.5">LUT pin swapping (local edit)</text>
+
+    <!-- Before -->
+    <text x="36" y="70" font-weight="650" fill="#5b5850">Before</text>
+    <rect x="186" y="62" width="136" height="66" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="254" y="82" text-anchor="middle" font-weight="650">LUT4</text>
+    <text x="198" y="98" font-size="11" fill="#963208">A (slow)</text>
+    <text x="198" y="118" font-size="11" fill="#5b5850">D (fast)</text>
+    <text x="36" y="98" font-size="11.5" font-weight="600" fill="#963208">Late signal</text>
+    <text x="36" y="118" font-size="11.5" fill="#5b5850">Early signal</text>
+    <path d="M108 94H183" stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#rr-accent)"/>
+    <path d="M108 114H183" stroke="#8a8578" stroke-width="1.8" fill="none" marker-end="url(#rr-gray)"/>
+
+    <!-- Divider -->
+    <line x1="36" y1="146" x2="334" y2="146" stroke="#e0ddd5" stroke-width="1"/>
+
+    <!-- After -->
+    <text x="36" y="168" font-weight="650" fill="#963208">After (swapped &amp; locally rerouted)</text>
+    <rect x="186" y="176" width="136" height="66" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="254" y="196" text-anchor="middle" font-weight="650" fill="#963208">LUT4 (new init)</text>
+    <text x="198" y="212" font-size="11" fill="#5b5850">A (slow)</text>
+    <text x="198" y="232" font-size="11" fill="#963208">D (fast)</text>
+    <text x="36" y="212" font-size="11.5" fill="#5b5850">Early signal</text>
+    <text x="36" y="232" font-size="11.5" font-weight="600" fill="#963208">Late signal</text>
+    <path d="M108 208H183" stroke="#8a8578" stroke-width="1.8" fill="none" marker-end="url(#rr-gray)"/>
+    <path d="M108 228H183" stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#rr-accent)"/>
+
+    <text x="185" y="272" text-anchor="middle" font-size="11.5" fill="#5b5850">Fresh STA; kept on timing gain without worse hold</text>
+
+    <!-- Right card: Critical-cone remapping -->
+    <rect x="368" y="18" width="334" height="279" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.6"/>
+    <path d="M368 24Q368 18 374 18H696Q702 18 702 24V46H368Z" fill="#963208"/>
+    <text x="535" y="37" text-anchor="middle" fill="white" font-weight="650" font-size="12.5">Critical-cone remapping (RTL only)</text>
+
+    <!-- Before: 3-deep chain -->
+    <text x="386" y="70" font-weight="650" fill="#5b5850">Before (3 logic levels)</text>
+    <rect x="386" y="80" width="64" height="34" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="418" y="101" text-anchor="middle" font-weight="600">LUT</text>
+    <rect x="478" y="80" width="64" height="34" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="510" y="101" text-anchor="middle" font-weight="600">LUT</text>
+    <rect x="570" y="80" width="64" height="34" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="602" y="101" text-anchor="middle" font-weight="600">LUT</text>
+    <rect x="652" y="80" width="34" height="34" rx="4" fill="#34312b"/>
+    <text x="669" y="101" text-anchor="middle" fill="white" font-size="11.5" font-weight="600">FF</text>
+    <g stroke="#8a8578" stroke-width="1.8" fill="none" marker-end="url(#rr-gray)">
+      <path d="M450 97H475"/>
+      <path d="M542 97H567"/>
+      <path d="M634 97H649"/>
+    </g>
+
+    <!-- Divider -->
+    <line x1="386" y1="146" x2="684" y2="146" stroke="#e0ddd5" stroke-width="1"/>
+
+    <!-- After: 2-deep tree -->
+    <text x="386" y="168" font-weight="650" fill="#963208">After (remapped, then re-implemented)</text>
+    <rect x="416" y="178" width="66" height="28" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="449" y="196" text-anchor="middle" font-weight="600" fill="#963208">LUT</text>
+    <rect x="416" y="214" width="66" height="28" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="449" y="232" text-anchor="middle" font-weight="600" fill="#963208">LUT</text>
+    <rect x="526" y="196" width="76" height="30" rx="4" fill="#fbeee6" stroke="#b83d0b" stroke-width="1.6"/>
+    <text x="564" y="215" text-anchor="middle" font-weight="650" fill="#963208">LUT</text>
+    <rect x="636" y="196" width="44" height="30" rx="4" fill="#34312b"/>
+    <text x="658" y="215" text-anchor="middle" fill="white" font-size="11.5" font-weight="600">FF</text>
+    <g stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#rr-accent)">
+      <path d="M482 192L523 206"/>
+      <path d="M482 228L523 216"/>
+      <path d="M602 211H633"/>
+    </g>
+
+    <text x="535" y="264" text-anchor="middle" font-size="11.5" fill="#5b5850">Prefer hold fix, then setup gain;</text>
+    <text x="535" y="280" text-anchor="middle" font-size="11.5" fill="#5b5850">ties broken by PIPs, then wirelength</text>
+  </g>
+</svg>

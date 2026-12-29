@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" role="img" aria-labelledby="ca-title ca-desc">
+  <title id="ca-title">Shared core crates versus architecture-specific crates</title>
+  <desc id="ca-desc">Siloom separates architecture-neutral core crates (IR, frontend, synthesis, placement, routing, GPU lookahead, STA, verification, reporting) from target crates (iCE40, Gowin, FPGA Interchange). Core crates never depend on any target crate; targets plug in through DeviceView, Arch, Packer, and BitstreamEmitter traits.</desc>
+  <defs>
+    <marker id="ca-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+  </defs>
+  <rect width="720" height="300" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12.5">
+    <!-- Top box: Architecture-neutral core -->
+    <rect x="20" y="18" width="680" height="122" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.8"/>
+    <path d="M20 24Q20 18 26 18H694Q700 18 700 24V44H20Z" fill="#963208"/>
+    <text x="360" y="36" text-anchor="middle" fill="white" font-weight="650">Architecture-neutral core (zero vendor dependencies)</text>
+
+    <rect x="34" y="56" width="150" height="34" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="109" y="77" text-anchor="middle" font-weight="600" fill="#963208">Frontend &amp; Synth</text>
+
+    <rect x="198" y="56" width="150" height="34" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="273" y="77" text-anchor="middle" font-weight="600" fill="#963208">Place, Route &amp; GPU</text>
+
+    <rect x="362" y="56" width="150" height="34" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="437" y="77" text-anchor="middle" font-weight="600" fill="#963208">Incremental STA</text>
+
+    <rect x="526" y="56" width="160" height="34" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="606" y="77" text-anchor="middle" font-weight="600" fill="#963208">Verify, Prove, Report</text>
+
+    <text x="360" y="114" text-anchor="middle" font-size="11.5" fill="#5b5850">Checked by cargo xtask check-workspace: core crates cannot import any target crate.</text>
+
+    <!-- Trait boundary strip -->
+    <line x1="20" y1="164" x2="700" y2="164" stroke="#b83d0b" stroke-width="1.6" stroke-dasharray="6 4"/>
+    <rect x="176" y="152" width="368" height="24" rx="4" fill="#efede8" stroke="#b83d0b"/>
+    <text x="360" y="168" text-anchor="middle" font-size="11.5" font-weight="650" fill="#963208">DeviceView, Arch, Packer, BitstreamEmitter traits</text>
+
+    <!-- Arrows -->
+    <g stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#ca-tip)">
+      <path d="M134 196V178"/>
+      <path d="M360 196V178"/>
+      <path d="M586 196V178"/>
+    </g>
+
+    <!-- Target crates row -->
+    <rect x="20" y="198" width="214" height="82" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M20 204Q20 198 26 198H228Q234 198 234 204V222H20Z" fill="#5b5850"/>
+    <text x="127" y="214" text-anchor="middle" fill="white" font-weight="650">siloom-arch-ice40</text>
+    <text x="127" y="242" text-anchor="middle" font-size="11.5" fill="#1b1a17">IceStorm chipdb &amp; timing</text>
+    <text x="127" y="260" text-anchor="middle" font-size="11.5" fill="#5b5850">Native .asc and SPI .bin</text>
+
+    <rect x="253" y="198" width="214" height="82" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M253 204Q253 198 259 198H461Q467 198 467 204V222H253Z" fill="#5b5850"/>
+    <text x="360" y="214" text-anchor="middle" fill="white" font-weight="650">siloom-arch-gowin</text>
+    <text x="360" y="242" text-anchor="middle" font-size="11.5" fill="#1b1a17">Apycula DB &amp; GW1N/2A/5A</text>
+    <text x="360" y="260" text-anchor="middle" font-size="11.5" fill="#5b5850">PNR JSON and native .fs</text>
+
+    <rect x="486" y="198" width="214" height="82" rx="6" fill="white" stroke="#c3bfb4"/>
+    <path d="M486 204Q486 198 492 198H694Q700 198 700 204V222H486Z" fill="#8a8578"/>
+    <text x="593" y="214" text-anchor="middle" fill="white" font-weight="650">siloom-arch-interchange</text>
+    <text x="593" y="242" text-anchor="middle" font-size="11.5" fill="#5b5850">Experimental library</text>
+    <text x="593" y="260" text-anchor="middle" font-size="11.5" fill="#5b5850">Synthetic devices, XDC</text>
+  </g>
+</svg>

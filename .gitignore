@@ -1,5 +1,6 @@
 /target
 /.jj-worktrees
+/docs/book/book
 
 # Generated benchmark outputs. Checked-in fixtures are listed in
 # benchmarks/README.md and re-included below.

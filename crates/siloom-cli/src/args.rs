@@ -105,7 +105,7 @@ impl SourceArgs {
 /// Synthesis and place-and-route tuning.
 #[derive(Debug, Args)]
 pub(crate) struct OptArgs {
-    /// Search budget. Fast skips physical LUT remapping.
+    /// Search budget. Fast skips post-route refinement (except GW2A long-wire trials in `--fs`-only builds).
     #[arg(long, value_enum, default_value_t = EffortArg::Default)]
     pub(crate) effort: EffortArg,
     /// Worker limit for placement and routing. Does not change the seed budget.
