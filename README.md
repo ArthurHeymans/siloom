@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/siloom-dark.svg">
+    <img src="docs/assets/logos/siloom.svg" width="420" alt="siloom: a LUT with an S routed inside">
+  </picture>
+</p>
+
 # Siloom
 
 Pure-Rust FPGA synthesis, placement, routing, static timing analysis (STA), and offline visual reporting.
