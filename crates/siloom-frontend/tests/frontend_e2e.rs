@@ -3027,3 +3027,58 @@ fn sv_pads_come_from_declared_inout_ports() {
                        endmodule";
     assert!(kinds(joined_bits).unwrap_err().contains("alias"));
 }
+
+/// DDR strobes and data have an enable per lane, and their input cells only
+/// take a pin directly.
+#[test]
+fn inout_bits_with_their_own_enable_read_the_pad_directly() {
+    let opts = FrontendOptions {
+        top: Some("top".into()),
+        io_buffers: Some(("IBUF".into(), "OBUF".into())),
+        iobuf_kind: Some("IOBUF".into()),
+        target: TargetCapabilities::all(),
+        ..FrontendOptions::default()
+    };
+    // Whether each pin, by its bit in `p`, is driven and read without logic.
+    let direct = |drivers: &str| -> Vec<(bool, bool)> {
+        let sv = format!(
+            "module lane (inout wire p, input wire oe, input wire d);
+               assign p = oe ? d : 1'bz;
+             endmodule
+             module top (input wire [3:0] oe, d, inout wire [3:0] p, output wire [3:0] q);
+               {drivers}
+               assign q = p;
+             endmodule"
+        );
+        let nl = elaborate_sv_source("lanes.sv", &sv, &opts).expect("elaborate lanes");
+        // Bit by bit, whether a `driver` cell feeds `I` of the `kind` cells.
+        let fed_by = |kind: &str, driver: &str| -> Vec<bool> {
+            let mut cells: Vec<_> = nl.cells_of_kind(kind).collect();
+            cells.sort_by_key(|cell| &cell.hier_name);
+            let nets = cells.iter().map(|cell| nl.port_net(cell.id, "I"));
+            nets.map(|net| nl.nets[net.expect("connected")].driver.as_ref())
+                .map(|pin| nl.cell_kind(pin.expect("driven").cell) == driver)
+                .collect()
+        };
+        let (driven, read) = (fed_by("IOBUF", "IBUF"), fed_by("OBUF", "IOBUF"));
+        assert_eq!((driven.len(), read.len()), (4, 4));
+        driven.into_iter().zip(read).collect()
+    };
+    let bits = "assign p[0] = oe[0] ? d[0] : 1'bz;
+                assign p[1] = oe[1] ? d[1] : 1'bz;
+                lane lane_2 (.p(p[2]), .oe(oe[2]), .d(d[2]));
+                lane lane_3 (.p(p[3]), .oe(oe[3]), .d(d[3]));";
+    assert_eq!(direct(bits), [(true, true); 4]);
+
+    let lanes = "assign p[1:0] = oe[0] ? d[1:0] : 2'bz;
+                 assign p[3:2] = oe[1] ? d[3:2] : 2'bz;";
+    assert_eq!(direct(lanes), [(true, true); 4]);
+
+    // Two drivers need logic, and leave the other pins alone.
+    let shared = "assign p[0] = oe[0] ? d[0] : 1'bz;
+                  assign p[1] = oe[1] ? d[1] : 1'bz;
+                  assign p[1] = oe[2] ? d[2] : 1'bz;
+                  assign p[3:2] = oe[3] ? d[3:2] : 2'bz;";
+    let one_shared = [(true, true), (false, false), (true, true), (true, true)];
+    assert_eq!(direct(shared), one_shared);
+}
