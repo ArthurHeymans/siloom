@@ -4,7 +4,8 @@
 //! `p$oe`, and models the pin itself in logic: it drives `oe ? d : 0` and reads
 //! `oe ? d : p$in`. An `IOBUF` ignores its input while disabled and always
 //! returns the level of the pin, so `d` and `p$in` do the same without a LUT
-//! per bit. Ports with several drivers or a per-bit enable mask keep the logic.
+//! per bit. That is more than a saving for a DDR strobe, whose input cell takes
+//! a pin only. Bits with several drivers keep the logic.
 
 use crate::lower::{mux_args, strip_noop_cast};
 use svlang::netlist::{NetOp, Netlist as SvNetlist, ValueId, ValueKind};
@@ -79,61 +80,116 @@ fn only<'a>(
     }
 }
 
-/// Data that a pin drives while `enable` is high.
+/// `data` that the pins from `lo` up drive while `enable` is high.
 struct Drive {
     enable: ValueId,
     data: ValueId,
+    lo: u32,
 }
 
 /// Replace the pin model in logic by what the pad buffers do anyway.
 pub(crate) fn simplify(sv: &mut SvNetlist, pads: &[Pad]) {
     for pad in pads {
         let (out, oe) = (sv.outputs[pad.out].value, sv.outputs[pad.oe].value);
-        let Some(drive) = single_drive(sv, out, oe) else {
-            continue;
-        };
         let pin = sv.inputs[pad.pin].value;
+        let mut parts = Vec::new();
+        concat_parts(sv, out, &mut parts);
+        let mut lo = width(sv, out);
+        let mut drives = Vec::new();
+        for part in &mut parts {
+            lo -= width(sv, *part);
+            if let Some(drive) = single_drive(sv, *part, oe, lo) {
+                *part = drive.data;
+                drives.push(drive);
+            }
+        }
+        if drives.is_empty() {
+            continue;
+        }
         for v in 0..sv.values.len() {
-            if reads_pin(sv, ValueId(v as u32), &drive, pin) {
-                let hi = sv.values[v].width - 1;
-                sv.values[v].kind = ValueKind::Op {
-                    op: NetOp::Slice { hi, lo: 0 },
+            let v = ValueId(v as u32);
+            if let Some(drive) = drives.iter().find(|drive| reads_pin(sv, v, drive, pin)) {
+                let hi = drive.lo + width(sv, v) - 1;
+                sv.values[v.0 as usize].kind = ValueKind::Op {
+                    op: NetOp::Slice { hi, lo: drive.lo },
                     args: vec![pin],
                 };
             }
         }
-        sv.outputs[pad.out].value = drive.data;
+        sv.outputs[pad.out].value = match parts[..] {
+            [part] => part,
+            _ => {
+                let mut joined = sv.values[out.0 as usize].clone();
+                joined.id = ValueId(sv.values.len() as u32);
+                joined.kind = ValueKind::Op {
+                    op: NetOp::Concat,
+                    args: parts,
+                };
+                sv.values.push(joined);
+                ValueId(sv.values.len() as u32 - 1)
+            }
+        };
     }
 }
 
-/// The driver behind `out = enable ? data : 0`, if `oe` is `enable` on every bit.
-fn single_drive(sv: &SvNetlist, out: ValueId, oe: ValueId) -> Option<Drive> {
-    let out = strip_noop_cast(sv, out);
-    let [enable, data, off] = mux_args(sv, out)?;
+fn width(sv: &SvNetlist, v: ValueId) -> u32 {
+    sv.values[v.0 as usize].width
+}
+
+/// The values that `v` concatenates, most significant first.
+fn concat_parts(sv: &SvNetlist, v: ValueId, parts: &mut Vec<ValueId>) {
+    let v = strip_noop_cast(sv, v);
+    match &sv.values[v.0 as usize].kind {
+        ValueKind::Op {
+            op: NetOp::Concat,
+            args,
+        } => args.iter().for_each(|&arg| concat_parts(sv, arg, parts)),
+        _ => parts.push(v),
+    }
+}
+
+/// The value and bit that bit `i` of `v` is a copy of.
+fn source_bit(sv: &SvNetlist, v: ValueId, mut i: u32) -> (ValueId, u32) {
+    let v = strip_noop_cast(sv, v);
+    let ValueKind::Op { op, args } = &sv.values[v.0 as usize].kind else {
+        return (v, i);
+    };
+    match op {
+        NetOp::Concat => {
+            for &arg in args.iter().rev() {
+                if i < width(sv, arg) {
+                    return source_bit(sv, arg, i);
+                }
+                i -= width(sv, arg);
+            }
+            unreachable!("bit past the end of a concatenation")
+        }
+        NetOp::Slice { lo, .. } => source_bit(sv, args[0], lo + i),
+        NetOp::SignExt { .. } => source_bit(sv, args[0], i.min(width(sv, args[0]) - 1)),
+        _ => (v, i),
+    }
+}
+
+/// The driver behind `part = enable ? data : 0`, which is bit `lo` of the port
+/// and up, if `oe` is `enable` on each of its bits.
+fn single_drive(sv: &SvNetlist, part: ValueId, oe: ValueId, lo: u32) -> Option<Drive> {
+    let [enable, data, off] = mux_args(sv, part)?;
     let ValueKind::Const(off) = &sv.values[off.0 as usize].kind else {
         return None;
     };
     let zero = (0..off.w).all(|i| off.bit_state(i) == svlang::BitState::Zero);
-    let oe = strip_noop_cast(sv, oe);
-    let replicated = match &sv.values[oe.0 as usize].kind {
-        ValueKind::Op {
-            op: NetOp::Concat | NetOp::SignExt { .. },
-            args,
-        } => args
-            .iter()
-            .all(|&a| strip_noop_cast(sv, a) == strip_noop_cast(sv, enable)),
-        _ => oe == strip_noop_cast(sv, enable),
-    };
-    let same_width = sv.values[data.0 as usize].width == sv.values[out.0 as usize].width;
-    (zero && replicated && same_width).then_some(Drive { enable, data })
+    let bits = width(sv, part);
+    let enabled = width(sv, enable) == 1
+        && (lo..lo + bits).all(|i| source_bit(sv, oe, i) == source_bit(sv, enable, 0));
+    (zero && enabled && width(sv, data) == bits).then_some(Drive { enable, data, lo })
 }
 
-/// Whether `v` is `enable ? data : pin` for the pin's own driver.
+/// Whether `v` is `enable ? data : pin` for the pins of `drive`.
 fn reads_pin(sv: &SvNetlist, v: ValueId, drive: &Drive, pin: ValueId) -> bool {
     mux_args(sv, v).is_some_and(|[enable, data, other]| {
         enable == drive.enable
             && data == drive.data
-            && strip_noop_cast(sv, other) == pin
-            && sv.values[v.0 as usize].width == sv.values[pin.0 as usize].width
+            && width(sv, v) == width(sv, data)
+            && (0..width(sv, v)).all(|i| source_bit(sv, other, i) == (pin, drive.lo + i))
     })
 }
