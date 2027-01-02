@@ -1,0 +1,15 @@
+[book]
+title = "The Siloom Book"
+authors = ["Arthur Heymans"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "coal"
+additional-css = ["theme/siloom.css"]
+git-repository-url = "https://github.com/ArthurHeymans/siloom"
+edit-url-template = "https://github.com/ArthurHeymans/siloom/edit/master/docs/book/{path}"

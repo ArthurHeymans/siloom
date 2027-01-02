@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" role="img" aria-labelledby="tc-title tc-desc">
+  <title id="tc-title">Siloom target support overview</title>
+  <desc id="tc-desc">Three target columns: Lattice iCE40 (active, native .asc and .bin, IceStorm DB, hard blocks), Gowin GW1N/GW2A/GW5A (active, PNR JSON and native .fs, Apycula DB, board preflight), and FPGA Interchange (experimental library only, synthetic devices).</desc>
+  <rect width="720" height="300" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12">
+    <!-- Column 1: iCE40 -->
+    <rect x="18" y="18" width="218" height="264" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.8"/>
+    <path d="M18 24Q18 18 24 18H230Q236 18 236 24V48H18Z" fill="#963208"/>
+    <text x="127" y="38" text-anchor="middle" fill="white" font-weight="650" font-size="13">Lattice iCE40</text>
+    <text x="127" y="68" text-anchor="middle" font-size="11.5" font-weight="650" fill="#963208">Active (HX / LP / UP5K)</text>
+
+    <rect x="32" y="82" width="190" height="52" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="127" y="102" text-anchor="middle" font-weight="650">Inputs</text>
+    <text x="127" y="120" text-anchor="middle" font-size="11" fill="#5b5850">--sv or Yosys JSON, .pcf, .sdc</text>
+
+    <rect x="32" y="144" width="190" height="54" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="127" y="164" text-anchor="middle" font-weight="650">Hard blocks</text>
+    <text x="127" y="182" text-anchor="middle" font-size="11" fill="#5b5850">BRAM, SPRAM, MAC16, PLL, OSC</text>
+
+    <rect x="32" y="208" width="190" height="58" rx="4" fill="#34312b"/>
+    <text x="127" y="230" text-anchor="middle" fill="white" font-weight="650">Outputs</text>
+    <text x="127" y="248" text-anchor="middle" font-size="11" fill="#d78a64">.asc and native SPI .bin</text>
+
+    <!-- Column 2: Gowin -->
+    <rect x="251" y="18" width="218" height="264" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.8"/>
+    <path d="M251 24Q251 18 257 18H463Q469 18 469 24V48H251Z" fill="#963208"/>
+    <text x="360" y="38" text-anchor="middle" fill="white" font-weight="650" font-size="13">Gowin</text>
+    <text x="360" y="68" text-anchor="middle" font-size="11.5" font-weight="650" fill="#963208">Active (GW1N / GW2A / GW5A)</text>
+
+    <rect x="265" y="82" width="190" height="52" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="360" y="102" text-anchor="middle" font-weight="650">Inputs</text>
+    <text x="360" y="120" text-anchor="middle" font-size="11" fill="#5b5850">--sv or Yosys JSON, .cst, .sdc</text>
+
+    <rect x="265" y="144" width="190" height="54" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="360" y="164" text-anchor="middle" font-weight="650">Hard blocks</text>
+    <text x="360" y="182" text-anchor="middle" font-size="11" fill="#5b5850">BSRAM, DSP, PLL, DDR I/O, ADC</text>
+
+    <rect x="265" y="208" width="190" height="58" rx="4" fill="#34312b"/>
+    <text x="360" y="230" text-anchor="middle" fill="white" font-weight="650">Outputs</text>
+    <text x="360" y="248" text-anchor="middle" font-size="11" fill="#d78a64">PNR JSON and native .fs</text>
+
+    <!-- Column 3: Interchange -->
+    <rect x="484" y="18" width="218" height="264" rx="6" fill="white" stroke="#c3bfb4"/>
+    <path d="M484 24Q484 18 490 18H696Q702 18 702 24V48H484Z" fill="#8a8578"/>
+    <text x="593" y="38" text-anchor="middle" fill="white" font-weight="650" font-size="13">FPGA Interchange</text>
+    <text x="593" y="68" text-anchor="middle" font-size="11.5" font-weight="600" fill="#5b5850">Experimental (library only)</text>
+
+    <rect x="498" y="82" width="190" height="52" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="593" y="102" text-anchor="middle" font-weight="650" fill="#5b5850">Scope</text>
+    <text x="593" y="120" text-anchor="middle" font-size="11" fill="#5b5850">Synthetic devices, XDC constraints</text>
+
+    <rect x="498" y="144" width="190" height="54" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="593" y="164" text-anchor="middle" font-weight="650" fill="#5b5850">Not in CLI yet</text>
+    <text x="593" y="182" text-anchor="middle" font-size="11" fill="#5b5850">Custom Cap'n Proto layout</text>
+
+    <rect x="498" y="208" width="190" height="58" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="593" y="230" text-anchor="middle" font-weight="650" fill="#5b5850">Output</text>
+    <text x="593" y="248" text-anchor="middle" font-size="11" fill="#5b5850">PhysicalNetlist JSON</text>
+  </g>
+</svg>

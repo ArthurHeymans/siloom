@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" role="img" aria-labelledby="ts-title ts-desc">
+  <title id="ts-title">Traditional multi-tool FPGA flow versus Siloom</title>
+  <desc id="ts-desc">Top row shows a traditional open-source flow passing files between Yosys, nextpnr, and an external packer, where synthesis is frozen before routing. Bottom row shows Siloom running synthesis, placement, routing, refinement, verification, and bitstream emission inside one Rust process.</desc>
+  <defs>
+    <marker id="ts-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#8a8578"/></marker>
+    <marker id="ts-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+  </defs>
+  <rect width="720" height="340" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="13">
+    <!-- Top card: Traditional multi-tool flow -->
+    <rect x="18" y="18" width="684" height="132" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M18 24Q18 18 24 18H696Q702 18 702 24V46H18Z" fill="#5b5850"/>
+    <text x="360" y="37" text-anchor="middle" fill="white" font-weight="650">Traditional open-source flow (separate processes, file handoffs)</text>
+
+    <rect x="34" y="64" width="102" height="48" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="85" y="85" text-anchor="middle" font-weight="650">Yosys</text>
+    <text x="85" y="102" text-anchor="middle" font-size="11.5" fill="#5b5850">Synthesis</text>
+
+    <rect x="196" y="64" width="116" height="48" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="254" y="85" text-anchor="middle" font-weight="650">nextpnr</text>
+    <text x="254" y="102" text-anchor="middle" font-size="11.5" fill="#5b5850">Place &amp; route</text>
+
+    <rect x="378" y="64" width="154" height="48" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="455" y="85" text-anchor="middle" font-size="12" font-weight="650">icepack / gowin_pack</text>
+    <text x="455" y="102" text-anchor="middle" font-size="11.5" fill="#5b5850">External packer</text>
+
+    <rect x="578" y="64" width="108" height="48" rx="4" fill="#34312b"/>
+    <text x="632" y="85" text-anchor="middle" fill="white" font-weight="650">Bitstream</text>
+    <text x="632" y="102" text-anchor="middle" font-size="11.5" fill="#d78a64">.bin / .fs</text>
+
+    <g stroke="#8a8578" stroke-width="2" fill="none" marker-end="url(#ts-muted)">
+      <path d="M136 88H193"/>
+      <path d="M312 88H375"/>
+      <path d="M532 88H575"/>
+    </g>
+    <text x="165" y="79" text-anchor="middle" font-size="11.5" fill="#5b5850">JSON</text>
+    <text x="344" y="79" text-anchor="middle" font-size="11.5" fill="#5b5850">text/JSON</text>
+
+    <text x="360" y="135" text-anchor="middle" font-size="12" fill="#5b5850">Synthesis is frozen before routing, and packing runs in a separate process.</text>
+
+    <!-- Bottom card: Siloom -->
+    <rect x="18" y="168" width="684" height="154" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.8"/>
+    <path d="M18 174Q18 168 24 168H696Q702 168 702 174V196H18Z" fill="#963208"/>
+    <text x="360" y="187" text-anchor="middle" fill="white" font-weight="650">Siloom (one Rust binary, shared in-memory state)</text>
+
+    <rect x="34" y="212" width="104" height="52" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="86" y="234" text-anchor="middle" font-weight="650" fill="#963208">Frontend</text>
+    <text x="86" y="251" text-anchor="middle" font-size="11.5" fill="#5b5850">SV or JSON</text>
+
+    <rect x="158" y="212" width="116" height="52" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="216" y="234" text-anchor="middle" font-weight="650" fill="#963208">Synthesis</text>
+    <text x="216" y="251" text-anchor="middle" font-size="11.5" fill="#5b5850">AIG &amp; LUT opt</text>
+
+    <rect x="294" y="212" width="142" height="52" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="365" y="234" text-anchor="middle" font-weight="650" fill="#963208">Place &amp; Route</text>
+    <text x="365" y="251" text-anchor="middle" font-size="11.5" fill="#5b5850">+ timing refine</text>
+
+    <rect x="456" y="212" width="110" height="52" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="511" y="234" text-anchor="middle" font-weight="650" fill="#963208">Check</text>
+    <text x="511" y="251" text-anchor="middle" font-size="11.5" fill="#5b5850">archcheck / --verify</text>
+
+    <rect x="586" y="212" width="100" height="52" rx="4" fill="#34312b"/>
+    <text x="636" y="234" text-anchor="middle" fill="white" font-weight="650">Bitstream</text>
+    <text x="636" y="251" text-anchor="middle" font-size="11.5" fill="#d78a64">Native .bin / .fs</text>
+
+    <g stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#ts-accent)">
+      <path d="M138 238H155"/>
+      <path d="M274 238H291"/>
+      <path d="M436 238H453"/>
+      <path d="M566 238H583"/>
+    </g>
+
+    <!-- Shared state bar -->
+    <rect x="34" y="278" width="652" height="28" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="360" y="297" text-anchor="middle" font-size="12" font-weight="600" fill="#1b1a17">Shared in-memory netlist, timing models, and HDL source locations across stages</text>
+  </g>
+</svg>

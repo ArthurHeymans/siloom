@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 335" role="img" aria-labelledby="tl-title tl-desc">
+  <title id="tl-title">Frozen synthesis versus Siloom timing feedback and refinement</title>
+  <desc id="tl-desc">Top row shows separate tools where synthesis finishes before place-and-route, so slow RTL cones cannot be remapped using routed delays. Bottom row shows Siloom using a fast PlacementTiming estimator during placement, then StaEngine for routing, pin swapping, and RTL cone remapping inside one process.</desc>
+  <defs>
+    <marker id="tl-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#8a8578"/></marker>
+    <marker id="tl-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+  </defs>
+  <rect width="720" height="335" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12.5">
+    <!-- Top: Separate tools -->
+    <rect x="18" y="18" width="684" height="110" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M18 24Q18 18 24 18H696Q702 18 702 24V44H18Z" fill="#5b5850"/>
+    <text x="360" y="36" text-anchor="middle" fill="white" font-weight="650">Separate tools (logic is frozen once synthesis exits)</text>
+
+    <rect x="38" y="58" width="174" height="48" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="125" y="79" text-anchor="middle" font-weight="650">Synthesize</text>
+    <text x="125" y="96" text-anchor="middle" font-size="11.5" fill="#5b5850">No routed wire delays</text>
+
+    <rect x="266" y="58" width="186" height="48" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="359" y="79" text-anchor="middle" font-weight="650">Place &amp; route</text>
+    <text x="359" y="96" text-anchor="middle" font-size="11.5" fill="#5b5850">Cannot remap RTL cones</text>
+
+    <rect x="506" y="58" width="176" height="48" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="594" y="79" text-anchor="middle" font-weight="650">Pack bitstream</text>
+    <text x="594" y="96" text-anchor="middle" font-size="11.5" fill="#5b5850">External packer</text>
+
+    <g stroke="#8a8578" stroke-width="2" fill="none" marker-end="url(#tl-gray)">
+      <path d="M212 82H263"/>
+      <path d="M452 82H503"/>
+    </g>
+
+    <!-- Bottom: Siloom timing loop -->
+    <rect x="18" y="146" width="684" height="170" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.8"/>
+    <path d="M18 152Q18 146 24 146H696Q702 146 702 152V172H18Z" fill="#963208"/>
+    <text x="360" y="164" text-anchor="middle" fill="white" font-weight="650">Siloom: timing feedback from placement through post-route refinement</text>
+
+    <rect x="34" y="188" width="148" height="48" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="108" y="209" text-anchor="middle" font-weight="650" fill="#963208">Place &amp; seeds</text>
+    <text x="108" y="226" text-anchor="middle" font-size="11.5" fill="#5b5850">Fast distance timing</text>
+
+    <rect x="200" y="188" width="148" height="48" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="274" y="209" text-anchor="middle" font-weight="650" fill="#963208">Route &amp; pin swap</text>
+    <text x="274" y="226" text-anchor="middle" font-size="11.5" fill="#5b5850">Routed StaEngine</text>
+
+    <rect x="366" y="188" width="148" height="48" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="440" y="209" text-anchor="middle" font-weight="650" fill="#963208">Cone remap (RTL)</text>
+    <text x="440" y="226" text-anchor="middle" font-size="11.5" fill="#5b5850">Re-run &amp; keep best</text>
+
+    <rect x="532" y="188" width="154" height="48" rx="4" fill="#34312b"/>
+    <text x="609" y="209" text-anchor="middle" fill="white" font-weight="650">CI timing gate</text>
+    <text x="609" y="226" text-anchor="middle" font-size="11.5" fill="#d78a64">report / strict / signoff</text>
+
+    <g stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#tl-accent)">
+      <path d="M182 212H197"/>
+      <path d="M348 212H363"/>
+      <path d="M514 212H529"/>
+    </g>
+
+    <!-- Upward arrows from shared timing models -->
+    <g stroke="#b83d0b" stroke-width="1.8" fill="none" marker-end="url(#tl-accent)">
+      <path d="M108 258V239"/>
+      <path d="M274 258V239"/>
+      <path d="M440 258V239"/>
+      <path d="M609 258V239"/>
+    </g>
+
+    <rect x="34" y="260" width="652" height="42" rx="4" fill="#efede8" stroke="#b83d0b"/>
+    <text x="360" y="278" text-anchor="middle" font-weight="650" fill="#963208">Shared device delay tables &amp; SDC constraints (PlacementTiming -&gt; StaEngine)</text>
+    <text x="360" y="295" text-anchor="middle" font-size="11.5" fill="#5b5850">Route-only edits update StaEngine incrementally (0 ps vs. full STA); pin edits rebuild the graph</text>
+  </g>
+</svg>

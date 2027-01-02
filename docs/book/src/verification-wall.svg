@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 365" role="img" aria-labelledby="vw-title vw-desc">
+  <title id="vw-title">Two verification walls protecting Siloom bitstreams</title>
+  <desc id="vw-desc">Wall 1 always runs: archcheck validates placement and routing legality and mints a LegalDesign value borrowed by configuration emitters. Wall 2 is opt-in via --verify and runs in memory before writing configuration files, comparing the decoded output against the input mapped netlist using ConeEquivOracle. A failed check writes no configuration files.</desc>
+  <defs>
+    <marker id="vw-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+    <marker id="vw-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#8a8578"/></marker>
+  </defs>
+  <rect width="720" height="365" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12.5">
+    <!-- Top input reference feeding Wall 2 -->
+    <rect x="358" y="16" width="188" height="36" rx="4" fill="white" stroke="#8a8578"/>
+    <text x="452" y="39" text-anchor="middle" font-size="11.5" font-weight="600" fill="#5b5850">Mapped netlist (reference)</text>
+    <path d="M452 52V74" stroke="#8a8578" stroke-width="1.8" fill="none" marker-end="url(#vw-gray)"/>
+
+    <!-- Step 1: PnR output -->
+    <rect x="20" y="77" width="118" height="148" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M20 83Q20 77 26 77H132Q138 77 138 83V101H20Z" fill="#5b5850"/>
+    <text x="79" y="94" text-anchor="middle" fill="white" font-weight="650">PnR result</text>
+    <text x="79" y="138" text-anchor="middle" font-weight="600">Placed &amp; routed</text>
+    <text x="79" y="156" text-anchor="middle" font-size="11.5" fill="#5b5850">in memory</text>
+    <text x="79" y="190" text-anchor="middle" font-size="11.5" fill="#5b5850">Cannot emit</text>
+    <text x="79" y="206" text-anchor="middle" font-size="11.5" fill="#5b5850">directly</text>
+
+    <!-- Wall 1: archcheck / LegalDesign -->
+    <rect x="164" y="77" width="164" height="148" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.8"/>
+    <path d="M164 83Q164 77 170 77H322Q328 77 328 83V101H164Z" fill="#963208"/>
+    <text x="246" y="94" text-anchor="middle" fill="white" font-weight="650">Wall 1: archcheck</text>
+    <text x="246" y="122" text-anchor="middle" font-size="11.5" font-weight="650" fill="#963208">Always runs</text>
+    <text x="246" y="143" text-anchor="middle" font-size="11.5" fill="#5b5850">Checks sites, wires,</text>
+    <text x="246" y="159" text-anchor="middle" font-size="11.5" fill="#5b5850">and zero overlap</text>
+    <rect x="180" y="176" width="132" height="32" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="246" y="196" text-anchor="middle" font-size="11.5" font-weight="650" fill="#963208">Mints LegalDesign</text>
+
+    <!-- Wall 2: siloom-verify (opt-in, before write) -->
+    <rect x="354" y="77" width="196" height="148" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.8"/>
+    <path d="M354 83Q354 77 360 77H544Q550 77 550 83V101H354Z" fill="#963208"/>
+    <text x="452" y="94" text-anchor="middle" fill="white" font-weight="650">Wall 2: --verify (opt-in)</text>
+    <text x="452" y="122" text-anchor="middle" font-size="11.5" font-weight="650" fill="#963208">Runs in memory first</text>
+    <text x="452" y="142" text-anchor="middle" font-size="11.5" fill="#5b5850">iCE40: full .asc/.bin decode</text>
+    <text x="452" y="158" text-anchor="middle" font-size="11.5" fill="#5b5850">Gowin: fuse grid + JSON</text>
+    <rect x="370" y="176" width="164" height="32" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="452" y="196" text-anchor="middle" font-size="11.5" font-weight="650" fill="#963208">ConeEquivOracle check</text>
+
+    <!-- Output bitstream -->
+    <rect x="576" y="77" width="124" height="148" rx="6" fill="#34312b"/>
+    <text x="638" y="116" text-anchor="middle" fill="white" font-weight="650">Write to disk</text>
+    <text x="638" y="144" text-anchor="middle" font-size="11.5" fill="#d78a64">.asc / .bin</text>
+    <text x="638" y="162" text-anchor="middle" font-size="11.5" fill="#d78a64">PNR JSON / .fs</text>
+    <text x="638" y="194" text-anchor="middle" font-size="11" fill="#c3bfb4">A failed check</text>
+    <text x="638" y="210" text-anchor="middle" font-size="11" fill="#c3bfb4">writes no config</text>
+
+    <g stroke="#b83d0b" stroke-width="2.2" fill="none" marker-end="url(#vw-tip)">
+      <path d="M138 151H161"/>
+      <path d="M328 151H351"/>
+      <path d="M550 151H573"/>
+    </g>
+
+    <!-- Bottom bar: Pre-PnR formal tools -->
+    <rect x="20" y="246" width="680" height="100" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M20 252Q20 246 26 246H694Q700 246 700 252V270H20Z" fill="#5b5850"/>
+    <text x="360" y="263" text-anchor="middle" fill="white" font-weight="650">Before synthesis: built-in RTL formal tools (siloom-prove)</text>
+
+    <rect x="38" y="282" width="308" height="48" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="192" y="302" text-anchor="middle" font-weight="650">siloom diff</text>
+    <text x="192" y="320" text-anchor="middle" font-size="11.5" fill="#5b5850">Checks if an edit changed module behavior</text>
+
+    <rect x="374" y="282" width="308" height="48" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="528" y="302" text-anchor="middle" font-weight="650">siloom prove</text>
+    <text x="528" y="320" text-anchor="middle" font-size="11.5" fill="#5b5850">Proves SystemVerilog assertions formally</text>
+  </g>
+</svg>

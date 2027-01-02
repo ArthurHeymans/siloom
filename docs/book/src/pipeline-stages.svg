@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 355" role="img" aria-labelledby="ps-title ps-desc">
+  <title id="ps-title">Siloom compilation pipeline with hardware stage symbols</title>
+  <desc id="ps-desc">SystemVerilog or Yosys JSON enters with pin constraints, SDC timing constraints, optional --board preflight (before PnR), and a device database. The design moves through five illustrated stages inside one process: Synthesize (logic gate to LUT4), Pack (LUT and DFF in a hardware slice), Place (cells placed on a tile grid), Route (wires connected through PIP switches), and Refine (pin swap and cone remap). Mandatory archcheck and optional --verify gate configuration-file emission in memory; timing JSON is written before the timing-policy gate and HTML reports afterward.</desc>
+  <defs>
+    <marker id="ps-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+    <marker id="ps-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#8a8578"/></marker>
+  </defs>
+  <rect width="720" height="355" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12">
+    <!-- Inputs row -->
+    <rect x="20" y="16" width="214" height="44" rx="5" fill="white" stroke="#8a8578"/>
+    <text x="127" y="35" text-anchor="middle" font-weight="650">Design input</text>
+    <text x="127" y="51" text-anchor="middle" font-size="11.5" fill="#5b5850">--sv or Yosys JSON</text>
+
+    <rect x="253" y="16" width="214" height="44" rx="5" fill="white" stroke="#8a8578"/>
+    <text x="360" y="35" text-anchor="middle" font-weight="650">Constraints &amp; preflight</text>
+    <text x="360" y="51" text-anchor="middle" font-size="11.5" fill="#5b5850">.pcf/.cst, .sdc, --board (pre-PnR)</text>
+
+    <rect x="486" y="16" width="214" height="44" rx="5" fill="white" stroke="#8a8578"/>
+    <text x="593" y="35" text-anchor="middle" font-weight="650">Device database</text>
+    <text x="593" y="51" text-anchor="middle" font-size="11.5" fill="#5b5850">IceStorm / Apycula + .slmar</text>
+
+    <g stroke="#8a8578" stroke-width="1.8" fill="none" marker-end="url(#ps-gray)">
+      <path d="M127 60V82"/>
+      <path d="M360 60V82"/>
+      <path d="M593 60V82"/>
+    </g>
+
+    <!-- Main pipeline box -->
+    <rect x="20" y="85" width="680" height="170" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.8"/>
+    <path d="M20 91Q20 85 26 85H694Q700 85 700 91V111H20Z" fill="#963208"/>
+    <text x="360" y="103" text-anchor="middle" fill="white" font-weight="650" font-size="12.5">In-process compile pipeline</text>
+
+    <!-- Stage 1: Synthesize (AND gate -> LUT symbol) -->
+    <rect x="34" y="122" width="114" height="86" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="91" y="139" text-anchor="middle" font-weight="650" fill="#963208">1. Synthesize</text>
+    <!-- Symbol: AND gate with inverter bubble -> LUT -->
+    <g stroke="#963208" stroke-width="1.5" fill="white">
+      <line x1="48" y1="154" x2="58" y2="154"/>
+      <line x1="48" y1="166" x2="58" y2="166"/>
+      <path d="M58 148H68A12 12 0 0 1 68 172H58Z"/>
+      <circle cx="83" cy="160" r="3"/>
+      <line x1="86" y1="160" x2="96" y2="160"/>
+      <rect x="96" y="149" width="38" height="22" rx="3" fill="#fff"/>
+    </g>
+    <text x="115" y="164" text-anchor="middle" font-size="10.5" font-weight="700" fill="#963208">LUT4</text>
+    <text x="91" y="198" text-anchor="middle" font-size="11" fill="#5b5850">AIG &amp; LUT map</text>
+
+    <!-- Stage 2: Pack (LUT + DFF grouped in slice) -->
+    <rect x="168" y="122" width="114" height="86" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="225" y="139" text-anchor="middle" font-weight="650" fill="#963208">2. Pack</text>
+    <!-- Symbol: dashed slice box containing LUT + DFF -->
+    <rect x="182" y="146" width="86" height="30" rx="3" fill="white" stroke="#963208" stroke-width="1.4" stroke-dasharray="3 2"/>
+    <rect x="188" y="151" width="30" height="20" rx="2" fill="#fbeee6" stroke="#b83d0b" stroke-width="1.2"/>
+    <text x="203" y="165" text-anchor="middle" font-size="10" font-weight="700" fill="#963208">LUT</text>
+    <line x1="218" y1="161" x2="230" y2="161" stroke="#b83d0b" stroke-width="1.4"/>
+    <rect x="230" y="151" width="30" height="20" rx="2" fill="#34312b"/>
+    <text x="245" y="165" text-anchor="middle" font-size="10" font-weight="700" fill="white">FF</text>
+    <text x="225" y="198" text-anchor="middle" font-size="11" fill="#5b5850">Hardware slices</text>
+
+    <!-- Stage 3: Place (3x3 tile grid with placed cells) -->
+    <rect x="302" y="122" width="114" height="86" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="359" y="139" text-anchor="middle" font-weight="650" fill="#963208">3. Place</text>
+    <!-- Symbol: 3x3 FPGA grid with copper placed tiles -->
+    <g stroke="#c3bfb4" stroke-width="1.1" fill="white">
+      <rect x="332" y="145" width="18" height="11"/>
+      <rect x="350" y="145" width="18" height="11" fill="#b83d0b"/>
+      <rect x="368" y="145" width="18" height="11"/>
+      <rect x="332" y="156" width="18" height="11" fill="#d78a64"/>
+      <rect x="350" y="156" width="18" height="11"/>
+      <rect x="368" y="156" width="18" height="11" fill="#b83d0b"/>
+      <rect x="332" y="167" width="18" height="11"/>
+      <rect x="350" y="167" width="18" height="11" fill="#34312b"/>
+      <rect x="368" y="167" width="18" height="11"/>
+    </g>
+    <text x="359" y="198" text-anchor="middle" font-size="11" fill="#5b5850">Sites &amp; seeds</text>
+
+    <!-- Stage 4: Route (Manhattan wire + PIP dots) -->
+    <rect x="436" y="122" width="114" height="86" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="493" y="139" text-anchor="middle" font-weight="650" fill="#963208">4. Route</text>
+    <!-- Symbol: Two tiles connected by Manhattan wire with PIP circles -->
+    <rect x="450" y="160" width="16" height="16" rx="2" fill="#34312b"/>
+    <rect x="520" y="146" width="16" height="16" rx="2" fill="#34312b"/>
+    <path d="M466 168H494V154H520" stroke="#b83d0b" stroke-width="2" fill="none"/>
+    <circle cx="494" cy="168" r="3.5" fill="#b83d0b" stroke="white" stroke-width="1"/>
+    <circle cx="494" cy="154" r="3.5" fill="#b83d0b" stroke="white" stroke-width="1"/>
+    <text x="493" y="198" text-anchor="middle" font-size="11" fill="#5b5850">Parallel A* + PIPs</text>
+
+    <!-- Stage 5: Refine (LUT pin swap symbol) -->
+    <rect x="570" y="122" width="116" height="86" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="628" y="139" text-anchor="middle" font-weight="650" fill="#963208">5. Refine</text>
+    <!-- Symbol: Crossing swap wires into LUT4 -->
+    <rect x="626" y="147" width="42" height="28" rx="3" fill="white" stroke="#b83d0b" stroke-width="1.5"/>
+    <text x="647" y="165" text-anchor="middle" font-size="10.5" font-weight="700" fill="#963208">LUT4</text>
+    <path d="M586 153L624 169" stroke="#b83d0b" stroke-width="1.8" fill="none"/>
+    <path d="M586 169L624 153" stroke="#8a8578" stroke-width="1.6" fill="none"/>
+    <text x="628" y="198" text-anchor="middle" font-size="11" fill="#5b5850">Pin swap &amp; remap</text>
+
+    <!-- Stage arrows -->
+    <g stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#ps-tip)">
+      <path d="M148 165H165"/>
+      <path d="M282 165H299"/>
+      <path d="M416 165H433"/>
+      <path d="M550 165H567"/>
+    </g>
+
+    <!-- Pre-write check bar inside pipeline -->
+    <rect x="34" y="218" width="652" height="26" rx="4" fill="#efede8" stroke="#b83d0b" stroke-width="1.2"/>
+    <text x="360" y="235" text-anchor="middle" font-size="11.5" font-weight="650" fill="#963208">Config gate: mandatory archcheck + optional --verify in memory before writing config</text>
+
+    <!-- Arrows down to outputs -->
+    <g stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#ps-tip)">
+      <path d="M190 255V280"/>
+      <path d="M530 255V280"/>
+    </g>
+
+    <!-- Outputs row (2 clean output categories) -->
+    <rect x="20" y="283" width="330" height="56" rx="5" fill="#34312b"/>
+    <text x="185" y="306" text-anchor="middle" fill="white" font-weight="650">Native configuration files</text>
+    <text x="185" y="324" text-anchor="middle" font-size="11.5" fill="#d78a64">iCE40 .asc / .bin  |  Gowin PNR JSON / .fs</text>
+
+    <rect x="370" y="283" width="330" height="56" rx="5" fill="white" stroke="#8a8578"/>
+    <text x="535" y="306" text-anchor="middle" font-weight="650">Visual &amp; CI reports</text>
+    <text x="535" y="324" text-anchor="middle" font-size="11.5" fill="#5b5850">Timing JSON (before gate) · HTML floorplan (after)</text>
+  </g>
+</svg>
